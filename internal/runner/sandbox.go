@@ -1,0 +1,313 @@
+package runner
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type sandboxConfig struct {
+	WorktreePath           string
+	ProxyEnvVars           []string // from proxy.Manager.EnvVars()
+	SandboxPAT             string
+	Home                   string   // host home dir ($HOME)
+	CacheDirs              []string // $HOME-relative paths; nil/empty = defaultCacheDirs
+	RoBinds                []string // $HOME-relative paths to ro-bind; symlinks resolved automatically
+	MiseTrustedConfigPaths []string // ~ prefixed paths; passed as MISE_TRUSTED_CONFIG_PATHS env var
+	ContextFile            string   // host path of issue context file to ro-bind into sandbox /tmp
+	EventsLogPath          string   // host path of events.jsonl; rw-bound so hook writes land directly
+	StopAttemptsPath       string   // host path of stop-attempts counter; rw-bound for stop-ci-check hook
+	StopMaxAttempts        int      // max retries before draft conversion (passed as SYMPHONY_STOP_MAX_ATTEMPTS)
+}
+
+// buildBwrapArgs returns the argument list for `bwrap` (excluding the trailing `--` and actual command).
+// The sandbox has:
+//   - /usr ro-bind from host (covers binaries, libraries)
+//   - /bin /lib /lib64 /sbin as symlinks into /usr
+//   - /proc /dev /tmp (tmpfs)
+//   - SSL certs and resolv.conf for HTTPS/DNS
+//   - ~/.local ro-bind so the `claude` binary and mise shims/runtimes are accessible
+//   - ~/.claude/.credentials.json ro-bind for Claude Code OAuth (DL13: only credentials, not bulk-bind)
+//   - ~/.config/symphony/sandbox/CLAUDE.md ro-bind → ~/.claude/CLAUDE.md (sandbox-specific instructions)
+//   - ~/.config/symphony/sandbox/settings.json ro-bind → ~/.claude/settings.json (hooks definitions)
+//   - ~/.config/symphony/sandbox/hooks ro-bind → ~/.claude/hooks (hook scripts referenced by settings.json)
+//   - EventsLogPath rw-bind (pre-created empty file; hook writes land directly in logs/)
+//   - ContextFile ro-bind onto sandbox /tmp (overlays fresh tmpfs so Claude can read issue context)
+//   - worktreePath rw-bind
+//   - language caches rw-bind (only dirs that actually exist on host)
+//   - symlink_candidates targets rw-bind (resolved from .worktrees.json)
+//   - ~/.ssh / ~/.config/symphony (directory itself) intentionally NOT bound (DL13)
+//
+// Mount order matters: `--tmpfs /tmp` must precede the `--ro-bind ContextFile ContextFile`
+// that overlays the host context file path on top, otherwise the tmpfs would shadow the bind.
+func buildBwrapArgs(cfg sandboxConfig) []string {
+	args := []string{
+		"--unshare-all",
+		"--share-net", // network allowed; tinyproxy allow-list enforces FQDN restriction (DL12)
+
+		// Core OS (ro)
+		"--ro-bind", "/usr", "/usr",
+		"--symlink", "usr/bin", "/bin",
+		"--symlink", "usr/lib", "/lib",
+		"--symlink", "usr/lib64", "/lib64",
+		"--symlink", "usr/sbin", "/sbin",
+
+		// Pseudo-filesystems
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--tmpfs", "/tmp",
+
+		// SSL certs and DNS (ro)
+		"--ro-bind", "/etc/ssl", "/etc/ssl",
+		"--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
+		"--ro-bind-try", "/etc/passwd", "/etc/passwd",
+		"--ro-bind-try", "/etc/group", "/etc/group",
+
+		// claude binary via ~/.local (ro)
+		"--ro-bind", filepath.Join(cfg.Home, ".local"), filepath.Join(cfg.Home, ".local"),
+
+		// Worktree (rw)
+		"--bind", cfg.WorktreePath, cfg.WorktreePath,
+	}
+
+	// Resolve and bind the gitdir and commondir so git works from the worktree.
+	// Worktree gitdir: the worktree's .git file points to a gitdir inside the
+	// main repo's .git/worktrees/<name>. Without binding it (and the commondir
+	// that points at the main .git), every git command inside the sandbox dies
+	// with "fatal: not a git repository".
+	// Security: both paths must reside under the container directory (sibling of
+	// the worktree), preventing a crafted .git file from exposing /etc or ~/.ssh.
+	// rw-bind (not ro-bind) is required: git commit/push writes lock files and object refs
+	// to both the gitdir (.git/worktrees/<name>) and the commondir (main .git/).
+	container := filepath.Dir(cfg.WorktreePath)
+	if gitdir := readGitdirFromWorktree(cfg.WorktreePath); gitdir != "" && isWithinDir(gitdir, container) {
+		args = append(args, "--bind", gitdir, gitdir)
+		if common := readCommondir(gitdir); common != "" && isWithinDir(common, container) {
+			args = append(args, "--bind", common, common)
+		}
+	}
+
+	args = append(args,
+
+		// Minimal home dir inside sandbox; create empty ~/.claude dir first,
+		// then mount only the OAuth credentials file and sandbox-specific config (DL13: no bulk-bind)
+		"--dir", cfg.Home,
+		"--dir", filepath.Join(cfg.Home, ".claude"),
+		"--ro-bind-try",
+		filepath.Join(cfg.Home, ".claude", ".credentials.json"),
+		filepath.Join(cfg.Home, ".claude", ".credentials.json"),
+
+		// sandbox 専用 CLAUDE.md / settings.json を ~/.claude/ にバインド (DL13: specific files only)
+		// ~/.config/symphony/sandbox/ はホスト側の固定パスで、インストール時にコピーされる
+		// --ro-bind（-try でない）: ファイルが存在しない場合は bwrap がエラー終了する（意図的）
+		"--ro-bind",
+		filepath.Join(cfg.Home, ".config", "symphony", "sandbox", "CLAUDE.md"),
+		filepath.Join(cfg.Home, ".claude", "CLAUDE.md"),
+		"--ro-bind",
+		filepath.Join(cfg.Home, ".config", "symphony", "sandbox", "settings.json"),
+		filepath.Join(cfg.Home, ".claude", "settings.json"),
+		// hook scripts (settings.json の hook command が参照する ~/.claude/hooks/log-event.sh)
+		"--ro-bind",
+		filepath.Join(cfg.Home, ".config", "symphony", "sandbox", "hooks"),
+		filepath.Join(cfg.Home, ".claude", "hooks"),
+
+		// Working directory
+		"--chdir", cfg.WorktreePath,
+
+		// Clear host env, then set only what sandbox needs
+		"--clearenv",
+		"--setenv", "HOME", cfg.Home,
+		"--setenv", "PATH",
+		filepath.Join(cfg.Home, ".local", "share", "mise", "shims")+":"+filepath.Join(cfg.Home, ".local", "bin")+":/usr/local/bin:/usr/bin:/bin",
+		"--setenv", "GH_TOKEN", cfg.SandboxPAT,
+	)
+
+	// EventsLogPath: hook script が JSON Lines を追記するファイル。
+	// runner.go が run 開始前に空ファイルを作成し rw-bind することで、
+	// sandbox 内からホスト側の logs/ に直接書き込める（run 後のコピー不要）。
+	if cfg.EventsLogPath != "" {
+		args = append(args,
+			"--bind", cfg.EventsLogPath, cfg.EventsLogPath,
+			"--setenv", "SYMPHONY_EVENT_LOG", cfg.EventsLogPath,
+		)
+	}
+
+	// StopAttemptsPath: stop-ci-check hook が CI リトライカウントを記録するファイル。
+	// runner.go が run 開始前に "0" で初期化し rw-bind する。
+	if cfg.StopAttemptsPath != "" {
+		args = append(args,
+			"--bind", cfg.StopAttemptsPath, cfg.StopAttemptsPath,
+			"--setenv", "SYMPHONY_STOP_ATTEMPTS_FILE", cfg.StopAttemptsPath,
+		)
+	}
+
+	// StopMaxAttempts: stop-ci-check hook が draft 化に転換するまでの上限回数。
+	if cfg.StopMaxAttempts > 0 {
+		args = append(args,
+			"--setenv", "SYMPHONY_STOP_MAX_ATTEMPTS", strconv.Itoa(cfg.StopMaxAttempts),
+		)
+	}
+
+	// MISE_TRUSTED_CONFIG_PATHS: symlinked mise config.toml が sandbox 内で壊れ symlink になる問題を
+	// env var で回避する。~ は sandbox と同じ $HOME に展開される。
+	if len(cfg.MiseTrustedConfigPaths) > 0 {
+		expanded := expandTildePaths(cfg.MiseTrustedConfigPaths, cfg.Home)
+		args = append(args,
+			"--setenv", "MISE_TRUSTED_CONFIG_PATHS", strings.Join(expanded, ":"),
+		)
+	}
+
+	// Context file: bind from host /tmp into sandbox (overlays the fresh tmpfs so Claude can read it)
+	// ContextFile は必須。空文字の場合は runner.go の事前バリデーションで abort 済み
+	args = append(args, "--ro-bind", cfg.ContextFile, cfg.ContextFile)
+
+	// Read-only binds from config (DL13: symlinks resolved to real paths)
+	for _, rel := range cfg.RoBinds {
+		hostPath := filepath.Join(cfg.Home, rel)
+		guestPath := hostPath
+		resolved, err := filepath.EvalSymlinks(hostPath)
+		if err != nil {
+			continue // path doesn't exist or symlink target missing — skip silently
+		}
+		args = append(args, "--ro-bind", resolved, guestPath)
+	}
+
+	// Language caches: only bind dirs that exist on the host (DL16)
+	for _, rel := range cfg.CacheDirs {
+		dir := filepath.Join(cfg.Home, rel)
+		if dirExists(dir) {
+			args = append(args, "--bind", dir, dir)
+		}
+	}
+
+	// symlink_candidates: bind symlink targets rw so npm install etc. work inside sandbox
+	for _, target := range resolveSymlinkTargets(cfg.WorktreePath) {
+		args = append(args, "--bind", target, target)
+	}
+
+	// Proxy env vars (HTTPS_PROXY, HTTP_PROXY, NO_PROXY)
+	for _, env := range cfg.ProxyEnvVars {
+		k, v, ok := strings.Cut(env, "=")
+		if ok {
+			args = append(args, "--setenv", k, v)
+		}
+	}
+
+	return args
+}
+
+// resolveSymlinkTargets reads symlink_candidates from .worktrees.json in the container
+// directory and returns the absolute paths that each symlink in the worktree points to.
+//
+// Defense-in-depth: targets must reside under the worktree's container directory
+// (i.e., siblings of the worktree). This is the typical layout for shared resources
+// like node_modules cache, and prevents a tampered .worktrees.json from binding
+// sensitive host paths (e.g., /etc, ~/.ssh) into the sandbox rw.
+func resolveSymlinkTargets(worktreePath string) []string {
+	if worktreePath == "" {
+		return nil
+	}
+	container := filepath.Dir(worktreePath)
+	candidates := loadSymlinkCandidates(container)
+
+	containerPrefix := container + string(filepath.Separator)
+
+	var targets []string
+	for _, candidate := range candidates {
+		link := filepath.Join(worktreePath, candidate)
+		target, err := os.Readlink(link)
+		if err != nil {
+			continue // not a symlink or doesn't exist
+		}
+		abs := filepath.Clean(filepath.Join(filepath.Dir(link), target))
+		if abs != container && !strings.HasPrefix(abs, containerPrefix) {
+			continue // target escapes the container directory
+		}
+		if _, err := os.Stat(abs); err != nil {
+			continue // target doesn't exist on host
+		}
+		targets = append(targets, abs)
+	}
+	return targets
+}
+
+// wtConfig is the minimal structure of .worktrees.json needed for sandbox setup.
+type wtConfig struct {
+	Config struct {
+		SymlinkCandidates []string `json:"symlink_candidates"`
+	} `json:"_config"`
+}
+
+func loadSymlinkCandidates(container string) []string {
+	data, err := os.ReadFile(filepath.Join(container, ".worktrees.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg wtConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil
+	}
+	return cfg.Config.SymlinkCandidates
+}
+
+func dirExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+// readGitdirFromWorktree returns the absolute gitdir path stored in the
+// worktree's .git file ("gitdir: <path>"), or "" when absent or unreadable.
+// Git worktrees use a plain-file .git (not a directory) that contains a single
+// "gitdir: /abs/path/.git/worktrees/<name>" line.
+func readGitdirFromWorktree(wt string) string {
+	data, err := os.ReadFile(filepath.Join(wt, ".git"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(line, "gitdir: ") {
+		return ""
+	}
+	p := strings.TrimPrefix(line, "gitdir: ")
+	if !filepath.IsAbs(p) {
+		p = filepath.Clean(filepath.Join(wt, p))
+	}
+	return p
+}
+
+// readCommondir resolves <gitdir>/commondir to the main repo's .git directory.
+// In a worktree, commondir contains "../.." (relative), pointing at the main .git.
+func readCommondir(gitdir string) string {
+	data, err := os.ReadFile(filepath.Join(gitdir, "commondir"))
+	if err != nil {
+		return ""
+	}
+	rel := strings.TrimSpace(string(data))
+	return filepath.Clean(filepath.Join(gitdir, rel))
+}
+
+// isWithinDir returns true when path equals dir or is a descendant of it.
+func isWithinDir(path, dir string) bool {
+	if path == dir {
+		return true
+	}
+	return strings.HasPrefix(path, dir+string(filepath.Separator))
+}
+
+// expandTildePaths replaces a leading "~/" or bare "~" with home in each path.
+func expandTildePaths(paths []string, home string) []string {
+	result := make([]string, len(paths))
+	for i, p := range paths {
+		switch {
+		case strings.HasPrefix(p, "~/"):
+			result[i] = filepath.Join(home, p[2:])
+		case p == "~":
+			result[i] = home
+		default:
+			result[i] = p
+		}
+	}
+	return result
+}

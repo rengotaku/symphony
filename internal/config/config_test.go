@@ -1,0 +1,287 @@
+package config
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestLoad_Defaults(t *testing.T) {
+	// Use an empty temp HOME so no config.toml is loaded and env defaults apply.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "test-token")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("APP_ENV"))
+	require.NoError(t, os.Unsetenv("LOG_LEVEL"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_IDLE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_HEARTBEAT_CHECK_INTERVAL"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_RATE_LIMIT_MAX_WAIT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_CI_PUSH_GRACE"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_STOP_MAX_ATTEMPTS"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "development", cfg.AppEnv)
+	assert.Equal(t, "info", cfg.LogLevel)
+	assert.Equal(t, 30*time.Second, cfg.PollInterval)
+	assert.Equal(t, ProjectID, cfg.ProjectID)
+	assert.Equal(t, StatusFieldID, cfg.StatusFieldID)
+	// Runner thresholds default to the legacy hard-coded values so behavior
+	// is unchanged when neither env nor toml are set.
+	assert.Equal(t, 30*time.Minute, cfg.Runner.ClaudeTimeout)
+	assert.Equal(t, 5*time.Minute, cfg.Runner.IdleTimeout)
+	assert.Equal(t, 15*time.Minute, cfg.Runner.ToolIdleTimeout)
+	assert.Equal(t, 30*time.Second, cfg.Runner.HeartbeatCheckInterval)
+	assert.Equal(t, 10*time.Minute, cfg.Runner.RateLimitMaxWait)
+	assert.Equal(t, 10*time.Minute, cfg.Runner.CIPushGrace)
+	assert.Equal(t, 3, cfg.Runner.StopMaxAttempts)
+	assert.Equal(t, 10, cfg.Runner.PatternExploreWindow)
+	assert.Equal(t, 5, cfg.Runner.PatternExploreMinMatch)
+	assert.Equal(t, 5, cfg.Runner.ContextCommentLimit)
+	assert.Equal(t, 1000, cfg.Runner.ContextCommentBodyMaxChars)
+	assert.Equal(t, 200, cfg.Runner.ContextRelatedBodyMaxChars)
+}
+
+func TestLoad_FromEnv(t *testing.T) {
+	t.Setenv("GH_CLASSIC_TOKEN", "my-token")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("SYMPHONY_POLL_INTERVAL", "1m")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "production", cfg.AppEnv)
+	assert.Equal(t, "debug", cfg.LogLevel)
+	assert.Equal(t, time.Minute, cfg.PollInterval)
+}
+
+func TestLoad_MissingToken(t *testing.T) {
+	require.NoError(t, os.Unsetenv("GH_CLASSIC_TOKEN"))
+
+	_, err := Load(context.Background())
+
+	assert.Error(t, err)
+}
+
+func TestLoad_FromTomlFile(t *testing.T) {
+	// Override $HOME to a temp dir so config.toml is isolated.
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte("[poller]\ninterval = \"2m\"\n"), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_POLL_INTERVAL"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 2*time.Minute, cfg.PollInterval, "should read interval from config.toml")
+}
+
+func TestLoad_EnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte("[poller]\ninterval = \"5m\"\n"), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_POLL_INTERVAL", "10s")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, cfg.PollInterval, "env var should override toml")
+}
+
+func TestLoad_RunnerFromEnv(t *testing.T) {
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT", "45m")
+	t.Setenv("SYMPHONY_RUNNER_IDLE_TIMEOUT", "10m")
+	t.Setenv("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT", "20m")
+	t.Setenv("SYMPHONY_RUNNER_HEARTBEAT_CHECK_INTERVAL", "1m")
+	t.Setenv("SYMPHONY_RUNNER_RATE_LIMIT_MAX_WAIT", "15m")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 45*time.Minute, cfg.Runner.ClaudeTimeout)
+	assert.Equal(t, 10*time.Minute, cfg.Runner.IdleTimeout)
+	assert.Equal(t, 20*time.Minute, cfg.Runner.ToolIdleTimeout)
+	assert.Equal(t, time.Minute, cfg.Runner.HeartbeatCheckInterval)
+	assert.Equal(t, 15*time.Minute, cfg.Runner.RateLimitMaxWait)
+}
+
+func TestLoad_RunnerFromTomlFile(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[runner]
+claude_timeout = "45m"
+idle_timeout = "10m"
+tool_idle_timeout = "20m"
+heartbeat_check_interval = "1m"
+rate_limit_max_wait = "15m"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_IDLE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_HEARTBEAT_CHECK_INTERVAL"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_RATE_LIMIT_MAX_WAIT"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 45*time.Minute, cfg.Runner.ClaudeTimeout)
+	assert.Equal(t, 10*time.Minute, cfg.Runner.IdleTimeout)
+	assert.Equal(t, 20*time.Minute, cfg.Runner.ToolIdleTimeout)
+	assert.Equal(t, time.Minute, cfg.Runner.HeartbeatCheckInterval)
+	assert.Equal(t, 15*time.Minute, cfg.Runner.RateLimitMaxWait)
+}
+
+func TestLoad_RunnerEnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[runner]
+idle_timeout = "1h"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_RUNNER_IDLE_TIMEOUT", "7m")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 7*time.Minute, cfg.Runner.IdleTimeout, "env var should override toml")
+}
+
+func TestLoad_SandboxCacheDirsFromToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[sandbox]
+cache_dirs = ["go/pkg/mod", ".cache/go-build", "custom/cache"]
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"go/pkg/mod", ".cache/go-build", "custom/cache"}, cfg.Sandbox.CacheDirs)
+}
+
+func TestLoad_SandboxRoBindsFromToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[sandbox]
+ro_binds = [".claude/CLAUDE.md", ".claude/rules", ".config/mise"]
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{".claude/CLAUDE.md", ".claude/rules", ".config/mise"}, cfg.Sandbox.RoBinds)
+}
+
+func TestLoad_SandboxRoBinds_DefaultWhenAbsent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Sandbox.RoBinds, "RoBinds should be empty when not configured")
+}
+
+func TestLoad_SandboxCacheDirs_DefaultWhenAbsent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Sandbox.CacheDirs, "CacheDirs should be empty (caller uses built-in defaults)")
+}
+
+func TestLoad_SandboxMiseTrustedConfigPathsFromToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[sandbox]
+mise_trusted_config_paths = ["~/Workspace", "~/projects"]
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"~/Workspace", "~/projects"}, cfg.Sandbox.MiseTrustedConfigPaths)
+}
+
+func TestLoad_SandboxMiseTrustedConfigPaths_DefaultWhenAbsent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Sandbox.MiseTrustedConfigPaths, "MiseTrustedConfigPaths should be empty when not configured")
+}
+
+func TestLoad_RunnerInvalidTomlFallsBack(t *testing.T) {
+	// Negative / zero / unparseable values are silently ignored so the env
+	// default remains in place. This protects against accidental misconfig.
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[runner]
+claude_timeout = "not-a-duration"
+idle_timeout = "0s"
+tool_idle_timeout = "-5m"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_IDLE_TIMEOUT"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Minute, cfg.Runner.ClaudeTimeout, "invalid toml -> env default")
+	assert.Equal(t, 5*time.Minute, cfg.Runner.IdleTimeout, "0s -> env default")
+	assert.Equal(t, 15*time.Minute, cfg.Runner.ToolIdleTimeout, "negative -> env default")
+}

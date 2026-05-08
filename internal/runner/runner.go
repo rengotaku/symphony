@@ -1,0 +1,295 @@
+// Package runner implements the bubblewrap sandbox + claude -p execution pipeline.
+package runner
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"symphony/internal/config"
+	"symphony/internal/metrics"
+	"symphony/internal/projects"
+	"symphony/internal/proxy"
+	"symphony/internal/workflow"
+)
+
+// Runner executes the work for a single GitHub Project item.
+// It satisfies symphony.Runner via Run(ctx, item) error.
+type Runner struct {
+	cfg      *config.Config
+	home     string
+	logDir   string
+	recorder *metrics.Recorder // nil は許容（記録しない）
+}
+
+// NewRunner creates a Runner.
+// recorder が nil の場合は metrics の記録を行わない。
+func NewRunner(cfg *config.Config, recorder *metrics.Recorder) (*Runner, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("get home dir: %w", err)
+	}
+	return &Runner{
+		cfg:      cfg,
+		home:     home,
+		logDir:   filepath.Join(home, ".config", "symphony"),
+		recorder: recorder,
+	}, nil
+}
+
+// Run executes one item end-to-end:
+//  1. Classify issue type (skip / feat / fix / docs)
+//  2. Create worktree via `wt tree add`
+//  3. Fetch issue context (comments + related issues/PRs) into a temp file
+//  4. Render prompt from WORKFLOW.md
+//  5. Start a per-item tinyproxy on an ephemeral port (isolated deny log)
+//  6. Run `claude -p` inside a bubblewrap sandbox with 30 min timeout
+//  7. Find and validate PR base (must be main, DL18)
+//  8. Post failure comment if run failed (DL10), including any proxy-denied FQDNs
+//
+// On failure the worktree is intentionally preserved (DL10).
+func (r *Runner) Run(ctx context.Context, item projects.Item) error {
+	slog.InfoContext(ctx, "runner start", "id", item.ID, "title", item.Title)
+
+	owner, repo := splitNameWithOwner(item.NameWithOwner)
+
+	// 1. Classify
+	taskType, err := workflow.Classify(item.Title)
+	if err != nil {
+		return fmt.Errorf("classify %q: %w", item.Title, err)
+	}
+	if taskType == workflow.TaskTypeSkip {
+		slog.InfoContext(ctx, "skipping discussion item", "id", item.ID)
+		return nil
+	}
+
+	// 2. Create worktree
+	worktreePath, branchName, err := addWorktree(ctx, item.URL, r.home)
+	if err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "worktree", err)
+		return err
+	}
+	slog.InfoContext(ctx, "worktree created", "path", worktreePath, "branch", branchName)
+
+	// Post startup comment so branch is traceable from the issue even on retry.
+	if branchName != "" {
+		if postErr := newIssueCommenter(r.cfg.GHClassicToken).postComment(
+			ctx, owner, repo, item.Number,
+			formatStartComment(branchName),
+		); postErr != nil {
+			slog.WarnContext(ctx, "post start comment failed", "error", postErr)
+		}
+	}
+
+	// 3. Fetch issue context (comments + related issues/PRs) into a temp file.
+	// Context file is required; failure aborts the run so Claude always has full context.
+	contextFile, fetchErr := newContextFetcher(r.cfg.GHClassicToken).WriteContext(
+		ctx, owner, repo, item.Number, item.Body, r.cfg.Runner,
+	)
+	if fetchErr != nil {
+		r.postPreClaudeFailureComment(ctx, item, "context_fetch", fetchErr)
+		return fmt.Errorf("fetch issue context: %w", fetchErr)
+	}
+	slog.InfoContext(ctx, "issue context written", "path", contextFile)
+	defer func() { _ = os.Remove(contextFile) }()
+
+	// 4. Render prompt
+	prompt, err := workflow.Render(workflow.Load(), taskType, workflow.Data{
+		IssueTitle:   item.Title,
+		IssueBody:    item.Body,
+		IssueURL:     item.URL,
+		IssueNumber:  item.Number,
+		RepoName:     item.NameWithOwner,
+		WorktreePath: worktreePath,
+		BaseBranch:   "main",
+		ContextFile:  contextFile,
+	})
+	if err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "prompt_render", err)
+		return fmt.Errorf("render prompt: %w", err)
+	}
+
+	// 5. Start per-item tinyproxy. Ephemeral port + isolated log file so each
+	// run's allow-list denials can be attributed unambiguously to this item,
+	// even if multiple items run concurrently in the future.
+	startedAt := time.Now()
+	logBase := filepath.Join(r.logDir, "logs",
+		item.ID+"-"+strconv.FormatInt(startedAt.Unix(), 10))
+	logPath := logBase + ".log"
+	debugPath := logBase + "-debug.txt"
+	proxyLogPath := logBase + "-proxy.log"
+	eventsLogPath := logBase + "-events.jsonl"
+
+	// 空ファイルを作成して bwrap が --bind できる状態にする。
+	// hook script は run 中にここへ直接追記するため、run 後のコピーは不要。
+	if err := os.MkdirAll(filepath.Dir(eventsLogPath), 0o700); err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "setup_log_dir", err)
+		return fmt.Errorf("mkdir log dir: %w", err)
+	}
+	if err := os.WriteFile(eventsLogPath, nil, 0o600); err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "setup_log_dir", err)
+		return fmt.Errorf("create events log: %w", err)
+	}
+
+	// stop-ci-check hook が CI リトライカウントを読み書きするファイル。
+	// run 開始時に 0 で初期化することで前回 run の状態が持ち越されない。
+	stopAttemptsPath := logBase + "-stop-attempts.txt"
+	if err := os.WriteFile(stopAttemptsPath, []byte("0"), 0o600); err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "setup_log_dir", err)
+		return fmt.Errorf("create stop attempts file: %w", err)
+	}
+
+	hosts, err := proxy.LoadAllowList()
+	if err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "proxy", err)
+		return fmt.Errorf("load allow list: %w", err)
+	}
+	pm, err := proxy.New(proxy.Options{LogPath: proxyLogPath})
+	if err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "proxy", err)
+		return fmt.Errorf("create proxy: %w", err)
+	}
+	if err := pm.Start(ctx, hosts); err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "proxy", err)
+		return fmt.Errorf("start proxy: %w", err)
+	}
+	defer pm.Stop()
+	slog.InfoContext(ctx, "proxy started", "port", pm.Port(), "log", pm.LogPath())
+
+	sbCfg := sandboxConfig{
+		WorktreePath:           worktreePath,
+		ProxyEnvVars:           pm.EnvVars(),
+		SandboxPAT:             r.cfg.SandboxPAT,
+		Home:                   r.home,
+		CacheDirs:              r.cfg.Sandbox.CacheDirs,
+		RoBinds:                r.cfg.Sandbox.RoBinds,
+		MiseTrustedConfigPaths: r.cfg.Sandbox.MiseTrustedConfigPaths,
+		ContextFile:            contextFile,
+		EventsLogPath:          eventsLogPath,
+		StopAttemptsPath:       stopAttemptsPath,
+		StopMaxAttempts:        r.cfg.Runner.StopMaxAttempts,
+	}
+
+	// 6. Run claude in sandbox
+	if n := countClaudeProcesses(ctx); n > 0 {
+		slog.WarnContext(ctx, "other claude processes detected, may compete for rate limit quota", "count", n)
+	}
+	res, runErr := runClaude(ctx, r.cfg.Runner, worktreePath, prompt, logPath, debugPath, sbCfg)
+	finishedAt := time.Now()
+
+	if runErr != nil {
+		slog.ErrorContext(ctx, "claude failed", "id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", logPath)
+		r.postFailureComment(ctx, item, res.exitCode, res.cause, res.rateLimitWaits, res.modifiedFiles)
+		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", runErr)
+		return runErr
+	}
+
+	// 7. Find PR and validate base (DL18)
+	prURL, _ := findPRURL(ctx, item.NameWithOwner, worktreePath)
+	if prURL == "" {
+		// No PR was created despite a successful claude run — treat as failure.
+		// This prevents issues from silently transitioning to "In review" without a PR.
+		noPRErr := fmt.Errorf("no PR created after run")
+		slog.ErrorContext(ctx, "no PR found after run", "id", item.ID)
+		r.postFailureComment(ctx, item, 1, killCauseNoPR, res.rateLimitWaits, res.modifiedFiles)
+		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", noPRErr)
+		return noPRErr
+	}
+
+	if validateErr := validatePRBase(ctx, prURL); validateErr != nil {
+		closePR(ctx, prURL)
+		slog.ErrorContext(ctx, "invalid PR base, closed PR", "url", prURL, "error", validateErr)
+		r.postFailureComment(ctx, item, 1, killCauseRuntime, res.rateLimitWaits, res.modifiedFiles)
+		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, validateErr)
+		return validateErr
+	}
+	slog.InfoContext(ctx, "PR created", "url", prURL)
+
+	// 8. Check that the PR has a closing issue reference (Closes #N).
+	// If missing, post a warning comment on the issue so the operator can fix it manually.
+	// This is non-fatal: the run still succeeds.
+	if !prClosesIssue(ctx, prURL) {
+		r.postWarningComment(ctx, item, prURL,
+			"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。")
+	}
+
+	r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, nil)
+	slog.InfoContext(ctx, "runner finished", "id", item.ID, "pr", prURL)
+	return nil
+}
+
+// recordRun は recorder が非 nil の場合に metrics を記録する。エラーは warn で握りつぶす。
+func (r *Runner) recordRun(
+	ctx context.Context,
+	item projects.Item,
+	taskType workflow.TaskType,
+	res claudeOutput,
+	startedAt, finishedAt time.Time,
+	prURL string,
+	runErr error,
+) {
+	if r.recorder == nil {
+		return
+	}
+
+	status := "In review"
+	if runErr != nil {
+		status = "Failed"
+	}
+
+	rec := metrics.RunRecord{
+		ItemID:      item.ID,
+		IssueURL:    item.URL,
+		Repo:        item.NameWithOwner,
+		IssueKind:   string(taskType),
+		Model:       claudeModel,
+		RawResponse: res.rawResponse,
+		ExitCode:    res.exitCode,
+		Status:      status,
+		StartedAt:   startedAt,
+		FinishedAt:  finishedAt,
+	}
+
+	if err := r.recorder.Record(ctx, rec); err != nil {
+		slog.WarnContext(ctx, "metrics record failed", "error", err)
+	}
+}
+
+// postPreClaudeFailureComment posts a comment to the issue when a pre-claude step fails.
+// Failures to post are logged as warnings and do not abort the caller.
+func (r *Runner) postPreClaudeFailureComment(ctx context.Context, item projects.Item, stage string, err error) {
+	slog.WarnContext(ctx, "pre-claude failure", "stage", stage, "error", err)
+	owner, repo := splitNameWithOwner(item.NameWithOwner)
+	body := formatPreClaudeFailureComment(stage, stageToSummary(stage))
+	if postErr := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
+		slog.WarnContext(ctx, "post pre-claude failure comment failed", "stage", stage, "error", postErr)
+	}
+}
+
+func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exitCode int, cause killCause, rateLimitWaits []rateLimitWait, modifiedFiles int) {
+	owner, repo := splitNameWithOwner(item.NameWithOwner)
+	body := formatFailureComment(exitCode, cause, rateLimitWaits, modifiedFiles)
+	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
+		slog.ErrorContext(ctx, "post failure comment failed", "error", err)
+	}
+}
+
+func splitNameWithOwner(nameWithOwner string) (owner, repo string) {
+	owner, repo, _ = strings.Cut(nameWithOwner, "/")
+	return
+}
+
+// postWarningComment posts a non-fatal warning on the issue when the PR is missing
+// a Closes #N reference.
+func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message string) {
+	owner, repo := splitNameWithOwner(item.NameWithOwner)
+	body := formatWarningComment(prURL, message)
+	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
+		slog.WarnContext(ctx, "post warning comment failed", "error", err)
+	}
+}

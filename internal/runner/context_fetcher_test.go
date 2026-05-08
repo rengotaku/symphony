@@ -1,0 +1,343 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"symphony/internal/config"
+)
+
+func TestExtractRefs(t *testing.T) {
+	tests := []struct {
+		text string
+		want []int
+	}{
+		{"see #42 and #100", []int{42, 100}},
+		{"no refs here", nil},
+		{"#1 #1 duplicate", []int{1}},
+		{"parent: #10\n\nfixes #20", []int{10, 20}},
+	}
+	for _, tt := range tests {
+		got := extractRefs(tt.text)
+		if len(got) != len(tt.want) {
+			t.Errorf("extractRefs(%q): got %v, want %v", tt.text, got, tt.want)
+			continue
+		}
+		for _, n := range tt.want {
+			if _, ok := got[n]; !ok {
+				t.Errorf("extractRefs(%q): missing %d in %v", tt.text, n, got)
+			}
+		}
+	}
+}
+
+func TestParseLinkNext(t *testing.T) {
+	tests := []struct {
+		header string
+		want   string
+	}{
+		{
+			`<https://api.github.com/issues?page=2>; rel="next", <https://api.github.com/issues?page=5>; rel="last"`,
+			"https://api.github.com/issues?page=2",
+		},
+		{`<https://api.github.com/issues?page=5>; rel="last"`, ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		got := parseLinkNext(tt.header)
+		if got != tt.want {
+			t.Errorf("parseLinkNext(%q) = %q, want %q", tt.header, got, tt.want)
+		}
+	}
+}
+
+// defaultCfg returns a RunnerConfig with the package-level defaults for context limits.
+func defaultCfg() config.RunnerConfig {
+	return config.RunnerConfig{
+		ContextCommentLimit:        defaultCommentLimit,
+		ContextCommentBodyMaxChars: defaultCommentBodyMaxChars,
+		ContextRelatedBodyMaxChars: defaultRelatedBodyMaxChars,
+	}
+}
+
+func TestBuildContextMarkdown_empty(t *testing.T) {
+	got := buildContextMarkdown(nil, 0, nil, nil, defaultCommentBodyMaxChars, defaultRelatedBodyMaxChars)
+	if !strings.Contains(got, "# Issue Context") {
+		t.Errorf("missing header in:\n%s", got)
+	}
+}
+
+func TestBuildContextMarkdown_withData(t *testing.T) {
+	comments := []ghComment{
+		{Body: "great idea", CreatedAt: "2026-01-01T00:00:00Z"},
+	}
+	comments[0].User.Login = "alice"
+
+	issues := []ghItem{{Number: 10, Title: "Parent", State: "closed", HTMLURL: "http://x/10", Body: "parent body"}}
+	prs := []ghItem{{Number: 20, Title: "Fix it", State: "merged", HTMLURL: "http://x/20", Body: "pr body"}}
+
+	got := buildContextMarkdown(comments, 1, issues, prs, defaultCommentBodyMaxChars, defaultRelatedBodyMaxChars)
+
+	for _, want := range []string{
+		"# Issue Context",
+		"@alice",
+		"great idea",
+		"### #10 Parent",
+		"parent body",
+		"### PR #20 Fix it",
+		"pr body",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("buildContextMarkdown: missing %q in output", want)
+		}
+	}
+}
+
+func TestBuildContextMarkdown_filteredNote(t *testing.T) {
+	// totalRealComments > len(comments) means the cap was applied; header must mention the counts.
+	c := ghComment{Body: "hello", CreatedAt: "2026-01-01T00:00:00Z"}
+	c.User.Login = "alice"
+	got := buildContextMarkdown([]ghComment{c, c}, 10, nil, nil, defaultCommentBodyMaxChars, defaultRelatedBodyMaxChars)
+	if !strings.Contains(got, "2") || !strings.Contains(got, "10") {
+		t.Errorf("expected filtered-count note with 2/10, got:\n%s", got)
+	}
+}
+
+func TestBuildContextMarkdown_noFilteredNoteWhenAllFit(t *testing.T) {
+	// When totalRealComments == len(comments), the "latest N / total M" note must NOT appear.
+	c := ghComment{Body: "hello", CreatedAt: "2026-01-01T00:00:00Z"}
+	c.User.Login = "alice"
+	got := buildContextMarkdown([]ghComment{c}, 1, nil, nil, defaultCommentBodyMaxChars, defaultRelatedBodyMaxChars)
+	if strings.Contains(got, "最新") {
+		t.Errorf("no truncation note expected when all comments fit, got:\n%s", got)
+	}
+}
+
+func TestBuildContextMarkdown_truncatesLongBody(t *testing.T) {
+	long := strings.Repeat("a", defaultCommentBodyMaxChars+100)
+	c := ghComment{Body: long, CreatedAt: "2026-01-01T00:00:00Z"}
+	c.User.Login = "u"
+	got := buildContextMarkdown([]ghComment{c}, 1, nil, nil, defaultCommentBodyMaxChars, defaultRelatedBodyMaxChars)
+	if strings.Contains(got, long) {
+		t.Errorf("expected long comment body to be truncated")
+	}
+	if !strings.Contains(got, "…") {
+		t.Errorf("expected truncation marker '…' in output")
+	}
+}
+
+func TestBuildContextMarkdown_truncatesRelatedBody(t *testing.T) {
+	long := strings.Repeat("b", defaultRelatedBodyMaxChars+100)
+	issue := ghItem{Number: 5, Title: "T", State: "open", HTMLURL: "http://x/5", Body: long}
+	got := buildContextMarkdown(nil, 0, []ghItem{issue}, nil, defaultCommentBodyMaxChars, defaultRelatedBodyMaxChars)
+	if strings.Contains(got, long) {
+		t.Errorf("expected long related-issue body to be truncated")
+	}
+	if !strings.Contains(got, "…") {
+		t.Errorf("expected truncation marker '…' in output")
+	}
+}
+
+func TestIsSymphonyAutoComment(t *testing.T) {
+	tests := []struct {
+		body string
+		want bool
+	}{
+		{"## Symphony 起動\n\n- branch: `feat/x`", true},
+		{"## Symphony runner failed\n\n**Exit code:** 1", true},
+		{"## Symphony something else", true},
+		{"normal comment", false},
+		{"# Symphony (no space)", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isSymphonyAutoComment(tt.body); got != tt.want {
+			t.Errorf("isSymphonyAutoComment(%q) = %v, want %v", tt.body, got, tt.want)
+		}
+	}
+}
+
+func TestFilterComments(t *testing.T) {
+	makeComment := func(body string) ghComment {
+		return ghComment{Body: body}
+	}
+
+	t.Run("removes symphony auto-comments", func(t *testing.T) {
+		in := []ghComment{
+			makeComment("## Symphony 起動\n- branch: x"),
+			makeComment("real comment"),
+			makeComment("## Symphony runner failed\n**Exit code:** 1"),
+		}
+		got := filterComments(in, 10)
+		if len(got) != 1 || got[0].Body != "real comment" {
+			t.Errorf("expected [real comment], got %v", got)
+		}
+	})
+
+	t.Run("limits to last N", func(t *testing.T) {
+		in := []ghComment{
+			makeComment("c1"), makeComment("c2"), makeComment("c3"),
+			makeComment("c4"), makeComment("c5"), makeComment("c6"),
+		}
+		got := filterComments(in, 3)
+		if len(got) != 3 {
+			t.Fatalf("expected 3, got %d", len(got))
+		}
+		// Should be the last 3 (newest)
+		if got[0].Body != "c4" || got[1].Body != "c5" || got[2].Body != "c6" {
+			t.Errorf("expected last 3 comments, got %v", got)
+		}
+	})
+
+	t.Run("fewer than limit returned as-is", func(t *testing.T) {
+		in := []ghComment{makeComment("a"), makeComment("b")}
+		got := filterComments(in, 5)
+		if len(got) != 2 {
+			t.Errorf("expected 2, got %d", len(got))
+		}
+	})
+}
+
+func TestTruncateBody(t *testing.T) {
+	t.Run("short string unchanged", func(t *testing.T) {
+		s := "hello"
+		if truncateBody(s, 10) != s {
+			t.Error("short string should not be truncated")
+		}
+	})
+	t.Run("long string truncated with ellipsis", func(t *testing.T) {
+		s := strings.Repeat("x", 20)
+		got := truncateBody(s, 10)
+		if got != strings.Repeat("x", 10)+"…" {
+			t.Errorf("unexpected truncation: %q", got)
+		}
+	})
+	t.Run("exact length not truncated", func(t *testing.T) {
+		s := strings.Repeat("x", 10)
+		if truncateBody(s, 10) != s {
+			t.Error("exact-length string should not be truncated")
+		}
+	})
+	t.Run("multi-byte characters counted by rune", func(t *testing.T) {
+		// "あ" is 3 bytes; 5 runes should not be corrupted by byte slicing.
+		s := strings.Repeat("あ", 10)
+		got := truncateBody(s, 5)
+		want := strings.Repeat("あ", 5) + "…"
+		if got != want {
+			t.Errorf("multi-byte truncation: got %q, want %q", got, want)
+		}
+		// Result must be valid UTF-8.
+		for i, r := range got {
+			if r == '�' {
+				t.Errorf("invalid UTF-8 rune at byte position %d", i)
+			}
+		}
+	})
+}
+
+func TestContextFetcher_WriteContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/issues/42/comments"):
+			comments := []ghComment{{Body: "relates to #10", CreatedAt: "2026-01-01T00:00:00Z"}}
+			comments[0].User.Login = "bob"
+			_ = json.NewEncoder(w).Encode(comments)
+		case strings.Contains(r.URL.Path, "/issues/10"):
+			item := ghItem{Number: 10, Title: "Parent issue", Body: "body10", HTMLURL: "http://x/10", State: "closed"}
+			_ = json.NewEncoder(w).Encode(item)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{
+		client:  &http.Client{},
+		baseURL: srv.URL,
+	}
+
+	path, err := f.WriteContext(context.Background(), "owner", "repo", 42, "body with #10 ref", defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read context file: %v", err)
+	}
+	got := string(content)
+
+	for _, want := range []string{
+		"# Issue Context",
+		"@bob",
+		"relates to #10",
+		"Parent issue",
+		"body10",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("WriteContext output missing %q", want)
+		}
+	}
+}
+
+func TestFetchAll_pagination(t *testing.T) {
+	page := 0
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page++
+		if page == 1 {
+			w.Header().Set("Link", fmt.Sprintf(`<%s%s?page=2>; rel="next"`, srv.URL, r.URL.Path))
+			_ = json.NewEncoder(w).Encode([]ghComment{{Body: "page1"}})
+		} else {
+			_ = json.NewEncoder(w).Encode([]ghComment{{Body: "page2"}})
+		}
+	}))
+	defer srv.Close()
+
+	got, err := fetchAll[ghComment](context.Background(), &http.Client{}, srv.URL+"/issues/1/comments")
+	if err != nil {
+		t.Fatalf("fetchAll: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 comments from pagination, got %d", len(got))
+	}
+	if got[0].Body != "page1" || got[1].Body != "page2" {
+		t.Errorf("unexpected bodies: %v", got)
+	}
+}
+
+func TestContextFetcher_WriteContext_selfRefExcluded(t *testing.T) {
+	// Issue body references itself (#42); the fetcher must not fetch issue 42 again.
+	fetchedNumbers := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetchedNumbers[r.URL.Path] = true
+		switch {
+		case strings.Contains(r.URL.Path, "/issues/42/comments"):
+			_ = json.NewEncoder(w).Encode([]ghComment{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+	path, err := f.WriteContext(context.Background(), "owner", "repo", 42, "self ref #42", defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	// Only the comments endpoint should have been hit; /issues/42 itself must not.
+	for p := range fetchedNumbers {
+		if p == "/repos/owner/repo/issues/42" {
+			t.Errorf("self-reference should be excluded, but /issues/42 was fetched")
+		}
+	}
+}

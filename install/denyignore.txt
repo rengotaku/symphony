@@ -1,0 +1,7 @@
+# Domains that are blocked by the proxy but should NOT be reported in failure
+# comments. Add monitoring/telemetry services that Claude may contact but whose
+# denial is expected and not a sign of allowlist misconfiguration.
+#
+# Note: adding a domain here does NOT allow it through the proxy.
+# To allow traffic, add it to allowlist.txt instead.
+http-intake.logs.us5.datadoghq.com

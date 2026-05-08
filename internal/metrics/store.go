@@ -1,0 +1,320 @@
+package metrics
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	_ "modernc.org/sqlite" // SQLite ドライバ登録
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL,
+    issue_url TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    issue_kind TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read INTEGER NOT NULL DEFAULT 0,
+    cache_write INTEGER NOT NULL DEFAULT 0,
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    exit_code INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_repo ON metrics(repo);
+CREATE INDEX IF NOT EXISTS idx_metrics_started_at ON metrics(started_at);
+`
+
+// Row は metrics テーブルへの挿入データ。
+type Row struct {
+	ItemID       string
+	IssueURL     string
+	Repo         string
+	IssueKind    string
+	Model        string
+	InputTokens  int64
+	OutputTokens int64
+	CacheRead    int64
+	CacheWrite   int64
+	DurationSec  int64
+	ExitCode     int
+	Status       string
+	StartedAt    string
+	FinishedAt   string
+}
+
+// Filter は集計クエリの絞り込み条件。
+type Filter struct {
+	Month string // "YYYY-MM" or ""
+	Kind  string // task type or ""
+	Repo  string // "owner/name" or ""
+}
+
+// MonthlyStat は月次集計の1行。
+type MonthlyStat struct {
+	Month       string
+	Runs        int64
+	Failures    int64
+	TotalTokens int64
+}
+
+// KindStat は issue_kind 別集計の1行。
+type KindStat struct {
+	Kind      string
+	Runs      int64
+	AvgTokens float64
+}
+
+// RepoStat はリポジトリ別集計の1行。
+type RepoStat struct {
+	Repo        string
+	Runs        int64
+	Failures    int64
+	FailureRate float64
+	AvgTokens   float64
+}
+
+// RunStat は直近実行履歴の1行。
+type RunStat struct {
+	StartedAt   string
+	ItemID      string
+	Repo        string
+	Kind        string
+	Status      string
+	TotalTokens int64
+	DurationSec int64
+}
+
+// Store は SQLite ラッパー。
+type Store struct {
+	db *sql.DB
+}
+
+// Open は SQLite DB を WAL モードで開き、migration を実行する。
+func Open(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir metrics db dir: %w", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable WAL: %w", err)
+	}
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// Close は DB 接続を閉じる。
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// Insert は1行を metrics テーブルに追加する。
+func (s *Store) Insert(ctx context.Context, row Row) error {
+	const q = `
+INSERT INTO metrics
+    (item_id, issue_url, repo, issue_kind, model,
+     input_tokens, output_tokens, cache_read, cache_write,
+     duration_sec, exit_code, status, started_at, finished_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q,
+		row.ItemID, row.IssueURL, row.Repo, row.IssueKind, row.Model,
+		row.InputTokens, row.OutputTokens, row.CacheRead, row.CacheWrite,
+		row.DurationSec, row.ExitCode, row.Status, row.StartedAt, row.FinishedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert metrics row: %w", err)
+	}
+	return nil
+}
+
+// whereClause は Filter から WHERE 句とバインド引数を生成する。
+func whereClause(f Filter) (where string, args []any) {
+	var clauses []string
+	if f.Month != "" {
+		clauses = append(clauses, "substr(started_at, 1, 7) = ?")
+		args = append(args, f.Month)
+	}
+	if f.Kind != "" {
+		clauses = append(clauses, "issue_kind = ?")
+		args = append(args, f.Kind)
+	}
+	if f.Repo != "" {
+		clauses = append(clauses, "repo = ?")
+		args = append(args, f.Repo)
+	}
+	if len(clauses) == 0 {
+		return "", args
+	}
+	where = "WHERE "
+	for i, c := range clauses {
+		if i > 0 {
+			where += " AND "
+		}
+		where += c
+	}
+	return where, args
+}
+
+// MonthlyStats は月次集計を返す。
+func (s *Store) MonthlyStats(ctx context.Context, f Filter) ([]MonthlyStat, error) {
+	where, args := whereClause(f)
+	q := `
+SELECT
+    substr(started_at, 1, 7) AS month,
+    COUNT(*) AS runs,
+    SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END) AS failures,
+    SUM(input_tokens + output_tokens + cache_read + cache_write) AS total_tokens
+FROM metrics
+` + where + `
+GROUP BY month
+ORDER BY month DESC`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("monthly stats query: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var stats []MonthlyStat
+	for rows.Next() {
+		var st MonthlyStat
+		if err := rows.Scan(&st.Month, &st.Runs, &st.Failures, &st.TotalTokens); err != nil {
+			return nil, fmt.Errorf("scan monthly stat: %w", err)
+		}
+		stats = append(stats, st)
+	}
+	return stats, rows.Err()
+}
+
+// KindStats は issue_kind 別の集計を返す。
+func (s *Store) KindStats(ctx context.Context, f Filter) ([]KindStat, error) {
+	where, args := whereClause(f)
+	q := `
+SELECT
+    issue_kind,
+    COUNT(*) AS runs,
+    AVG(input_tokens + output_tokens + cache_read + cache_write) AS avg_tokens
+FROM metrics
+` + where + `
+GROUP BY issue_kind
+ORDER BY issue_kind`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("kind stats query: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var stats []KindStat
+	for rows.Next() {
+		var st KindStat
+		if err := rows.Scan(&st.Kind, &st.Runs, &st.AvgTokens); err != nil {
+			return nil, fmt.Errorf("scan kind stat: %w", err)
+		}
+		stats = append(stats, st)
+	}
+	return stats, rows.Err()
+}
+
+// RepoStats はリポジトリ別の集計を返す。
+func (s *Store) RepoStats(ctx context.Context, f Filter) ([]RepoStat, error) {
+	where, args := whereClause(f)
+	q := `
+SELECT
+    repo,
+    COUNT(*) AS runs,
+    SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END) AS failures,
+    AVG(input_tokens + output_tokens + cache_read + cache_write) AS avg_tokens
+FROM metrics
+` + where + `
+GROUP BY repo
+ORDER BY repo`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("repo stats query: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var stats []RepoStat
+	for rows.Next() {
+		var st RepoStat
+		if err := rows.Scan(&st.Repo, &st.Runs, &st.Failures, &st.AvgTokens); err != nil {
+			return nil, fmt.Errorf("scan repo stat: %w", err)
+		}
+		if st.Runs > 0 {
+			st.FailureRate = float64(st.Failures) / float64(st.Runs) * 100
+		}
+		stats = append(stats, st)
+	}
+	return stats, rows.Err()
+}
+
+// ItemIDForIssueURL returns the most recent item_id matching the exact issue URL.
+func (s *Store) ItemIDForIssueURL(ctx context.Context, issueURL string) (string, error) {
+	const q = `SELECT item_id FROM metrics WHERE issue_url = ? ORDER BY started_at DESC LIMIT 1`
+	var itemID string
+	if err := s.db.QueryRowContext(ctx, q, issueURL).Scan(&itemID); err != nil {
+		return "", err
+	}
+	return itemID, nil
+}
+
+// ItemIDForIssueNumber returns the most recent item_id whose issue_url ends with /issues/<number>.
+func (s *Store) ItemIDForIssueNumber(ctx context.Context, issueNumber string) (string, error) {
+	const q = `SELECT item_id FROM metrics WHERE issue_url LIKE ? ORDER BY started_at DESC LIMIT 1`
+	var itemID string
+	if err := s.db.QueryRowContext(ctx, q, "%/issues/"+issueNumber).Scan(&itemID); err != nil {
+		return "", err
+	}
+	return itemID, nil
+}
+
+// RecentRuns は直近 n 件の実行履歴を返す。
+func (s *Store) RecentRuns(ctx context.Context, n int, f Filter) ([]RunStat, error) {
+	where, args := whereClause(f)
+	args = append(args, n)
+	q := `
+SELECT
+    started_at,
+    item_id,
+    repo,
+    issue_kind,
+    status,
+    input_tokens + output_tokens + cache_read + cache_write AS total_tokens,
+    duration_sec
+FROM metrics
+` + where + `
+ORDER BY started_at DESC
+LIMIT ?`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("recent runs query: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var stats []RunStat
+	for rows.Next() {
+		var st RunStat
+		if err := rows.Scan(&st.StartedAt, &st.ItemID, &st.Repo, &st.Kind, &st.Status, &st.TotalTokens, &st.DurationSec); err != nil {
+			return nil, fmt.Errorf("scan run stat: %w", err)
+		}
+		stats = append(stats, st)
+	}
+	return stats, rows.Err()
+}

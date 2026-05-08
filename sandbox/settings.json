@@ -1,0 +1,55 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" SessionStart" }] }
+    ],
+    "SessionEnd": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" SessionEnd" }] }
+    ],
+    "UserPromptSubmit": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" UserPromptSubmit" }] }
+    ],
+    "Stop": [
+      { "matcher": "", "hooks": [
+        { "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" Stop" },
+        { "type": "command", "command": "\"$HOME/.claude/hooks/stop-ci-check.sh\"" }
+      ]}
+    ],
+    "StopFailure": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" StopFailure" }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" PreToolUse" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" PostToolUse" }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" PostToolUseFailure" }] }
+    ],
+    "PostToolBatch": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" PostToolBatch" }] }
+    ],
+    "SubagentStart": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" SubagentStart" }] }
+    ],
+    "SubagentStop": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" SubagentStop" }] }
+    ],
+    "TaskCreated": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" TaskCreated" }] }
+    ],
+    "TaskCompleted": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" TaskCompleted" }] }
+    ],
+    "InstructionsLoaded": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" InstructionsLoaded" }] }
+    ],
+    "Notification": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" Notification" }] }
+    ],
+    "CwdChanged": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "\"$HOME/.claude/hooks/log-event.sh\" CwdChanged" }] }
+    ]
+  }
+}

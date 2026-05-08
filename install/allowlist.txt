@@ -1,0 +1,11 @@
+api.github.com
+github.com
+codeload.github.com
+objects.githubusercontent.com
+proxy.golang.org
+sum.golang.org
+storage.googleapis.com
+registry.npmjs.org
+pypi.org
+files.pythonhosted.org
+api.anthropic.com

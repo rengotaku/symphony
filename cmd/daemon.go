@@ -1,0 +1,52 @@
+package cmd
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/spf13/cobra"
+
+	"symphony/internal/metrics"
+	"symphony/internal/projects"
+	"symphony/internal/runner"
+	"symphony/internal/symphony"
+)
+
+func daemonCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "daemon",
+		Short: "Start the polling daemon",
+		Long:  "Start the polling daemon that monitors GitHub Projects v2 for Ready items and dispatches them.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return fmt.Errorf("get home dir: %w", err)
+			}
+			metricsDir := filepath.Join(home, ".config", "symphony", "metrics")
+			dbPath := filepath.Join(home, ".config", "symphony", "metrics.db")
+			store, err := metrics.Open(dbPath)
+			if err != nil {
+				return fmt.Errorf("open metrics db: %w", err)
+			}
+			defer func() { _ = store.Close() }()
+			rec := metrics.NewRecorder(metricsDir, store)
+
+			client := projects.NewClient(cfg.GHClassicToken)
+			state := symphony.NewState()
+			r, err := runner.NewRunner(cfg, rec)
+			if err != nil {
+				return fmt.Errorf("create runner: %w", err)
+			}
+			poller := symphony.NewPoller(client, r, state, cfg)
+
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.ProjectID, cfg.PollInterval)
+			return poller.Run(ctx)
+		},
+	}
+}

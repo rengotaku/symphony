@@ -1,0 +1,340 @@
+package metrics
+
+import (
+	"context"
+	"testing"
+)
+
+// openMemoryStore は :memory: SQLite でテスト用 Store を開く。
+func openMemoryStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:): %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func sampleRow(itemID, repo, kind, status string, exitCode int, inputTokens, outputTokens int64) Row {
+	return Row{
+		ItemID:       itemID,
+		IssueURL:     "https://github.com/" + repo + "/issues/1",
+		Repo:         repo,
+		IssueKind:    kind,
+		Model:        "claude-sonnet-4-6",
+		InputTokens:  inputTokens,
+		OutputTokens: outputTokens,
+		CacheRead:    0,
+		CacheWrite:   0,
+		DurationSec:  60,
+		ExitCode:     exitCode,
+		Status:       status,
+		StartedAt:    "2025-05-04T10:00:00+09:00",
+		FinishedAt:   "2025-05-04T10:01:00+09:00",
+	}
+}
+
+func TestStore_Insert(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	row := sampleRow("item1", "owner/repo", "feat", "In review", 0, 1000, 500)
+	if err := s.Insert(ctx, row); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+}
+
+func TestStore_MonthlyStats(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	rows := []Row{
+		sampleRow("item1", "owner/repo", "feat", "In review", 0, 1000, 500),
+		sampleRow("item2", "owner/repo", "fix", "Failed", 1, 200, 100),
+	}
+	for _, r := range rows {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	stats, err := s.MonthlyStats(ctx, Filter{})
+	if err != nil {
+		t.Fatalf("MonthlyStats: %v", err)
+	}
+	if len(stats) != 1 {
+		t.Fatalf("expected 1 month, got %d", len(stats))
+	}
+	st := stats[0]
+	if st.Month != "2025-05" {
+		t.Errorf("Month = %q, want %q", st.Month, "2025-05")
+	}
+	if st.Runs != 2 {
+		t.Errorf("Runs = %d, want 2", st.Runs)
+	}
+	if st.Failures != 1 {
+		t.Errorf("Failures = %d, want 1", st.Failures)
+	}
+	// total_tokens = (1000+500) + (200+100) = 1800
+	if st.TotalTokens != 1800 {
+		t.Errorf("TotalTokens = %d, want 1800", st.TotalTokens)
+	}
+}
+
+func TestStore_MonthlyStats_FilterByMonth(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	r1 := sampleRow("item1", "owner/repo", "feat", "In review", 0, 1000, 500)
+	r1.StartedAt = "2025-04-01T10:00:00+09:00"
+	r1.FinishedAt = "2025-04-01T10:01:00+09:00"
+
+	r2 := sampleRow("item2", "owner/repo", "fix", "In review", 0, 200, 100)
+
+	for _, r := range []Row{r1, r2} {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	stats, err := s.MonthlyStats(ctx, Filter{Month: "2025-05"})
+	if err != nil {
+		t.Fatalf("MonthlyStats: %v", err)
+	}
+	if len(stats) != 1 {
+		t.Fatalf("expected 1 month, got %d", len(stats))
+	}
+	if stats[0].Runs != 1 {
+		t.Errorf("Runs = %d, want 1", stats[0].Runs)
+	}
+}
+
+func TestStore_KindStats(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	rows := []Row{
+		sampleRow("item1", "owner/repo", "feat", "In review", 0, 1000, 0),
+		sampleRow("item2", "owner/repo", "feat", "In review", 0, 2000, 0),
+		sampleRow("item3", "owner/repo", "fix", "In review", 0, 500, 0),
+	}
+	for _, r := range rows {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	stats, err := s.KindStats(ctx, Filter{})
+	if err != nil {
+		t.Fatalf("KindStats: %v", err)
+	}
+	if len(stats) != 2 {
+		t.Fatalf("expected 2 kinds, got %d", len(stats))
+	}
+
+	var feat, fix KindStat
+	for _, st := range stats {
+		switch st.Kind {
+		case "feat":
+			feat = st
+		case "fix":
+			fix = st
+		}
+	}
+
+	if feat.Runs != 2 {
+		t.Errorf("feat Runs = %d, want 2", feat.Runs)
+	}
+	// avg = (1000 + 2000) / 2 = 1500
+	if feat.AvgTokens != 1500 {
+		t.Errorf("feat AvgTokens = %.0f, want 1500", feat.AvgTokens)
+	}
+	if fix.Runs != 1 {
+		t.Errorf("fix Runs = %d, want 1", fix.Runs)
+	}
+	if fix.AvgTokens != 500 {
+		t.Errorf("fix AvgTokens = %.0f, want 500", fix.AvgTokens)
+	}
+}
+
+func TestStore_RepoStats(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	rows := []Row{
+		sampleRow("item1", "owner/repoA", "feat", "In review", 0, 1000, 0),
+		sampleRow("item2", "owner/repoA", "fix", "Failed", 1, 500, 0),
+		sampleRow("item3", "owner/repoB", "feat", "In review", 0, 2000, 0),
+	}
+	for _, r := range rows {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	stats, err := s.RepoStats(ctx, Filter{})
+	if err != nil {
+		t.Fatalf("RepoStats: %v", err)
+	}
+	if len(stats) != 2 {
+		t.Fatalf("expected 2 repos, got %d", len(stats))
+	}
+
+	var repoA, repoB RepoStat
+	for _, st := range stats {
+		switch st.Repo {
+		case "owner/repoA":
+			repoA = st
+		case "owner/repoB":
+			repoB = st
+		}
+	}
+
+	if repoA.Runs != 2 {
+		t.Errorf("repoA Runs = %d, want 2", repoA.Runs)
+	}
+	if repoA.Failures != 1 {
+		t.Errorf("repoA Failures = %d, want 1", repoA.Failures)
+	}
+	if repoA.FailureRate != 50.0 {
+		t.Errorf("repoA FailureRate = %.1f, want 50.0", repoA.FailureRate)
+	}
+	// avg = (1000 + 500) / 2 = 750
+	if repoA.AvgTokens != 750 {
+		t.Errorf("repoA AvgTokens = %.0f, want 750", repoA.AvgTokens)
+	}
+
+	if repoB.Runs != 1 {
+		t.Errorf("repoB Runs = %d, want 1", repoB.Runs)
+	}
+	if repoB.FailureRate != 0 {
+		t.Errorf("repoB FailureRate = %.1f, want 0", repoB.FailureRate)
+	}
+}
+
+func TestStore_RecentRuns(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	rows := []Row{
+		sampleRow("item1", "owner/repo", "feat", "In review", 0, 1000, 0),
+		sampleRow("item2", "owner/repo", "fix", "Failed", 1, 500, 0),
+		sampleRow("item3", "owner/repo", "docs", "In review", 0, 200, 0),
+	}
+	// 異なる started_at を設定して順序を確認
+	rows[0].StartedAt = "2025-05-04T08:00:00+09:00"
+	rows[1].StartedAt = "2025-05-04T09:00:00+09:00"
+	rows[2].StartedAt = "2025-05-04T10:00:00+09:00"
+
+	for _, r := range rows {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	// 直近2件を取得
+	stats, err := s.RecentRuns(ctx, 2, Filter{})
+	if err != nil {
+		t.Fatalf("RecentRuns: %v", err)
+	}
+	if len(stats) != 2 {
+		t.Fatalf("expected 2 runs, got %d", len(stats))
+	}
+	// DESC 順なので最新が先頭
+	if stats[0].ItemID != "item3" {
+		t.Errorf("stats[0].ItemID = %q, want %q", stats[0].ItemID, "item3")
+	}
+	if stats[1].ItemID != "item2" {
+		t.Errorf("stats[1].ItemID = %q, want %q", stats[1].ItemID, "item2")
+	}
+}
+
+func TestStore_RecentRuns_FilterByKind(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	rows := []Row{
+		sampleRow("item1", "owner/repo", "feat", "In review", 0, 1000, 0),
+		sampleRow("item2", "owner/repo", "fix", "In review", 0, 500, 0),
+	}
+	for _, r := range rows {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	stats, err := s.RecentRuns(ctx, 10, Filter{Kind: "feat"})
+	if err != nil {
+		t.Fatalf("RecentRuns: %v", err)
+	}
+	if len(stats) != 1 {
+		t.Fatalf("expected 1 run, got %d", len(stats))
+	}
+	if stats[0].Kind != "feat" {
+		t.Errorf("Kind = %q, want %q", stats[0].Kind, "feat")
+	}
+}
+
+func TestStore_Empty(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	monthly, err := s.MonthlyStats(ctx, Filter{})
+	if err != nil {
+		t.Fatalf("MonthlyStats: %v", err)
+	}
+	if len(monthly) != 0 {
+		t.Errorf("expected 0 monthly stats, got %d", len(monthly))
+	}
+
+	kinds, err := s.KindStats(ctx, Filter{})
+	if err != nil {
+		t.Fatalf("KindStats: %v", err)
+	}
+	if len(kinds) != 0 {
+		t.Errorf("expected 0 kind stats, got %d", len(kinds))
+	}
+
+	repos, err := s.RepoStats(ctx, Filter{})
+	if err != nil {
+		t.Fatalf("RepoStats: %v", err)
+	}
+	if len(repos) != 0 {
+		t.Errorf("expected 0 repo stats, got %d", len(repos))
+	}
+
+	recent, err := s.RecentRuns(ctx, 10, Filter{})
+	if err != nil {
+		t.Fatalf("RecentRuns: %v", err)
+	}
+	if len(recent) != 0 {
+		t.Errorf("expected 0 recent runs, got %d", len(recent))
+	}
+}
+
+func TestStore_RepoFilter(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	rows := []Row{
+		sampleRow("item1", "owner/repoA", "feat", "In review", 0, 1000, 0),
+		sampleRow("item2", "owner/repoB", "fix", "In review", 0, 500, 0),
+	}
+	for _, r := range rows {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	stats, err := s.RepoStats(ctx, Filter{Repo: "owner/repoA"})
+	if err != nil {
+		t.Fatalf("RepoStats: %v", err)
+	}
+	if len(stats) != 1 {
+		t.Fatalf("expected 1 repo, got %d", len(stats))
+	}
+	if stats[0].Repo != "owner/repoA" {
+		t.Errorf("Repo = %q, want %q", stats[0].Repo, "owner/repoA")
+	}
+}

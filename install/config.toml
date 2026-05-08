@@ -1,0 +1,73 @@
+[poller]
+# GitHub Projects v2 GraphQL API を叩いて Status=Ready のアイテムを
+# 取得する間隔（GH_CLASSIC_TOKEN 経由）。短いほど検知は早いが
+# API rate limit を消費する。例: 30s, 1m
+interval = "30s"
+
+[runner]
+# claude 全体タイムアウト（timeout(1) 経由）。
+claude_timeout = "30m"
+
+# 通常時 heartbeat 閾値。最後の stream-json イベントからこの時間
+# 無音が続くと watchdog が claude を kill する。
+idle_timeout = "5m"
+
+# tool_use 中の heartbeat 閾値。長時間ツール（Bash, Task サブエージェント等）
+# が走っている間は idle_timeout ではなくこちらが適用される。
+tool_idle_timeout = "15m"
+
+# watchdog の tick 間隔。
+heartbeat_check_interval = "30s"
+
+# rate_limit (status=rejected) の graceful fail 閾値。リセットまでこの時間
+# 以下なら待機、超える場合は graceful fail させる。
+rate_limit_max_wait = "10m"
+
+# git push / gh pr create 成功後に watchdog の idle kill を抑制するグレース期間。
+# CI が走り始める直後に idle kill されないようにするため。
+ci_push_grace = "10m"
+
+# Stop hook が draft 化に転換するまでの CI リトライ上限回数。
+# pending/failure で block した回数がこの値に達したら PR を draft 化して stop を許可する。
+stop_max_attempts = 3
+
+# tool_use パターン監視: 直近 N 件の tool_use を対象とするウィンドウ幅。
+pattern_explore_window = 10
+
+# tool_use パターン監視: 探索ループ検出に必要な探索系コマンドの最小件数。
+# 直近 window 件のうち、探索系 Bash コマンドがこの件数以上かつ Write/Edit=0 で検出。
+pattern_explore_min_match = 5
+
+# Issue コンテキスト: Claude に渡すコメントの最大件数（最新 N 件を抽出）。
+# Symphony 自動コメントは件数制限前に除外される。
+context_comment_limit = 5
+
+# Issue コンテキスト: コメント 1 件あたりの最大文字数（ルーン単位）。超過分は「…」で切る。
+context_comment_body_max_chars = 1000
+
+# Issue コンテキスト: 関連 Issue/PR 本文の最大文字数（ルーン単位）。超過分は「…」で切る。
+context_related_body_max_chars = 200
+
+[sandbox]
+# sandbox 内に bind-mount するキャッシュディレクトリ（$HOME からの相対パス）。
+cache_dirs = [
+  "go/pkg/mod",
+  ".cache/go-build",
+  ".npm",
+  ".cache/pip",
+]
+
+# sandbox 内で読み取り専用マウントするパス（$HOME 相対）。
+# シンボリックリンクは実体パスに自動解決される。
+ro_binds = [
+  ".claude/CLAUDE.md",
+  ".claude/rules",
+  ".config/mise",
+]
+
+# sandbox 内で MISE_TRUSTED_CONFIG_PATHS として設定するパス（~ 展開される）。
+# ~/.config/mise/config.toml が dotfiles への symlink になっている場合、
+# sandbox 内では symlink が壊れるため env var で trusted_config_paths を渡す。
+mise_trusted_config_paths = [
+  "~/Workspace",
+]

@@ -1,0 +1,182 @@
+// Package config loads runtime configuration from environment and config file.
+package config
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/sethvargo/go-envconfig"
+)
+
+const (
+	ProjectID     = "PVT_kwHOADGAFs4BWfYu"
+	StatusFieldID = "PVTSSF_lAHOADGAFs4BWfYuzhRzN14"
+
+	StatusBacklog    = "132beccd"
+	StatusReady      = "61e5a76f"
+	StatusInProgress = "9df55632"
+	StatusInReview   = "5f7caced"
+	StatusDone       = "efec2bce"
+	StatusFailed     = "4d0d86c3"
+)
+
+// Config holds runtime configuration for symphony.
+type Config struct {
+	AppEnv         string        `env:"APP_ENV,default=development"`
+	LogLevel       string        `env:"LOG_LEVEL,default=info"`
+	GHClassicToken string        `env:"GH_CLASSIC_TOKEN,required"`
+	SandboxPAT     string        `env:"SYMPHONY_SANDBOX_PAT,required"`
+	PollInterval   time.Duration `env:"SYMPHONY_POLL_INTERVAL,default=30s"`
+	ProjectID      string        `env:"SYMPHONY_PROJECT_ID,default=PVT_kwHOADGAFs4BWfYu"`
+	StatusFieldID  string        `env:"SYMPHONY_STATUS_FIELD_ID,default=PVTSSF_lAHOADGAFs4BWfYuzhRzN14"`
+	Runner         RunnerConfig
+	Sandbox        SandboxConfig
+}
+
+// SandboxConfig holds bubblewrap sandbox settings.
+// Override via the [sandbox] section of ~/.config/symphony/config.toml.
+type SandboxConfig struct {
+	// CacheDirs lists $HOME-relative paths to bind-mount as caches inside the sandbox.
+	// Empty means use built-in defaults (go/pkg/mod, .cache/go-build, .npm, .cache/pip).
+	CacheDirs []string
+	// RoBinds lists $HOME-relative paths to bind-mount read-only inside the sandbox.
+	// Symlinks are resolved to their targets automatically.
+	RoBinds []string
+	// MiseTrustedConfigPaths lists paths (~ expanded) to pass as MISE_TRUSTED_CONFIG_PATHS
+	// inside the sandbox. Avoids needing to bind symlinked mise config files into the sandbox.
+	MiseTrustedConfigPaths []string
+}
+
+// RunnerConfig holds heartbeat / timeout thresholds for claude execution.
+// Defaults match the legacy hard-coded values; override via SYMPHONY_RUNNER_*
+// env vars or the [runner] section of ~/.config/symphony/config.toml.
+type RunnerConfig struct {
+	ClaudeTimeout              time.Duration `env:"SYMPHONY_RUNNER_CLAUDE_TIMEOUT,default=30m"`
+	IdleTimeout                time.Duration `env:"SYMPHONY_RUNNER_IDLE_TIMEOUT,default=5m"`
+	ToolIdleTimeout            time.Duration `env:"SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT,default=15m"`
+	HeartbeatCheckInterval     time.Duration `env:"SYMPHONY_RUNNER_HEARTBEAT_CHECK_INTERVAL,default=30s"`
+	RateLimitMaxWait           time.Duration `env:"SYMPHONY_RUNNER_RATE_LIMIT_MAX_WAIT,default=10m"`
+	CIPushGrace                time.Duration `env:"SYMPHONY_RUNNER_CI_PUSH_GRACE,default=10m"`
+	StopMaxAttempts            int           `env:"SYMPHONY_RUNNER_STOP_MAX_ATTEMPTS,default=3"`
+	PatternExploreWindow       int           `env:"SYMPHONY_RUNNER_PATTERN_EXPLORE_WINDOW,default=10"`
+	PatternExploreMinMatch     int           `env:"SYMPHONY_RUNNER_PATTERN_EXPLORE_MIN_MATCH,default=5"`
+	ContextCommentLimit        int           `env:"SYMPHONY_RUNNER_CONTEXT_COMMENT_LIMIT,default=5"`
+	ContextCommentBodyMaxChars int           `env:"SYMPHONY_RUNNER_CONTEXT_COMMENT_BODY_MAX_CHARS,default=1000"`
+	ContextRelatedBodyMaxChars int           `env:"SYMPHONY_RUNNER_CONTEXT_RELATED_BODY_MAX_CHARS,default=200"`
+}
+
+// tomlFile represents the optional ~/.config/symphony/config.toml structure.
+type tomlFile struct {
+	Poller struct {
+		Interval string `toml:"interval"`
+	} `toml:"poller"`
+	Runner struct {
+		ClaudeTimeout              string `toml:"claude_timeout"`
+		IdleTimeout                string `toml:"idle_timeout"`
+		ToolIdleTimeout            string `toml:"tool_idle_timeout"`
+		HeartbeatCheckInterval     string `toml:"heartbeat_check_interval"`
+		RateLimitMaxWait           string `toml:"rate_limit_max_wait"`
+		CIPushGrace                string `toml:"ci_push_grace"`
+		StopMaxAttempts            int    `toml:"stop_max_attempts"`
+		PatternExploreWindow       int    `toml:"pattern_explore_window"`
+		PatternExploreMinMatch     int    `toml:"pattern_explore_min_match"`
+		ContextCommentLimit        int    `toml:"context_comment_limit"`
+		ContextCommentBodyMaxChars int    `toml:"context_comment_body_max_chars"`
+		ContextRelatedBodyMaxChars int    `toml:"context_related_body_max_chars"`
+	} `toml:"runner"`
+	Sandbox struct {
+		CacheDirs              []string `toml:"cache_dirs"`
+		RoBinds                []string `toml:"ro_binds"`
+		MiseTrustedConfigPaths []string `toml:"mise_trusted_config_paths"`
+	} `toml:"sandbox"`
+}
+
+// Load reads configuration, with config.toml providing defaults that env vars
+// can override.
+func Load(ctx context.Context) (*Config, error) {
+	var cfg Config
+	if err := envconfig.Process(ctx, &cfg); err != nil {
+		return nil, err
+	}
+
+	tf, ok := loadTomlFile()
+	if !ok {
+		return &cfg, nil
+	}
+
+	if os.Getenv("SYMPHONY_POLL_INTERVAL") == "" && tf.Poller.Interval != "" {
+		if d, err := time.ParseDuration(tf.Poller.Interval); err == nil && d > 0 {
+			cfg.PollInterval = d
+		}
+	}
+
+	applyTomlDuration("SYMPHONY_RUNNER_CLAUDE_TIMEOUT", tf.Runner.ClaudeTimeout, &cfg.Runner.ClaudeTimeout)
+	applyTomlDuration("SYMPHONY_RUNNER_IDLE_TIMEOUT", tf.Runner.IdleTimeout, &cfg.Runner.IdleTimeout)
+	applyTomlDuration("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT", tf.Runner.ToolIdleTimeout, &cfg.Runner.ToolIdleTimeout)
+	applyTomlDuration("SYMPHONY_RUNNER_HEARTBEAT_CHECK_INTERVAL", tf.Runner.HeartbeatCheckInterval, &cfg.Runner.HeartbeatCheckInterval)
+	applyTomlDuration("SYMPHONY_RUNNER_RATE_LIMIT_MAX_WAIT", tf.Runner.RateLimitMaxWait, &cfg.Runner.RateLimitMaxWait)
+	applyTomlDuration("SYMPHONY_RUNNER_CI_PUSH_GRACE", tf.Runner.CIPushGrace, &cfg.Runner.CIPushGrace)
+	applyTomlInt("SYMPHONY_RUNNER_STOP_MAX_ATTEMPTS", tf.Runner.StopMaxAttempts, &cfg.Runner.StopMaxAttempts)
+	applyTomlInt("SYMPHONY_RUNNER_PATTERN_EXPLORE_WINDOW", tf.Runner.PatternExploreWindow, &cfg.Runner.PatternExploreWindow)
+	applyTomlInt("SYMPHONY_RUNNER_PATTERN_EXPLORE_MIN_MATCH", tf.Runner.PatternExploreMinMatch, &cfg.Runner.PatternExploreMinMatch)
+	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_COMMENT_LIMIT", tf.Runner.ContextCommentLimit, &cfg.Runner.ContextCommentLimit)
+	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_COMMENT_BODY_MAX_CHARS", tf.Runner.ContextCommentBodyMaxChars, &cfg.Runner.ContextCommentBodyMaxChars)
+	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_RELATED_BODY_MAX_CHARS", tf.Runner.ContextRelatedBodyMaxChars, &cfg.Runner.ContextRelatedBodyMaxChars)
+
+	if len(tf.Sandbox.CacheDirs) > 0 {
+		cfg.Sandbox.CacheDirs = tf.Sandbox.CacheDirs
+	}
+	if len(tf.Sandbox.RoBinds) > 0 {
+		cfg.Sandbox.RoBinds = tf.Sandbox.RoBinds
+	}
+	if len(tf.Sandbox.MiseTrustedConfigPaths) > 0 {
+		cfg.Sandbox.MiseTrustedConfigPaths = tf.Sandbox.MiseTrustedConfigPaths
+	}
+
+	return &cfg, nil
+}
+
+// applyTomlDuration writes the toml-sourced duration to target only when the
+// corresponding env var is unset and the toml value parses as a positive
+// duration. Invalid or non-positive values are silently ignored so the env-
+// derived default remains in place.
+func applyTomlDuration(envName, tomlValue string, target *time.Duration) {
+	if os.Getenv(envName) != "" || tomlValue == "" {
+		return
+	}
+	d, err := time.ParseDuration(tomlValue)
+	if err != nil || d <= 0 {
+		return
+	}
+	*target = d
+}
+
+// applyTomlInt writes the toml-sourced int to target only when the corresponding
+// env var is unset and the toml value is positive. Zero/negative values are
+// silently ignored so the env-derived default remains in place.
+func applyTomlInt(envName string, tomlValue int, target *int) {
+	if os.Getenv(envName) != "" || tomlValue <= 0 {
+		return
+	}
+	*target = tomlValue
+}
+
+func loadTomlFile() (*tomlFile, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, false
+	}
+	path := filepath.Join(home, ".config", "symphony", "config.toml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var f tomlFile
+	if err := toml.Unmarshal(data, &f); err != nil {
+		return nil, false
+	}
+	return &f, true
+}

@@ -1,0 +1,196 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// issueCommenter posts comments to GitHub Issues via REST.
+// It uses the same authTransport pattern as projects.Client.
+type issueCommenter struct {
+	client *http.Client
+}
+
+func newIssueCommenter(token string) *issueCommenter {
+	return &issueCommenter{
+		client: &http.Client{
+			Transport: &bearerTransport{token: token, base: http.DefaultTransport},
+		},
+	}
+}
+
+// leakPattern matches content that must never appear in a GitHub comment body.
+// Tripped by: absolute home paths, Workspace paths, .ssh refs, or env var names
+// that look like secrets (TOKEN/PAT/SECRET/KEY suffix).
+var leakPattern = regexp.MustCompile(`(?i)/home/[^/\s]+|Workspace/|\.ssh/|[A-Z][A-Z_]*_(TOKEN|PAT|SECRET|KEY)`)
+
+// assertNoLeak returns an error if body contains patterns that would leak
+// local environment details into a public GitHub comment.
+func assertNoLeak(body string) error {
+	if loc := leakPattern.FindString(body); loc != "" {
+		slog.Error("comment leak guard tripped", "match", loc)
+		return fmt.Errorf("comment leak guard: %q matched", loc)
+	}
+	return nil
+}
+
+// postComment posts body as a new comment on the given issue.
+func (c *issueCommenter) postComment(ctx context.Context, owner, repo string, issueNumber int, body string) error {
+	if err := assertNoLeak(body); err != nil {
+		return err
+	}
+
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d/comments", owner, repo, issueNumber)
+
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("marshal comment: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("new request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("post comment: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("post comment: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// formatStartComment assembles the comment body posted when Symphony begins processing an item.
+func formatStartComment(branchName string) string {
+	return fmt.Sprintf("## Symphony 起動\n\n- branch: `%s`", branchName)
+}
+
+// formatFailureComment assembles the comment body for a failed run (DL10).
+// modifiedFiles is the git diff --stat count at the time of failure (0 = no code changes).
+func formatFailureComment(exitCode int, cause killCause, rateLimitWaits []rateLimitWait, modifiedFiles int) string {
+	causeStr := string(cause)
+	if causeStr == "" {
+		causeStr = string(killCauseRuntime)
+	}
+	body := fmt.Sprintf("## Symphony runner failed\n\n- Exit code: `%d`\n- Cause: `%s`\n- Files modified: `%d`",
+		exitCode, causeStr, modifiedFiles)
+	if section := formatRateLimitSection(rateLimitWaits); section != "" {
+		body += "\n\n" + section
+	}
+	return body
+}
+
+// formatRateLimitSection renders one or two markdown sections depending on the
+// status of each event:
+//   - status == "rejected": API is actually blocked → "### Rate Limit 待機"
+//     section with "(待機 N 秒)" annotation.
+//   - other (allowed / allowed_warning / unknown / empty): API is passing through,
+//     the event is informational → "### Rate Limit 通知" section with status= and
+//     reset-time annotation, no "待機" wording.
+//
+// When both kinds are present, both sections are rendered (待機 first).
+// Returns "" for nil/empty input.
+func formatRateLimitSection(waits []rateLimitWait) string {
+	if len(waits) == 0 {
+		return ""
+	}
+	var rejected, notifications []rateLimitWait
+	for _, w := range waits {
+		if w.Status == "rejected" {
+			rejected = append(rejected, w)
+		} else {
+			notifications = append(notifications, w)
+		}
+	}
+	var sb strings.Builder
+	if len(rejected) > 0 {
+		sb.WriteString("### Rate Limit 待機\n\n")
+		for _, w := range rejected {
+			fmt.Fprintf(&sb, "- `%s` 検出 %s / リセット %s (待機 %d 秒)\n",
+				w.RateLimitType,
+				w.DetectedAt.Format("15:04:05"),
+				w.ResetsAt.Format("15:04:05"),
+				w.WaitSec,
+			)
+		}
+	}
+	if len(notifications) > 0 {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString("### Rate Limit 通知\n\n")
+		sb.WriteString("API は通過中の情報通知です（ブロックではありません）。\n\n")
+		for _, w := range notifications {
+			status := w.Status
+			if status == "" {
+				status = "(unset)"
+			}
+			fmt.Fprintf(&sb, "- `%s` 検出 %s status=%s (リセット %s)\n",
+				w.RateLimitType,
+				w.DetectedAt.Format("15:04:05"),
+				status,
+				w.ResetsAt.Format("15:04:05"),
+			)
+		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+// formatPreClaudeFailureComment assembles the comment body for a failure that occurred
+// before claude was started. summary is a short human-readable description of the stage failure.
+func formatPreClaudeFailureComment(stage, summary string) string {
+	timestamp := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	return fmt.Sprintf("## ⚠ Symphony 起動前失敗\n\nclaude 実行に到達せず終了しました。\n\n- ステップ: `%s`\n- 時刻: `%s`\n- 概要: `%s`",
+		stage, timestamp, summary)
+}
+
+// stageToSummary maps a pre-claude stage name to a safe one-line summary suitable
+// for inclusion in a public GitHub comment.
+func stageToSummary(stage string) string {
+	switch stage {
+	case "worktree":
+		return "worktree 作成に失敗しました"
+	case "context_fetch":
+		return "Issue コンテキスト取得に失敗しました"
+	case "prompt_render":
+		return "prompt のレンダリングに失敗しました"
+	case "proxy":
+		return "proxy の起動に失敗しました"
+	case "setup_log_dir":
+		return "ログディレクトリ作成に失敗しました"
+	case "classify":
+		return "Issue タイトルの prefix が認識されません（feat/fix/docs を想定）"
+	default:
+		return stage + " で失敗しました"
+	}
+}
+
+// formatWarningComment assembles a non-fatal warning comment body posted when the PR
+// is missing a Closes #N closing issue reference.
+func formatWarningComment(prURL, message string) string {
+	return fmt.Sprintf("## Symphony 警告\n\n**PR:** %s\n\n%s", prURL, message)
+}
+
+// bearerTransport injects the Authorization: bearer header.
+type bearerTransport struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "bearer "+t.token)
+	return t.base.RoundTrip(clone)
+}
