@@ -10,17 +10,26 @@ import (
 
 // ThreadState is the bot's per-thread polling cursor. It captures everything
 // the comment poller needs to make a 304-aware diff polling request and to
-// avoid re-emitting MentionEvents for comments it has already seen.
+// avoid re-emitting MentionEvents for comments it has already seen, plus
+// the per-thread Claude session/worktree binding added in #19.
 //
 // LastPolledAt is the wall-clock timestamp the bot used as the `since` query
 // parameter on its previous request (NOT the response's max created_at). On
 // first poll for a thread the field is the zero value, and the caller should
 // treat that as "no diff baseline yet".
+//
+// SessionID / WorktreePath / Status / PRNumber are populated lazily by the
+// session and worktree managers (#19) on the first dispatch for a thread.
+// Cursor-only writes via Upsert leave them untouched.
 type ThreadState struct {
 	ThreadKey         ThreadKey
 	LastPolledAt      time.Time
 	LastETag          string
 	LastSeenCommentID int64
+	SessionID         string
+	WorktreePath      string
+	Status            string
+	PRNumber          int
 }
 
 // ThreadStore persists ThreadState rows in the bot_threads SQLite table. The
@@ -43,12 +52,20 @@ func NewThreadStore(db *sql.DB) *ThreadStore {
 // populated) and ok=false so callers can distinguish "first poll" from "row
 // found but cursor is zero".
 func (s *ThreadStore) Get(ctx context.Context, key ThreadKey) (ThreadState, bool, error) {
-	const q = `SELECT last_polled_at, last_etag, last_seen_comment_id FROM bot_threads WHERE thread_key = ?`
+	const q = `SELECT last_polled_at, last_etag, last_seen_comment_id, session_id, worktree_path, status, pr_number FROM bot_threads WHERE thread_key = ?`
 	var (
 		st             = ThreadState{ThreadKey: key}
 		lastPolledText string
 	)
-	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(&lastPolledText, &st.LastETag, &st.LastSeenCommentID)
+	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(
+		&lastPolledText,
+		&st.LastETag,
+		&st.LastSeenCommentID,
+		&st.SessionID,
+		&st.WorktreePath,
+		&st.Status,
+		&st.PRNumber,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, false, nil
 	}
@@ -73,6 +90,10 @@ func (s *ThreadStore) Get(ctx context.Context, key ThreadKey) (ThreadState, bool
 // Upsert writes the cursor for a thread, creating the row on first poll and
 // touching updated_at on every subsequent write. created_at is preserved
 // across upserts so audit trails show when symphony first noticed the thread.
+//
+// Session / worktree columns are intentionally NOT updated here so that
+// the comment poller's frequent cursor writes never clobber a session_id
+// the dispatch path has already issued.
 func (s *ThreadStore) Upsert(ctx context.Context, st ThreadState) error {
 	const q = `
 INSERT INTO bot_threads (thread_key, last_polled_at, last_etag, last_seen_comment_id, created_at, updated_at)
@@ -88,6 +109,33 @@ ON CONFLICT(thread_key) DO UPDATE SET
 	}
 	if _, err := s.db.ExecContext(ctx, q, st.ThreadKey.String(), lastPolledText, st.LastETag, st.LastSeenCommentID); err != nil {
 		return fmt.Errorf("upsert bot_threads: %w", err)
+	}
+	return nil
+}
+
+// UpsertSession persists the per-thread Claude session binding (session_id,
+// worktree_path, status, pr_number). The row is created if absent so the
+// dispatch path does not depend on the comment poller having seen the
+// thread first. Cursor columns are left at their existing values (or
+// defaults for a brand-new row).
+func (s *ThreadStore) UpsertSession(ctx context.Context, st ThreadState) error {
+	const q = `
+INSERT INTO bot_threads (thread_key, session_id, worktree_path, status, pr_number, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key) DO UPDATE SET
+    session_id = excluded.session_id,
+    worktree_path = excluded.worktree_path,
+    status = excluded.status,
+    pr_number = excluded.pr_number,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q,
+		st.ThreadKey.String(),
+		st.SessionID,
+		st.WorktreePath,
+		st.Status,
+		st.PRNumber,
+	); err != nil {
+		return fmt.Errorf("upsert bot_threads session: %w", err)
 	}
 	return nil
 }
