@@ -83,3 +83,13 @@ mise_trusted_config_paths = [
 # app_id = 3652608
 # installation_id = 130772748
 # private_key_path = "~/.config/symphony/github-app.pem"
+
+# [bot] は GitHub bot 機能（mention 検知 → Claude 継続セッション返信）の
+# on/off と poll 間隔を制御する。デフォルト off。enabled=true にする前に
+# [github_app] を設定しておくこと（installation token なしでは起動失敗）。
+# env でも上書き可:
+#   SYMPHONY_BOT_ENABLED         (true/false)
+#   SYMPHONY_BOT_POLL_INTERVAL   (例: 60s, 2m)
+# [bot]
+# enabled = false
+# interval = "60s"

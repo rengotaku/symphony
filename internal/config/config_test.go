@@ -341,6 +341,78 @@ func TestLoad_GithubAppOptional(t *testing.T) {
 	assert.Empty(t, cfg.GithubApp.PrivateKeyPath)
 }
 
+func TestLoad_BotDefaults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENABLED"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_POLL_INTERVAL"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.False(t, cfg.BotEnabled, "bot must be off by default to preserve existing behavior")
+	assert.Equal(t, 60*time.Second, cfg.BotPollInterval)
+}
+
+func TestLoad_BotFromEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_BOT_ENABLED", "true")
+	t.Setenv("SYMPHONY_BOT_POLL_INTERVAL", "2m")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.True(t, cfg.BotEnabled)
+	assert.Equal(t, 2*time.Minute, cfg.BotPollInterval)
+}
+
+func TestLoad_BotFromTomlFile(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot]
+enabled = true
+interval = "90s"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENABLED"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_POLL_INTERVAL"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.True(t, cfg.BotEnabled)
+	assert.Equal(t, 90*time.Second, cfg.BotPollInterval)
+}
+
+func TestLoad_BotEnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot]
+enabled = true
+interval = "5m"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_BOT_ENABLED", "false")
+	t.Setenv("SYMPHONY_BOT_POLL_INTERVAL", "15s")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.False(t, cfg.BotEnabled, "env should override toml")
+	assert.Equal(t, 15*time.Second, cfg.BotPollInterval, "env should override toml")
+}
+
 func TestLoad_RunnerInvalidTomlFallsBack(t *testing.T) {
 	// Negative / zero / unparseable values are silently ignored so the env
 	// default remains in place. This protects against accidental misconfig.

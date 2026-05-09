@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -9,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"symphony/internal/bot"
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
 	"symphony/internal/runner"
@@ -45,8 +49,46 @@ func daemonCmd() *cobra.Command {
 			}
 			poller := symphony.NewPoller(client, r, state, cfg)
 
+			botDone, err := startBotIfEnabled(ctx, cmd)
+			if err != nil {
+				return err
+			}
+
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.ProjectID, cfg.PollInterval)
-			return poller.Run(ctx)
+			runErr := poller.Run(ctx)
+			if botDone != nil {
+				<-botDone
+			}
+			return runErr
 		},
 	}
+}
+
+// startBotIfEnabled spins up the bot poller in parallel with the main poller.
+// Returns the goroutine's completion channel so the daemon can wait for it
+// during shutdown. Returns (nil, nil) when the bot is disabled.
+//
+// Misconfiguration of the GitHub App credentials while BotEnabled=true is a
+// hard error: silent fallback would mask a config mistake the operator
+// almost certainly wants to know about.
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command) (<-chan struct{}, error) {
+	if !cfg.BotEnabled {
+		return nil, nil
+	}
+
+	hc, err := bot.NewClient(cfg.GithubApp)
+	if err != nil {
+		if errors.Is(err, bot.ErrIncomplete) {
+			return nil, fmt.Errorf("SYMPHONY_BOT_ENABLED=true but GitHub App config is incomplete: %w", err)
+		}
+		return nil, fmt.Errorf("build bot github client: %w", err)
+	}
+	botProjects := projects.NewClientWithHTTP(hc)
+	started, done := bot.Start(ctx, botProjects, cfg)
+	if !started {
+		return nil, nil
+	}
+	slog.InfoContext(ctx, "bot poller starting in parallel", "interval", cfg.BotPollInterval, "project", cfg.ProjectID)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (interval=%s)\n", cfg.BotPollInterval)
+	return done, nil
 }
