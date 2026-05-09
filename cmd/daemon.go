@@ -84,6 +84,14 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_SANDBOX_BOT_PAT is unset; mint a read-only Fine-grained PAT (Contents/Metadata/Issues/PullRequests = Read) and export it before enabling the bot")
 	}
 
+	// #29: the Processing Status option ID is required for the dispatcher's
+	// exclusive lock. There is no sensible default — the option must be
+	// added manually in Project v2 and its ID exported. Failing fast here
+	// is required by the spec (排他制御が崩れるため早期 abort).
+	if cfg.BotStatusProcessing == "" {
+		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_BOT_STATUS_PROCESSING is unset; add a Processing option to the Project's Status field and export its option ID before enabling the bot")
+	}
+
 	hc, err := bot.NewClient(cfg.GithubApp)
 	if err != nil {
 		if errors.Is(err, bot.ErrIncomplete) {
@@ -107,14 +115,18 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		return nil, fmt.Errorf("get home dir for bot: %w", err)
 	}
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
-		Sessions:  bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
-		Worktrees: bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
-		Issues:    bot.NewIssueContextFetcher(hc),
-		Runner:    bot.NewBotRunner(cfg, home),
-		Poster:    bot.NewIssueResponseClient(hc),
-		Guard:     threads,
-		Throttle:  bot.ThrottleFromConfig(cfg),
-		CostCap:   bot.CostCapFromConfig(cfg),
+		Sessions:         bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
+		Worktrees:        bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
+		Issues:           bot.NewIssueContextFetcher(hc),
+		Runner:           bot.NewBotRunner(cfg, home),
+		Poster:           bot.NewIssueResponseClient(hc),
+		Guard:            threads,
+		Throttle:         bot.ThrottleFromConfig(cfg),
+		CostCap:          bot.CostCapFromConfig(cfg),
+		ProjectStatus:    botProjects,
+		ProjectID:        cfg.ProjectID,
+		StatusFieldID:    cfg.StatusFieldID,
+		StatusProcessing: cfg.BotStatusProcessing,
 	})
 	started, done := bot.StartWithComments(ctx, botProjects, cfg, threads, comments, sink)
 	if !started {

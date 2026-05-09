@@ -20,6 +20,9 @@ type Item struct {
 	Title          string
 	Body           string
 	StatusOptionID string
+	// Labels are the names of labels attached to the underlying Issue.
+	// Used by #29's engagement-label opt-in filter.
+	Labels []string
 }
 
 // Client wraps the genqlient GraphQL client for GitHub Projects v2.
@@ -81,6 +84,11 @@ func (c *Client) FetchItems(ctx context.Context, projectID string, filterOptionI
 			continue
 		}
 
+		labels := make([]string, 0, len(issue.Labels.Nodes))
+		for _, l := range issue.Labels.Nodes {
+			labels = append(labels, l.Name)
+		}
+
 		items = append(items, Item{
 			ID:             node.Id,
 			URL:            issue.Url,
@@ -89,6 +97,7 @@ func (c *Client) FetchItems(ctx context.Context, projectID string, filterOptionI
 			Title:          issue.Title,
 			Body:           issue.Body,
 			StatusOptionID: optionID,
+			Labels:         labels,
 		})
 	}
 	return items, nil

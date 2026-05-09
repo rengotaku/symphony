@@ -56,9 +56,10 @@ func (LogSink) Handle(ctx context.Context, ev MentionEvent) error {
 
 // Poller watches Project v2 items whose Status is Backlog or In Review and
 // surfaces them as bot Items. It then polls each thread's comments with
-// diff polling (since= + ETag) and dispatches detected `@symphony-bot-rengotaku`
-// mentions to the configured MentionSink. Claude session continuation is
-// added in a later sub-issue.
+// diff polling (since= + ETag) and dispatches detected mentions (matching
+// any configured BotMentionAliases per #29's first-line-only rule) to the
+// configured MentionSink. Claude session continuation is added in a later
+// sub-issue.
 type Poller struct {
 	client   ProjectClient
 	cfg      *config.Config
@@ -89,22 +90,29 @@ func (p *Poller) WithCommentPolling(threads ThreadCursorStore, comments Commente
 	return p
 }
 
-// Poll fetches the current Backlog and In Review items.
+// Poll fetches the current Backlog and In Review items, then applies the
+// #29 engagement-label opt-in filter when one is configured.
 //
 // Per parent #12 Decision Log #2 the bot scope is limited to those two
 // statuses, so Poll passes both option IDs to the GraphQL layer rather than
 // fetching everything and post-filtering. Items whose content has no
 // repo/number coordinates (DraftIssue or unexpected schema rows) are
-// dropped defensively.
+// dropped defensively. When BotEngagementLabel is set, items missing that
+// label are also dropped — Project membership without the label means
+// "in scope but bot opt-out", per #29.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusBacklog, config.StatusInReview)
 	if err != nil {
 		return nil, fmt.Errorf("fetch backlog/in-review items: %w", err)
 	}
 
+	required := p.cfg.BotEngagementLabel
 	out := make([]Item, 0, len(raw))
 	for _, it := range raw {
 		if it.NameWithOwner == "" || it.Number == 0 {
+			continue
+		}
+		if required != "" && !hasLabel(it.Labels, required) {
 			continue
 		}
 		out = append(out, Item{
@@ -116,9 +124,19 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 				NameWithOwner: it.NameWithOwner,
 				Number:        it.Number,
 			},
+			Labels: append([]string(nil), it.Labels...),
 		})
 	}
 	return out, nil
+}
+
+func hasLabel(labels []string, want string) bool {
+	for _, l := range labels {
+		if l == want {
+			return true
+		}
+	}
+	return false
 }
 
 // Run enters the polling loop and blocks until ctx is cancelled. It performs
@@ -219,10 +237,11 @@ func (p *Poller) pollThread(ctx context.Context, item Item) {
 		return
 	}
 
-	events := ExtractMentions(thread, res.Comments, st.LastSeenCommentID)
+	events := ExtractMentions(thread, res.Comments, st.LastSeenCommentID, p.cfg.BotMentionAliases)
 	for i := range events {
 		events[i].IssueTitle = item.Title
 		events[i].ItemStatusOptionID = item.StatusOptionID
+		events[i].ProjectItemID = item.ProjectItemID
 		if err := p.sink.Handle(ctx, events[i]); err != nil {
 			slog.WarnContext(ctx, "bot mention sink failed", "thread", thread.String(), "comment_id", events[i].CommentID, "error", err)
 		}

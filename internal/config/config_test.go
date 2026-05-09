@@ -413,6 +413,87 @@ interval = "5m"
 	assert.Equal(t, 15*time.Second, cfg.BotPollInterval, "env should override toml")
 }
 
+func TestLoad_BotMentionAliases_Defaults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENGAGEMENT_LABEL"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"@symphony"}, cfg.BotMentionAliases)
+	assert.Equal(t, "symphony", cfg.BotEngagementLabel)
+	assert.Empty(t, cfg.BotStatusProcessing, "no default — daemon validates when bot is enabled")
+}
+
+func TestLoad_BotMentionAliases_FromEnvCSV(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_BOT_MENTION_ALIASES", "@symphony,@s")
+	t.Setenv("SYMPHONY_BOT_ENGAGEMENT_LABEL", "bot-on")
+	t.Setenv("SYMPHONY_BOT_STATUS_PROCESSING", "PVTSO_processing_id")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"@symphony", "@s"}, cfg.BotMentionAliases)
+	assert.Equal(t, "bot-on", cfg.BotEngagementLabel)
+	assert.Equal(t, "PVTSO_processing_id", cfg.BotStatusProcessing)
+}
+
+func TestLoad_BotMentionAliases_FromTomlFile(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot]
+mention_aliases = ["@symphony", "@s"]
+engagement_label = "ai-on"
+status_processing = "PVTSO_proc_toml"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENGAGEMENT_LABEL"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_STATUS_PROCESSING"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"@symphony", "@s"}, cfg.BotMentionAliases)
+	assert.Equal(t, "ai-on", cfg.BotEngagementLabel)
+	assert.Equal(t, "PVTSO_proc_toml", cfg.BotStatusProcessing)
+}
+
+func TestLoad_BotMentionAliases_EnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot]
+mention_aliases = ["@from-toml"]
+engagement_label = "from-toml"
+status_processing = "from-toml-proc"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_BOT_MENTION_ALIASES", "@from-env-1,@from-env-2")
+	t.Setenv("SYMPHONY_BOT_ENGAGEMENT_LABEL", "from-env")
+	t.Setenv("SYMPHONY_BOT_STATUS_PROCESSING", "from-env-proc")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"@from-env-1", "@from-env-2"}, cfg.BotMentionAliases, "env should override toml")
+	assert.Equal(t, "from-env", cfg.BotEngagementLabel, "env should override toml")
+	assert.Equal(t, "from-env-proc", cfg.BotStatusProcessing, "env should override toml")
+}
+
 func TestLoad_RunnerInvalidTomlFallsBack(t *testing.T) {
 	// Negative / zero / unparseable values are silently ignored so the env
 	// default remains in place. This protects against accidental misconfig.

@@ -66,9 +66,23 @@ type Config struct {
 	// before the cap fires — comfortably above the turn-count cap.
 	BotTokenCapInput  int64 `env:"SYMPHONY_BOT_TOKEN_CAP_INPUT,default=500000"`
 	BotTokenCapOutput int64 `env:"SYMPHONY_BOT_TOKEN_CAP_OUTPUT,default=100000"`
-	Runner            RunnerConfig
-	Sandbox           SandboxConfig
-	GithubApp         GithubAppConfig
+	// BotMentionAliases is the list of bare aliases that trigger the bot when
+	// they appear alone on the first line of a comment (#29). Env override
+	// accepts CSV: SYMPHONY_BOT_MENTION_ALIASES="@symphony,@s".
+	BotMentionAliases []string `env:"SYMPHONY_BOT_MENTION_ALIASES,default=@symphony"`
+	// BotEngagementLabel gates which Project Backlog/In Review items the bot
+	// will watch. Issues/PRs without this label are ignored even when
+	// they fall inside the bot's project scope (#29 opt-in control).
+	BotEngagementLabel string `env:"SYMPHONY_BOT_ENGAGEMENT_LABEL,default=symphony"`
+	// BotStatusProcessing is the Single Select option ID that the dispatcher
+	// transitions to while running Q&A so concurrent mentions on the same
+	// thread are excluded. The option must be created manually in Project v2
+	// (Decision Log #14). No default — the daemon errors at startup when
+	// BotEnabled=true and this is unset.
+	BotStatusProcessing string `env:"SYMPHONY_BOT_STATUS_PROCESSING"`
+	Runner              RunnerConfig
+	Sandbox             SandboxConfig
+	GithubApp           GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -145,13 +159,16 @@ type tomlFile struct {
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
 	Bot struct {
-		Enabled           *bool  `toml:"enabled"`
-		Interval          string `toml:"interval"`
-		Cooldown          string `toml:"cooldown"`
-		MaxTurnsPerWindow int    `toml:"max_turns_per_window"`
-		TurnWindow        string `toml:"turn_window"`
-		TokenCapInput     int64  `toml:"token_cap_input"`
-		TokenCapOutput    int64  `toml:"token_cap_output"`
+		Enabled           *bool    `toml:"enabled"`
+		Interval          string   `toml:"interval"`
+		Cooldown          string   `toml:"cooldown"`
+		MaxTurnsPerWindow int      `toml:"max_turns_per_window"`
+		TurnWindow        string   `toml:"turn_window"`
+		TokenCapInput     int64    `toml:"token_cap_input"`
+		TokenCapOutput    int64    `toml:"token_cap_output"`
+		MentionAliases    []string `toml:"mention_aliases"`
+		EngagementLabel   string   `toml:"engagement_label"`
+		StatusProcessing  string   `toml:"status_processing"`
 	} `toml:"bot"`
 }
 
@@ -210,6 +227,9 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlDuration("SYMPHONY_BOT_TURN_WINDOW", tf.Bot.TurnWindow, &cfg.BotTurnWindow)
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_INPUT", tf.Bot.TokenCapInput, &cfg.BotTokenCapInput)
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_OUTPUT", tf.Bot.TokenCapOutput, &cfg.BotTokenCapOutput)
+	applyTomlStringSlice("SYMPHONY_BOT_MENTION_ALIASES", tf.Bot.MentionAliases, &cfg.BotMentionAliases)
+	applyTomlString("SYMPHONY_BOT_ENGAGEMENT_LABEL", tf.Bot.EngagementLabel, &cfg.BotEngagementLabel)
+	applyTomlString("SYMPHONY_BOT_STATUS_PROCESSING", tf.Bot.StatusProcessing, &cfg.BotStatusProcessing)
 
 	return &cfg, nil
 }
@@ -253,6 +273,15 @@ func applyTomlInt64(envName string, tomlValue int64, target *int64) {
 // corresponding env var is unset and the toml value is non-empty.
 func applyTomlString(envName, tomlValue string, target *string) {
 	if os.Getenv(envName) != "" || tomlValue == "" {
+		return
+	}
+	*target = tomlValue
+}
+
+// applyTomlStringSlice writes the toml-sourced slice to target only when the
+// corresponding env var is unset and the toml value is non-empty.
+func applyTomlStringSlice(envName string, tomlValue []string, target *[]string) {
+	if os.Getenv(envName) != "" || len(tomlValue) == 0 {
 		return
 	}
 	*target = tomlValue

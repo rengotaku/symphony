@@ -7,34 +7,33 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// BotMentionLogin is the bare GitHub login the bot listens for. The literal
-// string users type in a comment is `@symphony-bot-rengotaku` (no `[bot]`
-// suffix); the `[bot]` suffix only appears in API responses for self-comment
-// detection. See parent #12 Decision Log #6 and #18's "やってはいけないこと".
-const BotMentionLogin = "symphony-bot-rengotaku"
-
-// mentionPattern matches `@symphony-bot-rengotaku` only when it stands alone
-// as a mention. RE2 lacks lookarounds, so the regex captures one boundary
-// char on each side instead — the caller does not need the boundary text,
-// only the match index, so this is sufficient.
-//
-// Boundaries: GitHub usernames may contain [A-Za-z0-9-]. To prevent
-// `@symphony-bot-rengotaku-foo` from matching, the trailing char must not be
-// alphanumeric, underscore, or hyphen. The leading boundary blocks
-// `foo@symphony-bot-rengotaku` (mid-word `@` is not a mention).
-var mentionPattern = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])@symphony-bot-rengotaku(?:[^A-Za-z0-9_-]|$)`)
-
-// ContainsMention reports whether s contains a `@symphony-bot-rengotaku`
-// mention. Exposed for tests and for callers that already have the comment
-// body in hand.
-func ContainsMention(s string) bool {
-	return mentionPattern.MatchString(s)
+// ContainsMention reports whether s is a bot trigger under #29's strict rule:
+// the comment's first line, trimmed, must equal one of the configured aliases
+// exactly. Anything else (alias on a later line, alias mixed with other text
+// on the first line, partial match) returns false. This is what keeps short
+// aliases like `@s` from misfiring.
+func ContainsMention(s string, aliases []string) bool {
+	if len(aliases) == 0 {
+		return false
+	}
+	firstLine, _, _ := strings.Cut(s, "\n")
+	firstLine = strings.TrimSpace(firstLine)
+	firstLine = strings.TrimRight(firstLine, "\r")
+	for _, a := range aliases {
+		alias := strings.TrimSpace(a)
+		if alias == "" {
+			continue
+		}
+		if firstLine == alias {
+			return true
+		}
+	}
+	return false
 }
 
 // Comment is the subset of GitHub's issue-comment payload the bot needs.
@@ -85,11 +84,12 @@ type FetchResult struct {
 // added in #20 consumes these to drive the Claude Q&A run; the poller
 // produces them.
 //
-// IssueTitle and ItemStatusOptionID are populated by the poller from the
-// containing Project v2 item so the dispatcher does not need a second
-// round-trip just to know which worktree resolution path to take
-// (Backlog → create, In Review → find symphony's). Both can be empty when
-// the producer doesn't have item metadata (e.g. in unit tests that drive
+// IssueTitle, ItemStatusOptionID, and ProjectItemID are populated by the
+// poller from the containing Project v2 item so the dispatcher does not
+// need a second round-trip just to know which worktree resolution path to
+// take (Backlog → create, In Review → find symphony's), nor a separate
+// lookup for #29's Processing transition. Any of the three may be empty
+// when the producer doesn't have item metadata (e.g. unit tests that drive
 // MentionSink.Handle directly).
 type MentionEvent struct {
 	Thread             ThreadKey
@@ -100,14 +100,15 @@ type MentionEvent struct {
 	CreatedAt          time.Time
 	IssueTitle         string
 	ItemStatusOptionID string
+	ProjectItemID      string
 }
 
 // ExtractMentions filters comments to only those that (a) were not authored
-// by a bot and (b) contain a `@symphony-bot-rengotaku` mention. Comments
-// whose ID is not strictly greater than minCommentID are dropped, which
-// guards against re-emission when `since` is rounded down to the second by
-// the GitHub API and a previously-seen comment slips back into the response.
-func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64) []MentionEvent {
+// by a bot and (b) match one of `aliases` per the #29 first-line-only rule.
+// Comments whose ID is not strictly greater than minCommentID are dropped,
+// which guards against re-emission when `since` is rounded down to the second
+// by the GitHub API and a previously-seen comment slips back into the response.
+func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, aliases []string) []MentionEvent {
 	out := make([]MentionEvent, 0, len(comments))
 	for _, c := range comments {
 		if c.ID <= minCommentID {
@@ -116,7 +117,7 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64) [
 		if c.IsBot() {
 			continue
 		}
-		if !ContainsMention(c.Body) {
+		if !ContainsMention(c.Body, aliases) {
 			continue
 		}
 		var login string

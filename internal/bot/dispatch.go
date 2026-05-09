@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 )
 
@@ -44,27 +45,42 @@ type GuardStore interface {
 	ResetWindow(ctx context.Context, key ThreadKey) error
 }
 
+// ProjectStatusUpdater toggles a Project v2 item's Status field. The
+// dispatcher calls this once at run start (→ Processing) and once at run
+// end (→ original status) so #29's exclusive lock holds even when the
+// Q&A run panics or times out.
+type ProjectStatusUpdater interface {
+	UpdateStatus(ctx context.Context, projectID, itemID, fieldID, optionID string) error
+}
+
 // Dispatcher wires the Q&A pipeline. It implements MentionSink so the
 // existing comment poller can plug it in unchanged.
 //
 // On every mention it:
-//  1. Resolves the per-thread session_id (new on first call, resume after).
-//  2. Resolves the per-thread worktree path (new for Backlog, the symphony
+//  1. Transitions the Project item to Processing (#29) so concurrent
+//     mentions on the same thread are excluded.
+//  2. Resolves the per-thread session_id (new on first call, resume after).
+//  3. Resolves the per-thread worktree path (new for Backlog, the symphony
 //     PR worktree for In Review).
-//  3. Loads the issue body + recent comments.
-//  4. Renders the prompt and runs claude in the sandbox.
-//  5. Posts the assistant reply to the thread; on any failure posts a
+//  4. Loads the issue body + recent comments.
+//  5. Renders the prompt and runs claude in the sandbox.
+//  6. Posts the assistant reply to the thread; on any failure posts a
 //     fallback warning so the user is not left waiting silently.
+//  7. Restores the Project item's original Status (success or failure).
 type Dispatcher struct {
-	sessions  SessionResolver
-	worktrees WorktreeResolver
-	issues    IssueContextSource
-	runner    ClaudeRunner
-	poster    CommentPoster
-	guard     GuardStore
-	throttle  Throttle
-	costCap   CostCap
-	now       func() time.Time
+	sessions      SessionResolver
+	worktrees     WorktreeResolver
+	issues        IssueContextSource
+	runner        ClaudeRunner
+	poster        CommentPoster
+	guard         GuardStore
+	throttle      Throttle
+	costCap       CostCap
+	projectStatus ProjectStatusUpdater
+	projectID     string
+	statusFieldID string
+	statusProcID  string
+	now           func() time.Time
 
 	historyCount int
 }
@@ -76,15 +92,24 @@ type Dispatcher struct {
 // limits and token caps. Guard may be nil in tests that intentionally
 // exercise the legacy unguarded path; production wiring (cmd/daemon.go)
 // always supplies all three.
+//
+// ProjectStatus / ProjectID / StatusFieldID / StatusProcessing are added
+// by #29 for the Processing exclusive lock. ProjectStatus may be nil in
+// tests that pre-date #29; when nil the dispatcher skips the transition
+// and behaves as before.
 type DispatcherDeps struct {
-	Sessions  SessionResolver
-	Worktrees WorktreeResolver
-	Issues    IssueContextSource
-	Runner    ClaudeRunner
-	Poster    CommentPoster
-	Guard     GuardStore
-	Throttle  Throttle
-	CostCap   CostCap
+	Sessions         SessionResolver
+	Worktrees        WorktreeResolver
+	Issues           IssueContextSource
+	Runner           ClaudeRunner
+	Poster           CommentPoster
+	Guard            GuardStore
+	Throttle         Throttle
+	CostCap          CostCap
+	ProjectStatus    ProjectStatusUpdater
+	ProjectID        string
+	StatusFieldID    string
+	StatusProcessing string
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies. The
@@ -92,16 +117,20 @@ type DispatcherDeps struct {
 // WithHistoryCount.
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	return &Dispatcher{
-		sessions:     deps.Sessions,
-		worktrees:    deps.Worktrees,
-		issues:       deps.Issues,
-		runner:       deps.Runner,
-		poster:       deps.Poster,
-		guard:        deps.Guard,
-		throttle:     deps.Throttle,
-		costCap:      deps.CostCap,
-		now:          time.Now,
-		historyCount: PromptMaxHistory,
+		sessions:      deps.Sessions,
+		worktrees:     deps.Worktrees,
+		issues:        deps.Issues,
+		runner:        deps.Runner,
+		poster:        deps.Poster,
+		guard:         deps.Guard,
+		throttle:      deps.Throttle,
+		costCap:       deps.CostCap,
+		projectStatus: deps.ProjectStatus,
+		projectID:     deps.ProjectID,
+		statusFieldID: deps.StatusFieldID,
+		statusProcID:  deps.StatusProcessing,
+		now:           time.Now,
+		historyCount:  PromptMaxHistory,
 	}
 }
 
@@ -135,6 +164,17 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	if !gateOK {
 		return nil
 	}
+
+	// #29: take the Processing lock before any work so concurrent mentions
+	// on the same thread are excluded. Failure here is fatal (排他制御が
+	// 崩れるため早期 abort) — we explicitly do NOT proceed with Q&A. The
+	// returned restore func runs even on panic via defer.
+	restore, err := d.acquireProcessing(ctx, ev)
+	if err != nil {
+		d.postFallback(ctx, ev, "processing transition", err)
+		return fmt.Errorf("processing transition %s: %w", ev.Thread.String(), err)
+	}
+	defer restore()
 
 	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread)
 	if err != nil {
@@ -206,6 +246,55 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		"output_tokens", out.OutputTokens,
 	)
 	return nil
+}
+
+// acquireProcessing flips the Project item's Status to the configured
+// Processing option and returns a restore func that flips it back to the
+// original status. The restore runs once even if called multiple times,
+// and uses context.Background so cancellation of the run context cannot
+// prevent the unlock — leaving Processing stuck would block all future
+// mentions on the thread.
+//
+// Returns a no-op restore in any of the following cases:
+//   - dispatcher was constructed without a ProjectStatusUpdater (legacy
+//     tests or pre-#29 wiring),
+//   - the MentionEvent lacks ProjectItemID / ItemStatusOptionID (synthesized
+//     events from non-poller sources),
+//   - the configured Processing option ID is empty (not configured),
+//   - the original status is already Processing (no-op transition).
+//
+// In any other case, an UpdateStatus failure is returned to Handle so the
+// run aborts before Q&A starts (#29 spec: 遷移失敗は早期 abort).
+func (d *Dispatcher) acquireProcessing(ctx context.Context, ev MentionEvent) (func(), error) {
+	noop := func() {}
+	if d.projectStatus == nil || d.statusProcID == "" || d.projectID == "" || d.statusFieldID == "" {
+		return noop, nil
+	}
+	if ev.ProjectItemID == "" || ev.ItemStatusOptionID == "" {
+		return noop, nil
+	}
+	if ev.ItemStatusOptionID == d.statusProcID {
+		return noop, nil
+	}
+
+	if err := d.projectStatus.UpdateStatus(ctx, d.projectID, ev.ProjectItemID, d.statusFieldID, d.statusProcID); err != nil {
+		return noop, fmt.Errorf("set Processing: %w", err)
+	}
+
+	original := ev.ItemStatusOptionID
+	itemID := ev.ProjectItemID
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// Use a fresh context so a canceled run still releases the lock.
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := d.projectStatus.UpdateStatus(restoreCtx, d.projectID, itemID, d.statusFieldID, original); err != nil {
+				slog.WarnContext(ctx, "bot dispatch: restore status failed",
+					"thread", ev.Thread.String(), "item", itemID, "target", original, "error", err)
+			}
+		})
+	}, nil
 }
 
 // checkGuards is the throttle + cost-cap gate. It returns the loaded

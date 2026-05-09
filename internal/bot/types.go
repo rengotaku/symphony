@@ -25,4 +25,7 @@ type Item struct {
 	Title          string
 	StatusOptionID string
 	Thread         ThreadKey
+	// Labels carries the underlying Issue's labels so the poller can apply
+	// the #29 engagement-label opt-in filter without a second round-trip.
+	Labels []string
 }

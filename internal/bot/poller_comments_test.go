@@ -163,7 +163,7 @@ func TestPoller_CommentPolling_EmitsMentionAndAdvancesCursor(t *testing.T) {
 				StatusCode: 200,
 				NewETag:    `W/"e2"`,
 				Comments: []Comment{
-					{ID: 200, Body: "@symphony-bot-rengotaku ping", User: &CommentUser{Login: "alice"}, CreatedAt: time.Now()},
+					{ID: 200, Body: "@symphony\nping", User: &CommentUser{Login: "alice"}, CreatedAt: time.Now()},
 					{ID: 201, Body: "no mention", User: &CommentUser{Login: "bob"}, CreatedAt: time.Now()},
 				},
 			},
@@ -238,8 +238,8 @@ func TestPoller_CommentPolling_DoesNotReEmitSeenComments(t *testing.T) {
 				StatusCode: 200,
 				NewETag:    `W/"e3"`,
 				Comments: []Comment{
-					{ID: 200, Body: "@symphony-bot-rengotaku already seen", User: &CommentUser{Login: "alice"}},
-					{ID: 201, Body: "@symphony-bot-rengotaku new one", User: &CommentUser{Login: "alice"}},
+					{ID: 200, Body: "@symphony\nalready seen", User: &CommentUser{Login: "alice"}},
+					{ID: 201, Body: "@symphony\nnew one", User: &CommentUser{Login: "alice"}},
 				},
 			},
 		},
