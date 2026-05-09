@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -45,10 +46,17 @@ type BotRunOptions struct {
 // GitHub. ExitCode is propagated so the caller can distinguish "claude said
 // no" from "claude crashed". RawResult is the type=result stream-json line
 // when present, kept for future metrics integration.
+//
+// InputTokens / OutputTokens come from the JSON envelope `claude -p
+// --output-format json` emits. The bot's cost-cap guard accumulates them
+// per thread (#21); when the run did not produce parseable JSON they
+// remain zero, which is treated as "no usage info" upstream.
 type BotRunResult struct {
-	Reply     string
-	ExitCode  int
-	RawResult []byte
+	Reply        string
+	ExitCode     int
+	RawResult    []byte
+	InputTokens  int64
+	OutputTokens int64
 }
 
 // ErrBotRunTimeout signals that timeout(1) killed claude before it produced
@@ -112,6 +120,10 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", opts.Timeout.Seconds()),
 		"claude", "-p",
+		// JSON output gives us the assistant text alongside `usage` token
+		// counts so the bot's cost-cap guard (#21) can accumulate spend
+		// per thread without spinning up the full stream-json watchdog.
+		"--output-format", "json",
 		"--dangerously-skip-permissions",
 		"--model", claudeModel,
 	)
@@ -139,9 +151,14 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		}
 	}
 
+	raw := bytes.TrimSpace(stdout.Bytes())
+	reply, in, out := parseBotJSONResponse(raw)
 	res := BotRunResult{
-		Reply:    strings.TrimSpace(stdout.String()),
-		ExitCode: exitCode,
+		Reply:        reply,
+		ExitCode:     exitCode,
+		RawResult:    raw,
+		InputTokens:  in,
+		OutputTokens: out,
 	}
 	if exitCode == 124 {
 		return res, fmt.Errorf("%w (timeout=%s)", ErrBotRunTimeout, opts.Timeout)
@@ -153,6 +170,35 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		return res, fmt.Errorf("bot claude run: empty reply (exit=%d)", exitCode)
 	}
 	return res, nil
+}
+
+// botJSONEnvelope mirrors the top-level shape of `claude -p
+// --output-format json`. `result` is the assistant's plain text reply
+// when the run succeeded; `usage` carries the token counts the cost-cap
+// guard cares about. Any other field is ignored — we deliberately do not
+// fail the run when the schema evolves on Anthropic's side.
+type botJSONEnvelope struct {
+	Result  string `json:"result"`
+	IsError bool   `json:"is_error"`
+	Usage   struct {
+		InputTokens  int64 `json:"input_tokens"`
+		OutputTokens int64 `json:"output_tokens"`
+	} `json:"usage"`
+}
+
+// parseBotJSONResponse extracts the reply text and usage tokens from
+// `claude -p --output-format json` output. Falls back to treating the
+// raw output as the reply when JSON parsing fails so a CLI quirk does
+// not blackhole an otherwise-good run.
+func parseBotJSONResponse(raw []byte) (reply string, inputTokens, outputTokens int64) {
+	if len(raw) == 0 {
+		return "", 0, 0
+	}
+	var env botJSONEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return strings.TrimSpace(string(raw)), 0, 0
+	}
+	return strings.TrimSpace(env.Result), env.Usage.InputTokens, env.Usage.OutputTokens
 }
 
 func validateBotOpts(opts BotRunOptions) error {

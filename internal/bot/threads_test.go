@@ -124,6 +124,78 @@ func TestThreadStore_UpsertSessionDoesNotResetCursor(t *testing.T) {
 	assert.Equal(t, "session-xyz", got.SessionID)
 }
 
+// TestThreadStore_RecordTurn_AccumulatesAndPreservesSession asserts the
+// throttle / cost-cap counter writes do NOT clobber session_id or
+// cursor columns owned by other code paths.
+func TestThreadStore_RecordTurn_AccumulatesAndPreservesSession(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 5}
+
+	require.NoError(t, s.UpsertSession(ctx, ThreadState{
+		ThreadKey:    key,
+		SessionID:    "session-rt",
+		WorktreePath: "/tmp/wt",
+		Status:       "Backlog",
+	}))
+
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, s.RecordTurn(ctx, key, 1, now, now, 5_000, 1_000))
+	require.NoError(t, s.RecordTurn(ctx, key, 2, now, now.Add(time.Minute), 10_000, 2_500))
+
+	got, ok, err := s.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "session-rt", got.SessionID, "RecordTurn must not reset session_id")
+	assert.Equal(t, 2, got.TurnsInWindow)
+	assert.Equal(t, int64(10_000), got.TotalInputTokens)
+	assert.Equal(t, int64(2_500), got.TotalOutputTokens)
+	assert.True(t, got.WindowStartedAt.Equal(now))
+	assert.True(t, got.LastResponseAt.Equal(now.Add(time.Minute)))
+}
+
+// TestThreadStore_MarkAndResetWarning covers the one-shot warning flag:
+// MarkWarningPosted writes a timestamp; ResetWindow clears it on roll.
+func TestThreadStore_MarkAndResetWarning(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 6}
+	at := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, s.MarkWarningPosted(ctx, key, at))
+
+	got, ok, err := s.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, got.WarningPostedAt.Equal(at))
+
+	require.NoError(t, s.ResetWindow(ctx, key))
+
+	got, _, err = s.Get(ctx, key)
+	require.NoError(t, err)
+	assert.True(t, got.WarningPostedAt.IsZero(), "ResetWindow must clear warning_posted_at")
+}
+
+// TestThreadStore_MarkCostCapNotified persists the cost-cap notice flag
+// so the dispatcher can post-once across daemon restarts.
+func TestThreadStore_MarkCostCapNotified(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	at := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, s.MarkCostCapNotified(ctx, key, at))
+
+	got, ok, err := s.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, got.CostCapNotifiedAt.Equal(at))
+}
+
 // TestThreadStore_UpsertReplacesCursor verifies that a second Upsert for the
 // same thread replaces the cursor instead of appending. SQLite's ON CONFLICT
 // would silently no-op if the constraint were misdeclared, so this test

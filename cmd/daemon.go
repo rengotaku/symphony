@@ -105,6 +105,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		Issues:    bot.NewIssueContextFetcher(hc),
 		Runner:    bot.NewBotRunner(cfg, home),
 		Poster:    bot.NewIssueResponseClient(hc),
+		Guard:     threads,
+		Throttle:  bot.ThrottleFromConfig(cfg),
+		CostCap:   bot.CostCapFromConfig(cfg),
 	})
 	started, done := bot.StartWithComments(ctx, botProjects, cfg, threads, comments, sink)
 	if !started {

@@ -30,10 +30,13 @@ type BotRunInput struct {
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
-// text to post, plus the exit code for log fields.
+// text to post, plus the exit code for log fields and the token counts
+// the cost-cap guard accumulates per thread (#21).
 type BotRunOutput struct {
-	Reply    string
-	ExitCode int
+	Reply        string
+	ExitCode     int
+	InputTokens  int64
+	OutputTokens int64
 }
 
 // BotRunner is the production ClaudeRunner. It bridges bot-side state into
@@ -106,10 +109,16 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		LogPath:           logPath,
 		Timeout:           r.timeout,
 	})
-	if err != nil {
-		return BotRunOutput{Reply: res.Reply, ExitCode: res.ExitCode}, err
+	out := BotRunOutput{
+		Reply:        res.Reply,
+		ExitCode:     res.ExitCode,
+		InputTokens:  res.InputTokens,
+		OutputTokens: res.OutputTokens,
 	}
-	return BotRunOutput{Reply: res.Reply, ExitCode: res.ExitCode}, nil
+	if err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 // botLogName returns a per-thread / per-mention log file name. The unix

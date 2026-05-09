@@ -70,6 +70,43 @@ func TestRunBot_RejectsMissingSandboxBotPAT(t *testing.T) {
 	assert.Contains(t, err.Error(), "SandboxBotPAT")
 }
 
+// TestParseBotJSONResponse_ExtractsReplyAndUsage covers the
+// `claude -p --output-format json` envelope: the bot's cost-cap guard
+// (#21) needs `usage.input_tokens` / `usage.output_tokens`, and the
+// dispatcher needs the `result` text as the reply body.
+func TestParseBotJSONResponse_ExtractsReplyAndUsage(t *testing.T) {
+	raw := []byte(`{
+        "type": "result",
+        "subtype": "success",
+        "result": "hello world",
+        "is_error": false,
+        "usage": {"input_tokens": 1234, "output_tokens": 56}
+    }`)
+	reply, in, out := parseBotJSONResponse(raw)
+	assert.Equal(t, "hello world", reply)
+	assert.Equal(t, int64(1234), in)
+	assert.Equal(t, int64(56), out)
+}
+
+// TestParseBotJSONResponse_FallsBackOnNonJSON guards against a CLI
+// quirk: if claude emits something other than JSON we still surface the
+// raw text as the reply rather than blackholing the run.
+func TestParseBotJSONResponse_FallsBackOnNonJSON(t *testing.T) {
+	reply, in, out := parseBotJSONResponse([]byte("plain text reply"))
+	assert.Equal(t, "plain text reply", reply)
+	assert.Zero(t, in)
+	assert.Zero(t, out)
+}
+
+// TestParseBotJSONResponse_HandlesEmptyInput returns zero values without
+// panicking — the runner relies on this for stdout-empty failure paths.
+func TestParseBotJSONResponse_HandlesEmptyInput(t *testing.T) {
+	reply, in, out := parseBotJSONResponse(nil)
+	assert.Empty(t, reply)
+	assert.Zero(t, in)
+	assert.Zero(t, out)
+}
+
 func TestWriteBotContextFile_RoundTrip(t *testing.T) {
 	path, cleanup, err := writeBotContextFile("hello world")
 	require.NoError(t, err)

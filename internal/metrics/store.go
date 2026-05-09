@@ -41,19 +41,34 @@ CREATE TABLE IF NOT EXISTS bot_threads (
     worktree_path TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT '',
     pr_number INTEGER NOT NULL DEFAULT 0,
+    turns_in_window INTEGER NOT NULL DEFAULT 0,
+    window_started_at TEXT NOT NULL DEFAULT '',
+    last_response_at TEXT NOT NULL DEFAULT '',
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    warning_posted_at TEXT NOT NULL DEFAULT '',
+    cost_cap_notified_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 `
 
-// botThreadsAlters は #19 で追加された列を既存 DB に migrate する。
-// SQLite は ADD COLUMN IF NOT EXISTS を 3.35+ までサポートしないため、
-// "duplicate column name" エラーを許容する形で個別に ALTER TABLE を実行する。
+// botThreadsAlters migrates existing DBs that were created before columns
+// added in #19 (session_id…pr_number) and #21 (turns_in_window…cost_cap_notified_at).
+// SQLite predates ADD COLUMN IF NOT EXISTS in many shipped versions, so each
+// statement is run individually and "duplicate column name" is swallowed.
 var botThreadsAlters = []string{
 	`ALTER TABLE bot_threads ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE bot_threads ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE bot_threads ADD COLUMN status TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE bot_threads ADD COLUMN pr_number INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE bot_threads ADD COLUMN turns_in_window INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE bot_threads ADD COLUMN window_started_at TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE bot_threads ADD COLUMN last_response_at TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE bot_threads ADD COLUMN total_input_tokens INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE bot_threads ADD COLUMN total_output_tokens INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE bot_threads ADD COLUMN warning_posted_at TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE bot_threads ADD COLUMN cost_cap_notified_at TEXT NOT NULL DEFAULT ''`,
 }
 
 // Row は metrics テーブルへの挿入データ。

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 )
 
 // SessionResolver assigns a stable session_id to a thread and reports
@@ -32,6 +33,17 @@ type CommentPoster interface {
 	Post(ctx context.Context, thread ThreadKey, body string) error
 }
 
+// GuardStore is the slice of ThreadStore the dispatcher needs to enforce
+// throttle / cost-cap. Pulled out so dispatcher tests can substitute an
+// in-memory fake instead of standing up SQLite.
+type GuardStore interface {
+	Get(ctx context.Context, key ThreadKey) (ThreadState, bool, error)
+	RecordTurn(ctx context.Context, key ThreadKey, turnsInWindow int, windowStartedAt, lastResponseAt time.Time, totalIn, totalOut int64) error
+	MarkWarningPosted(ctx context.Context, key ThreadKey, at time.Time) error
+	MarkCostCapNotified(ctx context.Context, key ThreadKey, at time.Time) error
+	ResetWindow(ctx context.Context, key ThreadKey) error
+}
+
 // Dispatcher wires the Q&A pipeline. It implements MentionSink so the
 // existing comment poller can plug it in unchanged.
 //
@@ -49,18 +61,30 @@ type Dispatcher struct {
 	issues    IssueContextSource
 	runner    ClaudeRunner
 	poster    CommentPoster
+	guard     GuardStore
+	throttle  Throttle
+	costCap   CostCap
+	now       func() time.Time
 
 	historyCount int
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
 // required; pass nil only in tests that exercise validation directly.
+//
+// Guard / Throttle / CostCap are added by #21 to enforce per-thread rate
+// limits and token caps. Guard may be nil in tests that intentionally
+// exercise the legacy unguarded path; production wiring (cmd/daemon.go)
+// always supplies all three.
 type DispatcherDeps struct {
 	Sessions  SessionResolver
 	Worktrees WorktreeResolver
 	Issues    IssueContextSource
 	Runner    ClaudeRunner
 	Poster    CommentPoster
+	Guard     GuardStore
+	Throttle  Throttle
+	CostCap   CostCap
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies. The
@@ -73,8 +97,18 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		issues:       deps.Issues,
 		runner:       deps.Runner,
 		poster:       deps.Poster,
+		guard:        deps.Guard,
+		throttle:     deps.Throttle,
+		costCap:      deps.CostCap,
+		now:          time.Now,
 		historyCount: PromptMaxHistory,
 	}
+}
+
+// WithNow swaps the wall-clock used by guard checks. Test-only.
+func (d *Dispatcher) WithNow(fn func() time.Time) *Dispatcher {
+	d.now = fn
+	return d
 }
 
 // WithHistoryCount overrides the number of historical comments included in
@@ -92,6 +126,14 @@ func (d *Dispatcher) WithHistoryCount(n int) *Dispatcher {
 func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	if d.runner == nil || d.poster == nil || d.sessions == nil || d.worktrees == nil || d.issues == nil {
 		return errors.New("dispatcher: missing dependencies (sessions/worktrees/issues/runner/poster)")
+	}
+
+	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev)
+	if err != nil {
+		return err
+	}
+	if !gateOK {
+		return nil
 	}
 
 	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread)
@@ -152,14 +194,134 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("post reply %s: %w", ev.Thread.String(), err)
 	}
 
+	d.recordTurn(ctx, ev, state, throttleDecision, out)
+
 	slog.InfoContext(ctx, "bot dispatch: replied",
 		"thread", ev.Thread.String(),
 		"comment_id", ev.CommentID,
 		"session", sessionID,
 		"resume", isResume,
 		"exit_code", out.ExitCode,
+		"input_tokens", out.InputTokens,
+		"output_tokens", out.OutputTokens,
 	)
 	return nil
+}
+
+// checkGuards is the throttle + cost-cap gate. It returns the loaded
+// thread state (so Handle does not have to re-read it), a gateOK flag
+// signalling whether the dispatcher should proceed, and the throttle
+// decision (carried forward so recordTurn can persist the rolled-over
+// window). When Guard is nil — callers exercising the legacy unguarded
+// path in tests — the gate is a no-op.
+func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent) (ThreadState, bool, ThrottleDecision, error) {
+	state := ThreadState{ThreadKey: ev.Thread}
+	allowDecision := ThrottleDecision{Action: ThrottleAllow}
+	if d.guard == nil {
+		return state, true, allowDecision, nil
+	}
+
+	loaded, _, err := d.guard.Get(ctx, ev.Thread)
+	if err != nil {
+		// A guard read failure is not fatal: failing closed would silently
+		// black-hole the user's mention. Log and proceed without throttle
+		// state — the next successful read will catch up.
+		slog.WarnContext(ctx, "bot dispatch: guard read failed, proceeding without throttle",
+			"thread", ev.Thread.String(), "error", err)
+		return state, true, allowDecision, nil
+	}
+	state = loaded
+
+	// Cost cap fires before throttle so a frozen-thread mention does not
+	// burn a turn slot.
+	costDecision := d.costCap.Check(state)
+	if costDecision.Action != CostCapAllow {
+		now := d.now()
+		if costDecision.Action == CostCapSkipNotify {
+			notice := FormatCostCapNotice(d.costCap, state)
+			if err := d.poster.Post(ctx, ev.Thread, notice); err != nil {
+				slog.WarnContext(ctx, "bot dispatch: cost cap notice post failed",
+					"thread", ev.Thread.String(), "error", err)
+			} else if err := d.guard.MarkCostCapNotified(ctx, ev.Thread, now); err != nil {
+				slog.WarnContext(ctx, "bot dispatch: mark cost cap notified failed",
+					"thread", ev.Thread.String(), "error", err)
+			}
+		}
+		slog.InfoContext(ctx, "bot dispatch: skipped (cost cap)",
+			"thread", ev.Thread.String(),
+			"comment_id", ev.CommentID,
+			"breach", costDecision.BreachField,
+			"action", costDecision.Action,
+		)
+		return state, false, allowDecision, nil
+	}
+
+	throttleDecision := d.throttle.Check(state, d.now())
+	switch throttleDecision.Action {
+	case ThrottleSkipCooldown:
+		slog.InfoContext(ctx, "bot dispatch: skipped (cooldown)",
+			"thread", ev.Thread.String(),
+			"comment_id", ev.CommentID,
+		)
+		return state, false, throttleDecision, nil
+	case ThrottleSkipTurnCap:
+		if !throttleDecision.WarningAlreadyPosted {
+			if err := d.poster.Post(ctx, ev.Thread, FormatTurnCapWarning(d.throttle)); err != nil {
+				slog.WarnContext(ctx, "bot dispatch: turn cap warning post failed",
+					"thread", ev.Thread.String(), "error", err)
+			} else if err := d.guard.MarkWarningPosted(ctx, ev.Thread, d.now()); err != nil {
+				slog.WarnContext(ctx, "bot dispatch: mark warning posted failed",
+					"thread", ev.Thread.String(), "error", err)
+			}
+		}
+		slog.InfoContext(ctx, "bot dispatch: skipped (turn cap)",
+			"thread", ev.Thread.String(),
+			"comment_id", ev.CommentID,
+			"turns_in_window", state.TurnsInWindow,
+		)
+		return state, false, throttleDecision, nil
+	}
+
+	return state, true, throttleDecision, nil
+}
+
+// recordTurn persists the throttle / cost-cap counters after a successful
+// reply. Failures are only logged: we have already posted the reply, so a
+// subsequent counter-update error must not surface as a user-facing
+// fallback message.
+//
+// When the throttle decision rolled the 24h window over, warning_posted_at
+// is also cleared so the next cap breach posts a fresh warning.
+func (d *Dispatcher) recordTurn(ctx context.Context, ev MentionEvent, state ThreadState, decision ThrottleDecision, out BotRunOutput) {
+	if d.guard == nil {
+		return
+	}
+	now := d.now()
+	totalIn := state.TotalInputTokens + out.InputTokens
+	totalOut := state.TotalOutputTokens + out.OutputTokens
+	turns := decision.NextTurnsInWindow
+	if turns == 0 {
+		// Decision was zero (e.g. throttle disabled because Guard==nil
+		// path). Fall back to "this is a single recorded turn".
+		turns = state.TurnsInWindow + 1
+	}
+	windowStart := decision.NextWindowStartedAt
+	if windowStart.IsZero() {
+		windowStart = state.WindowStartedAt
+		if windowStart.IsZero() {
+			windowStart = now
+		}
+	}
+	if decision.WindowRolled {
+		if err := d.guard.ResetWindow(ctx, ev.Thread); err != nil {
+			slog.WarnContext(ctx, "bot dispatch: reset window failed",
+				"thread", ev.Thread.String(), "error", err)
+		}
+	}
+	if err := d.guard.RecordTurn(ctx, ev.Thread, turns, windowStart, now, totalIn, totalOut); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: record turn failed",
+			"thread", ev.Thread.String(), "error", err)
+	}
 }
 
 // postFallback attempts to post the user-facing warning. Errors here are

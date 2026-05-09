@@ -88,8 +88,33 @@ mise_trusted_config_paths = [
 # on/off と poll 間隔を制御する。デフォルト off。enabled=true にする前に
 # [github_app] を設定しておくこと（installation token なしでは起動失敗）。
 # env でも上書き可:
-#   SYMPHONY_BOT_ENABLED         (true/false)
-#   SYMPHONY_BOT_POLL_INTERVAL   (例: 60s, 2m)
+#   SYMPHONY_BOT_ENABLED              (true/false)
+#   SYMPHONY_BOT_POLL_INTERVAL        (例: 60s, 2m)
+#   SYMPHONY_BOT_COOLDOWN             (例: 60s)
+#   SYMPHONY_BOT_MAX_TURNS_PER_WINDOW (例: 20)
+#   SYMPHONY_BOT_TURN_WINDOW          (例: 24h)
+#   SYMPHONY_BOT_TOKEN_CAP_INPUT      (例: 500000)
+#   SYMPHONY_BOT_TOKEN_CAP_OUTPUT     (例: 100000)
+#
+# 連投ガード / レートリミット (#21):
+#   - cooldown=60s: 同一スレッドへの返信は最後の応答から 60 秒以上空ける。
+#     人間の反射的な連投や bot 暴走時の即時ループを構造的に止める。
+#   - max_turns_per_window=20 / turn_window=24h: 24 時間あたり 20 往復で停止。
+#     一旦止まった後でも 1 回だけ警告コメントを投稿してユーザに状況を通知する。
+#     20 ≒ 「会話 1 トピックで人間が現実的に投げる質問数」を上限の目安にした値で、
+#     超過時は新しい issue を切ってもらう運用を想定している。
+#
+# トークン上限 (#21):
+#   - token_cap_input=500000 / token_cap_output=100000: 累積トークンで上限到達時、
+#     1 回だけ通知コメントを投稿してそれ以降の mention は黙って drop する。
+#     500k 入力 / 100k 出力 = Q&A 1 turn を 5k 入力 / 1k 出力で見積もった場合
+#     約 100 turn 分。turn 数上限 (20/24h) より十分上に置くことで、
+#     turn 数キャップが先に効いてユーザに通知が届くようにしている。
 # [bot]
 # enabled = false
 # interval = "60s"
+# cooldown = "60s"
+# max_turns_per_window = 20
+# turn_window = "24h"
+# token_cap_input = 500000
+# token_cap_output = 100000
