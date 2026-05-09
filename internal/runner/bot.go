@@ -1,0 +1,205 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"symphony/internal/config"
+)
+
+// BotRunOptions configures a single Q&A invocation of `claude -p` from the
+// bot pipeline. All fields are required unless documented otherwise.
+//
+// Q&A mode differs from the symphony flow in three load-bearing ways:
+//   - --session-id <uuid> on the first call, --resume <uuid> afterwards, so
+//     the conversation persists across mention events (parent #12 DL #7).
+//   - No watchdog. Q&A turns are short (no Edit / Bash loops), so the
+//     simpler timeout(1) wrapper around claude is enough; reproducing the
+//     full watchdog from claude.go would add risk for no observable gain.
+//   - No proxy startup, no PR validation, no metrics — the caller wires
+//     only what Q&A needs.
+type BotRunOptions struct {
+	Cfg               *config.Config
+	Home              string
+	WorktreePath      string
+	ClaudeProjectsDir string // host path to ~/.claude/projects/<cwd-hash>/
+	SessionID         string // UUID assigned to the thread by SessionManager
+	Resume            bool   // false → --session-id (first turn); true → --resume
+	Prompt            string // sent to claude over stdin
+	LogPath           string // host path; stream-json + stderr are tee'd here
+	Timeout           time.Duration
+}
+
+// BotRunResult holds what the bot pipeline needs back from a Q&A run.
+//
+// Reply is the assistant's plain-text answer, suitable to post verbatim to
+// GitHub. ExitCode is propagated so the caller can distinguish "claude said
+// no" from "claude crashed". RawResult is the type=result stream-json line
+// when present, kept for future metrics integration.
+type BotRunResult struct {
+	Reply     string
+	ExitCode  int
+	RawResult []byte
+}
+
+// ErrBotRunTimeout signals that timeout(1) killed claude before it produced
+// a response. Wrapped so callers can errors.Is against it for the user-facing
+// "応答生成に失敗しました" comment without hard-coding a string compare.
+var ErrBotRunTimeout = errors.New("bot claude run timed out")
+
+// RunBot executes one Q&A turn inside the bubblewrap sandbox and returns
+// the assistant's plain-text reply.
+//
+// It reuses sandbox.go's buildBwrapArgs so the bot inherits the same mount
+// policy (DL13: targeted binds, no bulk ~/.claude or ~/.ssh) without having
+// to re-derive the filesystem layout. The session is persisted to
+// ClaudeProjectsDir (rw-bound) so the next mention can `--resume` it.
+func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
+	if err := validateBotOpts(opts); err != nil {
+		return BotRunResult{}, err
+	}
+	if opts.Cfg.SandboxBotPAT == "" {
+		return BotRunResult{}, errors.New("bot run: SandboxBotPAT is empty (set SYMPHONY_SANDBOX_BOT_PAT to a read-only PAT)")
+	}
+
+	if err := os.MkdirAll(filepath.Dir(opts.LogPath), 0o700); err != nil {
+		return BotRunResult{}, fmt.Errorf("mkdir log dir: %w", err)
+	}
+	logFile, err := os.Create(opts.LogPath)
+	if err != nil {
+		return BotRunResult{}, fmt.Errorf("create log file: %w", err)
+	}
+	defer func() { _ = logFile.Close() }()
+
+	// ContextFile is a hard requirement of buildBwrapArgs (it always emits
+	// `--ro-bind <ContextFile> <ContextFile>`). Reusing the prompt content
+	// here keeps the sandbox-side /tmp tidy and gives claude a readable
+	// transcript at a stable path if it ever needs to re-inspect the
+	// trigger context — but the prompt is also piped over stdin so claude
+	// sees it immediately without reading the file.
+	ctxFile, cleanup, err := writeBotContextFile(opts.Prompt)
+	if err != nil {
+		return BotRunResult{}, fmt.Errorf("write bot context file: %w", err)
+	}
+	defer cleanup()
+
+	sbCfg := sandboxConfig{
+		WorktreePath: opts.WorktreePath,
+		// Q&A mode injects a separate read-only PAT as GH_TOKEN. The
+		// coding flow's SandboxPAT (push/PR-write) is intentionally NOT
+		// referenced here so that even if claude ignores the prompt's
+		// "MUST NOT git push" guidance, the credential itself rejects
+		// state-changing GitHub operations.
+		SandboxPAT:             opts.Cfg.SandboxBotPAT,
+		Home:                   opts.Home,
+		CacheDirs:              opts.Cfg.Sandbox.CacheDirs,
+		RoBinds:                opts.Cfg.Sandbox.RoBinds,
+		MiseTrustedConfigPaths: opts.Cfg.Sandbox.MiseTrustedConfigPaths,
+		ContextFile:            ctxFile,
+		ClaudeProjectsDir:      opts.ClaudeProjectsDir,
+	}
+
+	bwrapArgs := buildBwrapArgs(sbCfg)
+	bwrapArgs = append(bwrapArgs, "--",
+		"timeout", fmt.Sprintf("%.0f", opts.Timeout.Seconds()),
+		"claude", "-p",
+		"--dangerously-skip-permissions",
+		"--model", claudeModel,
+	)
+	if opts.Resume {
+		bwrapArgs = append(bwrapArgs, "--resume", opts.SessionID)
+	} else {
+		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
+	}
+
+	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdin = strings.NewReader(opts.Prompt)
+	var stdout bytes.Buffer
+	cmd.Stdout = io.MultiWriter(&stdout, logFile)
+	cmd.Stderr = logFile
+
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+
+	res := BotRunResult{
+		Reply:    strings.TrimSpace(stdout.String()),
+		ExitCode: exitCode,
+	}
+	if exitCode == 124 {
+		return res, fmt.Errorf("%w (timeout=%s)", ErrBotRunTimeout, opts.Timeout)
+	}
+	if runErr != nil {
+		return res, fmt.Errorf("bot claude run: exit=%d: %w", exitCode, runErr)
+	}
+	if res.Reply == "" {
+		return res, fmt.Errorf("bot claude run: empty reply (exit=%d)", exitCode)
+	}
+	return res, nil
+}
+
+func validateBotOpts(opts BotRunOptions) error {
+	if opts.Cfg == nil {
+		return errors.New("bot run: cfg is nil")
+	}
+	if opts.Home == "" {
+		return errors.New("bot run: home is empty")
+	}
+	if opts.WorktreePath == "" {
+		return errors.New("bot run: worktree path is empty")
+	}
+	if opts.ClaudeProjectsDir == "" {
+		return errors.New("bot run: claude projects dir is empty")
+	}
+	if opts.SessionID == "" {
+		return errors.New("bot run: session id is empty")
+	}
+	if opts.Prompt == "" {
+		return errors.New("bot run: prompt is empty")
+	}
+	if opts.LogPath == "" {
+		return errors.New("bot run: log path is empty")
+	}
+	if opts.Timeout <= 0 {
+		return errors.New("bot run: timeout must be positive")
+	}
+	return nil
+}
+
+// writeBotContextFile materialises the prompt as a temp file so it can be
+// ro-bound into the sandbox via sandboxConfig.ContextFile (which is a hard
+// requirement of buildBwrapArgs). The cleanup func unlinks the file when
+// the run finishes; it is a no-op when called more than once.
+func writeBotContextFile(prompt string) (path string, cleanup func(), err error) {
+	f, err := os.CreateTemp("", "symphony-bot-context-*.md")
+	if err != nil {
+		return "", func() {}, err
+	}
+	if _, err := f.WriteString(prompt); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return "", func() {}, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(f.Name())
+		return "", func() {}, err
+	}
+	return f.Name(), func() { _ = os.Remove(f.Name()) }, nil
+}

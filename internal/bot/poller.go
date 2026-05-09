@@ -159,7 +159,7 @@ func (p *Poller) tick(ctx context.Context) error {
 	for _, it := range items {
 		slog.DebugContext(ctx, "bot item", "thread", it.Thread.String(), "status", it.StatusOptionID, "url", it.URL)
 		if p.commentPollingEnabled() {
-			p.pollThread(ctx, it.Thread)
+			p.pollThread(ctx, it)
 		}
 	}
 	return nil
@@ -174,7 +174,12 @@ func (p *Poller) commentPollingEnabled() bool {
 // loop. Per parent #12 the bot must be lossless about cursor advancement —
 // a failed fetch leaves last_polled_at and last_etag untouched so the next
 // tick re-attempts the same window.
-func (p *Poller) pollThread(ctx context.Context, thread ThreadKey) {
+//
+// item carries the Project v2 metadata (issue title + status option id) so
+// emitted MentionEvents can be enriched without the dispatch path needing
+// a second round-trip to the issues endpoint.
+func (p *Poller) pollThread(ctx context.Context, item Item) {
+	thread := item.Thread
 	st, _, err := p.threads.Get(ctx, thread)
 	if err != nil {
 		slog.WarnContext(ctx, "bot threads get failed", "thread", thread.String(), "error", err)
@@ -215,9 +220,11 @@ func (p *Poller) pollThread(ctx context.Context, thread ThreadKey) {
 	}
 
 	events := ExtractMentions(thread, res.Comments, st.LastSeenCommentID)
-	for _, ev := range events {
-		if err := p.sink.Handle(ctx, ev); err != nil {
-			slog.WarnContext(ctx, "bot mention sink failed", "thread", thread.String(), "comment_id", ev.CommentID, "error", err)
+	for i := range events {
+		events[i].IssueTitle = item.Title
+		events[i].ItemStatusOptionID = item.StatusOptionID
+		if err := p.sink.Handle(ctx, events[i]); err != nil {
+			slog.WarnContext(ctx, "bot mention sink failed", "thread", thread.String(), "comment_id", events[i].CommentID, "error", err)
 		}
 	}
 

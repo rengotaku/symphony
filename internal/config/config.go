@@ -25,13 +25,22 @@ const (
 
 // Config holds runtime configuration for symphony.
 type Config struct {
-	AppEnv         string        `env:"APP_ENV,default=development"`
-	LogLevel       string        `env:"LOG_LEVEL,default=info"`
-	GHClassicToken string        `env:"GH_CLASSIC_TOKEN,required"`
-	SandboxPAT     string        `env:"SYMPHONY_SANDBOX_PAT,required"`
-	PollInterval   time.Duration `env:"SYMPHONY_POLL_INTERVAL,default=30s"`
-	ProjectID      string        `env:"SYMPHONY_PROJECT_ID,default=PVT_kwHOADGAFs4BWfYu"`
-	StatusFieldID  string        `env:"SYMPHONY_STATUS_FIELD_ID,default=PVTSSF_lAHOADGAFs4BWfYuzhRzN14"`
+	AppEnv         string `env:"APP_ENV,default=development"`
+	LogLevel       string `env:"LOG_LEVEL,default=info"`
+	GHClassicToken string `env:"GH_CLASSIC_TOKEN,required"`
+	SandboxPAT     string `env:"SYMPHONY_SANDBOX_PAT,required"`
+	// SandboxBotPAT is a separate, read-only PAT used as GH_TOKEN inside the
+	// bot's sandbox (Q&A mode). Splitting it from SandboxPAT (which the
+	// coding flow uses with push/PR-write rights) means a hallucinating or
+	// jail-broken claude in Q&A mode cannot push commits or open PRs even
+	// if it ignores the prompt's "MUST NOT" guidance — the credential
+	// itself does not have those rights. Required only when BotEnabled is
+	// true; validated at daemon startup so existing non-bot users are not
+	// forced to mint a second token.
+	SandboxBotPAT string        `env:"SYMPHONY_SANDBOX_BOT_PAT"`
+	PollInterval  time.Duration `env:"SYMPHONY_POLL_INTERVAL,default=30s"`
+	ProjectID     string        `env:"SYMPHONY_PROJECT_ID,default=PVT_kwHOADGAFs4BWfYu"`
+	StatusFieldID string        `env:"SYMPHONY_STATUS_FIELD_ID,default=PVTSSF_lAHOADGAFs4BWfYuzhRzN14"`
 	// BotEnabled gates the GitHub bot feature (issue/PR mention reply).
 	// Default is off so existing users see no behavior change; flip on once
 	// GithubApp credentials are configured.

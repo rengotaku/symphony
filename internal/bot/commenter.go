@@ -1,0 +1,98 @@
+package bot
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+)
+
+// IssueResponseClient posts response comments to GitHub issues authenticated
+// as the GitHub App installation. Posts go out as
+// `symphony-bot-rengotaku[bot]` automatically because the http client's
+// transport injects the installation token; no per-request login fiddling
+// is needed.
+//
+// Lives next to CommentClient (which only reads) so the bot has a single
+// place to look for "talking to /repos/.../issues/.../comments".
+type IssueResponseClient struct {
+	hc      *http.Client
+	baseURL string
+}
+
+// NewIssueResponseClient wires a poster on top of an authenticated http
+// client. baseURL defaults to https://api.github.com when empty so
+// production callers can construct with a single argument.
+func NewIssueResponseClient(hc *http.Client) *IssueResponseClient {
+	return &IssueResponseClient{hc: hc, baseURL: "https://api.github.com"}
+}
+
+// withBaseURL is a test seam.
+func (c *IssueResponseClient) withBaseURL(u string) *IssueResponseClient {
+	c.baseURL = u
+	return c
+}
+
+// botLeakPattern mirrors runner.leakPattern: catches absolute home paths,
+// .ssh refs, Workspace paths, or env var names that look like secrets. The
+// bot reuses the rule because Q&A replies could otherwise leak the same
+// host details a buggy claude run might leak in symphony failure comments.
+var botLeakPattern = regexp.MustCompile(`(?i)/home/[^/\s]+|Workspace/|\.ssh/|[A-Z][A-Z_]*_(TOKEN|PAT|SECRET|KEY)`)
+
+// AssertNoLeak returns an error when body matches a forbidden pattern. The
+// dispatcher should call this before posting any reply built from claude
+// output.
+func AssertNoLeak(body string) error {
+	if loc := botLeakPattern.FindString(body); loc != "" {
+		return fmt.Errorf("comment leak guard: %q matched", loc)
+	}
+	return nil
+}
+
+// Post creates a new comment on the given thread. Returns an error when the
+// HTTP status is not 2xx; the body of non-2xx responses is included so
+// 422 / 403 are easy to diagnose without re-running.
+func (c *IssueResponseClient) Post(ctx context.Context, thread ThreadKey, body string) error {
+	if err := AssertNoLeak(body); err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", c.baseURL, thread.NameWithOwner, thread.Number)
+
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("marshal comment: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("post comment: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return fmt.Errorf("post comment %s: HTTP %d body=%s",
+			thread.String(), resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+// FormatFallback is the user-facing reply posted when a Q&A turn fails
+// before claude could produce text. The wording is intentionally generic so
+// it does not leak the underlying error class (timeout vs. exit-code) into
+// a public GitHub thread.
+func FormatFallback() string {
+	return "⚠️ 応答生成に失敗しました。再度メンションするか、しばらく待ってからお試しください。"
+}
