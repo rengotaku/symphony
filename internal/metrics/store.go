@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite" // SQLite ドライバ登録
 )
@@ -36,10 +37,24 @@ CREATE TABLE IF NOT EXISTS bot_threads (
     last_polled_at TEXT NOT NULL DEFAULT '',
     last_etag TEXT NOT NULL DEFAULT '',
     last_seen_comment_id INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    pr_number INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 `
+
+// botThreadsAlters は #19 で追加された列を既存 DB に migrate する。
+// SQLite は ADD COLUMN IF NOT EXISTS を 3.35+ までサポートしないため、
+// "duplicate column name" エラーを許容する形で個別に ALTER TABLE を実行する。
+var botThreadsAlters = []string{
+	`ALTER TABLE bot_threads ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE bot_threads ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE bot_threads ADD COLUMN status TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE bot_threads ADD COLUMN pr_number INTEGER NOT NULL DEFAULT 0`,
+}
 
 // Row は metrics テーブルへの挿入データ。
 type Row struct {
@@ -123,7 +138,23 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	for _, stmt := range botThreadsAlters {
+		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
+			_ = db.Close()
+			return nil, fmt.Errorf("alter bot_threads: %w", err)
+		}
+	}
 	return &Store{db: db}, nil
+}
+
+// isDuplicateColumnErr は SQLite が "duplicate column name" を返したかを判定する。
+// modernc.org/sqlite はエラー文字列で返すため、文字列マッチで吸収する。
+func isDuplicateColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "duplicate column name") || strings.Contains(msg, "already exists")
 }
 
 // Close は DB 接続を閉じる。

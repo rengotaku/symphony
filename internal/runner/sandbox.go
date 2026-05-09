@@ -20,6 +20,14 @@ type sandboxConfig struct {
 	EventsLogPath          string   // host path of events.jsonl; rw-bound so hook writes land directly
 	StopAttemptsPath       string   // host path of stop-attempts counter; rw-bound for stop-ci-check hook
 	StopMaxAttempts        int      // max retries before draft conversion (passed as SYMPHONY_STOP_MAX_ATTEMPTS)
+
+	// ClaudeProjectsDir is the host-side directory that holds Claude's
+	// per-cwd session JSONL files (~/.claude/projects/<cwd-hash>/). When
+	// non-empty the bot rw-binds it into the sandbox so `claude -p
+	// --session-id <uuid>` / `--resume <uuid>` can read & append the
+	// thread's transcript across runs (DL #7, DL13: only this specific
+	// path, never the parent ~/.claude/projects/ as a whole).
+	ClaudeProjectsDir string
 }
 
 // buildBwrapArgs returns the argument list for `bwrap` (excluding the trailing `--` and actual command).
@@ -112,7 +120,19 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 		"--ro-bind",
 		filepath.Join(cfg.Home, ".config", "symphony", "sandbox", "hooks"),
 		filepath.Join(cfg.Home, ".claude", "hooks"),
+	)
 
+	// Claude session JSONL store (#19, DL #7). The host directory is
+	// pre-created by the bot dispatch path (chmod 700) and rw-bound here
+	// so `claude -p --session-id <uuid>` can write the transcript and
+	// `--resume <uuid>` can read it back on subsequent mentions.
+	// DL13: bind ONLY the specific cwd-hash subdir, never the parent
+	// ~/.claude/projects/ tree.
+	if cfg.ClaudeProjectsDir != "" {
+		args = append(args, "--bind", cfg.ClaudeProjectsDir, cfg.ClaudeProjectsDir)
+	}
+
+	args = append(args,
 		// Working directory
 		"--chdir", cfg.WorktreePath,
 

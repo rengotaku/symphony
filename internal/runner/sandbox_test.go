@@ -146,6 +146,47 @@ func TestBuildBwrapArgs_SymphonyEventLog(t *testing.T) {
 	}
 }
 
+func TestBuildBwrapArgs_ClaudeProjectsDir(t *testing.T) {
+	home := "/home/user"
+	cwdHash := filepath.Join(home, ".claude", "projects", "-home-user-repos-proj--bot-issue-1-deadbeef")
+	cfg := sandboxConfig{
+		WorktreePath:      "/home/user/repos/proj--bot-issue-1-deadbeef",
+		Home:              home,
+		ContextFile:       "/tmp/symphony-context-test.md",
+		ClaudeProjectsDir: cwdHash,
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	// rw-bind so claude can write JSONL transcripts
+	wantBind := "--bind " + cwdHash + " " + cwdHash
+	if !strings.Contains(argStr, wantBind) {
+		t.Errorf("ClaudeProjectsDir bind missing, want %q in args:\n%s", wantBind, argStr)
+	}
+
+	// DL13: must NOT bulk-bind ~/.claude/projects (only the per-thread subdir)
+	bulkProjects := filepath.Join(home, ".claude", "projects")
+	if strings.Contains(argStr, "--bind "+bulkProjects+" "+bulkProjects) ||
+		strings.Contains(argStr, "--ro-bind "+bulkProjects+" "+bulkProjects) {
+		t.Errorf("~/.claude/projects must not be bulk-bound (DL13):\n%s", argStr)
+	}
+}
+
+func TestBuildBwrapArgs_ClaudeProjectsDir_Empty(t *testing.T) {
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         "/home/user",
+		ContextFile:  "/tmp/symphony-context-test.md",
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	// When unset, no bind for any path containing "/.claude/projects/"
+	if strings.Contains(argStr, ".claude/projects") {
+		t.Errorf("expected no claude/projects bind when ClaudeProjectsDir empty:\n%s", argStr)
+	}
+}
+
 func TestBuildBwrapArgs_SymphonyEventLog_Empty(t *testing.T) {
 	// EventsLogPath が空のときは SYMPHONY_EVENT_LOG setenv も bind も出ない
 	cfg := sandboxConfig{

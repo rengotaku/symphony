@@ -1,0 +1,172 @@
+package bot
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"symphony/internal/config"
+)
+
+// fakeWorktreeStore reuses the SessionStore fake's surface; the
+// WorktreeManager only needs Get / UpsertSession.
+func newFakeWorktreeStore() *fakeSessionStore { return newFakeSessionStore() }
+
+func TestWorktreeManager_BacklogCreatesNewWorktreeOnce(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	addCalls := 0
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, repo, branch, home string) (string, error) {
+		addCalls++
+		assert.Equal(t, "myrepo", repo)
+		assert.True(t, len(branch) > len("bot/issue-1-"), "branch %q should include hash suffix", branch)
+		assert.Equal(t, tmp, home)
+		// Simulate wt's output by creating the worktree dir.
+		path := filepath.Join(tmp, "Workspace", repo, repo+"--"+sanitize(branch))
+		require.NoError(t, os.MkdirAll(path, 0o700))
+		return path, nil
+	})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 1}
+	got1, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	require.NoError(t, err)
+
+	got2, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, got1, got2, "second call must return cached path")
+	assert.Equal(t, 1, addCalls, "wt must be invoked exactly once")
+	assert.Contains(t, got1, "myrepo--bot-issue-1-", "naming convention violated: %q", got1)
+
+	saved := store.state[key.String()]
+	assert.Equal(t, got1, saved.WorktreePath)
+	assert.Equal(t, config.StatusBacklog, saved.Status)
+}
+
+func TestWorktreeManager_BacklogBranchHashIsDeterministic(t *testing.T) {
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	a := backlogBranchName(key)
+	b := backlogBranchName(key)
+	assert.Equal(t, a, b, "branch name must be deterministic per thread_key")
+	assert.Contains(t, a, "bot/issue-42-")
+}
+
+func TestWorktreeManager_InReviewReusesSymphonyWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+
+	// Pre-create a symphony-style worktree so the manager finds it.
+	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	wt := filepath.Join(repoDir, "myrepo--feat-issue-2-deadbeef")
+	require.NoError(t, os.MkdirAll(wt, 0o700))
+
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string, string) (string, error) {
+		t.Fatalf("In Review must NOT shell out to wt; would have created a duplicate worktree")
+		return "", nil
+	})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 2}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 99)
+	require.NoError(t, err)
+	assert.Equal(t, wt, got)
+
+	saved := store.state[key.String()]
+	assert.Equal(t, 99, saved.PRNumber)
+	assert.Equal(t, config.StatusInReview, saved.Status)
+}
+
+func TestWorktreeManager_InReviewPicksMostRecentMatch(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	repoDir := filepath.Join(tmp, "Workspace", "r")
+	older := filepath.Join(repoDir, "r--feat-issue-5-aaaa1111")
+	newer := filepath.Join(repoDir, "r--feat-issue-5-bbbb2222")
+	require.NoError(t, os.MkdirAll(older, 0o700))
+	require.NoError(t, os.MkdirAll(newer, 0o700))
+	// Force distinct mtimes so the newer wins regardless of FS resolution.
+	past := time.Now().Add(-1 * time.Hour)
+	require.NoError(t, os.Chtimes(older, past, past))
+
+	mgr := NewWorktreeManager(store, tmp)
+	got, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 5}, config.StatusInReview, 0)
+	require.NoError(t, err)
+	assert.Equal(t, newer, got, "newer worktree must win on mtime tie-break")
+}
+
+func TestWorktreeManager_InReviewMissingWorktreeIsError(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	mgr := NewWorktreeManager(store, tmp)
+	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 999}, config.StatusInReview, 0)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no symphony worktree")
+}
+
+func TestWorktreeManager_RejectsOtherStatuses(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := NewWorktreeManager(newFakeWorktreeStore(), tmp)
+	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 1}, "Done", 0)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported status")
+}
+
+func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "o/r", Number: 3}
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: "/non/existent",
+		Status:       config.StatusBacklog,
+	}
+
+	addCalls := 0
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, repo, _, _ string) (string, error) {
+		addCalls++
+		path := filepath.Join(tmp, "fresh-worktree")
+		require.NoError(t, os.MkdirAll(path, 0o700))
+		return path, nil
+	})
+
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, addCalls, "missing dir must trigger re-creation")
+	assert.NotEqual(t, "/non/existent", got)
+}
+
+func TestClaudeProjectsDir_FollowsClaudeConvention(t *testing.T) {
+	got := ClaudeProjectsDir("/home/u", "/home/u/Workspace/repo/repo--bot-issue-1-abc")
+	want := "/home/u/.claude/projects/-home-u-Workspace-repo-repo--bot-issue-1-abc"
+	assert.Equal(t, want, got)
+}
+
+func TestEnsureClaudeProjectsDir_CreatesWith0700(t *testing.T) {
+	tmp := t.TempDir()
+	dir, err := EnsureClaudeProjectsDir(tmp, "/somewhere/wt-x")
+	require.NoError(t, err)
+	fi, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.True(t, fi.IsDir())
+	if mode := fi.Mode().Perm(); mode != 0o700 {
+		// File systems / umask may relax this slightly; assert "no group/other" not strict 0o700.
+		assert.Zerof(t, mode&0o077, "directory must not be group/other-readable, got perm %o", mode)
+	}
+}
+
+// sanitize is the test-side approximation of wt's branch→worktree-suffix
+// transformation. wt replaces '/' with '-' so `bot/issue-1-X` becomes
+// `bot-issue-1-X`.
+func sanitize(branch string) string {
+	out := []byte(branch)
+	for i, b := range out {
+		if b == '/' {
+			out[i] = '-'
+		}
+	}
+	return string(out)
+}
