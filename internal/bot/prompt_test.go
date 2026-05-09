@@ -1,0 +1,123 @@
+package bot
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestBuildPrompt_IncludesSystemRoleAndTrigger(t *testing.T) {
+	ctx := IssueContext{
+		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		IssueTitle: "Investigate intermittent 500s",
+		IssueBody:  "Some 500s on /api/v1/foo",
+		Trigger: MentionEvent{
+			AuthorLogin: "alice",
+			CommentID:   100,
+			Body:        "@symphony-bot-rengotaku what could cause this?",
+			CreatedAt:   time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC),
+		},
+	}
+	prompt := BuildPrompt(ctx)
+	assert.Contains(t, prompt, "symphony-bot-rengotaku", "system role names the bot")
+	assert.Contains(t, prompt, "Q&A only", "system role declares Q&A constraint")
+	assert.Contains(t, prompt, "MUST NOT", "system role forbids state-changing actions")
+	assert.Contains(t, prompt, "owner/repo#42", "thread key surfaced")
+	assert.Contains(t, prompt, "Investigate intermittent 500s", "issue title surfaced")
+	assert.Contains(t, prompt, "Some 500s on /api/v1/foo", "issue body surfaced")
+	assert.Contains(t, prompt, "@alice", "trigger author surfaced")
+	assert.Contains(t, prompt, "what could cause this?", "trigger body surfaced")
+}
+
+func TestBuildPrompt_DropsBotComments(t *testing.T) {
+	history := []Comment{
+		{ID: 1, Body: "human comment", User: &CommentUser{Login: "alice", Type: "User"}, CreatedAt: time.Now()},
+		{ID: 2, Body: "earlier bot reply", User: &CommentUser{Login: "symphony-bot-rengotaku[bot]", Type: "Bot"}, CreatedAt: time.Now()},
+	}
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		History: history,
+		Trigger: MentionEvent{CommentID: 99, Body: "ping"},
+	})
+	assert.Contains(t, prompt, "human comment", "user comment kept")
+	assert.NotContains(t, prompt, "earlier bot reply", "bot comment must be excluded (#20 やってはいけないこと #4)")
+}
+
+func TestBuildPrompt_ExcludesTriggerFromHistory(t *testing.T) {
+	now := time.Now()
+	history := []Comment{
+		{ID: 7, Body: "older context", User: &CommentUser{Login: "alice"}, CreatedAt: now.Add(-time.Hour)},
+		{ID: 8, Body: "@symphony-bot-rengotaku trigger body", User: &CommentUser{Login: "alice"}, CreatedAt: now},
+	}
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		History: history,
+		Trigger: MentionEvent{CommentID: 8, Body: "@symphony-bot-rengotaku trigger body", AuthorLogin: "alice", CreatedAt: now},
+	})
+	assert.Contains(t, prompt, "older context")
+	// The trigger body should appear exactly once (under Latest mention),
+	// not duplicated under Recent comments.
+	count := strings.Count(prompt, "trigger body")
+	assert.Equal(t, 1, count, "trigger comment must not be duplicated in history block")
+}
+
+func TestBuildPrompt_CapsHistoryAtPromptMaxHistory(t *testing.T) {
+	history := make([]Comment, PromptMaxHistory+5)
+	for i := range history {
+		history[i] = Comment{
+			ID:        int64(1000 + i),
+			Body:      "comment-" + itoa(i),
+			User:      &CommentUser{Login: "alice"},
+			CreatedAt: time.Now(),
+		}
+	}
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		History: history,
+		Trigger: MentionEvent{CommentID: 99, Body: "ping"},
+	})
+	// Earliest 5 must be dropped; the most recent PromptMaxHistory remain.
+	assert.NotContains(t, prompt, "comment-0", "oldest comment outside cap must be dropped")
+	assert.NotContains(t, prompt, "comment-4", "comment just outside cap must be dropped")
+	assert.Contains(t, prompt, "comment-5", "first kept comment present")
+	assert.Contains(t, prompt, "comment-"+itoa(PromptMaxHistory+4), "newest kept comment present")
+}
+
+func TestBuildPrompt_TruncatesLongComments(t *testing.T) {
+	longBody := strings.Repeat("x", PromptCommentBodyMaxChars+200)
+	history := []Comment{
+		{ID: 1, Body: longBody, User: &CommentUser{Login: "alice"}, CreatedAt: time.Now()},
+	}
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		History: history,
+		Trigger: MentionEvent{CommentID: 99, Body: "ping"},
+	})
+	assert.Contains(t, prompt, "(truncated)", "oversized comment must be truncated")
+}
+
+// itoa is a tiny dependency-free strconv.Itoa to keep the test imports
+// minimal (the file already pulls in strings/time/testing).
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

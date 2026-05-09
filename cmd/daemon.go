@@ -86,7 +86,19 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	botProjects := projects.NewClientWithHTTP(hc)
 	threads := bot.NewThreadStore(store.DB())
 	comments := bot.NewCommentClient(hc)
-	started, done := bot.StartWithComments(ctx, botProjects, cfg, threads, comments, bot.LogSink{})
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("get home dir for bot: %w", err)
+	}
+	sink := bot.NewDispatcher(bot.DispatcherDeps{
+		Sessions:  bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
+		Worktrees: bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
+		Issues:    bot.NewIssueContextFetcher(hc),
+		Runner:    bot.NewBotRunner(cfg, home),
+		Poster:    bot.NewIssueResponseClient(hc),
+	})
+	started, done := bot.StartWithComments(ctx, botProjects, cfg, threads, comments, sink)
 	if !started {
 		return nil, nil
 	}

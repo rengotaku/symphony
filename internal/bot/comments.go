@@ -81,16 +81,25 @@ type FetchResult struct {
 	StatusCode   int
 }
 
-// MentionEvent is the bot's neutral handoff format. Subsequent sub-issues
-// (Claude session dispatch) will consume MentionEvents off a channel; this
-// sub-issue stops at producing them.
+// MentionEvent is the bot's neutral handoff format. The dispatch pipeline
+// added in #20 consumes these to drive the Claude Q&A run; the poller
+// produces them.
+//
+// IssueTitle and ItemStatusOptionID are populated by the poller from the
+// containing Project v2 item so the dispatcher does not need a second
+// round-trip just to know which worktree resolution path to take
+// (Backlog → create, In Review → find symphony's). Both can be empty when
+// the producer doesn't have item metadata (e.g. in unit tests that drive
+// MentionSink.Handle directly).
 type MentionEvent struct {
-	Thread      ThreadKey
-	CommentID   int64
-	AuthorLogin string
-	HTMLURL     string
-	Body        string
-	CreatedAt   time.Time
+	Thread             ThreadKey
+	CommentID          int64
+	AuthorLogin        string
+	HTMLURL            string
+	Body               string
+	CreatedAt          time.Time
+	IssueTitle         string
+	ItemStatusOptionID string
 }
 
 // ExtractMentions filters comments to only those that (a) were not authored
