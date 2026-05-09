@@ -11,7 +11,7 @@ func handlerForFS(fsys fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(fsys))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cleaned := r.URL.Path
-		if len(cleaned) > 0 && cleaned[0] == '/' {
+		if cleaned != "" && cleaned[0] == '/' {
 			cleaned = cleaned[1:]
 		}
 		if cleaned == "" {

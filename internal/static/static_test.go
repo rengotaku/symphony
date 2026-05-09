@@ -24,7 +24,7 @@ func TestHandler_ServesIndexHtml(t *testing.T) {
 	fsys := makeTestFS()
 	h := handlerForFS(fsys)
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
 	rec := httptest.NewRecorder()
 
 	h.ServeHTTP(rec, req)
@@ -43,7 +43,7 @@ func TestHandler_ServesStaticAsset(t *testing.T) {
 	fsys := makeTestFS()
 	h := handlerForFS(fsys)
 
-	req := httptest.NewRequest(http.MethodGet, "/assets/test.js", nil)
+	req := httptest.NewRequest(http.MethodGet, "/assets/test.js", http.NoBody)
 	rec := httptest.NewRecorder()
 
 	h.ServeHTTP(rec, req)
@@ -67,7 +67,7 @@ func TestHandler_FallsBackToIndexForUnknownPath(t *testing.T) {
 	fsys := makeTestFS()
 	h := handlerForFS(fsys)
 
-	req := httptest.NewRequest(http.MethodGet, "/some/unknown/spa/route", nil)
+	req := httptest.NewRequest(http.MethodGet, "/some/unknown/spa/route", http.NoBody)
 	rec := httptest.NewRecorder()
 
 	h.ServeHTTP(rec, req)
@@ -86,7 +86,7 @@ func TestHandler_FallsBackToIndexForDeepNestedPath(t *testing.T) {
 	fsys := makeTestFS()
 	h := handlerForFS(fsys)
 
-	req := httptest.NewRequest(http.MethodGet, "/a/b/c/d", nil)
+	req := httptest.NewRequest(http.MethodGet, "/a/b/c/d", http.NoBody)
 	rec := httptest.NewRecorder()
 
 	h.ServeHTTP(rec, req)

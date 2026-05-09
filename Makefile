@@ -39,9 +39,11 @@ lint:
 lint-frontend:
 	cd $(FRONTEND_DIR) && npm run lint
 
+GO_PKGS := $(shell go list ./... | grep -v '$(FRONTEND_DIR)/')
+
 ## test: Run Go tests
 test:
-	go test ./...
+	go test $(GO_PKGS)
 
 ## test-frontend: Run frontend tests
 test-frontend:
@@ -49,7 +51,7 @@ test-frontend:
 
 ## test-cov: Run tests with coverage
 test-cov:
-	go test -coverprofile=$(COVERAGE_FILE) ./...
+	go test -coverprofile=$(COVERAGE_FILE) $(GO_PKGS)
 	go tool cover -func=$(COVERAGE_FILE)
 
 ## check: Run lint + test
