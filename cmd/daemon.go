@@ -49,7 +49,7 @@ func daemonCmd() *cobra.Command {
 			}
 			poller := symphony.NewPoller(client, r, state, cfg)
 
-			botDone, err := startBotIfEnabled(ctx, cmd)
+			botDone, err := startBotIfEnabled(ctx, cmd, store)
 			if err != nil {
 				return err
 			}
@@ -71,7 +71,7 @@ func daemonCmd() *cobra.Command {
 // Misconfiguration of the GitHub App credentials while BotEnabled=true is a
 // hard error: silent fallback would mask a config mistake the operator
 // almost certainly wants to know about.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command) (<-chan struct{}, error) {
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store) (<-chan struct{}, error) {
 	if !cfg.BotEnabled {
 		return nil, nil
 	}
@@ -84,7 +84,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command) (<-chan struct{}
 		return nil, fmt.Errorf("build bot github client: %w", err)
 	}
 	botProjects := projects.NewClientWithHTTP(hc)
-	started, done := bot.Start(ctx, botProjects, cfg)
+	threads := bot.NewThreadStore(store.DB())
+	comments := bot.NewCommentClient(hc)
+	started, done := bot.StartWithComments(ctx, botProjects, cfg, threads, comments, bot.LogSink{})
 	if !started {
 		return nil, nil
 	}
