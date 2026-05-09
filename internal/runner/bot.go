@@ -67,6 +67,9 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	if err := validateBotOpts(opts); err != nil {
 		return BotRunResult{}, err
 	}
+	if opts.Cfg.SandboxBotPAT == "" {
+		return BotRunResult{}, errors.New("bot run: SandboxBotPAT is empty (set SYMPHONY_SANDBOX_BOT_PAT to a read-only PAT)")
+	}
 
 	if err := os.MkdirAll(filepath.Dir(opts.LogPath), 0o700); err != nil {
 		return BotRunResult{}, fmt.Errorf("mkdir log dir: %w", err)
@@ -90,8 +93,13 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	defer cleanup()
 
 	sbCfg := sandboxConfig{
-		WorktreePath:           opts.WorktreePath,
-		SandboxPAT:             opts.Cfg.SandboxPAT,
+		WorktreePath: opts.WorktreePath,
+		// Q&A mode injects a separate read-only PAT as GH_TOKEN. The
+		// coding flow's SandboxPAT (push/PR-write) is intentionally NOT
+		// referenced here so that even if claude ignores the prompt's
+		// "MUST NOT git push" guidance, the credential itself rejects
+		// state-changing GitHub operations.
+		SandboxPAT:             opts.Cfg.SandboxBotPAT,
 		Home:                   opts.Home,
 		CacheDirs:              opts.Cfg.Sandbox.CacheDirs,
 		RoBinds:                opts.Cfg.Sandbox.RoBinds,

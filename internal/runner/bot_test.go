@@ -49,6 +49,27 @@ func TestRunBot_RejectsIncompleteOptions(t *testing.T) {
 	}
 }
 
+// TestRunBot_RejectsMissingSandboxBotPAT guards the defense-in-depth check
+// added in #26 review: even with all BotRunOptions fields set, RunBot must
+// refuse to run claude when the bot-scoped read-only PAT is missing. The
+// alternative (silently falling back to SandboxPAT) would re-introduce the
+// push/PR-write rights the split was designed to remove.
+func TestRunBot_RejectsMissingSandboxBotPAT(t *testing.T) {
+	opts := BotRunOptions{
+		Cfg:               &config.Config{SandboxPAT: "ghp_coding"}, // SandboxBotPAT intentionally empty
+		Home:              "/home/test",
+		WorktreePath:      "/tmp/wt",
+		ClaudeProjectsDir: "/tmp/claude",
+		SessionID:         "uuid",
+		Prompt:            "hi",
+		LogPath:           "/tmp/log",
+		Timeout:           time.Minute,
+	}
+	_, err := RunBot(context.Background(), opts)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SandboxBotPAT")
+}
+
 func TestWriteBotContextFile_RoundTrip(t *testing.T) {
 	path, cleanup, err := writeBotContextFile("hello world")
 	require.NoError(t, err)
