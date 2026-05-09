@@ -424,7 +424,7 @@ func TestLoad_BotMentionAliases_Defaults(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"@symphony"}, cfg.BotMentionAliases)
-	assert.Equal(t, "symphony", cfg.BotEngagementLabel)
+	assert.Empty(t, cfg.BotEngagementLabel, "no default — Project membership is the primary opt-in")
 	assert.Empty(t, cfg.BotStatusProcessing, "no default — daemon validates when bot is enabled")
 }
 

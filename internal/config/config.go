@@ -73,7 +73,13 @@ type Config struct {
 	// BotEngagementLabel gates which Project Backlog/In Review items the bot
 	// will watch. Issues/PRs without this label are ignored even when
 	// they fall inside the bot's project scope (#29 opt-in control).
-	BotEngagementLabel string `env:"SYMPHONY_BOT_ENGAGEMENT_LABEL,default=symphony"`
+	//
+	// Default is empty (no label gating) because Project Backlog/In Review
+	// membership is itself the primary opt-in: bot only reacts to items
+	// already on the board, so mistyped @symphony in unrelated repos has
+	// no effect. Operators who want a per-item mute switch (Project membership
+	// without bot engagement) can opt in by setting this to e.g. "symphony".
+	BotEngagementLabel string `env:"SYMPHONY_BOT_ENGAGEMENT_LABEL"`
 	// BotStatusProcessing is the Single Select option ID that the dispatcher
 	// transitions to while running Q&A so concurrent mentions on the same
 	// thread are excluded. The option must be created manually in Project v2
