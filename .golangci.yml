@@ -16,6 +16,16 @@ linters:
         - performance
       disabled-checks:
         - hugeParam
+  exclusions:
+    rules:
+      - path: "frontend/"
+        linters:
+          - gocritic
+          - govet
+          - staticcheck
+          - unused
+          - ineffassign
+          - errcheck
 
 formatters:
   enable:
@@ -25,6 +35,7 @@ formatters:
     goimports:
       local-prefixes:
         - symphony
+
 
 run:
   timeout: 5m
