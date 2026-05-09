@@ -175,6 +175,16 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		StopMaxAttempts:        r.cfg.Runner.StopMaxAttempts,
 	}
 
+	// 5b. Refresh Claude Code OAuth token on the host so the credentials
+	// mounted read-only into the sandbox will outlive the run. Without this,
+	// an expired access token cannot be refreshed inside the sandbox (the
+	// credentials file is RO-mounted) and the run dies with HTTP 401 before
+	// any tool_use. See issue #14.
+	if err := r.ensureFreshOAuth(ctx); err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "oauth_refresh", err)
+		return fmt.Errorf("refresh oauth credentials: %w", err)
+	}
+
 	// 6. Run claude in sandbox
 	if n := countClaudeProcesses(ctx); n > 0 {
 		slog.WarnContext(ctx, "other claude processes detected, may compete for rate limit quota", "count", n)
@@ -258,6 +268,24 @@ func (r *Runner) recordRun(
 	if err := r.recorder.Record(ctx, rec); err != nil {
 		slog.WarnContext(ctx, "metrics record failed", "error", err)
 	}
+}
+
+// ensureFreshOAuth refreshes ~/.claude/.credentials.json on the host if the
+// access token would not survive a run of ClaudeTimeout. If the credentials
+// file is absent (e.g., user has not logged in via claude-code), this is a
+// no-op — the sandbox `--ro-bind-try` will likewise tolerate the absence and
+// claude itself will surface the auth error. The path is fixed because
+// claude-code only reads from this single location.
+func (r *Runner) ensureFreshOAuth(ctx context.Context) error {
+	path := filepath.Join(r.home, ".claude", ".credentials.json")
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			slog.WarnContext(ctx, "claude credentials file absent, skipping oauth refresh", "path", path)
+			return nil
+		}
+		return fmt.Errorf("stat credentials: %w", err)
+	}
+	return ensureFreshOAuthToken(ctx, path, defaultOAuthRefresher(nil), r.cfg.Runner.ClaudeTimeout)
 }
 
 // postPreClaudeFailureComment posts a comment to the issue when a pre-claude step fails.

@@ -170,6 +170,8 @@ func stageToSummary(stage string) string {
 		return "proxy の起動に失敗しました"
 	case "setup_log_dir":
 		return "ログディレクトリ作成に失敗しました"
+	case "oauth_refresh":
+		return "Claude Code OAuth トークンの事前リフレッシュに失敗しました"
 	case "classify":
 		return "Issue タイトルの prefix が認識されません（feat/fix/docs を想定）"
 	default:
