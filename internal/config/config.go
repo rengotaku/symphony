@@ -49,9 +49,26 @@ type Config struct {
 	// Backlog/In Review items. Independent from the main PollInterval
 	// because the bot's scope is wider but its work is lighter.
 	BotPollInterval time.Duration `env:"SYMPHONY_BOT_POLL_INTERVAL,default=60s"`
-	Runner          RunnerConfig
-	Sandbox         SandboxConfig
-	GithubApp       GithubAppConfig
+	// BotCooldown is the minimum gap between two Q&A responses on the same
+	// thread (#21 — guards against rapid-fire human or runaway bot loops).
+	BotCooldown time.Duration `env:"SYMPHONY_BOT_COOLDOWN,default=60s"`
+	// BotMaxTurnsPerWindow caps the number of Q&A turns the bot will issue
+	// per thread inside BotTurnWindow. When exceeded, the dispatcher
+	// drops the mention and posts a one-off warning (#21).
+	BotMaxTurnsPerWindow int `env:"SYMPHONY_BOT_MAX_TURNS_PER_WINDOW,default=20"`
+	// BotTurnWindow is the rolling window over which BotMaxTurnsPerWindow
+	// applies. The default 24h matches the spec; shorten under load tests.
+	BotTurnWindow time.Duration `env:"SYMPHONY_BOT_TURN_WINDOW,default=24h"`
+	// BotTokenCapInput / BotTokenCapOutput are the per-thread token caps
+	// that freeze the conversation once exhausted (#21). 500k / 100k were
+	// chosen so an average Q&A turn (~5k input, ~1k output, see
+	// install/config.toml for derivation) yields ~100 turns / 100 turns
+	// before the cap fires — comfortably above the turn-count cap.
+	BotTokenCapInput  int64 `env:"SYMPHONY_BOT_TOKEN_CAP_INPUT,default=500000"`
+	BotTokenCapOutput int64 `env:"SYMPHONY_BOT_TOKEN_CAP_OUTPUT,default=100000"`
+	Runner            RunnerConfig
+	Sandbox           SandboxConfig
+	GithubApp         GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -128,8 +145,13 @@ type tomlFile struct {
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
 	Bot struct {
-		Enabled  *bool  `toml:"enabled"`
-		Interval string `toml:"interval"`
+		Enabled           *bool  `toml:"enabled"`
+		Interval          string `toml:"interval"`
+		Cooldown          string `toml:"cooldown"`
+		MaxTurnsPerWindow int    `toml:"max_turns_per_window"`
+		TurnWindow        string `toml:"turn_window"`
+		TokenCapInput     int64  `toml:"token_cap_input"`
+		TokenCapOutput    int64  `toml:"token_cap_output"`
 	} `toml:"bot"`
 }
 
@@ -183,6 +205,11 @@ func Load(ctx context.Context) (*Config, error) {
 		cfg.BotEnabled = *tf.Bot.Enabled
 	}
 	applyTomlDuration("SYMPHONY_BOT_POLL_INTERVAL", tf.Bot.Interval, &cfg.BotPollInterval)
+	applyTomlDuration("SYMPHONY_BOT_COOLDOWN", tf.Bot.Cooldown, &cfg.BotCooldown)
+	applyTomlInt("SYMPHONY_BOT_MAX_TURNS_PER_WINDOW", tf.Bot.MaxTurnsPerWindow, &cfg.BotMaxTurnsPerWindow)
+	applyTomlDuration("SYMPHONY_BOT_TURN_WINDOW", tf.Bot.TurnWindow, &cfg.BotTurnWindow)
+	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_INPUT", tf.Bot.TokenCapInput, &cfg.BotTokenCapInput)
+	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_OUTPUT", tf.Bot.TokenCapOutput, &cfg.BotTokenCapOutput)
 
 	return &cfg, nil
 }
