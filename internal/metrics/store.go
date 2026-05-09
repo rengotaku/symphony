@@ -30,6 +30,15 @@ CREATE TABLE IF NOT EXISTS metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_repo ON metrics(repo);
 CREATE INDEX IF NOT EXISTS idx_metrics_started_at ON metrics(started_at);
+
+CREATE TABLE IF NOT EXISTS bot_threads (
+    thread_key TEXT PRIMARY KEY,
+    last_polled_at TEXT NOT NULL DEFAULT '',
+    last_etag TEXT NOT NULL DEFAULT '',
+    last_seen_comment_id INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
 `
 
 // Row は metrics テーブルへの挿入データ。
@@ -120,6 +129,13 @@ func Open(path string) (*Store, error) {
 // Close は DB 接続を閉じる。
 func (s *Store) Close() error {
 	return s.db.Close()
+}
+
+// DB returns the underlying *sql.DB so other packages (e.g. internal/bot)
+// can attach their own tables to the same SQLite file. The metrics package
+// owns lifecycle (Open / Close); callers must not Close the returned handle.
+func (s *Store) DB() *sql.DB {
+	return s.db
 }
 
 // Insert は1行を metrics テーブルに追加する。
