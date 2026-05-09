@@ -71,3 +71,15 @@ ro_binds = [
 mise_trusted_config_paths = [
   "~/Workspace",
 ]
+
+# [github_app] は bot 機能（issue/PR コメントへの自動返信）を有効化するときだけ
+# 設定する。Projects v2 駆動の通常フローは GithubApp 無しでも動作する。
+# 全フィールド env でも上書き可:
+#   SYMPHONY_GITHUB_APP_ID
+#   SYMPHONY_GITHUB_INSTALLATION_ID
+#   SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH
+# Private key は env var には入れず、必ず PEM ファイルパスとして渡す（chmod 600）。
+# [github_app]
+# app_id = 3652608
+# installation_id = 130772748
+# private_key_path = "~/.config/symphony/github-app.pem"

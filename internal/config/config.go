@@ -34,6 +34,19 @@ type Config struct {
 	StatusFieldID  string        `env:"SYMPHONY_STATUS_FIELD_ID,default=PVTSSF_lAHOADGAFs4BWfYuzhRzN14"`
 	Runner         RunnerConfig
 	Sandbox        SandboxConfig
+	GithubApp      GithubAppConfig
+}
+
+// GithubAppConfig holds GitHub App authentication settings used by the bot
+// feature. All fields are optional at load time; consumers (e.g. internal/bot)
+// validate completeness before activating the bot.
+//
+// Override via env vars or the [github_app] section of
+// ~/.config/symphony/config.toml.
+type GithubAppConfig struct {
+	AppID          int64  `env:"SYMPHONY_GITHUB_APP_ID"`
+	InstallationID int64  `env:"SYMPHONY_GITHUB_INSTALLATION_ID"`
+	PrivateKeyPath string `env:"SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH"`
 }
 
 // SandboxConfig holds bubblewrap sandbox settings.
@@ -92,6 +105,11 @@ type tomlFile struct {
 		RoBinds                []string `toml:"ro_binds"`
 		MiseTrustedConfigPaths []string `toml:"mise_trusted_config_paths"`
 	} `toml:"sandbox"`
+	GithubApp struct {
+		AppID          int64  `toml:"app_id"`
+		InstallationID int64  `toml:"installation_id"`
+		PrivateKeyPath string `toml:"private_key_path"`
+	} `toml:"github_app"`
 }
 
 // Load reads configuration, with config.toml providing defaults that env vars
@@ -136,6 +154,10 @@ func Load(ctx context.Context) (*Config, error) {
 		cfg.Sandbox.MiseTrustedConfigPaths = tf.Sandbox.MiseTrustedConfigPaths
 	}
 
+	applyTomlInt64("SYMPHONY_GITHUB_APP_ID", tf.GithubApp.AppID, &cfg.GithubApp.AppID)
+	applyTomlInt64("SYMPHONY_GITHUB_INSTALLATION_ID", tf.GithubApp.InstallationID, &cfg.GithubApp.InstallationID)
+	applyTomlString("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH", tf.GithubApp.PrivateKeyPath, &cfg.GithubApp.PrivateKeyPath)
+
 	return &cfg, nil
 }
 
@@ -159,6 +181,25 @@ func applyTomlDuration(envName, tomlValue string, target *time.Duration) {
 // silently ignored so the env-derived default remains in place.
 func applyTomlInt(envName string, tomlValue int, target *int) {
 	if os.Getenv(envName) != "" || tomlValue <= 0 {
+		return
+	}
+	*target = tomlValue
+}
+
+// applyTomlInt64 writes the toml-sourced int64 to target only when the
+// corresponding env var is unset and the toml value is positive. Zero/negative
+// values are silently ignored.
+func applyTomlInt64(envName string, tomlValue int64, target *int64) {
+	if os.Getenv(envName) != "" || tomlValue <= 0 {
+		return
+	}
+	*target = tomlValue
+}
+
+// applyTomlString writes the toml-sourced string to target only when the
+// corresponding env var is unset and the toml value is non-empty.
+func applyTomlString(envName, tomlValue string, target *string) {
+	if os.Getenv(envName) != "" || tomlValue == "" {
 		return
 	}
 	*target = tomlValue

@@ -259,6 +259,88 @@ func TestLoad_SandboxMiseTrustedConfigPaths_DefaultWhenAbsent(t *testing.T) {
 	assert.Empty(t, cfg.Sandbox.MiseTrustedConfigPaths, "MiseTrustedConfigPaths should be empty when not configured")
 }
 
+func TestLoad_GithubAppFromEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_GITHUB_APP_ID", "3652608")
+	t.Setenv("SYMPHONY_GITHUB_INSTALLATION_ID", "130772748")
+	t.Setenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH", "/etc/symphony/github-app.pem")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(3652608), cfg.GithubApp.AppID)
+	assert.Equal(t, int64(130772748), cfg.GithubApp.InstallationID)
+	assert.Equal(t, "/etc/symphony/github-app.pem", cfg.GithubApp.PrivateKeyPath)
+}
+
+func TestLoad_GithubAppFromTomlFile(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[github_app]
+app_id = 3652608
+installation_id = 130772748
+private_key_path = "~/.config/symphony/github-app.pem"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_ID"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_INSTALLATION_ID"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(3652608), cfg.GithubApp.AppID)
+	assert.Equal(t, int64(130772748), cfg.GithubApp.InstallationID)
+	assert.Equal(t, "~/.config/symphony/github-app.pem", cfg.GithubApp.PrivateKeyPath)
+}
+
+func TestLoad_GithubAppEnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[github_app]
+app_id = 1
+installation_id = 2
+private_key_path = "/from/toml.pem"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_GITHUB_APP_ID", "999")
+	t.Setenv("SYMPHONY_GITHUB_INSTALLATION_ID", "888")
+	t.Setenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH", "/from/env.pem")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, int64(999), cfg.GithubApp.AppID, "env should override toml")
+	assert.Equal(t, int64(888), cfg.GithubApp.InstallationID, "env should override toml")
+	assert.Equal(t, "/from/env.pem", cfg.GithubApp.PrivateKeyPath, "env should override toml")
+}
+
+func TestLoad_GithubAppOptional(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_ID"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_INSTALLATION_ID"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err, "Load must succeed without GitHub App config (Projects v2 fallback)")
+	assert.Zero(t, cfg.GithubApp.AppID)
+	assert.Zero(t, cfg.GithubApp.InstallationID)
+	assert.Empty(t, cfg.GithubApp.PrivateKeyPath)
+}
+
 func TestLoad_RunnerInvalidTomlFallsBack(t *testing.T) {
 	// Negative / zero / unparseable values are silently ignored so the env
 	// default remains in place. This protects against accidental misconfig.
