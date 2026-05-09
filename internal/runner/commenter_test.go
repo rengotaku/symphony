@@ -359,6 +359,7 @@ func TestStageToSummary_knownStages(t *testing.T) {
 		{"proxy", "proxy の起動に失敗しました"},
 		{"setup_log_dir", "ログディレクトリ作成に失敗しました"},
 		{"classify", "prefix が認識されません"},
+		{"oauth_refresh", "OAuth"},
 	}
 	for _, tc := range cases {
 		got := stageToSummary(tc.stage)
