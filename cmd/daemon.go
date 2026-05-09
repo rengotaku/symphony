@@ -91,7 +91,14 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		}
 		return nil, fmt.Errorf("build bot github client: %w", err)
 	}
-	botProjects := projects.NewClientWithHTTP(hc)
+	// Projects v2 GraphQL is not exposed to GitHub Apps with the granular
+	// permissions we need; even with Organization Projects=Read the API
+	// returns "Resource not accessible by integration" for user-owned
+	// projects. Fall back to the existing Classic PAT (GH_CLASSIC_TOKEN,
+	// which already drives the symphony coding poller and has the right
+	// `read:project` scope). The App credential still drives comments/
+	// issues so replies are attributed to the bot identity.
+	botProjects := projects.NewClient(cfg.GHClassicToken)
 	threads := bot.NewThreadStore(store.DB())
 	comments := bot.NewCommentClient(hc)
 
