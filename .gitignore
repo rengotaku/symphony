@@ -3,3 +3,7 @@ coverage.out
 metrics.db
 metrics/*.json
 logs/
+
+# frontend
+frontend/node_modules/
+frontend/coverage/
