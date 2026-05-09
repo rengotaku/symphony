@@ -32,6 +32,15 @@ func NewClient(token string) *Client {
 	return newClientWithEndpoint(token, githubGraphQLEndpoint)
 }
 
+// NewClientWithHTTP creates a Client backed by a caller-supplied *http.Client.
+// The http.Client is responsible for authentication (e.g. a ghinstallation
+// transport that injects a GitHub App installation token). Useful for the
+// bot feature, which must call GraphQL as the GitHub App rather than as a
+// classic-token user.
+func NewClientWithHTTP(hc *http.Client) *Client {
+	return &Client{gql: graphql.NewClient(githubGraphQLEndpoint, hc)}
+}
+
 func newClientWithEndpoint(token, endpoint string) *Client {
 	transport := &authTransport{token: token, base: http.DefaultTransport}
 	hc := &http.Client{Transport: transport}

@@ -32,9 +32,17 @@ type Config struct {
 	PollInterval   time.Duration `env:"SYMPHONY_POLL_INTERVAL,default=30s"`
 	ProjectID      string        `env:"SYMPHONY_PROJECT_ID,default=PVT_kwHOADGAFs4BWfYu"`
 	StatusFieldID  string        `env:"SYMPHONY_STATUS_FIELD_ID,default=PVTSSF_lAHOADGAFs4BWfYuzhRzN14"`
-	Runner         RunnerConfig
-	Sandbox        SandboxConfig
-	GithubApp      GithubAppConfig
+	// BotEnabled gates the GitHub bot feature (issue/PR mention reply).
+	// Default is off so existing users see no behavior change; flip on once
+	// GithubApp credentials are configured.
+	BotEnabled bool `env:"SYMPHONY_BOT_ENABLED,default=false"`
+	// BotPollInterval controls how often the bot poller hits Project v2 for
+	// Backlog/In Review items. Independent from the main PollInterval
+	// because the bot's scope is wider but its work is lighter.
+	BotPollInterval time.Duration `env:"SYMPHONY_BOT_POLL_INTERVAL,default=60s"`
+	Runner          RunnerConfig
+	Sandbox         SandboxConfig
+	GithubApp       GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -110,6 +118,10 @@ type tomlFile struct {
 		InstallationID int64  `toml:"installation_id"`
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
+	Bot struct {
+		Enabled  *bool  `toml:"enabled"`
+		Interval string `toml:"interval"`
+	} `toml:"bot"`
 }
 
 // Load reads configuration, with config.toml providing defaults that env vars
@@ -157,6 +169,11 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt64("SYMPHONY_GITHUB_APP_ID", tf.GithubApp.AppID, &cfg.GithubApp.AppID)
 	applyTomlInt64("SYMPHONY_GITHUB_INSTALLATION_ID", tf.GithubApp.InstallationID, &cfg.GithubApp.InstallationID)
 	applyTomlString("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH", tf.GithubApp.PrivateKeyPath, &cfg.GithubApp.PrivateKeyPath)
+
+	if os.Getenv("SYMPHONY_BOT_ENABLED") == "" && tf.Bot.Enabled != nil {
+		cfg.BotEnabled = *tf.Bot.Enabled
+	}
+	applyTomlDuration("SYMPHONY_BOT_POLL_INTERVAL", tf.Bot.Interval, &cfg.BotPollInterval)
 
 	return &cfg, nil
 }
