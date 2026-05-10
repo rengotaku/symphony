@@ -126,10 +126,10 @@ func TestComment_IsBot(t *testing.T) {
 // instead carry /pulls/, but the bot doesn't poll that endpoint per #12 scope.
 func TestComment_IssueNumber(t *testing.T) {
 	cases := []struct {
-		name    string
-		url     string
-		wantN   int
-		wantOk  bool
+		name   string
+		url    string
+		wantN  int
+		wantOk bool
 	}{
 		{"issue url", "https://api.github.com/repos/owner/repo/issues/42", 42, true},
 		{"pr-as-issue url", "https://api.github.com/repos/owner/repo/issues/9", 9, true},

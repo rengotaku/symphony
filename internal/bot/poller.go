@@ -184,9 +184,8 @@ func (p *Poller) commentPollingEnabled() bool {
 // returns both a thread→Item lookup and the distinct, deterministic list of
 // repositories to poll. The deterministic order keeps log output and test
 // expectations stable across runs.
-func buildScope(items []Item) (map[ThreadKey]Item, []string) {
-	scope := make(map[ThreadKey]Item, len(items))
-	var repos []string
+func buildScope(items []Item) (scope map[ThreadKey]Item, repos []string) {
+	scope = make(map[ThreadKey]Item, len(items))
 	seen := make(map[string]bool)
 	for _, it := range items {
 		if _, exists := scope[it.Thread]; !exists {
