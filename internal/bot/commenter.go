@@ -36,11 +36,12 @@ func (c *IssueResponseClient) withBaseURL(u string) *IssueResponseClient {
 	return c
 }
 
-// botLeakPattern mirrors runner.leakPattern: catches absolute home paths,
-// .ssh refs, Workspace paths, or env var names that look like secrets. The
-// bot reuses the rule because Q&A replies could otherwise leak the same
-// host details a buggy claude run might leak in symphony failure comments.
-var botLeakPattern = regexp.MustCompile(`(?i)/home/[^/\s]+|Workspace/|\.ssh/|[A-Z][A-Z_]*_(TOKEN|PAT|SECRET|KEY)`)
+// botLeakPattern catches content that must not appear in a GitHub comment.
+// Path guards (home, .ssh, Workspace) block host-specific paths unconditionally.
+// Token guards require a value to follow the identifier (= or : separator) so
+// that discussing a token name like GH_TOKEN in prose is allowed while actual
+// assignments such as GH_TOKEN=ghp_... are still blocked.
+var botLeakPattern = regexp.MustCompile(`(?i)/home/[^/\s]+|Workspace/|\.ssh/|[A-Z][A-Z_]*_(TOKEN|PAT|SECRET|KEY)\s*[=:]\s*\S+`)
 
 // AssertNoLeak returns an error when body matches a forbidden pattern. The
 // dispatcher should call this before posting any reply built from claude
