@@ -80,6 +80,7 @@ type Dispatcher struct {
 	projectID     string
 	statusFieldID string
 	statusProcID  string
+	botName       string
 	now           func() time.Time
 
 	historyCount int
@@ -93,23 +94,29 @@ type Dispatcher struct {
 // exercise the legacy unguarded path; production wiring (cmd/daemon.go)
 // always supplies all three.
 //
-// ProjectStatus / ProjectID / StatusFieldID / StatusProcessing are added
-// by #29 for the Processing exclusive lock. ProjectStatus may be nil in
-// tests that pre-date #29; when nil the dispatcher skips the transition
+// ProjectStatus / ProjectID / StatusFieldID / ProjectStatusProcessing are
+// added by #29 for the Processing exclusive lock. ProjectStatus may be nil
+// in tests that pre-date #29; when nil the dispatcher skips the transition
 // and behaves as before.
+//
+// BotName is the GitHub App's bot login (without the `[bot]` suffix). It is
+// rendered into the prompt's system role so the model addresses itself by
+// the right name. Empty is tolerated — the prompt falls back to a generic
+// label — but production wiring must set it.
 type DispatcherDeps struct {
-	Sessions         SessionResolver
-	Worktrees        WorktreeResolver
-	Issues           IssueContextSource
-	Runner           ClaudeRunner
-	Poster           CommentPoster
-	Guard            GuardStore
-	Throttle         Throttle
-	CostCap          CostCap
-	ProjectStatus    ProjectStatusUpdater
-	ProjectID        string
-	StatusFieldID    string
-	StatusProcessing string
+	Sessions                SessionResolver
+	Worktrees               WorktreeResolver
+	Issues                  IssueContextSource
+	Runner                  ClaudeRunner
+	Poster                  CommentPoster
+	Guard                   GuardStore
+	Throttle                Throttle
+	CostCap                 CostCap
+	ProjectStatus           ProjectStatusUpdater
+	ProjectID               string
+	StatusFieldID           string
+	ProjectStatusProcessing string
+	BotName                 string
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies. The
@@ -128,7 +135,8 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		projectStatus: deps.ProjectStatus,
 		projectID:     deps.ProjectID,
 		statusFieldID: deps.StatusFieldID,
-		statusProcID:  deps.StatusProcessing,
+		statusProcID:  deps.ProjectStatusProcessing,
+		botName:       deps.BotName,
 		now:           time.Now,
 		historyCount:  PromptMaxHistory,
 	}
@@ -213,6 +221,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		IssueBody:  body,
 		History:    history,
 		Trigger:    ev,
+		BotName:    d.botName,
 	})
 
 	out, err := d.runner.Run(ctx, BotRunInput{

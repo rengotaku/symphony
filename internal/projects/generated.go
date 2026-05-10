@@ -5964,8 +5964,6 @@ type GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemC
 	Title string `json:"title"`
 	// Identifies the body of the issue.
 	Body string `json:"body"`
-	// A list of labels associated with the object.
-	Labels GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnection `json:"labels"`
 }
 
 // GetTypename returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue.Typename, and is useful for accessing the field via an interface.
@@ -5996,39 +5994,6 @@ func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2I
 // GetBody returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue.Body, and is useful for accessing the field via an interface.
 func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue) GetBody() string {
 	return v.Body
-}
-
-// GetLabels returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue.Labels, and is useful for accessing the field via an interface.
-func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue) GetLabels() GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnection {
-	return v.Labels
-}
-
-// GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnection includes the requested fields of the GraphQL type LabelConnection.
-// The GraphQL type's documentation follows.
-//
-// The connection type for Label.
-type GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnection struct {
-	// A list of nodes.
-	Nodes []GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnectionNodesLabel `json:"nodes"`
-}
-
-// GetNodes returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnection.Nodes, and is useful for accessing the field via an interface.
-func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnection) GetNodes() []GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnectionNodesLabel {
-	return v.Nodes
-}
-
-// GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnectionNodesLabel includes the requested fields of the GraphQL type Label.
-// The GraphQL type's documentation follows.
-//
-// A label for categorizing Issues, Pull Requests, Milestones, or Discussions with a given Repository.
-type GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnectionNodesLabel struct {
-	// Identifies the label name.
-	Name string `json:"name"`
-}
-
-// GetName returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnectionNodesLabel.Name, and is useful for accessing the field via an interface.
-func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueLabelsLabelConnectionNodesLabel) GetName() string {
-	return v.Name
 }
 
 // GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueRepository includes the requested fields of the GraphQL type Repository.
@@ -7749,11 +7714,6 @@ query GetProjectItems ($projectId: ID!) {
 							number
 							title
 							body
-							labels(first: 50) {
-								nodes {
-									name
-								}
-							}
 						}
 					}
 					fieldValueByName(name: "Status") {

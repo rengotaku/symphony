@@ -90,29 +90,22 @@ func (p *Poller) WithCommentPolling(threads ThreadCursorStore, comments Commente
 	return p
 }
 
-// Poll fetches the current Backlog and In Review items, then applies the
-// #29 engagement-label opt-in filter when one is configured.
+// Poll fetches the current Backlog and In Review items.
 //
 // Per parent #12 Decision Log #2 the bot scope is limited to those two
 // statuses, so Poll passes both option IDs to the GraphQL layer rather than
 // fetching everything and post-filtering. Items whose content has no
 // repo/number coordinates (DraftIssue or unexpected schema rows) are
-// dropped defensively. When BotEngagementLabel is set, items missing that
-// label are also dropped — Project membership without the label means
-// "in scope but bot opt-out", per #29.
+// dropped defensively.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusBacklog, config.StatusInReview)
 	if err != nil {
 		return nil, fmt.Errorf("fetch backlog/in-review items: %w", err)
 	}
 
-	required := p.cfg.BotEngagementLabel
 	out := make([]Item, 0, len(raw))
 	for _, it := range raw {
 		if it.NameWithOwner == "" || it.Number == 0 {
-			continue
-		}
-		if required != "" && !hasLabel(it.Labels, required) {
 			continue
 		}
 		out = append(out, Item{
@@ -124,19 +117,9 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 				NameWithOwner: it.NameWithOwner,
 				Number:        it.Number,
 			},
-			Labels: append([]string(nil), it.Labels...),
 		})
 	}
 	return out, nil
-}
-
-func hasLabel(labels []string, want string) bool {
-	for _, l := range labels {
-		if l == want {
-			return true
-		}
-	}
-	return false
 }
 
 // Run enters the polling loop and blocks until ctx is cancelled. It performs

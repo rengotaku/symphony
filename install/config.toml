@@ -95,23 +95,26 @@ mise_trusted_config_paths = [
 #   SYMPHONY_BOT_TURN_WINDOW          (例: 24h)
 #   SYMPHONY_BOT_TOKEN_CAP_INPUT      (例: 500000)
 #   SYMPHONY_BOT_TOKEN_CAP_OUTPUT     (例: 100000)
-#   SYMPHONY_BOT_MENTION_ALIASES      (CSV、例: "@symphony,@s" / default: "@symphony")
-#   SYMPHONY_BOT_ENGAGEMENT_LABEL     (例: "symphony" / default: 空文字 = ラベルゲートなし)
-#   SYMPHONY_BOT_STATUS_PROCESSING    (Project v2 Status の Processing option ID, 必須)
+#   SYMPHONY_BOT_MENTION_ALIASES        (CSV、例: "symphony,s" / default: "symphony")
+#   SYMPHONY_BOT_NAME                   (GitHub App の bot login。`[bot]` 接尾辞は付けない。例: "symphony-bot-acme")
+#   SYMPHONY_BOT_PROJECT_STATUS_PROCESSING (Project v2 Status の Processing option ID, 必須)
 #
 # トリガールールと opt-in (#29):
-#   - mention_aliases: コメントの **先頭行を trim した結果** が配列内のいずれかと
-#     完全一致した場合のみ trigger する。`@symphony hello` のように同一行に追加文字が
-#     あれば反応しない。短い alias (`@s` 等) も先頭行 only ルールにより誤爆しない。
-#   - engagement_label: Project Backlog/In Review 自体が一次フィルタなので、
-#     誤爆リスク管理は Project 側で完結する。本フィールドはデフォルト空 (=無効)。
-#     「Project に入れているが個別 issue/PR で bot をミュートしたい」場合のみ
-#     ラベル名 (例: "symphony") を設定すると、そのラベルが付いた item だけが
-#     検出対象になる。空文字のままなら全 Backlog/In Review item が対象。
-#   - status_processing: Project v2 の Status field に手動で Processing option を
+#   - mention_aliases: コメントの **先頭行を trim した結果** が `@<alias>` の形で
+#     完全一致した場合のみ trigger する。`@` は配列に書かない（コード側で必ず付与する）。
+#     `@symphony hello` のように同一行に追加文字があれば反応しない。短い alias (`s` 等)
+#     も先頭行 only ルールにより誤爆しない。
+#   - bot_name: GitHub App の bot login（`-rengotaku[bot]` のような `[bot]` 接尾辞は
+#     付けない）。Q&A プロンプトのシステムロールに埋め込まれ、Claude が自分の名前として
+#     認識する。env で必ず指定すること（未設定で SYMPHONY_BOT_ENABLED=true にすると
+#     daemon は起動失敗する）。
+#   - project_status_processing: Project v2 の Status field に手動で Processing option を
 #     追加し、その option ID を export する。bot は mention 検知 → Processing 遷移 →
 #     Q&A 応答 → 元 Status に復元、という流れで同一スレッドへの並列起動を排他する。
 #     未設定で SYMPHONY_BOT_ENABLED=true にすると daemon は起動失敗する。
+#     option ID は 8 桁前後の hex 文字列（例: "ad82d645"）。取得方法は GraphQL の
+#     `node(id: $projectId) { ... on ProjectV2 { field(name:"Status") { ... on
+#     ProjectV2SingleSelectField { options { id name } } } } }` を叩く。
 #
 # 連投ガード / レートリミット (#21):
 #   - cooldown=60s: 同一スレッドへの返信は最後の応答から 60 秒以上空ける。
@@ -135,6 +138,6 @@ mise_trusted_config_paths = [
 # turn_window = "24h"
 # token_cap_input = 500000
 # token_cap_output = 100000
-# mention_aliases = ["@symphony", "@s"]
-# engagement_label = ""  # 空文字 = ラベルゲートなし。"symphony" 等を入れると opt-in 必須に
-# status_processing = "PVTSO_xxxxxxxxxxxxxx"
+# mention_aliases = ["symphony", "s"]  # `@` を書かない。コード側で必ず付与する
+# bot_name = "symphony-bot-acme"  # GitHub App の bot login。`[bot]` 接尾辞は付けない
+# project_status_processing = "ad82d645"  # 8 桁 hex の Status option ID

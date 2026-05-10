@@ -13,9 +13,10 @@ import (
 )
 
 // TestContainsMention_Positive covers #29's strict rule: the comment's first
-// line, trimmed, equals one of the configured aliases exactly.
+// line, trimmed, equals "@" + one of the configured aliases exactly. Aliases
+// in config are bare ("symphony", "s") and the matcher prepends "@".
 func TestContainsMention_Positive(t *testing.T) {
-	aliases := []string{"@symphony", "@s"}
+	aliases := []string{"symphony", "s"}
 	cases := []struct {
 		name string
 		body string
@@ -35,10 +36,22 @@ func TestContainsMention_Positive(t *testing.T) {
 	}
 }
 
+// TestContainsMention_LegacyAtPrefix verifies backward-compat: aliases in
+// config that already include the "@" prefix still match correctly. The
+// matcher strips the leading "@" before re-prepending it, so the result is
+// idempotent regardless of whether the operator wrote "symphony" or
+// "@symphony".
+func TestContainsMention_LegacyAtPrefix(t *testing.T) {
+	assert.True(t, ContainsMention("@symphony", []string{"@symphony"}))
+	assert.True(t, ContainsMention("@s", []string{"@s"}))
+	assert.True(t, ContainsMention("@symphony", []string{"symphony"}))
+}
+
 // TestContainsMention_Negative ensures we do not trigger on partial matches,
-// alias mixed with text on the first line, or alias only on subsequent lines.
+// alias mixed with text on the first line, alias on subsequent lines, or
+// when the comment forgets the "@".
 func TestContainsMention_Negative(t *testing.T) {
-	aliases := []string{"@symphony", "@s"}
+	aliases := []string{"symphony", "s"}
 	cases := []struct {
 		name string
 		body string
@@ -50,6 +63,7 @@ func TestContainsMention_Negative(t *testing.T) {
 		{"old long alias not registered", "@symphony-bot-rengotaku"},
 		{"different alias", "@otherbot"},
 		{"first line is alias prefix", "@symphonybot"},
+		{"missing @ prefix in comment", "symphony"},
 		{"empty body", ""},
 		{"only newlines", "\n\n"},
 	}
@@ -64,8 +78,8 @@ func TestContainsMention_Negative(t *testing.T) {
 // changes which bodies trigger — old aliases stop triggering, new aliases
 // start. This exercises the config-driven contract from #29.
 func TestContainsMention_AliasReconfig(t *testing.T) {
-	old := []string{"@symphony"}
-	new_ := []string{"@bot"}
+	old := []string{"symphony"}
+	new_ := []string{"bot"}
 
 	body := "@symphony"
 	assert.True(t, ContainsMention(body, old))
@@ -77,10 +91,12 @@ func TestContainsMention_AliasReconfig(t *testing.T) {
 }
 
 // TestContainsMention_EmptyAliasList: with no aliases, nothing triggers.
+// `@-only` and bare-`@` entries are also skipped silently.
 func TestContainsMention_EmptyAliasList(t *testing.T) {
 	assert.False(t, ContainsMention("@symphony", nil))
 	assert.False(t, ContainsMention("@symphony", []string{}))
 	assert.False(t, ContainsMention("@symphony", []string{""}))
+	assert.False(t, ContainsMention("@symphony", []string{"@"}))
 }
 
 // TestComment_IsBot covers Decision Log #13: detect by author.type or `[bot]`
@@ -105,7 +121,7 @@ func TestComment_IsBot(t *testing.T) {
 
 func TestExtractMentions_Filtering(t *testing.T) {
 	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
-	aliases := []string{"@symphony"}
+	aliases := []string{"symphony"}
 	comments := []Comment{
 		{ID: 1, Body: "@symphony old comment", User: &CommentUser{Login: "alice"}},                        // dropped: ID <= min
 		{ID: 2, Body: "no mention here", User: &CommentUser{Login: "bob"}},                                // dropped: no mention

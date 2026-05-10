@@ -14,11 +14,6 @@ query GetProjectItems($projectId: ID!) {
               number
               title
               body
-              labels(first: 50) {
-                nodes {
-                  name
-                }
-              }
             }
           }
           fieldValueByName(name: "Status") {

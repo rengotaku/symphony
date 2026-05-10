@@ -11,8 +11,8 @@ import (
 )
 
 // IssueResponseClient posts response comments to GitHub issues authenticated
-// as the GitHub App installation. Posts go out as
-// `symphony-bot-rengotaku[bot]` automatically because the http client's
+// as the GitHub App installation. Posts go out as the configured bot identity
+// (cfg.BotName + `[bot]` suffix) automatically because the http client's
 // transport injects the installation token; no per-request login fiddling
 // is needed.
 //

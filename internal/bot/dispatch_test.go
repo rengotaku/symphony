@@ -144,15 +144,15 @@ func (f *fakeProjectStatusUpdater) snapshot() []fakeStatusCall {
 
 func dispatchDepsWithStatus(sess *fakeSessionResolver, wt *fakeWorktreeResolver, iss *fakeIssues, run *fakeRunner, poster *fakePoster, ps *fakeProjectStatusUpdater) DispatcherDeps {
 	return DispatcherDeps{
-		Sessions:         sess,
-		Worktrees:        wt,
-		Issues:           iss,
-		Runner:           run,
-		Poster:           poster,
-		ProjectStatus:    ps,
-		ProjectID:        "PVT_proj",
-		StatusFieldID:    "PVTSSF_status",
-		StatusProcessing: "OPT_processing",
+		Sessions:                sess,
+		Worktrees:               wt,
+		Issues:                  iss,
+		Runner:                  run,
+		Poster:                  poster,
+		ProjectStatus:           ps,
+		ProjectID:               "PVT_proj",
+		StatusFieldID:           "PVTSSF_status",
+		ProjectStatusProcessing: "OPT_processing",
 	}
 }
 
@@ -432,7 +432,7 @@ func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
 	ps := &fakeProjectStatusUpdater{}
 
 	ev := sampleEvent()
-	ev.ItemStatusOptionID = "OPT_processing" // matches StatusProcessing
+	ev.ItemStatusOptionID = "OPT_processing" // matches ProjectStatusProcessing
 
 	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
 	require.NoError(t, d.Handle(context.Background(), ev))

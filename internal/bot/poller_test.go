@@ -80,10 +80,7 @@ func botTestConfig() *config.Config {
 		ProjectID:         "proj-id",
 		BotEnabled:        true,
 		BotPollInterval:   100 * time.Millisecond,
-		BotMentionAliases: []string{"@symphony"},
-		// BotEngagementLabel intentionally empty here: legacy tests in this
-		// file pre-date #29's opt-in filter and expect every project item to
-		// flow through. Tests exercising the filter set it explicitly.
+		BotMentionAliases: []string{"symphony"},
 	}
 }
 
@@ -184,73 +181,6 @@ func TestPoller_Poll_SkipsItemsMissingThread(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, "valid", items[0].ProjectItemID)
-}
-
-// TestPoller_Poll_FiltersByEngagementLabel verifies #29's opt-in rule:
-// items inside the project scope but without the configured label are
-// dropped before reaching the dispatcher.
-func TestPoller_Poll_FiltersByEngagementLabel(t *testing.T) {
-	client := &fakeProjectClient{
-		all: []projects.Item{
-			{ID: "labeled", URL: "https://github.com/o/r/issues/1", NameWithOwner: "o/r", Number: 1, StatusOptionID: config.StatusBacklog, Labels: []string{"symphony", "bug"}},
-			{ID: "no-label", URL: "https://github.com/o/r/issues/2", NameWithOwner: "o/r", Number: 2, StatusOptionID: config.StatusBacklog, Labels: []string{"bug"}},
-			{ID: "wrong-label", URL: "https://github.com/o/r/issues/3", NameWithOwner: "o/r", Number: 3, StatusOptionID: config.StatusInReview, Labels: []string{"chore"}},
-			{ID: "no-labels-empty", URL: "https://github.com/o/r/issues/4", NameWithOwner: "o/r", Number: 4, StatusOptionID: config.StatusBacklog, Labels: nil},
-			{ID: "labeled-review", URL: "https://github.com/o/r/issues/5", NameWithOwner: "o/r", Number: 5, StatusOptionID: config.StatusInReview, Labels: []string{"symphony"}},
-		},
-	}
-	cfg := botTestConfig()
-	cfg.BotEngagementLabel = "symphony"
-
-	p := NewPoller(client, cfg)
-	items, err := p.Poll(context.Background())
-
-	require.NoError(t, err)
-	gotIDs := make([]string, len(items))
-	for i, it := range items {
-		gotIDs[i] = it.ProjectItemID
-	}
-	assert.ElementsMatch(t, []string{"labeled", "labeled-review"}, gotIDs,
-		"only items carrying the engagement label must pass through")
-}
-
-// TestPoller_Poll_NoLabelConfigured_ReturnsAll: when EngagementLabel is empty,
-// the filter is disabled — older deployments must keep working.
-func TestPoller_Poll_NoLabelConfigured_ReturnsAll(t *testing.T) {
-	client := &fakeProjectClient{
-		all: []projects.Item{
-			{ID: "a", URL: "https://github.com/o/r/issues/1", NameWithOwner: "o/r", Number: 1, StatusOptionID: config.StatusBacklog, Labels: nil},
-			{ID: "b", URL: "https://github.com/o/r/issues/2", NameWithOwner: "o/r", Number: 2, StatusOptionID: config.StatusInReview, Labels: []string{"foo"}},
-		},
-	}
-	cfg := botTestConfig()
-	cfg.BotEngagementLabel = ""
-
-	p := NewPoller(client, cfg)
-	items, err := p.Poll(context.Background())
-
-	require.NoError(t, err)
-	assert.Len(t, items, 2)
-}
-
-// TestPoller_Poll_LabelChange verifies that changing the configured label
-// changes which items pass through, with no other code change required.
-func TestPoller_Poll_LabelChange(t *testing.T) {
-	client := &fakeProjectClient{
-		all: []projects.Item{
-			{ID: "x", URL: "https://github.com/o/r/issues/1", NameWithOwner: "o/r", Number: 1, StatusOptionID: config.StatusBacklog, Labels: []string{"symphony"}},
-			{ID: "y", URL: "https://github.com/o/r/issues/2", NameWithOwner: "o/r", Number: 2, StatusOptionID: config.StatusBacklog, Labels: []string{"ai-on"}},
-		},
-	}
-	cfg := botTestConfig()
-	cfg.BotEngagementLabel = "ai-on"
-
-	p := NewPoller(client, cfg)
-	items, err := p.Poll(context.Background())
-
-	require.NoError(t, err)
-	require.Len(t, items, 1)
-	assert.Equal(t, "y", items[0].ProjectItemID)
 }
 
 func TestPoller_Poll_PropagatesFetchError(t *testing.T) {

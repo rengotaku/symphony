@@ -13,10 +13,15 @@ import (
 )
 
 // ContainsMention reports whether s is a bot trigger under #29's strict rule:
-// the comment's first line, trimmed, must equal one of the configured aliases
-// exactly. Anything else (alias on a later line, alias mixed with other text
-// on the first line, partial match) returns false. This is what keeps short
-// aliases like `@s` from misfiring.
+// the comment's first line, trimmed, must equal "@" + one of the configured
+// aliases exactly. The aliases in config are bare names (e.g. "symphony", "s")
+// — the matcher prepends the "@" itself so the rule "@ is mandatory" lives in
+// code, not in every alias entry. A leading "@" in the config alias is
+// stripped before matching, so legacy `["@symphony"]` config keeps working.
+//
+// Anything else (alias on a later line, alias mixed with other text on the
+// first line, partial match, missing "@") returns false. This is what keeps
+// short aliases like `s` from misfiring.
 func ContainsMention(s string, aliases []string) bool {
 	if len(aliases) == 0 {
 		return false
@@ -26,10 +31,11 @@ func ContainsMention(s string, aliases []string) bool {
 	firstLine = strings.TrimRight(firstLine, "\r")
 	for _, a := range aliases {
 		alias := strings.TrimSpace(a)
+		alias = strings.TrimPrefix(alias, "@")
 		if alias == "" {
 			continue
 		}
-		if firstLine == alias {
+		if firstLine == "@"+alias {
 			return true
 		}
 	}
