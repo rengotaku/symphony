@@ -409,13 +409,14 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 	}
 
 	maxID := cursor.LastSeenCommentID
-	for _, c := range res.Comments {
-		if c.ID > maxID {
-			maxID = c.ID
+	for i := range res.Comments {
+		if id := res.Comments[i].ID; id > maxID {
+			maxID = id
 		}
 	}
 
-	for _, c := range res.Comments {
+	for i := range res.Comments {
+		c := &res.Comments[i]
 		if c.ID <= cursor.LastSeenCommentID {
 			continue
 		}

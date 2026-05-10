@@ -15,11 +15,11 @@ import (
 // fakeReviewPoster is a fakePoster that also implements ReviewReplyPoster
 // so the dispatcher routes SourceKindPRReviewLine through PostReviewReply.
 type fakeReviewPoster struct {
-	mu               sync.Mutex
-	posts            []postCall
-	reviewReplies    []reviewReplyCall
-	postErr          error
-	reviewReplyErr   error
+	mu             sync.Mutex
+	posts          []postCall
+	reviewReplies  []reviewReplyCall
+	postErr        error
+	reviewReplyErr error
 }
 
 type postCall struct {

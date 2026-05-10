@@ -96,13 +96,13 @@ func (r *PRParentResolver) ResolveParentIssue(ctx context.Context, repoOwner, re
 		// decision that the bot cannot synthesize. Prefer the smallest
 		// number for stability so the choice does not flap when GitHub
 		// reorders the underlying nodes.
-		min := ref.ClosingIssueNumbers[0]
+		smallest := ref.ClosingIssueNumbers[0]
 		for _, n := range ref.ClosingIssueNumbers[1:] {
-			if n < min {
-				min = n
+			if n < smallest {
+				smallest = n
 			}
 		}
-		return min, "closing_issues", nil
+		return smallest, "closing_issues", nil
 	}
 	return 0, "", nil
 }

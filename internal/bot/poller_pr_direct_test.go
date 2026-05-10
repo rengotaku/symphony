@@ -32,9 +32,9 @@ func newFakePRResolver() *fakePRResolver {
 	return &fakePRResolver{parents: map[int]int{}}
 }
 
-func (f *fakePRResolver) set(pr, parent int)    { f.parents[pr] = parent }
-func (f *fakePRResolver) setError(err error)    { f.err = err }
-func (f *fakePRResolver) ResolveParentIssue(_ context.Context, owner, name string, pr int) (int, string, error) {
+func (f *fakePRResolver) set(pr, parent int) { f.parents[pr] = parent }
+func (f *fakePRResolver) setError(err error) { f.err = err }
+func (f *fakePRResolver) ResolveParentIssue(_ context.Context, owner, name string, pr int) (issueNumber int, method string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakePRResolveCall{Owner: owner, Name: name, PR: pr})

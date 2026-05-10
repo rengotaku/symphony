@@ -24,18 +24,18 @@ import (
 // comment back to its PR number by parsing the trailing segment, mirroring
 // Comment.IssueNumber.
 type ReviewComment struct {
-	ID              int64        `json:"id"`
-	Body            string       `json:"body"`
-	HTMLURL         string       `json:"html_url"`
-	PullRequestURL  string       `json:"pull_request_url"`
-	Path            string       `json:"path"`
-	Line            int          `json:"line"`
-	OriginalLine    int          `json:"original_line"`
-	DiffHunk        string       `json:"diff_hunk"`
-	InReplyToID     int64        `json:"in_reply_to_id"`
-	CreatedAt       time.Time    `json:"created_at"`
-	UpdatedAt       time.Time    `json:"updated_at"`
-	User            *CommentUser `json:"user,omitempty"`
+	ID             int64        `json:"id"`
+	Body           string       `json:"body"`
+	HTMLURL        string       `json:"html_url"`
+	PullRequestURL string       `json:"pull_request_url"`
+	Path           string       `json:"path"`
+	Line           int          `json:"line"`
+	OriginalLine   int          `json:"original_line"`
+	DiffHunk       string       `json:"diff_hunk"`
+	InReplyToID    int64        `json:"in_reply_to_id"`
+	CreatedAt      time.Time    `json:"created_at"`
+	UpdatedAt      time.Time    `json:"updated_at"`
+	User           *CommentUser `json:"user,omitempty"`
 }
 
 // PRNumber returns the PR number embedded in c.PullRequestURL, parsed as
