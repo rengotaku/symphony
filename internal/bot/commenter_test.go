@@ -77,3 +77,27 @@ func TestFormatFallback_NonEmptyAndNoLeak(t *testing.T) {
 	assert.NotEmpty(t, strings.TrimSpace(body))
 	require.NoError(t, AssertNoLeak(body))
 }
+
+func TestAssertNoLeak_TokenNameAlone_Passes(t *testing.T) {
+	cases := []string{
+		"GH_TOKEN",
+		"GITHUB_TOKEN の使い方を説明します",
+		"set GITHUB_TOKEN in your environment",
+		"you need a GITHUB_TOKEN to authenticate",
+	}
+	for _, c := range cases {
+		require.NoError(t, AssertNoLeak(c), "must pass on token name alone: %q", c)
+	}
+}
+
+func TestAssertNoLeak_TokenWithValue_Blocks(t *testing.T) {
+	cases := []string{
+		"GH_TOKEN=ghp_xxxxxxxxxxxx",
+		`export FOO_SECRET="abc123"`,
+		"MY_API_KEY: ghp_abcdefg",
+		"export GITHUB_TOKEN=foo",
+	}
+	for _, c := range cases {
+		require.Error(t, AssertNoLeak(c), "must block token with value: %q", c)
+	}
+}
