@@ -138,7 +138,12 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		ProjectStatusProcessing: cfg.BotProjectStatusProcessing,
 		BotName:                 cfg.BotName,
 	})
-	started, done := bot.StartWithComments(ctx, botProjects, cfg, repoCursors, comments, sink)
+	// #37: enable PR-direct mentions. The same projects.Client that drives
+	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
+	// CommentClient gains a parallel /pulls/comments stream. Both paths are
+	// opt-in via WithPRDirectMentions so legacy tests stay on the #31 path.
+	prResolver := bot.NewPRParentResolver(botProjects)
+	started, done := bot.StartWithCommentsAndPR(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments)
 	if !started {
 		return nil, nil
 	}

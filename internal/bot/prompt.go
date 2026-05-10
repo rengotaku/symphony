@@ -81,6 +81,21 @@ func BuildPrompt(ctx IssueContext) string {
 	sb.WriteString("\n\n")
 
 	fmt.Fprintf(&sb, "## Thread: %s\n\n", ctx.Thread.String())
+	// PR-direct mentions (#37) route on Thread = parent Issue but the
+	// conversation lives on Source = PR. Surface this so Claude does not
+	// confuse the two; otherwise it would happily talk about the issue
+	// number when the user is asking about the PR.
+	if src := ctx.Trigger.ResolvedSource(); src != ctx.Thread {
+		switch ctx.Trigger.SourceKind {
+		case SourceKindPRReviewLine:
+			fmt.Fprintf(&sb, "### Source\n\nPR review-line comment on %s (parent Issue: %s)\n\n",
+				src.String(), ctx.Thread.String())
+		default:
+			fmt.Fprintf(&sb, "### Source\n\nPR thread %s (parent Issue: %s)\n\n",
+				src.String(), ctx.Thread.String())
+		}
+		renderReviewContext(&sb, ctx.Trigger.ReviewContext)
+	}
 	if ctx.IssueTitle != "" {
 		fmt.Fprintf(&sb, "### Issue title\n\n%s\n\n", ctx.IssueTitle)
 	}
@@ -178,6 +193,34 @@ func renderTrigger(sb *strings.Builder, ev MentionEvent) {
 	}
 	ts := ev.CreatedAt.UTC().Format(time.RFC3339)
 	fmt.Fprintf(sb, "#### @%s · %s\n\n%s\n", author, ts, strings.TrimSpace(ev.Body))
+}
+
+// renderReviewContext appends the diff anchor (path / line / hunk) for a
+// PR review-line mention so Claude sees the exact code the user is asking
+// about. No-op when the context is empty (i.e. not a review-line mention
+// or the hunk is missing).
+func renderReviewContext(sb *strings.Builder, rc ReviewLineContext) {
+	if rc.Path == "" && rc.DiffHunk == "" {
+		return
+	}
+	sb.WriteString("### Review-line anchor\n\n")
+	if rc.Path != "" {
+		if rc.Line > 0 {
+			fmt.Fprintf(sb, "- File: `%s` (line %d)\n", rc.Path, rc.Line)
+		} else {
+			fmt.Fprintf(sb, "- File: `%s` (outdated — line no longer in diff)\n", rc.Path)
+		}
+	}
+	if rc.InReplyToID > 0 {
+		fmt.Fprintf(sb, "- In reply to review comment #%d\n", rc.InReplyToID)
+	}
+	if hunk := strings.TrimSpace(rc.DiffHunk); hunk != "" {
+		sb.WriteString("\n```diff\n")
+		sb.WriteString(hunk)
+		sb.WriteString("\n```\n\n")
+	} else {
+		sb.WriteString("\n")
+	}
 }
 
 // truncateBody returns body capped at maxChars, suffixed with a marker when

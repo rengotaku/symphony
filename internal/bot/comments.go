@@ -102,6 +102,19 @@ type CommentUser struct {
 	Type  string `json:"type"`
 }
 
+// IsPullRequest reports whether the comment lives on a PR thread rather
+// than an Issue thread. GitHub returns both kinds via
+// /repos/{owner}/{repo}/issues/comments, but their HTMLURL differs
+// (.../pull/N#issuecomment-X vs .../issues/N#issuecomment-X). The
+// distinction matters for #37: a PR comment needs parent-Issue resolution
+// before the dispatcher can route it.
+func (c *Comment) IsPullRequest() bool {
+	if c == nil {
+		return false
+	}
+	return strings.Contains(c.HTMLURL, "/pull/")
+}
+
 // IsBot reports whether the comment was authored by a GitHub App or other
 // bot account. Decision Log #13 mandates this be detected via author.type
 // or login `[bot]` suffix rather than a hardcoded login, so the bot does
@@ -132,15 +145,36 @@ type FetchResult struct {
 // added in #20 consumes these to drive the Claude Q&A run; the poller
 // produces them.
 //
+// Thread is the **state key**: sessions, worktree, throttle, cost-cap, and
+// the Project v2 Processing lock are all keyed on this. For a PR-direct
+// mention (#37) Thread points at the **parent Issue** so the bot's
+// existing #29 lock and #19 worktree reuse keep working unchanged.
+//
+// Source is **where the comment actually lives** — Source == Thread for an
+// Issue comment, but Source.Number = PR number for a PR-direct mention.
+// The dispatcher uses Source to post the reply and to fetch the recent
+// comment history that goes into the prompt. When the producer leaves
+// Source as the zero value (legacy unit tests) callers fall back to
+// Thread via ResolvedSource.
+//
 // IssueTitle, ItemStatusOptionID, and ProjectItemID are populated by the
-// poller from the containing Project v2 item so the dispatcher does not
-// need a second round-trip just to know which worktree resolution path to
-// take (Backlog → create, In Review → find symphony's), nor a separate
+// poller from the **parent Issue's** Project v2 item so the dispatcher does
+// not need a second round-trip just to know which worktree resolution path
+// to take (Backlog → create, In Review → find symphony's), nor a separate
 // lookup for #29's Processing transition. Any of the three may be empty
 // when the producer doesn't have item metadata (e.g. unit tests that drive
 // MentionSink.Handle directly).
+//
+// SourceKind distinguishes the conversation channel the mention came from:
+// Issue conversation, PR conversation (= Conversation tab), or PR review
+// line (= Files changed tab). The dispatcher routes the reply via the
+// right endpoint and feeds review-line context (path / diff_hunk / line)
+// into the prompt only when SourceKind == SourceKindPRReviewLine.
 type MentionEvent struct {
 	Thread             ThreadKey
+	Source             ThreadKey
+	SourceKind         SourceKind
+	ReviewContext      ReviewLineContext
 	CommentID          int64
 	AuthorLogin        string
 	HTMLURL            string
@@ -149,6 +183,39 @@ type MentionEvent struct {
 	IssueTitle         string
 	ItemStatusOptionID string
 	ProjectItemID      string
+}
+
+// SourceKind enumerates the GitHub surface a mention came from. Issue and
+// PR conversation comments are both reachable via /issues/comments so they
+// share the polling code path; PR review-line comments live on
+// /pulls/comments and carry diff context.
+type SourceKind string
+
+const (
+	SourceKindIssueConversation SourceKind = "issue_conversation"
+	SourceKindPRConversation    SourceKind = "pr_conversation"
+	SourceKindPRReviewLine      SourceKind = "pr_review_line"
+)
+
+// ReviewLineContext carries the diff-anchored fields of a PR review-line
+// comment so the prompt can show Claude exactly which lines the user is
+// asking about. All fields are empty for non-review-line mentions.
+type ReviewLineContext struct {
+	Path        string // file path within the PR
+	Line        int    // line number in the new file (or 0 for outdated)
+	DiffHunk    string // the diff hunk the comment is anchored to
+	InReplyToID int64  // review_comment id this is a reply to (0 for top-level)
+}
+
+// ResolvedSource returns the thread the dispatcher should treat as "where
+// the conversation is happening". When Source is the zero value (legacy
+// producers that pre-date #37) it falls back to Thread so old single-
+// thread semantics keep working.
+func (e MentionEvent) ResolvedSource() ThreadKey {
+	if e.Source.NameWithOwner == "" || e.Source.Number == 0 {
+		return e.Thread
+	}
+	return e.Source
 }
 
 // ExtractMentions filters comments to only those that (a) were not authored
@@ -174,6 +241,8 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 		}
 		out = append(out, MentionEvent{
 			Thread:      thread,
+			Source:      thread,
+			SourceKind:  SourceKindIssueConversation,
 			CommentID:   c.ID,
 			AuthorLogin: login,
 			HTMLURL:     c.HTMLURL,

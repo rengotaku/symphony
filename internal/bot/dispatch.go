@@ -34,6 +34,17 @@ type CommentPoster interface {
 	Post(ctx context.Context, thread ThreadKey, body string) error
 }
 
+// ReviewReplyPoster is the optional capability for posting into a PR
+// review-line thread (Files-changed-tab) instead of the PR conversation.
+// Pollers that surface SourceKindPRReviewLine mentions expect the
+// configured poster to implement this so the reply lands next to the
+// diff line the user asked about; pollers that don't surface review-line
+// mentions can pass any CommentPoster (the dispatcher type-asserts and
+// falls back to Post for safety).
+type ReviewReplyPoster interface {
+	PostReviewReply(ctx context.Context, pr ThreadKey, inReplyToID int64, body string) error
+}
+
 // GuardStore is the slice of ThreadStore the dispatcher needs to enforce
 // throttle / cost-cap. Pulled out so dispatcher tests can substitute an
 // in-memory fake instead of standing up SQLite.
@@ -240,12 +251,17 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		body = ""
 	}
 
-	history, err := d.issues.FetchRecentComments(ctx, ev.Thread, d.historyCount)
+	// History fetch routes to the source thread: PR-direct mentions
+	// (#37) carry a PR Source.Number while Thread holds the parent
+	// Issue, and Claude needs to see the PR conversation it is currently
+	// participating in, not the unrelated Issue history.
+	source := ev.ResolvedSource()
+	history, err := d.issues.FetchRecentComments(ctx, source, d.historyCount)
 	if err != nil {
 		// Same rationale as body: degrade to no history rather than fail
 		// the whole turn.
 		slog.WarnContext(ctx, "bot dispatch: fetch comments failed",
-			"thread", ev.Thread.String(), "error", err)
+			"thread", ev.Thread.String(), "source", source.String(), "error", err)
 		history = nil
 	}
 
@@ -271,11 +287,11 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("claude run %s: %w", ev.Thread.String(), err)
 	}
 
-	if err := d.poster.Post(ctx, ev.Thread, out.Reply); err != nil {
+	if err := d.postReply(ctx, ev, source, out.Reply); err != nil {
 		// We still managed to compute a reply but couldn't post it. Try
 		// the fallback so the user knows something went wrong.
 		d.postFallback(ctx, ev, "comment post", err)
-		return fmt.Errorf("post reply %s: %w", ev.Thread.String(), err)
+		return fmt.Errorf("post reply %s: %w", source.String(), err)
 	}
 
 	d.recordTurn(ctx, ev, state, throttleDecision, out)
@@ -291,6 +307,33 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		"output_tokens", out.OutputTokens,
 	)
 	return nil
+}
+
+// postReply dispatches the assistant reply to the right surface based on
+// SourceKind. PR review-line mentions go to
+// /pulls/{N}/comments/{review_comment_id}/replies so the answer lands in
+// the same diff thread the user asked from; everything else (Issue
+// conversation, PR conversation) goes through the standard
+// /issues/{N}/comments path. A poster that does not implement
+// ReviewReplyPoster silently degrades to the conversation comment — this
+// keeps tests that supply a minimal fakePoster passing while production
+// (IssueResponseClient) always implements both.
+func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source ThreadKey, body string) error {
+	if ev.SourceKind == SourceKindPRReviewLine && ev.ReviewContext.InReplyToID > 0 {
+		if rp, ok := d.poster.(ReviewReplyPoster); ok {
+			return rp.PostReviewReply(ctx, source, ev.ReviewContext.InReplyToID, body)
+		}
+		slog.WarnContext(ctx, "bot dispatch: poster does not support review replies, falling back to conversation post",
+			"thread", ev.Thread.String(), "source", source.String())
+	} else if ev.SourceKind == SourceKindPRReviewLine && ev.CommentID > 0 {
+		// Top-level review-line mention (not a reply to an existing
+		// thread). GitHub still accepts /comments/{id}/replies with the
+		// top-level comment's own id, so use CommentID as the anchor.
+		if rp, ok := d.poster.(ReviewReplyPoster); ok {
+			return rp.PostReviewReply(ctx, source, ev.CommentID, body)
+		}
+	}
+	return d.poster.Post(ctx, source, body)
 }
 
 // acquireProcessing flips the Project item's Status to the configured
@@ -373,7 +416,7 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent) (ThreadSt
 		now := d.now()
 		if costDecision.Action == CostCapSkipNotify {
 			notice := FormatCostCapNotice(d.costCap, state)
-			if err := d.poster.Post(ctx, ev.Thread, notice); err != nil {
+			if err := d.poster.Post(ctx, ev.ResolvedSource(), notice); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: cost cap notice post failed",
 					"thread", ev.Thread.String(), "error", err)
 			} else if err := d.guard.MarkCostCapNotified(ctx, ev.Thread, now); err != nil {
@@ -400,7 +443,7 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent) (ThreadSt
 		return state, false, throttleDecision, nil
 	case ThrottleSkipTurnCap:
 		if !throttleDecision.WarningAlreadyPosted {
-			if err := d.poster.Post(ctx, ev.Thread, FormatTurnCapWarning(d.throttle)); err != nil {
+			if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatTurnCapWarning(d.throttle)); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: turn cap warning post failed",
 					"thread", ev.Thread.String(), "error", err)
 			} else if err := d.guard.MarkWarningPosted(ctx, ev.Thread, d.now()); err != nil {
@@ -460,14 +503,16 @@ func (d *Dispatcher) recordTurn(ctx context.Context, ev MentionEvent, state Thre
 
 // postFallback attempts to post the user-facing warning. Errors here are
 // only logged; we cannot retry indefinitely and there is no further
-// channel to surface the failure to the user.
+// channel to surface the failure to the user. The fallback always lands
+// on ev.ResolvedSource so PR-direct mentions get their answer on the PR
+// thread instead of the (silent) parent Issue.
 func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage string, cause error) {
 	slog.WarnContext(ctx, "bot dispatch: stage failed, posting fallback",
 		"thread", ev.Thread.String(), "stage", stage, "error", cause)
 	if d.poster == nil {
 		return
 	}
-	if err := d.poster.Post(ctx, ev.Thread, FormatFallback()); err != nil {
+	if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatFallback()); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: fallback post failed",
 			"thread", ev.Thread.String(), "error", err)
 	}
