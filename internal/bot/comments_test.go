@@ -119,6 +119,38 @@ func TestComment_IsBot(t *testing.T) {
 	}
 }
 
+// TestComment_IssueNumber covers the repo-stream → thread mapping. A repo
+// stream comment carries `issue_url` like
+// https://api.github.com/repos/owner/repo/issues/123; the bot needs to parse
+// the trailing N to map back to a ThreadKey. PR review comments would
+// instead carry /pulls/, but the bot doesn't poll that endpoint per #12 scope.
+func TestComment_IssueNumber(t *testing.T) {
+	cases := []struct {
+		name   string
+		url    string
+		wantN  int
+		wantOk bool
+	}{
+		{"issue url", "https://api.github.com/repos/owner/repo/issues/42", 42, true},
+		{"pr-as-issue url", "https://api.github.com/repos/owner/repo/issues/9", 9, true},
+		{"large number", "https://api.github.com/repos/owner/repo/issues/100000", 100000, true},
+		{"empty url", "", 0, false},
+		{"no issues segment", "https://api.github.com/repos/owner/repo/pulls/12", 0, false},
+		{"trailing slash", "https://api.github.com/repos/owner/repo/issues/", 0, false},
+		{"non-numeric tail", "https://api.github.com/repos/owner/repo/issues/abc", 0, false},
+		{"zero number", "https://api.github.com/repos/owner/repo/issues/0", 0, false},
+		{"negative number", "https://api.github.com/repos/owner/repo/issues/-5", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Comment{IssueURL: tc.url}
+			n, ok := c.IssueNumber()
+			assert.Equal(t, tc.wantOk, ok)
+			assert.Equal(t, tc.wantN, n)
+		})
+	}
+}
+
 func TestExtractMentions_Filtering(t *testing.T) {
 	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
 	aliases := []string{"symphony"}
@@ -141,12 +173,15 @@ func TestExtractMentions_Filtering(t *testing.T) {
 	assert.Equal(t, "carol", events[1].AuthorLogin)
 }
 
-// TestCommentClient_FetchSince_200Decodes verifies a happy-path response
-// produces the expected Comment slice and captures both the new ETag and
-// X-Poll-Interval. It also asserts the request URL carries the `since` and
-// per_page query params, since misformatted queries silently return all
-// comments and would defeat diff polling.
-func TestCommentClient_FetchSince_200Decodes(t *testing.T) {
+// TestCommentClient_FetchRepoStream_200Decodes verifies a happy-path repo-
+// stream response decodes into Comment slice and captures both the new ETag
+// and X-Poll-Interval. It also asserts the URL targets
+// /repos/{repo}/issues/comments and carries since/per_page/sort=updated.
+//
+// Sort=updated direction=asc is mandatory because the poller uses
+// updated_at-driven `since` advancement; a desc sort would silently break
+// cursor monotonicity (#31 Decision Log point).
+func TestCommentClient_FetchRepoStream_200Decodes(t *testing.T) {
 	since := time.Date(2026, 5, 9, 10, 0, 0, 0, time.UTC)
 	var gotURL, gotIfNoneMatch string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -157,14 +192,14 @@ func TestCommentClient_FetchSince_200Decodes(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`[
-            {"id": 100, "body": "@symphony-bot-rengotaku hi", "html_url": "https://github.com/o/r/issues/1#issuecomment-100", "created_at": "2026-05-09T10:01:00Z", "user": {"login": "alice", "type": "User"}},
-            {"id": 101, "body": "not relevant", "html_url": "https://github.com/o/r/issues/1#issuecomment-101", "created_at": "2026-05-09T10:02:00Z", "user": {"login": "bob", "type": "User"}}
+            {"id": 100, "body": "@symphony hi", "html_url": "https://github.com/o/r/issues/1#issuecomment-100", "issue_url": "https://api.github.com/repos/owner/repo/issues/1", "created_at": "2026-05-09T10:01:00Z", "user": {"login": "alice", "type": "User"}},
+            {"id": 101, "body": "not relevant", "html_url": "https://github.com/o/r/issues/2#issuecomment-101", "issue_url": "https://api.github.com/repos/owner/repo/issues/2", "created_at": "2026-05-09T10:02:00Z", "user": {"login": "bob", "type": "User"}}
         ]`))
 	}))
 	defer srv.Close()
 
 	c := NewCommentClient(srv.Client()).withBaseURL(srv.URL)
-	res, err := c.FetchSince(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 1}, since, "old-etag")
+	res, err := c.FetchRepoStream(context.Background(), "owner/repo", since, "old-etag")
 
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, res.StatusCode)
@@ -173,17 +208,23 @@ func TestCommentClient_FetchSince_200Decodes(t *testing.T) {
 	assert.Equal(t, 60*time.Second, res.PollInterval)
 	require.Len(t, res.Comments, 2)
 	assert.Equal(t, int64(100), res.Comments[0].ID)
-	assert.Contains(t, gotURL, "/repos/owner/repo/issues/1/comments")
+	assert.Equal(t, "https://api.github.com/repos/owner/repo/issues/1", res.Comments[0].IssueURL)
+	n, ok := res.Comments[0].IssueNumber()
+	assert.True(t, ok)
+	assert.Equal(t, 1, n)
+	assert.Contains(t, gotURL, "/repos/owner/repo/issues/comments")
 	assert.Contains(t, gotURL, "since=2026-05-09T10%3A00%3A00Z")
 	assert.Contains(t, gotURL, "per_page=100")
+	assert.Contains(t, gotURL, "sort=updated")
+	assert.Contains(t, gotURL, "direction=asc")
 	assert.Equal(t, "old-etag", gotIfNoneMatch)
 }
 
-// TestCommentClient_FetchSince_304SkipsBody verifies that a 304 response
+// TestCommentClient_FetchRepoStream_304SkipsBody verifies that a 304 response
 // short-circuits decoding entirely. The handler intentionally writes a
 // non-JSON body that would fail json.Unmarshal if the client tried to read
-// it, which would make this test fail loudly on regression.
-func TestCommentClient_FetchSince_304SkipsBody(t *testing.T) {
+// it.
+func TestCommentClient_FetchRepoStream_304SkipsBody(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -194,7 +235,7 @@ func TestCommentClient_FetchSince_304SkipsBody(t *testing.T) {
 	defer srv.Close()
 
 	c := NewCommentClient(srv.Client()).withBaseURL(srv.URL)
-	res, err := c.FetchSince(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 1}, time.Time{}, `W/"prev"`)
+	res, err := c.FetchRepoStream(context.Background(), "owner/repo", time.Time{}, `W/"prev"`)
 
 	require.NoError(t, err)
 	assert.True(t, res.NotModified)
@@ -204,11 +245,11 @@ func TestCommentClient_FetchSince_304SkipsBody(t *testing.T) {
 	assert.Equal(t, int32(1), hits.Load())
 }
 
-// TestCommentClient_FetchSince_OmitsSinceWhenZero is a regression guard for
-// first-poll seeding: when caller passes time.Time{} we must NOT include
+// TestCommentClient_FetchRepoStream_OmitsSinceWhenZero is a regression guard
+// for first-poll seeding: when caller passes time.Time{} we must NOT include
 // `since=0001-01-01...` in the URL, because GitHub returns "validation
 // failed" on out-of-range timestamps.
-func TestCommentClient_FetchSince_OmitsSinceWhenZero(t *testing.T) {
+func TestCommentClient_FetchRepoStream_OmitsSinceWhenZero(t *testing.T) {
 	var gotURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotURL = r.URL.String()
@@ -218,7 +259,7 @@ func TestCommentClient_FetchSince_OmitsSinceWhenZero(t *testing.T) {
 	defer srv.Close()
 
 	c := NewCommentClient(srv.Client()).withBaseURL(srv.URL)
-	_, err := c.FetchSince(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 1}, time.Time{}, "")
+	_, err := c.FetchRepoStream(context.Background(), "owner/repo", time.Time{}, "")
 	require.NoError(t, err)
 
 	assert.NotContains(t, gotURL, "since=")

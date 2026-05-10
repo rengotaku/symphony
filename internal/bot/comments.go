@@ -45,13 +45,55 @@ func ContainsMention(s string, aliases []string) bool {
 // Comment is the subset of GitHub's issue-comment payload the bot needs.
 // Field tags match https://docs.github.com/en/rest/issues/comments?#list-issue-comments
 // so json.Unmarshal can decode the API response directly.
+//
+// IssueURL is the API URL of the parent issue/PR
+// (e.g. https://api.github.com/repos/owner/repo/issues/123). The repo-stream
+// endpoint returns it on every comment so the poller can map a comment back
+// to its containing thread without a second round-trip; the per-thread
+// endpoint also includes it harmlessly.
 type Comment struct {
 	ID        int64        `json:"id"`
 	Body      string       `json:"body"`
 	HTMLURL   string       `json:"html_url"`
+	IssueURL  string       `json:"issue_url"`
 	CreatedAt time.Time    `json:"created_at"`
 	UpdatedAt time.Time    `json:"updated_at"`
 	User      *CommentUser `json:"user,omitempty"`
+}
+
+// IssueNumber returns the issue/PR number embedded in c.IssueURL, parsed as
+// the trailing /issues/{N} segment. Returns (0, false) if the URL is empty
+// or malformed; callers must drop the comment in that case rather than
+// guessing at the number.
+//
+// Both real issue comments and PR conversation comments share this URL
+// scheme. Review-line comments don't (they live under /pulls/), but the bot
+// does not poll that endpoint per parent #12 scope.
+func (c *Comment) IssueNumber() (int, bool) {
+	return parseIssueNumberFromURL(c.IssueURL)
+}
+
+// parseIssueNumberFromURL extracts the trailing /issues/{N} segment from a
+// GitHub issue API URL. The split is on the literal "/issues/" so PR URLs
+// (which also live under that path) work transparently.
+func parseIssueNumberFromURL(u string) (int, bool) {
+	if u == "" {
+		return 0, false
+	}
+	const sep = "/issues/"
+	idx := strings.LastIndex(u, sep)
+	if idx < 0 {
+		return 0, false
+	}
+	tail := u[idx+len(sep):]
+	if tail == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(tail)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // CommentUser is the trimmed `user` object on a comment.
@@ -164,19 +206,26 @@ func (c *CommentClient) withBaseURL(u string) *CommentClient {
 	return c
 }
 
-// FetchSince retrieves issue comments newer than `since` for one thread. An
-// empty etag disables If-None-Match (first call). A zero `since` skips the
-// since query parameter entirely, which makes the API return up to per_page
-// most-recent comments — callers should avoid this except on first poll
-// where they intend to seed the cursor and discard the body.
-func (c *CommentClient) FetchSince(ctx context.Context, thread ThreadKey, since time.Time, etag string) (*FetchResult, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", c.baseURL, thread.NameWithOwner, thread.Number)
+// FetchRepoStream retrieves all issue/PR comments newer than `since` across
+// the entire repo via /repos/{owner}/{repo}/issues/comments. This is the
+// poll path adopted by parent #12 Decision Log (6) update: one request per
+// repository per cycle scales as O(repos) rather than O(threads).
+//
+// An empty etag disables If-None-Match (first call). A zero `since` skips
+// the since query parameter — callers should avoid this except on first
+// poll where they intend to seed the cursor and discard the body. Comments
+// are returned sorted ascending by `updated_at` so the caller can advance a
+// monotonic per-repo cursor.
+func (c *CommentClient) FetchRepoStream(ctx context.Context, repo string, since time.Time, etag string) (*FetchResult, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/issues/comments", c.baseURL, repo)
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("parse url: %w", err)
 	}
 	q := u.Query()
 	q.Set("per_page", "100")
+	q.Set("sort", "updated")
+	q.Set("direction", "asc")
 	if !since.IsZero() {
 		q.Set("since", since.UTC().Format(time.RFC3339))
 	}
@@ -194,7 +243,7 @@ func (c *CommentClient) FetchSince(ctx context.Context, thread ThreadKey, since 
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("comments request: %w", err)
+		return nil, fmt.Errorf("repo-stream request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -210,9 +259,6 @@ func (c *CommentClient) FetchSince(ctx context.Context, thread ThreadKey, since 
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		// Per GitHub's docs a 304 leaves the previous ETag valid. Some test
-		// servers still echo it back, but real GitHub does not — so preserve
-		// the inbound etag for the cursor write when the response omits it.
 		if fr.NewETag == "" {
 			fr.NewETag = etag
 		}
@@ -221,14 +267,14 @@ func (c *CommentClient) FetchSince(ctx context.Context, thread ThreadKey, since 
 	case http.StatusOK:
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return nil, fmt.Errorf("read comments body: %w", err)
+			return nil, fmt.Errorf("read repo-stream body: %w", err)
 		}
 		if err := json.Unmarshal(body, &fr.Comments); err != nil {
-			return nil, fmt.Errorf("decode comments: %w", err)
+			return nil, fmt.Errorf("decode repo-stream: %w", err)
 		}
 		return fr, nil
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return nil, fmt.Errorf("comments fetch %s/%d: status=%d body=%s", thread.NameWithOwner, thread.Number, resp.StatusCode, string(body))
+		return nil, fmt.Errorf("repo-stream fetch %s: status=%d body=%s", repo, resp.StatusCode, string(body))
 	}
 }

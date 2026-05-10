@@ -116,6 +116,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// issues so replies are attributed to the bot identity.
 	botProjects := projects.NewClient(cfg.GHClassicToken)
 	threads := bot.NewThreadStore(store.DB())
+	repoCursors := bot.NewRepoStore(store.DB())
 	comments := bot.NewCommentClient(hc)
 
 	home, err := os.UserHomeDir()
@@ -137,7 +138,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		ProjectStatusProcessing: cfg.BotProjectStatusProcessing,
 		BotName:                 cfg.BotName,
 	})
-	started, done := bot.StartWithComments(ctx, botProjects, cfg, threads, comments, sink)
+	started, done := bot.StartWithComments(ctx, botProjects, cfg, repoCursors, comments, sink)
 	if !started {
 		return nil, nil
 	}
