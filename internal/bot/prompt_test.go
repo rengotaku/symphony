@@ -13,15 +13,16 @@ func TestBuildPrompt_IncludesSystemRoleAndTrigger(t *testing.T) {
 		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
 		IssueTitle: "Investigate intermittent 500s",
 		IssueBody:  "Some 500s on /api/v1/foo",
+		BotName:    "symphony-bot-rengotaku",
 		Trigger: MentionEvent{
 			AuthorLogin: "alice",
 			CommentID:   100,
-			Body:        "@symphony-bot-rengotaku what could cause this?",
+			Body:        "@symphony what could cause this?",
 			CreatedAt:   time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC),
 		},
 	}
 	prompt := BuildPrompt(ctx)
-	assert.Contains(t, prompt, "symphony-bot-rengotaku", "system role names the bot")
+	assert.Contains(t, prompt, "symphony-bot-rengotaku", "system role names the bot from BotName")
 	assert.Contains(t, prompt, "Q&A only", "system role declares Q&A constraint")
 	assert.Contains(t, prompt, "MUST NOT", "system role forbids state-changing actions")
 	assert.Contains(t, prompt, "owner/repo#42", "thread key surfaced")
@@ -29,6 +30,30 @@ func TestBuildPrompt_IncludesSystemRoleAndTrigger(t *testing.T) {
 	assert.Contains(t, prompt, "Some 500s on /api/v1/foo", "issue body surfaced")
 	assert.Contains(t, prompt, "@alice", "trigger author surfaced")
 	assert.Contains(t, prompt, "what could cause this?", "trigger body surfaced")
+}
+
+// TestBuildPrompt_BotNameConfigurable verifies that swapping BotName changes
+// the bot identity rendered into the system role. This is the test seam for
+// #29: bot name must be config-driven, not hardcoded.
+func TestBuildPrompt_BotNameConfigurable(t *testing.T) {
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "o/r", Number: 1},
+		BotName: "alice-bot-acme",
+		Trigger: MentionEvent{CommentID: 1, Body: "@alice ping"},
+	})
+	assert.Contains(t, prompt, "alice-bot-acme", "config-supplied bot name must be rendered")
+	assert.NotContains(t, prompt, "symphony-bot-rengotaku", "no hardcoded bot name leaks through")
+}
+
+// TestBuildPrompt_BotNameEmptyFallback covers the safety net: if config did
+// not supply a bot name (test or partial wiring), the prompt still renders
+// without a stray "**" that would unbalance the markdown.
+func TestBuildPrompt_BotNameEmptyFallback(t *testing.T) {
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "o/r", Number: 1},
+		Trigger: MentionEvent{CommentID: 1, Body: "@symphony ping"},
+	})
+	assert.Contains(t, prompt, "the assistant", "empty BotName falls back to a generic label")
 }
 
 func TestBuildPrompt_DropsBotComments(t *testing.T) {

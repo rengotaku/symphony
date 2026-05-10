@@ -19,12 +19,17 @@ const PromptCommentBodyMaxChars = 1000
 // IssueContext is the read-only thread state the prompt builder needs.
 // IssueBody / IssueTitle come from the issue endpoint; History is the most
 // recent comments newest-last (so the LLM reads them in chronological order).
+//
+// BotName is the GitHub App's bot login (without the `[bot]` suffix). It is
+// rendered into the system role so the model addresses itself by the right
+// identity. Empty is tolerated and falls back to a generic label.
 type IssueContext struct {
 	Thread     ThreadKey
 	IssueTitle string
 	IssueBody  string
 	History    []Comment
 	Trigger    MentionEvent
+	BotName    string
 }
 
 // BuildPrompt assembles the Q&A prompt that gets piped to `claude -p` over
@@ -42,7 +47,7 @@ type IssueContext struct {
 //     from the History slice.
 func BuildPrompt(ctx IssueContext) string {
 	var sb strings.Builder
-	sb.WriteString(systemRole)
+	sb.WriteString(systemRole(ctx.BotName))
 	sb.WriteString("\n\n")
 
 	fmt.Fprintf(&sb, "## Thread: %s\n\n", ctx.Thread.String())
@@ -74,9 +79,18 @@ func BuildPrompt(ctx IssueContext) string {
 // Q&A-only constraint because claude will otherwise default to its
 // implementation-helper behaviour and may try to git push if the prompt
 // happens to mention "fix this".
-const systemRole = `# Role
+//
+// botName is configurable per deployment (cfg.BotName). When empty, the
+// model is told its identity is "the assistant" — production wiring should
+// always pass a real login.
+func systemRole(botName string) string {
+	name := strings.TrimSpace(botName)
+	if name == "" {
+		name = "the assistant"
+	}
+	return fmt.Sprintf(`# Role
 
-You are **symphony-bot-rengotaku**, a GitHub bot that answers questions on issues and PRs.
+You are **%s**, a GitHub bot that answers questions on issues and PRs.
 
 ## Mode: Q&A only
 
@@ -84,8 +98,9 @@ You are **symphony-bot-rengotaku**, a GitHub bot that answers questions on issue
 - Reply with a short, helpful answer.
 - You MAY read files in the worktree to ground the answer.
 - You MUST NOT modify, commit, push, or open / merge / close any PR.
-- You MUST NOT run ` + "`git push`" + `, ` + "`gh pr create`" + `, ` + "`gh pr merge`" + `, or any state-changing GitHub command.
-- If the user asks you to make code changes, politely explain that this thread is in Q&A mode and link them to the parent issue.`
+- You MUST NOT run `+"`git push`"+`, `+"`gh pr create`"+`, `+"`gh pr merge`"+`, or any state-changing GitHub command.
+- If the user asks you to make code changes, politely explain that this thread is in Q&A mode and link them to the parent issue.`, name)
+}
 
 // selectHistory removes bot comments and the trigger comment, then keeps
 // the last PromptMaxHistory entries. The trigger is excluded so it is not

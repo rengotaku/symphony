@@ -12,51 +12,91 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestContainsMention_Positive covers the boundary cases the issue's DoD
-// calls out: end of body, end of line, after whitespace, after punctuation.
+// TestContainsMention_Positive covers #29's strict rule: the comment's first
+// line, trimmed, equals "@" + one of the configured aliases exactly. Aliases
+// in config are bare ("symphony", "s") and the matcher prepends "@".
 func TestContainsMention_Positive(t *testing.T) {
+	aliases := []string{"symphony", "s"}
 	cases := []struct {
 		name string
 		body string
 	}{
-		{"plain", "hi @symphony-bot-rengotaku please look"},
-		{"trailing space", "@symphony-bot-rengotaku "},
-		{"start of body", "@symphony-bot-rengotaku at the very start"},
-		{"end of body", "look at this @symphony-bot-rengotaku"},
-		{"newline boundary", "first line\n@symphony-bot-rengotaku\nbye"},
-		{"trailing punct comma", "thanks @symphony-bot-rengotaku, please review"},
-		{"trailing punct period", "ping @symphony-bot-rengotaku."},
-		{"trailing punct exclaim", "yo @symphony-bot-rengotaku!"},
-		{"trailing punct colon", "@symphony-bot-rengotaku: any thoughts?"},
-		{"japanese trailing", "@symphony-bot-rengotakuさん"},
+		{"first line @symphony only", "@symphony"},
+		{"first line @symphony with trailing newline", "@symphony\n"},
+		{"first line @symphony with leading whitespace", "  @symphony  "},
+		{"first line @s short alias", "@s"},
+		{"first line @symphony then body lines", "@symphony\nplease look at this"},
+		{"first line @s then body lines", "@s\nquick question"},
+		{"crlf newline", "@symphony\r\nbody"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.True(t, ContainsMention(tc.body), "expected mention match in %q", tc.body)
+			assert.True(t, ContainsMention(tc.body, aliases), "expected mention match in %q", tc.body)
 		})
 	}
 }
 
-// TestContainsMention_Negative covers the explicit "must not match" cases:
-// hyphenated bot username extensions, alphanumeric extensions, and mid-word
-// `@` (which GitHub itself does not treat as a mention).
+// TestContainsMention_LegacyAtPrefix verifies backward-compat: aliases in
+// config that already include the "@" prefix still match correctly. The
+// matcher strips the leading "@" before re-prepending it, so the result is
+// idempotent regardless of whether the operator wrote "symphony" or
+// "@symphony".
+func TestContainsMention_LegacyAtPrefix(t *testing.T) {
+	assert.True(t, ContainsMention("@symphony", []string{"@symphony"}))
+	assert.True(t, ContainsMention("@s", []string{"@s"}))
+	assert.True(t, ContainsMention("@symphony", []string{"symphony"}))
+}
+
+// TestContainsMention_Negative ensures we do not trigger on partial matches,
+// alias mixed with text on the first line, alias on subsequent lines, or
+// when the comment forgets the "@".
 func TestContainsMention_Negative(t *testing.T) {
+	aliases := []string{"symphony", "s"}
 	cases := []struct {
 		name string
 		body string
 	}{
-		{"hyphen extension", "ping @symphony-bot-rengotaku-foo"},
-		{"alphanumeric extension", "ping @symphony-bot-rengotakuextra"},
-		{"midword at", "lookatthis foo@symphony-bot-rengotaku"},
-		{"different bot", "@symphony-bot-someoneelse"},
-		{"mention without at", "symphony-bot-rengotaku is the bot"},
-		{"empty", ""},
+		{"alias with extra text on first line", "@symphony hello"},
+		{"alias mid first line", "hi @symphony please look"},
+		{"alias on second line", "first line\n@symphony"},
+		{"alias on third line", "first\nsecond\n@symphony"},
+		{"old long alias not registered", "@symphony-bot-rengotaku"},
+		{"different alias", "@otherbot"},
+		{"first line is alias prefix", "@symphonybot"},
+		{"missing @ prefix in comment", "symphony"},
+		{"empty body", ""},
+		{"only newlines", "\n\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.False(t, ContainsMention(tc.body), "did not expect mention match in %q", tc.body)
+			assert.False(t, ContainsMention(tc.body, aliases), "did not expect mention match in %q", tc.body)
 		})
 	}
+}
+
+// TestContainsMention_AliasReconfig verifies that changing the alias list
+// changes which bodies trigger — old aliases stop triggering, new aliases
+// start. This exercises the config-driven contract from #29.
+func TestContainsMention_AliasReconfig(t *testing.T) {
+	old := []string{"symphony"}
+	new_ := []string{"bot"}
+
+	body := "@symphony"
+	assert.True(t, ContainsMention(body, old))
+	assert.False(t, ContainsMention(body, new_), "old alias should no longer trigger after reconfig")
+
+	body2 := "@bot"
+	assert.False(t, ContainsMention(body2, old))
+	assert.True(t, ContainsMention(body2, new_))
+}
+
+// TestContainsMention_EmptyAliasList: with no aliases, nothing triggers.
+// `@-only` and bare-`@` entries are also skipped silently.
+func TestContainsMention_EmptyAliasList(t *testing.T) {
+	assert.False(t, ContainsMention("@symphony", nil))
+	assert.False(t, ContainsMention("@symphony", []string{}))
+	assert.False(t, ContainsMention("@symphony", []string{""}))
+	assert.False(t, ContainsMention("@symphony", []string{"@"}))
 }
 
 // TestComment_IsBot covers Decision Log #13: detect by author.type or `[bot]`
@@ -81,16 +121,17 @@ func TestComment_IsBot(t *testing.T) {
 
 func TestExtractMentions_Filtering(t *testing.T) {
 	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	aliases := []string{"symphony"}
 	comments := []Comment{
-		{ID: 1, Body: "@symphony-bot-rengotaku old comment", User: &CommentUser{Login: "alice"}},
-		{ID: 2, Body: "no mention here", User: &CommentUser{Login: "bob"}},
-		{ID: 3, Body: "@symphony-bot-rengotaku echo", User: &CommentUser{Login: "alice"}},
-		{ID: 4, Body: "@symphony-bot-rengotaku from a bot", User: &CommentUser{Login: "symphony-bot-rengotaku[bot]", Type: "Bot"}},
-		{ID: 5, Body: "@symphony-bot-rengotaku-foo not a real mention", User: &CommentUser{Login: "alice"}},
-		{ID: 6, Body: "Hi @symphony-bot-rengotaku!", User: &CommentUser{Login: "carol"}},
+		{ID: 1, Body: "@symphony old comment", User: &CommentUser{Login: "alice"}},                        // dropped: ID <= min
+		{ID: 2, Body: "no mention here", User: &CommentUser{Login: "bob"}},                                // dropped: no mention
+		{ID: 3, Body: "@symphony", User: &CommentUser{Login: "alice"}},                                    // kept
+		{ID: 4, Body: "@symphony", User: &CommentUser{Login: "symphony-bot-rengotaku[bot]", Type: "Bot"}}, // dropped: bot
+		{ID: 5, Body: "Hi @symphony!", User: &CommentUser{Login: "alice"}},                                // dropped: alias mid-line
+		{ID: 6, Body: "@symphony\nquestion", User: &CommentUser{Login: "carol"}},                          // kept
 	}
 
-	events := ExtractMentions(thread, comments, 1)
+	events := ExtractMentions(thread, comments, 1, aliases)
 
 	require.Len(t, events, 2)
 	assert.Equal(t, int64(3), events[0].CommentID)

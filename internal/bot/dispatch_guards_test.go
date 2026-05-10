@@ -132,10 +132,10 @@ func TestDispatcher_BotComment_NotEvenSeen(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			comments := []Comment{{
 				ID:   100,
-				Body: "@symphony-bot-rengotaku ping",
+				Body: "@symphony",
 				User: c.user,
 			}}
-			out := ExtractMentions(thread, comments, 0)
+			out := ExtractMentions(thread, comments, 0, []string{"@symphony"})
 			assert.Empty(t, out, "bot-authored mentions must be filtered out before the dispatcher sees them")
 		})
 	}

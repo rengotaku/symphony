@@ -56,9 +56,10 @@ func (LogSink) Handle(ctx context.Context, ev MentionEvent) error {
 
 // Poller watches Project v2 items whose Status is Backlog or In Review and
 // surfaces them as bot Items. It then polls each thread's comments with
-// diff polling (since= + ETag) and dispatches detected `@symphony-bot-rengotaku`
-// mentions to the configured MentionSink. Claude session continuation is
-// added in a later sub-issue.
+// diff polling (since= + ETag) and dispatches detected mentions (matching
+// any configured BotMentionAliases per #29's first-line-only rule) to the
+// configured MentionSink. Claude session continuation is added in a later
+// sub-issue.
 type Poller struct {
 	client   ProjectClient
 	cfg      *config.Config
@@ -219,10 +220,11 @@ func (p *Poller) pollThread(ctx context.Context, item Item) {
 		return
 	}
 
-	events := ExtractMentions(thread, res.Comments, st.LastSeenCommentID)
+	events := ExtractMentions(thread, res.Comments, st.LastSeenCommentID, p.cfg.BotMentionAliases)
 	for i := range events {
 		events[i].IssueTitle = item.Title
 		events[i].ItemStatusOptionID = item.StatusOptionID
+		events[i].ProjectItemID = item.ProjectItemID
 		if err := p.sink.Handle(ctx, events[i]); err != nil {
 			slog.WarnContext(ctx, "bot mention sink failed", "thread", thread.String(), "comment_id", events[i].CommentID, "error", err)
 		}

@@ -66,9 +66,28 @@ type Config struct {
 	// before the cap fires — comfortably above the turn-count cap.
 	BotTokenCapInput  int64 `env:"SYMPHONY_BOT_TOKEN_CAP_INPUT,default=500000"`
 	BotTokenCapOutput int64 `env:"SYMPHONY_BOT_TOKEN_CAP_OUTPUT,default=100000"`
-	Runner            RunnerConfig
-	Sandbox           SandboxConfig
-	GithubApp         GithubAppConfig
+	// BotMentionAliases is the list of bare aliases (without leading "@")
+	// that trigger the bot when they appear alone on the first line of a
+	// comment (#29). The matcher always prepends "@" before comparing, so
+	// config carries clean strings like ["symphony", "s"] and the rule
+	// "@ is mandatory in the actual comment" is enforced in code rather
+	// than spread across config entries. Env override accepts CSV:
+	// SYMPHONY_BOT_MENTION_ALIASES="symphony,s".
+	BotMentionAliases []string `env:"SYMPHONY_BOT_MENTION_ALIASES,default=symphony"`
+	// BotName is the GitHub App's bot login (e.g. "symphony-bot-rengotaku")
+	// without the "[bot]" suffix. Used as the bot's identity in the system
+	// prompt so the model addresses itself by the right name. Required when
+	// BotEnabled=true (validated at daemon startup).
+	BotName string `env:"SYMPHONY_BOT_NAME"`
+	// BotProjectStatusProcessing is the Single Select option ID that the
+	// dispatcher transitions to while running Q&A so concurrent mentions on
+	// the same thread are excluded. The option must be created manually in
+	// Project v2 (Decision Log #14). No default — the daemon errors at
+	// startup when BotEnabled=true and this is unset.
+	BotProjectStatusProcessing string `env:"SYMPHONY_BOT_PROJECT_STATUS_PROCESSING"`
+	Runner                     RunnerConfig
+	Sandbox                    SandboxConfig
+	GithubApp                  GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -145,13 +164,16 @@ type tomlFile struct {
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
 	Bot struct {
-		Enabled           *bool  `toml:"enabled"`
-		Interval          string `toml:"interval"`
-		Cooldown          string `toml:"cooldown"`
-		MaxTurnsPerWindow int    `toml:"max_turns_per_window"`
-		TurnWindow        string `toml:"turn_window"`
-		TokenCapInput     int64  `toml:"token_cap_input"`
-		TokenCapOutput    int64  `toml:"token_cap_output"`
+		Enabled                 *bool    `toml:"enabled"`
+		Interval                string   `toml:"interval"`
+		Cooldown                string   `toml:"cooldown"`
+		MaxTurnsPerWindow       int      `toml:"max_turns_per_window"`
+		TurnWindow              string   `toml:"turn_window"`
+		TokenCapInput           int64    `toml:"token_cap_input"`
+		TokenCapOutput          int64    `toml:"token_cap_output"`
+		MentionAliases          []string `toml:"mention_aliases"`
+		Name                    string   `toml:"bot_name"`
+		ProjectStatusProcessing string   `toml:"project_status_processing"`
 	} `toml:"bot"`
 }
 
@@ -210,6 +232,9 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlDuration("SYMPHONY_BOT_TURN_WINDOW", tf.Bot.TurnWindow, &cfg.BotTurnWindow)
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_INPUT", tf.Bot.TokenCapInput, &cfg.BotTokenCapInput)
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_OUTPUT", tf.Bot.TokenCapOutput, &cfg.BotTokenCapOutput)
+	applyTomlStringSlice("SYMPHONY_BOT_MENTION_ALIASES", tf.Bot.MentionAliases, &cfg.BotMentionAliases)
+	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
+	applyTomlString("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING", tf.Bot.ProjectStatusProcessing, &cfg.BotProjectStatusProcessing)
 
 	return &cfg, nil
 }
@@ -253,6 +278,15 @@ func applyTomlInt64(envName string, tomlValue int64, target *int64) {
 // corresponding env var is unset and the toml value is non-empty.
 func applyTomlString(envName, tomlValue string, target *string) {
 	if os.Getenv(envName) != "" || tomlValue == "" {
+		return
+	}
+	*target = tomlValue
+}
+
+// applyTomlStringSlice writes the toml-sourced slice to target only when the
+// corresponding env var is unset and the toml value is non-empty.
+func applyTomlStringSlice(envName string, tomlValue []string, target *[]string) {
+	if os.Getenv(envName) != "" || len(tomlValue) == 0 {
 		return
 	}
 	*target = tomlValue

@@ -96,10 +96,63 @@ func sampleEvent() MentionEvent {
 		Thread:             ThreadKey{NameWithOwner: "owner/repo", Number: 7},
 		CommentID:          100,
 		AuthorLogin:        "alice",
-		Body:               "@symphony-bot-rengotaku ping",
+		Body:               "@symphony\nping",
 		CreatedAt:          time.Now(),
 		IssueTitle:         "Test issue",
 		ItemStatusOptionID: config.StatusBacklog,
+		ProjectItemID:      "PVTI_test_item",
+	}
+}
+
+// fakeProjectStatusUpdater records every UpdateStatus call so tests can
+// assert the Processing transition order. failOn picks the 1-based call
+// index that should return an error (0 disables).
+type fakeProjectStatusUpdater struct {
+	mu     sync.Mutex
+	calls  []fakeStatusCall
+	failOn int
+	err    error
+}
+
+type fakeStatusCall struct {
+	ProjectID string
+	ItemID    string
+	FieldID   string
+	OptionID  string
+}
+
+func (f *fakeProjectStatusUpdater) UpdateStatus(_ context.Context, projectID, itemID, fieldID, optionID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeStatusCall{ProjectID: projectID, ItemID: itemID, FieldID: fieldID, OptionID: optionID})
+	if f.failOn > 0 && len(f.calls) == f.failOn {
+		if f.err != nil {
+			return f.err
+		}
+		return errors.New("status update boom")
+	}
+	return nil
+}
+
+func (f *fakeProjectStatusUpdater) snapshot() []fakeStatusCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]fakeStatusCall, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
+func dispatchDepsWithStatus(sess *fakeSessionResolver, wt *fakeWorktreeResolver, iss *fakeIssues, run *fakeRunner, poster *fakePoster, ps *fakeProjectStatusUpdater) DispatcherDeps {
+	return DispatcherDeps{
+		Sessions:                sess,
+		Worktrees:               wt,
+		Issues:                  iss,
+		Runner:                  run,
+		Poster:                  poster,
+		ProjectStatus:           ps,
+		ProjectID:               "PVT_proj",
+		StatusFieldID:           "PVTSSF_status",
+		ProjectStatusProcessing: "OPT_processing",
 	}
 }
 
@@ -258,6 +311,150 @@ func TestSessionResolver_DetectsFreshSessionOnFirstCall(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "minted-uuid", id)
 	assert.False(t, isResume, "first call must be reported as fresh, not resume")
+}
+
+// TestDispatcher_Processing_TransitionsAndRestores verifies #29's
+// happy-path: Status flips to Processing before Q&A and back to the
+// original after a successful reply.
+func TestDispatcher_Processing_TransitionsAndRestores(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+	ps := &fakeProjectStatusUpdater{}
+
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	calls := ps.snapshot()
+	require.Len(t, calls, 2, "expected one transition to Processing and one restore")
+	assert.Equal(t, "OPT_processing", calls[0].OptionID, "first transition must be to Processing")
+	assert.Equal(t, "PVT_proj", calls[0].ProjectID)
+	assert.Equal(t, "PVTI_test_item", calls[0].ItemID)
+	assert.Equal(t, "PVTSSF_status", calls[0].FieldID)
+	assert.Equal(t, config.StatusBacklog, calls[1].OptionID, "restore must target the event's original status")
+	assert.Equal(t, "PVTI_test_item", calls[1].ItemID)
+}
+
+// TestDispatcher_Processing_RestoresInReviewStatus verifies the original
+// Status is preserved per-event: an In Review item must restore to In
+// Review, not a hardcoded Backlog default.
+func TestDispatcher_Processing_RestoresInReviewStatus(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+	ps := &fakeProjectStatusUpdater{}
+
+	ev := sampleEvent()
+	ev.ItemStatusOptionID = config.StatusInReview
+
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	calls := ps.snapshot()
+	require.Len(t, calls, 2)
+	assert.Equal(t, "OPT_processing", calls[0].OptionID)
+	assert.Equal(t, config.StatusInReview, calls[1].OptionID, "restore must preserve In Review")
+}
+
+// TestDispatcher_Processing_RestoresOnRunFailure verifies the defer-restore
+// fires when claude crashes — the item must not be left stuck in Processing.
+func TestDispatcher_Processing_RestoresOnRunFailure(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{err: errors.New("claude crashed")}
+	poster := &fakePoster{}
+	ps := &fakeProjectStatusUpdater{}
+
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err, "Handle returns the underlying error")
+
+	calls := ps.snapshot()
+	require.Len(t, calls, 2, "restore must fire even on failure")
+	assert.Equal(t, "OPT_processing", calls[0].OptionID)
+	assert.Equal(t, config.StatusBacklog, calls[1].OptionID)
+}
+
+// TestDispatcher_Processing_TransitionFailureAbortsRun: when the initial
+// Processing transition fails, Q&A must NOT proceed (#29: 排他制御が崩れる
+// ため早期 abort). The fallback comment is posted so the user knows.
+func TestDispatcher_Processing_TransitionFailureAbortsRun(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "should-never-post"}}
+	poster := &fakePoster{}
+	ps := &fakeProjectStatusUpdater{failOn: 1, err: errors.New("graphql forbidden")}
+
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	err := d.Handle(context.Background(), sampleEvent())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "processing transition")
+	require.Empty(t, run.inputs, "claude must not run when Processing transition fails")
+	require.Len(t, ps.snapshot(), 1, "no restore call when initial transition failed")
+	require.Len(t, poster.posts, 1, "user-facing fallback should be posted")
+	assert.Contains(t, poster.posts[0], "応答生成に失敗")
+}
+
+// TestDispatcher_Processing_DisabledWhenStatusUpdaterMissing: legacy callers
+// that constructed DispatcherDeps without ProjectStatus must keep working.
+func TestDispatcher_Processing_DisabledWhenStatusUpdaterMissing(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	require.Len(t, run.inputs, 1)
+	require.Len(t, poster.posts, 1)
+}
+
+// TestDispatcher_Processing_SkippedWhenAlreadyProcessing guards against a
+// (rare) race where the event was generated for an item already in
+// Processing — we must not transition or restore in that case to avoid
+// flapping.
+func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+	ps := &fakeProjectStatusUpdater{}
+
+	ev := sampleEvent()
+	ev.ItemStatusOptionID = "OPT_processing" // matches ProjectStatusProcessing
+
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	require.NoError(t, d.Handle(context.Background(), ev))
+	assert.Empty(t, ps.snapshot(), "no transition/restore when already Processing")
+}
+
+// TestDispatcher_Processing_SkippedWhenItemIDMissing: a synthesized event
+// without ProjectItemID must not attempt a transition.
+func TestDispatcher_Processing_SkippedWhenItemIDMissing(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+	ps := &fakeProjectStatusUpdater{}
+
+	ev := sampleEvent()
+	ev.ProjectItemID = ""
+
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	require.NoError(t, d.Handle(context.Background(), ev))
+	assert.Empty(t, ps.snapshot(), "no transition without ProjectItemID")
 }
 
 // dispatchFakeSessionStore is a tiny in-memory SessionStore so the resolver tests

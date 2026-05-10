@@ -77,9 +77,10 @@ func (f *fakeProjectClient) filterIsNil() bool {
 
 func botTestConfig() *config.Config {
 	return &config.Config{
-		ProjectID:       "proj-id",
-		BotEnabled:      true,
-		BotPollInterval: 100 * time.Millisecond,
+		ProjectID:         "proj-id",
+		BotEnabled:        true,
+		BotPollInterval:   100 * time.Millisecond,
+		BotMentionAliases: []string{"symphony"},
 	}
 }
 
