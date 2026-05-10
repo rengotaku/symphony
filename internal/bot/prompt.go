@@ -23,8 +23,12 @@ const PromptCommentBodyMaxChars = 1000
 // BotName is the GitHub App's bot login (without the `[bot]` suffix). It is
 // rendered into the system role so the model addresses itself by the right
 // identity. Empty is tolerated and falls back to a generic label.
+//
+// Mode selects the bot's operational role: Issue Ops (Backlog), PR Ops (In
+// Review), or empty (legacy Q&A-only fallback for tests / pre-#30 callers).
 type IssueContext struct {
 	Thread     ThreadKey
+	Mode       Mode
 	IssueTitle string
 	IssueBody  string
 	History    []Comment
@@ -47,7 +51,7 @@ type IssueContext struct {
 //     from the History slice.
 func BuildPrompt(ctx IssueContext) string {
 	var sb strings.Builder
-	sb.WriteString(systemRole(ctx.BotName))
+	sb.WriteString(systemRole(ctx.Mode, ctx.BotName))
 	sb.WriteString("\n\n")
 
 	fmt.Fprintf(&sb, "## Thread: %s\n\n", ctx.Thread.String())
@@ -75,20 +79,34 @@ func BuildPrompt(ctx IssueContext) string {
 	return sb.String()
 }
 
-// systemRole is the bot's persona. It is intentionally explicit about the
-// Q&A-only constraint because claude will otherwise default to its
-// implementation-helper behaviour and may try to git push if the prompt
-// happens to mention "fix this".
+// systemRole is the bot's persona. It dispatches on Mode (#30): Issue Ops
+// (Backlog) and PR Ops (In Review) get distinct capability lists; empty
+// Mode falls back to the legacy Q&A-only role so pre-#30 tests and any
+// caller that has not migrated still produce a safe (read-only) prompt.
 //
 // botName is configurable per deployment (cfg.BotName). When empty, the
 // model is told its identity is "the assistant" — production wiring should
 // always pass a real login.
-func systemRole(botName string) string {
+func systemRole(mode Mode, botName string) string {
 	name := strings.TrimSpace(botName)
 	if name == "" {
 		name = "the assistant"
 	}
-	return fmt.Sprintf(`# Role
+	switch mode {
+	case ModeIssueOps:
+		return fmt.Sprintf(issueOpsRoleTemplate, name)
+	case ModePROps:
+		return fmt.Sprintf(prOpsRoleTemplate, name)
+	default:
+		return fmt.Sprintf(qaRoleTemplate, name)
+	}
+}
+
+// qaRoleTemplate is the legacy Q&A-only role. Used as a fallback when Mode
+// is empty (pre-#30 callers, tests). Q&A is also implicitly available
+// inside Issue Ops and PR Ops — the templates below explicitly tell the
+// model "if the user is just asking a question, answer in text".
+const qaRoleTemplate = `# Role
 
 You are **%s**, a GitHub bot that answers questions on issues and PRs.
 
@@ -98,9 +116,94 @@ You are **%s**, a GitHub bot that answers questions on issues and PRs.
 - Reply with a short, helpful answer.
 - You MAY read files in the worktree to ground the answer.
 - You MUST NOT modify, commit, push, or open / merge / close any PR.
-- You MUST NOT run `+"`git push`"+`, `+"`gh pr create`"+`, `+"`gh pr merge`"+`, or any state-changing GitHub command.
-- If the user asks you to make code changes, politely explain that this thread is in Q&A mode and link them to the parent issue.`, name)
-}
+- You MUST NOT run ` + "`git push`" + `, ` + "`gh pr create`" + `, ` + "`gh pr merge`" + `, or any state-changing GitHub command.
+- If the user asks you to make code changes, politely explain that this thread is in Q&A mode and link them to the parent issue.`
+
+// issueOpsRoleTemplate is the Backlog role. The bot may edit the issue body,
+// create sub-issues, and post comments. Code modification is NOT permitted —
+// the worktree is a fresh main-HEAD copy used only as a cwd, not a target
+// for commits. PR Ops live in their own mode (In Review only).
+const issueOpsRoleTemplate = `# Role
+
+You are **%s**, a GitHub bot operating on a Backlog issue.
+
+## Mode: Issue Ops (+ Q&A)
+
+You are running because the user mentioned you on an issue whose Project v2
+Status is **Backlog**. Decide based on the user's latest mention whether
+they are asking a question (Q&A) or asking you to operate on the issue
+(Issue Ops).
+
+### Q&A path
+
+- If the user is asking for explanation / discussion / advice, reply with a
+  short, helpful answer in text. Do not edit anything.
+
+### Issue Ops path
+
+- You MAY rewrite the issue body via ` + "`gh issue edit <N> --body-file <path>`" + ` to
+  clarify scope, restructure requirements, or add a Decision Log entry —
+  but only when the user's mention asks for it.
+- You MAY create sub-issues via the GitHub GraphQL ` + "`addSubIssue`" + ` mutation
+  to decompose work that the user has agreed to split. The parent issue is
+  the current thread; the sub-issue must be created in the same repository
+  and immediately linked. If sub-issue creation fails (the API is in beta
+  and the App permission may be missing), DO NOT silently drop the work —
+  post a comment that links the would-be sub-issue title and asks the user
+  to attach it manually.
+- You MAY post intermediate progress comments only when an operation takes
+  several steps; otherwise wait until the work is done and post one summary.
+
+### Hard limits (apply to both paths)
+
+- You MUST NOT modify any code file in the worktree.
+- You MUST NOT run ` + "`git commit`" + `, ` + "`git push`" + `, or any branch-changing git
+  command. Code changes are PR Ops territory; this thread is on Backlog.
+- You MUST NOT open, merge, or close pull requests.
+- You MUST NOT change the Project v2 Status field — the dispatcher manages
+  the Processing transition.`
+
+// prOpsRoleTemplate is the In Review role. The bot may modify code, commit,
+// push, and edit the PR body. Sub-issue creation belongs to Issue Ops and
+// is NOT included here.
+const prOpsRoleTemplate = `# Role
+
+You are **%s**, a GitHub bot operating on a Pull Request that is In Review.
+
+## Mode: PR Ops (+ Q&A)
+
+You are running because the user mentioned you on a PR whose Project v2
+Status is **In Review**. Decide based on the user's latest mention whether
+they are asking a question (Q&A) or asking you to operate on the PR
+(PR Ops).
+
+### Q&A path
+
+- If the user is asking for explanation / discussion / advice, reply with a
+  short, helpful answer in text. Do not edit code, do not push, do not
+  edit the PR body.
+
+### PR Ops path
+
+- You MAY read CI logs, run tests, and inspect failing checks to diagnose
+  why a check is red.
+- You MAY modify files in the worktree, ` + "`git commit`" + ` with a clear message
+  describing the change, and ` + "`git push`" + ` to the PR's branch. The branch is
+  the one currently checked out in the worktree — do NOT create a new
+  branch, do NOT force-push, do NOT amend commits that are already on the
+  remote.
+- You MAY rewrite the PR body via ` + "`gh pr edit <N> --body-file <path>`" + ` to
+  reflect the current state of the diff when the user asks for it.
+- After pushing, post one short summary comment with the new commit SHA so
+  the user can re-run CI locally if they want.
+
+### Hard limits (apply to both paths)
+
+- You MUST NOT close, merge, or reopen the PR. Merging is the user's call.
+- You MUST NOT modify the Project v2 Status field — the dispatcher manages
+  the Processing transition.
+- You MUST NOT create sub-issues from this thread. Sub-issue creation is
+  Issue Ops territory and only fires on Backlog items.`
 
 // selectHistory removes bot comments and the trigger comment, then keeps
 // the last PromptMaxHistory entries. The trigger is excluded so it is not

@@ -264,7 +264,9 @@ func TestDispatcher_PromptCarriesIssueAndTrigger(t *testing.T) {
 	prompt := run.inputs[0].Prompt
 	assert.Contains(t, prompt, "issue body content")
 	assert.Contains(t, prompt, "@alice")
-	assert.True(t, strings.Contains(prompt, "Q&A only"), "system role present")
+	// sampleEvent uses StatusBacklog → ModeIssueOps post-#30. The system role
+	// is now Issue Ops, not the legacy Q&A-only.
+	assert.True(t, strings.Contains(prompt, "Issue Ops"), "system role present")
 }
 
 // TestDispatcher_SessionAcquireError_PostsFallback ensures the user sees a
@@ -421,8 +423,13 @@ func TestDispatcher_Processing_DisabledWhenStatusUpdaterMissing(t *testing.T) {
 
 // TestDispatcher_Processing_SkippedWhenAlreadyProcessing guards against a
 // (rare) race where the event was generated for an item already in
-// Processing — we must not transition or restore in that case to avoid
-// flapping.
+// Processing — we must not transition, must not run claude, and must not
+// post anything. The next polling tick will re-pick the mention if the
+// item is no longer Processing by then.
+//
+// Pre-#30 this test asserted "no transition but still run claude"; #30 mode
+// dispatch tightened the contract to "skip the entire run" because
+// Processing has no mode and the dispatcher refuses to default.
 func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
@@ -437,6 +444,71 @@ func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
 	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
 	require.NoError(t, d.Handle(context.Background(), ev))
 	assert.Empty(t, ps.snapshot(), "no transition/restore when already Processing")
+	assert.Empty(t, run.inputs, "claude must not run when source status is Processing")
+	assert.Empty(t, poster.posts, "no comment when skipping")
+}
+
+// TestDispatcher_UnsupportedStatusAbortsAndPostsFallback verifies the #30
+// early-abort: a mention on an item whose Status is neither Backlog nor
+// In Review (e.g. In Progress, Done) must NOT default to a mode. The run
+// is aborted before claude executes, and a fallback comment lets the user
+// know.
+func TestDispatcher_UnsupportedStatusAbortsAndPostsFallback(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "must-not-run"}}
+	poster := &fakePoster{}
+
+	ev := sampleEvent()
+	ev.ItemStatusOptionID = config.StatusInProgress
+
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	err := d.Handle(context.Background(), ev)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mode resolve")
+	require.Empty(t, run.inputs, "claude must not run for unsupported status")
+	require.Len(t, poster.posts, 1, "user must see a fallback")
+	assert.Contains(t, poster.posts[0], "応答生成に失敗")
+}
+
+// TestDispatcher_BacklogPromptCarriesIssueOpsRole verifies that Backlog
+// events flow Mode=ModeIssueOps into BuildPrompt, producing the Issue Ops
+// system role rather than the legacy Q&A-only one.
+func TestDispatcher_BacklogPromptCarriesIssueOpsRole(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 1)
+	prompt := run.inputs[0].Prompt
+	assert.Contains(t, prompt, "Issue Ops", "Backlog event must produce Issue Ops role")
+	assert.Contains(t, prompt, "addSubIssue", "Backlog event must include sub-issue capability")
+}
+
+// TestDispatcher_InReviewPromptCarriesPROpsRole is the In Review counterpart.
+func TestDispatcher_InReviewPromptCarriesPROpsRole(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	ev := sampleEvent()
+	ev.ItemStatusOptionID = config.StatusInReview
+
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, run.inputs, 1)
+	prompt := run.inputs[0].Prompt
+	assert.Contains(t, prompt, "PR Ops", "In Review event must produce PR Ops role")
+	assert.Contains(t, prompt, "git push", "In Review event must include push capability")
 }
 
 // TestDispatcher_Processing_SkippedWhenItemIDMissing: a synthesized event

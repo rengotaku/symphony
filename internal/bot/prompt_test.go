@@ -110,6 +110,55 @@ func TestBuildPrompt_CapsHistoryAtPromptMaxHistory(t *testing.T) {
 	assert.Contains(t, prompt, "comment-"+itoa(PromptMaxHistory+4), "newest kept comment present")
 }
 
+// TestBuildPrompt_IssueOpsModeRendersIssueOpsRole asserts the Issue Ops
+// system role is selected when Mode=ModeIssueOps and that the Q&A-only
+// prohibition is replaced by the broader Issue Ops capability list.
+func TestBuildPrompt_IssueOpsModeRendersIssueOpsRole(t *testing.T) {
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		Mode:    ModeIssueOps,
+		BotName: "symphony-bot-rengotaku",
+		Trigger: MentionEvent{CommentID: 1, Body: "@symphony"},
+	})
+	assert.Contains(t, prompt, "Issue Ops", "Issue Ops role title surfaced")
+	assert.Contains(t, prompt, "gh issue edit", "issue edit capability surfaced")
+	assert.Contains(t, prompt, "addSubIssue", "sub-issue capability surfaced")
+	assert.NotContains(t, prompt, "Q&A only", "Issue Ops must not advertise Q&A-only")
+	// PR Ops scope must be excluded so Backlog runs cannot push.
+	assert.Contains(t, prompt, "MUST NOT run `git commit`", "code-change push prohibition retained for Backlog")
+}
+
+// TestBuildPrompt_PROpsModeRendersPROpsRole asserts the PR Ops system role
+// is selected when Mode=ModePROps and includes the git push / pr edit
+// capability list.
+func TestBuildPrompt_PROpsModeRendersPROpsRole(t *testing.T) {
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		Mode:    ModePROps,
+		BotName: "symphony-bot-rengotaku",
+		Trigger: MentionEvent{CommentID: 1, Body: "@symphony"},
+	})
+	assert.Contains(t, prompt, "PR Ops", "PR Ops role title surfaced")
+	assert.Contains(t, prompt, "git push", "push capability surfaced")
+	assert.Contains(t, prompt, "gh pr edit", "PR body edit capability surfaced")
+	assert.NotContains(t, prompt, "Q&A only", "PR Ops must not advertise Q&A-only")
+	// Sub-issue creation belongs to Issue Ops.
+	assert.NotContains(t, prompt, "addSubIssue", "PR Ops must not advertise sub-issue creation")
+}
+
+// TestBuildPrompt_EmptyModeFallsBackToQA guards backwards compatibility:
+// callers that haven't migrated to Mode (legacy tests, pre-#30 wiring)
+// must still get the conservative Q&A-only role.
+func TestBuildPrompt_EmptyModeFallsBackToQA(t *testing.T) {
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		BotName: "symphony-bot-rengotaku",
+		Trigger: MentionEvent{CommentID: 1, Body: "@symphony"},
+	})
+	assert.Contains(t, prompt, "Q&A only", "empty mode falls back to Q&A role")
+	assert.Contains(t, prompt, "MUST NOT modify, commit, push", "empty mode keeps full Q&A prohibition")
+}
+
 func TestBuildPrompt_TruncatesLongComments(t *testing.T) {
 	longBody := strings.Repeat("x", PromptCommentBodyMaxChars+200)
 	history := []Comment{

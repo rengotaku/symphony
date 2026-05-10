@@ -71,6 +71,15 @@ var ErrBotRunTimeout = errors.New("bot claude run timed out")
 // policy (DL13: targeted binds, no bulk ~/.claude or ~/.ssh) without having
 // to re-derive the filesystem layout. The session is persisted to
 // ClaudeProjectsDir (rw-bound) so the next mention can `--resume` it.
+//
+// #30 status: this runner is the Q&A / Issue Ops path. The prompt layer
+// (internal/bot/prompt.go) emits mode-specific system roles, but actual
+// write-capable execution (gh issue edit, addSubIssue mutation, git push)
+// requires (a) a write-capable token in the sandbox — currently
+// SandboxBotPAT is read-only by spec — and (b) for PR Ops, the streaming
+// watchdog from runner/claude.go to handle long Edit/Bash loops without a
+// 5-minute timeout. Both are follow-up sub-issues; this PR establishes the
+// mode dispatch foundation only.
 func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	if err := validateBotOpts(opts); err != nil {
 		return BotRunResult{}, err

@@ -139,6 +139,43 @@ func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
 	assert.NotEqual(t, "/non/existent", got)
 }
 
+// TestWorktreeManager_StatusChangeBypassesCache verifies the #30 mode-aware
+// cache fix: when a thread transitions from Backlog (cached `bot/issue-N-*`
+// worktree) to In Review, GetOrCreate must re-resolve against the new mode
+// rather than return the stale path. Otherwise PR Ops writes would land on
+// the bot/issue-N-* throwaway branch instead of the symphony PR branch.
+func TestWorktreeManager_StatusChangeBypassesCache(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 7}
+
+	// Pre-seed cache: thread previously got a Backlog worktree.
+	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	backlogWT := filepath.Join(repoDir, "myrepo--bot-issue-7-cafebabe")
+	require.NoError(t, os.MkdirAll(backlogWT, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: backlogWT,
+		Status:       config.StatusBacklog,
+	}
+
+	// Pre-create the symphony In Review worktree the manager should resolve to.
+	prWT := filepath.Join(repoDir, "myrepo--feat-issue-7-deadbeef")
+	require.NoError(t, os.MkdirAll(prWT, 0o700))
+
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string, string) (string, error) {
+		t.Fatalf("status-change resolution to In Review must NOT shell out to wt")
+		return "", nil
+	})
+
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42)
+	require.NoError(t, err)
+	assert.Equal(t, prWT, got, "status change must bypass cache and resolve to PR worktree")
+	saved := store.state[key.String()]
+	assert.Equal(t, config.StatusInReview, saved.Status, "saved status must match new mode")
+	assert.Equal(t, 42, saved.PRNumber)
+}
+
 func TestClaudeProjectsDir_FollowsClaudeConvention(t *testing.T) {
 	got := ClaudeProjectsDir("/home/u", "/home/u/Workspace/repo/repo--bot-issue-1-abc")
 	want := "/home/u/.claude/projects/-home-u-Workspace-repo-repo--bot-issue-1-abc"
