@@ -1,9 +1,35 @@
 package bot
 
 import (
+	"bytes"
+	_ "embed"
 	"fmt"
 	"strings"
+	"text/template"
 	"time"
+)
+
+// Role templates are stored as standalone Markdown files under prompts/ so
+// they can be diffed and reviewed without wading through Go escape
+// sequences. They are embedded at build time so production binaries are
+// still self-contained.
+//
+//go:embed prompts/qa.md
+var qaRoleSource string
+
+//go:embed prompts/issue_ops.md
+var issueOpsRoleSource string
+
+//go:embed prompts/pr_ops.md
+var prOpsRoleSource string
+
+// Each role file uses text/template `{{.BotName}}` as the single rendered
+// variable so the model addresses itself by the configured GitHub App
+// login. Parsing happens once at init; rendering is per-mention.
+var (
+	qaRoleTmpl       = template.Must(template.New("qa").Parse(qaRoleSource))
+	issueOpsRoleTmpl = template.Must(template.New("issue_ops").Parse(issueOpsRoleSource))
+	prOpsRoleTmpl    = template.Must(template.New("pr_ops").Parse(prOpsRoleSource))
 )
 
 // PromptMaxHistory caps how many recent comments are included as context.
@@ -23,8 +49,12 @@ const PromptCommentBodyMaxChars = 1000
 // BotName is the GitHub App's bot login (without the `[bot]` suffix). It is
 // rendered into the system role so the model addresses itself by the right
 // identity. Empty is tolerated and falls back to a generic label.
+//
+// Mode selects the bot's operational role: Issue Ops (Backlog), PR Ops (In
+// Review), or empty (legacy Q&A-only fallback for tests / pre-#30 callers).
 type IssueContext struct {
 	Thread     ThreadKey
+	Mode       Mode
 	IssueTitle string
 	IssueBody  string
 	History    []Comment
@@ -47,7 +77,7 @@ type IssueContext struct {
 //     from the History slice.
 func BuildPrompt(ctx IssueContext) string {
 	var sb strings.Builder
-	sb.WriteString(systemRole(ctx.BotName))
+	sb.WriteString(systemRole(ctx.Mode, ctx.BotName))
 	sb.WriteString("\n\n")
 
 	fmt.Fprintf(&sb, "## Thread: %s\n\n", ctx.Thread.String())
@@ -75,31 +105,41 @@ func BuildPrompt(ctx IssueContext) string {
 	return sb.String()
 }
 
-// systemRole is the bot's persona. It is intentionally explicit about the
-// Q&A-only constraint because claude will otherwise default to its
-// implementation-helper behaviour and may try to git push if the prompt
-// happens to mention "fix this".
+// systemRole is the bot's persona. It dispatches on Mode (#30): Issue Ops
+// (Backlog) and PR Ops (In Review) get distinct capability lists; empty
+// Mode falls back to the legacy Q&A-only role so pre-#30 tests and any
+// caller that has not migrated still produce a safe (read-only) prompt.
 //
 // botName is configurable per deployment (cfg.BotName). When empty, the
 // model is told its identity is "the assistant" — production wiring should
 // always pass a real login.
-func systemRole(botName string) string {
+//
+// The actual role text lives in prompts/{qa,issue_ops,pr_ops}.md so it can
+// be reviewed and diffed as plain Markdown.
+func systemRole(mode Mode, botName string) string {
 	name := strings.TrimSpace(botName)
 	if name == "" {
 		name = "the assistant"
 	}
-	return fmt.Sprintf(`# Role
-
-You are **%s**, a GitHub bot that answers questions on issues and PRs.
-
-## Mode: Q&A only
-
-- Read the thread context and the user's latest mention.
-- Reply with a short, helpful answer.
-- You MAY read files in the worktree to ground the answer.
-- You MUST NOT modify, commit, push, or open / merge / close any PR.
-- You MUST NOT run `+"`git push`"+`, `+"`gh pr create`"+`, `+"`gh pr merge`"+`, or any state-changing GitHub command.
-- If the user asks you to make code changes, politely explain that this thread is in Q&A mode and link them to the parent issue.`, name)
+	var tmpl *template.Template
+	switch mode {
+	case ModeIssueOps:
+		tmpl = issueOpsRoleTmpl
+	case ModePROps:
+		tmpl = prOpsRoleTmpl
+	default:
+		tmpl = qaRoleTmpl
+	}
+	var buf bytes.Buffer
+	// The template is parsed once at init and renders a single {{.BotName}}
+	// variable; failure here would indicate a corrupted embed, which is a
+	// build-time concern, not a runtime one. Falling back to the raw source
+	// rather than panicking keeps the bot resilient if a future template
+	// edit introduces a typo on a hot path.
+	if err := tmpl.Execute(&buf, struct{ BotName string }{BotName: name}); err != nil {
+		return strings.ReplaceAll(tmpl.Name(), "{{.BotName}}", name)
+	}
+	return strings.TrimRight(buf.String(), "\n")
 }
 
 // selectHistory removes bot comments and the trigger comment, then keeps

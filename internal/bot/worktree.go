@@ -95,14 +95,20 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		return "", fmt.Errorf("worktree get: %w", err)
 	}
 
-	// Cached path still on disk → fast path.
-	if st.WorktreePath != "" && dirExists(st.WorktreePath) {
-		// Backfill status / PR number if they have shifted (e.g. Backlog → In
-		// Review transition rebinding to the symphony PR worktree happens
-		// only when the cache is stale, so plain status drift is just
-		// metadata and gets persisted lazily here).
-		if st.Status != status || st.PRNumber != prNumber {
-			st.Status = status
+	// Cached path still on disk AND mode (status) matches → fast path.
+	//
+	// The status equality check is load-bearing for #30 mode dispatch:
+	// without it a thread that transitioned Backlog → In Review (or vice
+	// versa) would keep returning the cached `bot/issue-N-<hash>` worktree
+	// even though the new mode requires the symphony PR worktree. That
+	// mismatch silently routes Issue Ops writes onto a stale branch (or
+	// PR Ops writes onto a main-HEAD throwaway branch) and the bot's
+	// `git push` ends up on the wrong tree. By treating a status change
+	// as cache miss we force re-resolution against the new mode's policy:
+	// `findInReviewWorktree` for In Review, fresh `wt tree add` for Backlog.
+	if st.WorktreePath != "" && dirExists(st.WorktreePath) && st.Status == status {
+		// Backfill PR number lazily when only it has shifted.
+		if st.PRNumber != prNumber {
 			st.PRNumber = prNumber
 			if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
 				return "", fmt.Errorf("worktree upsert: %w", upErr)

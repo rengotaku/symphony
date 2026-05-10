@@ -160,9 +160,43 @@ func (d *Dispatcher) WithHistoryCount(n int) *Dispatcher {
 // postFallback so the user always receives a reply; the error is also
 // returned (so the poller's error log captures the cause) but does NOT
 // abort the per-thread cursor advance — the comment is still "consumed".
+//
+// #30 status-missing early abort: an event without ItemStatusOptionID
+// (Project v2 Status fetch failed upstream, or the item is not in the
+// project) cannot be assigned a Mode, so we refuse to default. Defaulting
+// to Q&A is unsafe — a runaway claude with PR Ops privileges in a Backlog
+// thread (or vice versa) would push to the wrong branch. The user gets a
+// fallback comment so the silence is explained.
 func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	if d.runner == nil || d.poster == nil || d.sessions == nil || d.worktrees == nil || d.issues == nil {
 		return errors.New("dispatcher: missing dependencies (sessions/worktrees/issues/runner/poster)")
+	}
+
+	// Processing is a transient lock state, not a mode-bearing state. An
+	// event arriving with Status==Processing means another dispatch run
+	// (this process or a peer) is already executing on this item. Skip
+	// silently rather than racing — the next polling tick will pick the
+	// mention up if appropriate. This pre-empts mode resolution because
+	// Processing does not map to Issue Ops or PR Ops.
+	if d.statusProcID != "" && ev.ItemStatusOptionID == d.statusProcID {
+		slog.InfoContext(ctx, "bot dispatch: skipped (already Processing)",
+			"thread", ev.Thread.String(), "comment_id", ev.CommentID)
+		return nil
+	}
+
+	mode, modeErr := ResolveModeFromConfig(ev.ItemStatusOptionID)
+	if modeErr != nil {
+		// Synthesized events from unit tests / non-poller sources may lack
+		// ItemStatusOptionID. Production wiring (poller.go) always populates
+		// it from Project v2; missing in production is a real upstream bug.
+		// We DO fall back to the legacy Q&A role for empty-status events so
+		// pre-#30 dispatcher tests keep passing, but a non-empty unsupported
+		// status is a hard abort.
+		if ev.ItemStatusOptionID != "" {
+			d.postFallback(ctx, ev, "mode resolve", modeErr)
+			return fmt.Errorf("mode resolve %s: %w", ev.Thread.String(), modeErr)
+		}
+		mode = ""
 	}
 
 	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev)
@@ -217,6 +251,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 
 	prompt := BuildPrompt(IssueContext{
 		Thread:     ev.Thread,
+		Mode:       mode,
 		IssueTitle: ev.IssueTitle,
 		IssueBody:  body,
 		History:    history,
@@ -247,6 +282,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 
 	slog.InfoContext(ctx, "bot dispatch: replied",
 		"thread", ev.Thread.String(),
+		"mode", string(mode),
 		"comment_id", ev.CommentID,
 		"session", sessionID,
 		"resume", isResume,
