@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"symphony/internal/config"
 )
 
 // fakeSessionStore is a minimal in-memory SessionStore for unit tests.
@@ -51,9 +53,18 @@ func TestSessionManager_GeneratesOnFirstCallOnly(t *testing.T) {
 	}}
 	key := ThreadKey{NameWithOwner: "o/r", Number: 1}
 
-	id1, err := mgr.GetOrCreate(context.Background(), key)
+	id1, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog)
 	require.NoError(t, err)
-	id2, err := mgr.GetOrCreate(context.Background(), key)
+	// Production: WorktreeManager runs after SessionManager and writes the
+	// row's Status. Simulate that here so the second SessionManager call
+	// sees the same Status it was invoked with — otherwise the cache miss
+	// is on Status, not on SessionID, and the test would no longer cover
+	// "second call must return cached UUID".
+	st := store.state[key.String()]
+	st.Status = config.StatusBacklog
+	store.state[key.String()] = st
+
+	id2, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog)
 	require.NoError(t, err)
 
 	assert.Equal(t, "uuid-fixed-1", id1)
@@ -67,7 +78,7 @@ func TestSessionManager_PersistsThroughStore(t *testing.T) {
 	mgr := &SessionManager{store: store, newID: func() string { return "persisted-uuid" }}
 	key := ThreadKey{NameWithOwner: "o/r", Number: 7}
 
-	got, err := mgr.GetOrCreate(context.Background(), key)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog)
 	require.NoError(t, err)
 
 	saved := store.state[key.String()]
@@ -79,13 +90,13 @@ func TestSessionManager_PersistsThroughStore(t *testing.T) {
 func TestSessionManager_HonorsExistingSessionID(t *testing.T) {
 	store := newFakeSessionStore()
 	key := ThreadKey{NameWithOwner: "o/r", Number: 9}
-	store.state[key.String()] = ThreadState{ThreadKey: key, SessionID: "preexisting"}
+	store.state[key.String()] = ThreadState{ThreadKey: key, SessionID: "preexisting", Status: config.StatusBacklog}
 
 	mgr := &SessionManager{store: store, newID: func() string {
 		t.Fatalf("must not generate when SessionID already set")
 		return ""
 	}}
-	got, err := mgr.GetOrCreate(context.Background(), key)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog)
 	require.NoError(t, err)
 	assert.Equal(t, "preexisting", got)
 	assert.Equal(t, 0, store.upserts, "no write when SessionID already set")
@@ -96,7 +107,57 @@ func TestSessionManager_PropagatesGetError(t *testing.T) {
 	store.getError = errors.New("db boom")
 	mgr := &SessionManager{store: store, newID: func() string { return "x" }}
 
-	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 1})
+	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 1}, config.StatusBacklog)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "session get")
+}
+
+// TestSessionManager_StatusChangeMintsNewSession is the #40 regression guard:
+// a thread that already has a session_id from Backlog must NOT reuse it
+// after the item transitions to In Review. Reusing it would make the
+// dispatcher pass `--resume <old-uuid>` while the worktree cwd has shifted
+// to the symphony PR worktree, where Claude's projects dir has no matching
+// JSONL → exit 1 with "No conversation found with session ID".
+func TestSessionManager_StatusChangeMintsNewSession(t *testing.T) {
+	store := newFakeSessionStore()
+	key := ThreadKey{NameWithOwner: "o/r", Number: 11}
+	store.state[key.String()] = ThreadState{
+		ThreadKey: key,
+		SessionID: "backlog-uuid",
+		Status:    config.StatusBacklog,
+	}
+
+	mgr := &SessionManager{store: store, newID: func() string { return "in-review-uuid" }}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview)
+	require.NoError(t, err)
+	assert.Equal(t, "in-review-uuid", got, "status change must mint a fresh session_id")
+	assert.Equal(t, 1, store.upserts, "new session_id must be persisted")
+
+	saved := store.state[key.String()]
+	assert.Equal(t, "in-review-uuid", saved.SessionID)
+}
+
+// TestSessionManager_SameStatusReusesSession is the symmetric guard: as
+// long as the persisted Status matches the incoming status, the cached
+// session_id is honored — even if WorktreePath has been written. Without
+// this we would rotate session_id on every mention and lose Claude's
+// memory of the conversation.
+func TestSessionManager_SameStatusReusesSession(t *testing.T) {
+	store := newFakeSessionStore()
+	key := ThreadKey{NameWithOwner: "o/r", Number: 12}
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		SessionID:    "stable-uuid",
+		Status:       config.StatusInReview,
+		WorktreePath: "/some/path",
+	}
+
+	mgr := &SessionManager{store: store, newID: func() string {
+		t.Fatalf("must not mint a new UUID when status is unchanged")
+		return ""
+	}}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview)
+	require.NoError(t, err)
+	assert.Equal(t, "stable-uuid", got)
+	assert.Equal(t, 0, store.upserts, "no write when status is unchanged and session exists")
 }

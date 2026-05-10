@@ -11,9 +11,14 @@ import (
 
 // SessionResolver assigns a stable session_id to a thread and reports
 // whether the caller should pass `--session-id` (first turn) or `--resume`
-// (subsequent turns) to claude. Production wires (*SessionManager).Acquire.
+// (subsequent turns) to claude. status is the Project v2 Status the
+// dispatcher resolved for this mention; the production resolver uses it to
+// invalidate the cached session when the thread transitions Backlog ⇄ In
+// Review (#40 — the worktree cwd moves, so `--resume <old-uuid>` would fail
+// with `No conversation found with session ID`). Production wires
+// (*SessionManager).Acquire.
 type SessionResolver interface {
-	Acquire(ctx context.Context, key ThreadKey) (sessionID string, isResume bool, err error)
+	Acquire(ctx context.Context, key ThreadKey, status string) (sessionID string, isResume bool, err error)
 }
 
 // WorktreeResolver returns the on-disk path the dispatcher should chdir
@@ -229,7 +234,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	}
 	defer restore()
 
-	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread)
+	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread, ev.ItemStatusOptionID)
 	if err != nil {
 		d.postFallback(ctx, ev, "session acquire", err)
 		return fmt.Errorf("session acquire %s: %w", ev.Thread.String(), err)
@@ -533,13 +538,17 @@ func NewSessionResolver(mgr *SessionManager, store SessionStore) SessionResolver
 	return &acquireSession{mgr: mgr, store: store}
 }
 
-func (a *acquireSession) Acquire(ctx context.Context, key ThreadKey) (sessionID string, isResume bool, err error) {
+func (a *acquireSession) Acquire(ctx context.Context, key ThreadKey, status string) (sessionID string, isResume bool, err error) {
 	st, _, err := a.store.Get(ctx, key)
 	if err != nil {
 		return "", false, fmt.Errorf("session lookup: %w", err)
 	}
-	hadSession := st.SessionID != ""
-	id, err := a.mgr.GetOrCreate(ctx, key)
+	// hadSession mirrors GetOrCreate's cache-hit predicate so callers see
+	// isResume=false when a status change forces session_id rotation (#40).
+	// Without the status check the dispatcher would pass `--resume <new-uuid>`
+	// to claude — which fails since the new UUID has no JSONL transcript yet.
+	hadSession := st.SessionID != "" && st.Status == status
+	id, err := a.mgr.GetOrCreate(ctx, key, status)
 	if err != nil {
 		return "", false, err
 	}

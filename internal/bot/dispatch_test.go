@@ -15,18 +15,23 @@ import (
 )
 
 // fakeSessionResolver tracks Acquire calls and returns canned values.
+// statuses captures the status arg the dispatcher forwarded so #40 tests
+// can assert the resolver receives the Project v2 Status (and not, say,
+// the empty string from a synthesized event).
 type fakeSessionResolver struct {
 	mu       sync.Mutex
 	id       string
 	isResume bool
 	err      error
 	calls    int
+	statuses []string
 }
 
-func (f *fakeSessionResolver) Acquire(_ context.Context, _ ThreadKey) (sessionID string, isResume bool, err error) {
+func (f *fakeSessionResolver) Acquire(_ context.Context, _ ThreadKey, status string) (sessionID string, isResume bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	f.statuses = append(f.statuses, status)
 	return f.id, f.isResume, f.err
 }
 
@@ -291,11 +296,11 @@ func TestDispatcher_SessionAcquireError_PostsFallback(t *testing.T) {
 func TestSessionResolver_DetectsResumeOnExistingRow(t *testing.T) {
 	store := &dispatchFakeSessionStore{rows: map[string]ThreadState{}}
 	key := ThreadKey{NameWithOwner: "owner/repo", Number: 1}
-	store.rows[key.String()] = ThreadState{ThreadKey: key, SessionID: "fixed-uuid"}
+	store.rows[key.String()] = ThreadState{ThreadKey: key, SessionID: "fixed-uuid", Status: config.StatusBacklog}
 	mgr := NewSessionManager(store)
 
 	res := NewSessionResolver(mgr, store)
-	id, isResume, err := res.Acquire(context.Background(), key)
+	id, isResume, err := res.Acquire(context.Background(), key, config.StatusBacklog)
 	require.NoError(t, err)
 	assert.Equal(t, "fixed-uuid", id)
 	assert.True(t, isResume, "row with session_id present must be reported as resume")
@@ -309,10 +314,51 @@ func TestSessionResolver_DetectsFreshSessionOnFirstCall(t *testing.T) {
 	mgr.newID = func() string { return "minted-uuid" }
 
 	res := NewSessionResolver(mgr, store)
-	id, isResume, err := res.Acquire(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 2})
+	id, isResume, err := res.Acquire(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 2}, config.StatusBacklog)
 	require.NoError(t, err)
 	assert.Equal(t, "minted-uuid", id)
 	assert.False(t, isResume, "first call must be reported as fresh, not resume")
+}
+
+// TestSessionResolver_StatusChangeReportsFreshNotResume is the #40
+// regression guard at the resolver layer. A row from a Backlog mention
+// must NOT be reported as resume when the next mention arrives with the
+// item already in In Review — otherwise the dispatcher passes
+// `--resume <stale-uuid>` and Claude exits 1 with
+// "No conversation found with session ID" because the JSONL lives at the
+// old worktree's projects dir.
+func TestSessionResolver_StatusChangeReportsFreshNotResume(t *testing.T) {
+	store := &dispatchFakeSessionStore{rows: map[string]ThreadState{}}
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 3}
+	store.rows[key.String()] = ThreadState{ThreadKey: key, SessionID: "backlog-uuid", Status: config.StatusBacklog}
+
+	mgr := NewSessionManager(store)
+	mgr.newID = func() string { return "in-review-uuid" }
+
+	res := NewSessionResolver(mgr, store)
+	id, isResume, err := res.Acquire(context.Background(), key, config.StatusInReview)
+	require.NoError(t, err)
+	assert.Equal(t, "in-review-uuid", id, "status change must rotate session_id")
+	assert.False(t, isResume, "rotated session_id must be reported as fresh — `--resume` would target a non-existent JSONL")
+}
+
+// TestDispatcher_ForwardsStatusToSessionResolver is a thin contract test
+// pinning the wiring: the dispatcher must hand the event's
+// ItemStatusOptionID to the resolver so the production resolver can
+// detect status transitions (#40).
+func TestDispatcher_ForwardsStatusToSessionResolver(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	ev := sampleEvent()
+	ev.ItemStatusOptionID = config.StatusInReview
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	assert.Equal(t, []string{config.StatusInReview}, sess.statuses, "dispatcher must forward the event status to the session resolver")
 }
 
 // TestDispatcher_Processing_TransitionsAndRestores verifies #29's
