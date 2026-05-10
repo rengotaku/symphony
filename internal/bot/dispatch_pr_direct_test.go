@@ -1,0 +1,150 @@
+package bot
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"symphony/internal/config"
+)
+
+// fakeReviewPoster is a fakePoster that also implements ReviewReplyPoster
+// so the dispatcher routes SourceKindPRReviewLine through PostReviewReply.
+type fakeReviewPoster struct {
+	mu               sync.Mutex
+	posts            []postCall
+	reviewReplies    []reviewReplyCall
+	postErr          error
+	reviewReplyErr   error
+}
+
+type postCall struct {
+	Thread ThreadKey
+	Body   string
+}
+
+type reviewReplyCall struct {
+	PR          ThreadKey
+	InReplyToID int64
+	Body        string
+}
+
+func (f *fakeReviewPoster) Post(_ context.Context, thread ThreadKey, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.posts = append(f.posts, postCall{Thread: thread, Body: body})
+	return f.postErr
+}
+
+func (f *fakeReviewPoster) PostReviewReply(_ context.Context, pr ThreadKey, inReplyToID int64, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reviewReplies = append(f.reviewReplies, reviewReplyCall{PR: pr, InReplyToID: inReplyToID, Body: body})
+	return f.reviewReplyErr
+}
+
+// TestDispatcher_PRDirectMention_PostsOnPRThread covers a PR conversation
+// mention: state stays on the parent Issue (sessions, worktree, throttle),
+// but Post() lands on the PR thread.
+func TestDispatcher_PRDirectMention_PostsOnPRThread(t *testing.T) {
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "issue body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
+	poster := &fakeReviewPoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+	})
+	ev := MentionEvent{
+		Thread:             parent,
+		Source:             pr,
+		SourceKind:         SourceKindPRConversation,
+		CommentID:          900,
+		AuthorLogin:        "alice",
+		Body:               "@symphony\nrebase pls",
+		CreatedAt:          time.Now(),
+		IssueTitle:         "parent Issue",
+		ItemStatusOptionID: config.StatusInReview,
+		ProjectItemID:      "PVTI_parent",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, poster.posts, 1, "PR-conversation mention posts a regular comment")
+	assert.Equal(t, pr, poster.posts[0].Thread, "reply must land on the PR thread, not the parent Issue")
+	assert.Empty(t, poster.reviewReplies, "conversation mention must NOT use the review-reply endpoint")
+}
+
+// TestDispatcher_PRReviewLine_UsesReviewReplyEndpoint verifies that
+// SourceKindPRReviewLine + InReplyToID routes through PostReviewReply so
+// the answer lands inside the same diff thread.
+func TestDispatcher_PRReviewLine_UsesReviewReplyEndpoint(t *testing.T) {
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{body: "issue body"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "the answer"}}
+	poster := &fakeReviewPoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+	})
+	ev := MentionEvent{
+		Thread:             parent,
+		Source:             pr,
+		SourceKind:         SourceKindPRReviewLine,
+		ReviewContext:      ReviewLineContext{Path: "foo.go", Line: 12, InReplyToID: 555},
+		CommentID:          900,
+		AuthorLogin:        "alice",
+		Body:               "@symphony\nwhat about this branch?",
+		CreatedAt:          time.Now(),
+		IssueTitle:         "parent Issue",
+		ItemStatusOptionID: config.StatusInReview,
+		ProjectItemID:      "PVTI_parent",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, poster.reviewReplies, 1)
+	assert.Equal(t, pr, poster.reviewReplies[0].PR)
+	assert.Equal(t, int64(555), poster.reviewReplies[0].InReplyToID, "must reply into the original review thread")
+	assert.Equal(t, "the answer", poster.reviewReplies[0].Body)
+	assert.Empty(t, poster.posts, "review-line mention must NOT fall back to /issues/comments")
+}
+
+// TestDispatcher_PRReviewLine_TopLevelMention_UsesCommentIDAsAnchor covers
+// the case where the user starts a brand-new review thread (no InReplyToID):
+// the dispatcher anchors on the mention's own CommentID so the reply still
+// lands in the same diff thread instead of leaking to the conversation tab.
+func TestDispatcher_PRReviewLine_TopLevelMention_UsesCommentIDAsAnchor(t *testing.T) {
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{}
+	run := &fakeRunner{out: BotRunOutput{Reply: "top-level answer"}}
+	poster := &fakeReviewPoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+	})
+	ev := MentionEvent{
+		Thread:             parent,
+		Source:             pr,
+		SourceKind:         SourceKindPRReviewLine,
+		ReviewContext:      ReviewLineContext{Path: "bar.go", Line: 9, InReplyToID: 0}, // top-level
+		CommentID:          777,
+		ItemStatusOptionID: config.StatusInReview,
+		ProjectItemID:      "PVTI_parent",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, poster.reviewReplies, 1)
+	assert.Equal(t, int64(777), poster.reviewReplies[0].InReplyToID, "top-level review-line mention must anchor on its own CommentID")
+}

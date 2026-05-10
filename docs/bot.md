@@ -18,6 +18,33 @@ comments on each item. A comment fires the bot when:
 5. No other mention is currently `Processing` for the same item (#29
    exclusive lock).
 
+### Surfaces (#37)
+
+The bot listens on three GitHub comment surfaces. All three resolve back
+to the same Project v2 item — the **parent Issue** — so the Processing
+lock, worktree reuse, and per-thread caps stay keyed on the work item
+regardless of where the user mentioned from.
+
+| Surface | Source | State key | How resolved |
+|---------|--------|-----------|--------------|
+| Issue conversation | `/repos/{owner}/{repo}/issues/comments` | the Issue itself | direct |
+| PR conversation tab | `/repos/{owner}/{repo}/issues/comments` (GitHub returns PR conversation comments here too) | the **parent Issue** | branch name `feat/issue-<N>-<hash>` first; `closingIssuesReferences` fallback |
+| PR Files-changed (review-line) tab | `/repos/{owner}/{repo}/pulls/comments` | the **parent Issue** | same as PR conversation |
+
+Replies land on the **source** surface: a review-line mention is answered
+inside the same diff thread via
+`/repos/{owner}/{repo}/pulls/{N}/comments/{review_comment_id}/replies`,
+while conversation mentions go to `/issues/{N}/comments`. Cost-cap and
+turn-cap warnings always go to the source surface so the user sees them
+without leaving the tab they were on.
+
+A PR mention whose parent Issue cannot be resolved (no symphony-style
+branch name and no `Closes #N` reference) is **silently skipped** — the
+bot only owns work that is tracked in the Project. A PR mention whose
+parent Issue is resolved but **not** in Backlog/In Review is also
+skipped: parking an item in `Done` or `Failed` opts out of bot
+participation.
+
 ## Modes
 
 The bot's operational mode is **derived from the Project v2 Status** of the
@@ -27,7 +54,7 @@ item to the right column and mention.
 | Mode        | Trigger Status | Capabilities (in addition to Q&A) |
 |-------------|----------------|-----------------------------------|
 | Issue Ops   | `Backlog`      | Edit issue body via `gh issue edit`. Create sub-issues via the GraphQL `addSubIssue` mutation. **Cannot** modify code, commit, or push. |
-| PR Ops      | `In Review`    | Modify code in the worktree, `git commit`, `git push` to the PR branch, edit the PR body via `gh pr edit`. **Cannot** open / close / merge PRs, **cannot** force-push, **cannot** create sub-issues. |
+| PR Ops      | `In Review`    | Modify code in the worktree, `git commit`, `git push` to the PR branch, edit the PR body via `gh pr edit`. Since #37 the role also accepts Issue Ops on the **parent Issue** (edit title/body, create sub-issues, adjust labels) so a PR reviewer can keep the tracking issue in sync without leaving the PR thread. Every parent-Issue edit must be summarized as a comment on the PR thread. **Cannot** open / close / merge PRs, **cannot** close the parent Issue, **cannot** force-push. |
 | Q&A         | both           | Read context (issue body, recent comments, files in the worktree) and reply with text. No state changes. Always available regardless of mode — the model decides whether the user is asking a question or requesting an operation. |
 
 Any other Status (`Ready`, `In Progress`, `Done`, `Failed`, `Processing`) is

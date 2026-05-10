@@ -54,6 +54,21 @@ func (LogSink) Handle(ctx context.Context, ev MentionEvent) error {
 	return nil
 }
 
+// PRResolver maps a PR number to its parent Issue number. Wired to
+// (*PRParentResolver).ResolveParentIssue in production; tests substitute a
+// fake to drive the PR-direct-mention path without GitHub.
+type PRResolver interface {
+	ResolveParentIssue(ctx context.Context, owner, name string, prNumber int) (issueNumber int, method string, err error)
+}
+
+// PRReviewCommenter fetches PR review-line (Files-changed-tab) comments
+// from /repos/{owner}/{repo}/pulls/comments. The signature mirrors
+// RepoCommenter so the poller can reuse the same 304 / since / ETag
+// machinery for both streams.
+type PRReviewCommenter interface {
+	FetchPRReviewStream(ctx context.Context, repo string, since time.Time, etag string) (*ReviewFetchResult, error)
+}
+
 // Poller watches Project v2 items whose Status is Backlog or In Review and
 // surfaces them as bot Items. For comment polling (#31) it derives the
 // distinct set of repositories from those items and polls each repo's
@@ -65,12 +80,22 @@ func (LogSink) Handle(ctx context.Context, ev MentionEvent) error {
 // number of repositories the project spans, regardless of how many issues
 // per repo are in scope. ETag conditional GETs keep steady-state requests
 // off the rate limit budget entirely (304 = free).
+//
+// prResolver and prReviewComments are added by #37 so the poller can
+// surface PR-direct mentions: PR conversation comments are mapped to
+// their parent Issue's project item (so #29 lock and #19 worktree reuse
+// keep working), and PR review-line comments are polled from a parallel
+// /pulls/comments stream. Both fields may be nil — when they are, the
+// poller behaves exactly as before (#31 path only).
 type Poller struct {
-	client   ProjectClient
-	cfg      *config.Config
-	repos    RepoCursorStore
-	comments RepoCommenter
-	sink     MentionSink
+	client           ProjectClient
+	cfg              *config.Config
+	repos            RepoCursorStore
+	comments         RepoCommenter
+	sink             MentionSink
+	prResolver       PRResolver
+	prReviewComments PRReviewCommenter
+	prParentCache    map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -92,6 +117,18 @@ func (p *Poller) WithCommentPolling(repos RepoCursorStore, comments RepoCommente
 	if sink != nil {
 		p.sink = sink
 	}
+	return p
+}
+
+// WithPRDirectMentions wires the PR-direct-mention path (#37). resolver
+// maps a PR number to its parent Issue; reviewComments enables the
+// /pulls/comments stream for review-line mentions. Pass nil for either to
+// disable that half — the conversation-only path still works without
+// reviewComments, and the review-line path still works without resolver
+// if all comments resolve via cache.
+func (p *Poller) WithPRDirectMentions(resolver PRResolver, reviewComments PRReviewCommenter) *Poller {
+	p.prResolver = resolver
+	p.prReviewComments = reviewComments
 	return p
 }
 
@@ -157,6 +194,7 @@ func (p *Poller) Run(ctx context.Context) error {
 }
 
 func (p *Poller) tick(ctx context.Context) error {
+	p.resetTickState()
 	items, err := p.Poll(ctx)
 	if err != nil {
 		return err
@@ -172,6 +210,9 @@ func (p *Poller) tick(ctx context.Context) error {
 	scope, repos := buildScope(items)
 	for _, repo := range repos {
 		p.pollRepo(ctx, repo, scope)
+		if p.prReviewComments != nil {
+			p.pollPRReviewStream(ctx, repo, scope)
+		}
 	}
 	return nil
 }
@@ -278,12 +319,16 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		if !ok {
 			continue
 		}
-		thread := ThreadKey{NameWithOwner: repo, Number: num}
-		item, inScope := scope[thread]
-		if !inScope {
+		if !ContainsMention(c.Body, p.cfg.BotMentionAliases) {
 			continue
 		}
-		if !ContainsMention(c.Body, p.cfg.BotMentionAliases) {
+		// PR vs Issue: the issues/comments endpoint returns both. For
+		// PR-direct mentions (#37) we resolve to the parent Issue's
+		// ThreadKey so the dispatcher's state (session/worktree/lock)
+		// stays keyed on the work item, while Source carries the actual
+		// PR thread so the reply lands where the user is talking.
+		stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, num, c.IsPullRequest(), SourceKindPRConversation, scope)
+		if !ok {
 			continue
 		}
 		var login string
@@ -291,7 +336,9 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			login = c.User.Login
 		}
 		ev := MentionEvent{
-			Thread:             thread,
+			Thread:             stateThread,
+			Source:             sourceThread,
+			SourceKind:         kind,
 			CommentID:          c.ID,
 			AuthorLogin:        login,
 			HTMLURL:            c.HTMLURL,
@@ -302,7 +349,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			ProjectItemID:      item.ProjectItemID,
 		}
 		if err := p.sink.Handle(ctx, ev); err != nil {
-			slog.WarnContext(ctx, "bot mention sink failed", "thread", thread.String(), "comment_id", c.ID, "error", err)
+			slog.WarnContext(ctx, "bot mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)
 		}
 	}
 
@@ -314,6 +361,223 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 	if err := p.repos.Upsert(ctx, cursor); err != nil {
 		slog.WarnContext(ctx, "bot repos upsert failed", "repo", repo, "error", err)
 	}
+}
+
+// pollPRReviewStream runs one diff-poll of a single repository's
+// /pulls/comments stream and dispatches review-line mentions whose parent
+// Issue is in scope. Errors are logged at warn level so a transient 5xx
+// on one repo does not stop the loop.
+//
+// The cursor lives in bot_repos under the namespaced key "<repo>#pulls"
+// so it does not collide with the /issues/comments cursor for the same
+// repo. The two streams advance independently; the only shared state is
+// the per-tick prParentCache.
+func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[ThreadKey]Item) {
+	cursorKey := repo + "#pulls"
+	cursor, _, err := p.repos.Get(ctx, cursorKey)
+	if err != nil {
+		slog.WarnContext(ctx, "bot pulls-stream repos get failed", "repo", repo, "error", err)
+		return
+	}
+
+	since := cursor.LastPolledAt
+	firstPoll := since.IsZero()
+	pollStartedAt := time.Now().UTC()
+	if firstPoll {
+		since = pollStartedAt
+	}
+
+	res, err := p.prReviewComments.FetchPRReviewStream(ctx, repo, since, cursor.LastETag)
+	if err != nil {
+		slog.WarnContext(ctx, "bot pulls-stream fetch failed", "repo", repo, "error", err)
+		return
+	}
+	if res.PollInterval > 0 {
+		slog.DebugContext(ctx, "bot pulls-stream poll interval hint", "repo", repo, "x_poll_interval", res.PollInterval)
+	}
+
+	if res.NotModified {
+		cursor.Repo = cursorKey
+		cursor.LastPolledAt = pollStartedAt
+		if res.NewETag != "" {
+			cursor.LastETag = res.NewETag
+		}
+		if err := p.repos.Upsert(ctx, cursor); err != nil {
+			slog.WarnContext(ctx, "bot pulls-stream repos upsert failed", "repo", repo, "error", err)
+		}
+		return
+	}
+
+	maxID := cursor.LastSeenCommentID
+	for _, c := range res.Comments {
+		if c.ID > maxID {
+			maxID = c.ID
+		}
+	}
+
+	for _, c := range res.Comments {
+		if c.ID <= cursor.LastSeenCommentID {
+			continue
+		}
+		if c.IsBot() {
+			continue
+		}
+		num, ok := c.PRNumber()
+		if !ok {
+			continue
+		}
+		if !ContainsMention(c.Body, p.cfg.BotMentionAliases) {
+			continue
+		}
+		// A review-line comment is always on a PR by construction, so
+		// resolveTopic always takes the PR branch. SourceKind is set to
+		// PR review-line so the prompt builder renders the diff-anchor
+		// block and the dispatcher posts the reply via the /pulls/comments
+		// endpoint instead of /issues/comments.
+		stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, num, true, SourceKindPRReviewLine, scope)
+		if !ok {
+			continue
+		}
+		var login string
+		if c.User != nil {
+			login = c.User.Login
+		}
+		ev := MentionEvent{
+			Thread:      stateThread,
+			Source:      sourceThread,
+			SourceKind:  kind,
+			CommentID:   c.ID,
+			AuthorLogin: login,
+			HTMLURL:     c.HTMLURL,
+			Body:        c.Body,
+			CreatedAt:   c.CreatedAt,
+			ReviewContext: ReviewLineContext{
+				Path:        c.Path,
+				Line:        c.ResolvedLine(),
+				DiffHunk:    c.DiffHunk,
+				InReplyToID: c.InReplyToID,
+			},
+			IssueTitle:         item.Title,
+			ItemStatusOptionID: item.StatusOptionID,
+			ProjectItemID:      item.ProjectItemID,
+		}
+		if err := p.sink.Handle(ctx, ev); err != nil {
+			slog.WarnContext(ctx, "bot review mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)
+		}
+	}
+
+	cursor.Repo = cursorKey
+	cursor.LastSeenCommentID = maxID
+	cursor.LastPolledAt = pollStartedAt
+	if res.NewETag != "" {
+		cursor.LastETag = res.NewETag
+	}
+	if err := p.repos.Upsert(ctx, cursor); err != nil {
+		slog.WarnContext(ctx, "bot pulls-stream repos upsert failed", "repo", repo, "error", err)
+	}
+}
+
+// resolveTopic maps an issue/PR comment to the (Thread, Source) pair the
+// dispatcher needs. For an Issue comment the two are identical; for a PR
+// comment Thread is the parent Issue's ThreadKey and Source is the PR.
+// Returns ok=false when the comment cannot be routed (parent Issue not in
+// scope, external PR with no detectable parent, etc.) and the caller
+// silent-skips per #37 ① (外部 PR).
+//
+// prKind controls whether SourceKind is PR conversation or PR
+// review-line; pass SourceKindPRConversation/SourceKindPRReviewLine
+// explicitly so the same helper drives both polling paths. For Issue
+// comments prKind is ignored and SourceKindIssueConversation is used.
+func (p *Poller) resolveTopic(ctx context.Context, repo string, num int, isPR bool, prKind SourceKind, scope map[ThreadKey]Item) (stateThread, sourceThread ThreadKey, kind SourceKind, item Item, ok bool) {
+	if !isPR {
+		// Issue comment: Thread == Source, the scope map's own key works.
+		thread := ThreadKey{NameWithOwner: repo, Number: num}
+		it, inScope := scope[thread]
+		if !inScope {
+			return ThreadKey{}, ThreadKey{}, "", Item{}, false
+		}
+		return thread, thread, SourceKindIssueConversation, it, true
+	}
+
+	// PR comment: resolve the parent Issue, then look up its scope entry.
+	parent, ok := p.lookupPRParent(ctx, repo, num)
+	if !ok {
+		// External PR (#37 ① 外部 PR): no `feat/issue-<N>-...` branch
+		// and no `closingIssuesReferences`. Silent skip with a warn so
+		// operators can spot misconfigured PRs in logs.
+		slog.WarnContext(ctx, "bot: PR mention has no resolvable parent Issue, skipping",
+			"repo", repo, "pr_number", num)
+		return ThreadKey{}, ThreadKey{}, "", Item{}, false
+	}
+	parentThread := ThreadKey{NameWithOwner: repo, Number: parent}
+	prThread := ThreadKey{NameWithOwner: repo, Number: num}
+	it, inScope := scope[parentThread]
+	if !inScope {
+		// Parent Issue is not in Backlog/InReview scope (or not in this
+		// Project). Per #37 論点 14 the PR mention is silently ignored —
+		// the bot only acts when the parent Issue is actively being worked.
+		slog.DebugContext(ctx, "bot: PR mention parent Issue not in scope, skipping",
+			"repo", repo, "pr_number", num, "parent_issue", parent)
+		return ThreadKey{}, ThreadKey{}, "", Item{}, false
+	}
+	return parentThread, prThread, prKind, it, true
+}
+
+// lookupPRParent returns the parent Issue number for a PR, using a
+// per-tick memo cache so the same PR queried by both the
+// /issues/comments and /pulls/comments streams within a single tick only
+// costs one GraphQL round-trip. The cache is reset at the start of each
+// tick by resetTickState.
+func (p *Poller) lookupPRParent(ctx context.Context, repo string, prNumber int) (int, bool) {
+	if p.prResolver == nil {
+		return 0, false
+	}
+	cacheKey := fmt.Sprintf("%s#%d", repo, prNumber)
+	if cached, ok := p.prParentCache[cacheKey]; ok {
+		if cached == 0 {
+			return 0, false
+		}
+		return cached, true
+	}
+	owner, name, ok := splitNameWithOwner(repo)
+	if !ok {
+		return 0, false
+	}
+	parent, method, err := p.prResolver.ResolveParentIssue(ctx, owner, name, prNumber)
+	if err != nil {
+		slog.WarnContext(ctx, "bot: PR parent resolve failed", "repo", repo, "pr_number", prNumber, "error", err)
+		// Negative cache: don't retry the same PR within the same tick
+		// — the upstream is probably hiccuping and we'll get fresh
+		// chances every subsequent tick.
+		p.prParentCache[cacheKey] = 0
+		return 0, false
+	}
+	if parent <= 0 {
+		p.prParentCache[cacheKey] = 0
+		return 0, false
+	}
+	slog.DebugContext(ctx, "bot: PR parent resolved", "repo", repo, "pr_number", prNumber, "parent_issue", parent, "method", method)
+	p.prParentCache[cacheKey] = parent
+	return parent, true
+}
+
+// splitNameWithOwner splits "owner/repo" into its two halves. Returns
+// ok=false when the input is malformed.
+func splitNameWithOwner(nwo string) (owner, name string, ok bool) {
+	for i := 0; i < len(nwo); i++ {
+		if nwo[i] == '/' {
+			return nwo[:i], nwo[i+1:], i > 0 && i < len(nwo)-1
+		}
+	}
+	return "", "", false
+}
+
+// resetTickState clears the per-tick caches. Called at the top of every
+// tick so a parent-Issue lookup that succeeded on one tick can be
+// re-verified on the next (in case the underlying PR's branch or
+// closingIssuesReferences changed).
+func (p *Poller) resetTickState() {
+	p.prParentCache = make(map[string]int)
 }
 
 // Start launches the bot poller in a goroutine when cfg.BotEnabled is true.
@@ -333,12 +597,27 @@ func Start(ctx context.Context, client ProjectClient, cfg *config.Config) (start
 // mentions to sink. When any of them is nil the poller falls back to
 // items-only mode.
 func StartWithComments(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink) (started bool, done <-chan struct{}) {
+	return StartWithCommentsAndPR(ctx, client, cfg, repos, comments, sink, nil, nil)
+}
+
+// StartWithCommentsAndPR is the PR-direct-mention-aware variant of
+// StartWithComments. resolver maps a PR number to its parent Issue;
+// reviewComments enables the /pulls/comments stream for review-line
+// mentions. Pass nil for either to disable that half — the conversation
+// path still works on its own, and the review-line path can run without
+// a resolver if all comments come from already-cached PRs (rare in
+// practice). When both are nil the poller behaves exactly like
+// StartWithComments.
+func StartWithCommentsAndPR(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
 	p := NewPoller(client, cfg)
 	if repos != nil && comments != nil {
 		p.WithCommentPolling(repos, comments, sink)
+	}
+	if resolver != nil || reviewComments != nil {
+		p.WithPRDirectMentions(resolver, reviewComments)
 	}
 	exited := make(chan struct{})
 	go func() {

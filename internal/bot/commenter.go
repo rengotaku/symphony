@@ -90,6 +90,54 @@ func (c *IssueResponseClient) Post(ctx context.Context, thread ThreadKey, body s
 	return nil
 }
 
+// PostReviewReply posts a reply to an existing PR review-line comment,
+// landing it inside the same Files-changed-tab thread instead of the PR
+// conversation. Per parent #37 ②, a `@symphony` mention dropped on a
+// specific diff line gets answered next to that line so reviewers do not
+// have to scroll between tabs.
+//
+// pr.Number is the PR number; inReplyToID is the review_comment id the
+// user mentioned on. The endpoint is
+// /repos/{owner}/{repo}/pulls/{N}/comments/{review_comment_id}/replies —
+// GitHub returns 201 with the new comment payload, which we discard.
+func (c *IssueResponseClient) PostReviewReply(ctx context.Context, pr ThreadKey, inReplyToID int64, body string) error {
+	if err := AssertNoLeak(body); err != nil {
+		return err
+	}
+	if inReplyToID <= 0 {
+		return fmt.Errorf("post review reply: in_reply_to id required")
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/pulls/%d/comments/%d/replies",
+		c.baseURL, pr.NameWithOwner, pr.Number, inReplyToID)
+
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("marshal review reply: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("post review reply: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return fmt.Errorf("post review reply %s#%d (in_reply_to=%d): HTTP %d body=%s",
+			pr.String(), pr.Number, inReplyToID, resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
 // FormatFallback is the user-facing reply posted when a Q&A turn fails
 // before claude could produce text. The wording is intentionally generic so
 // it does not leak the underlying error class (timeout vs. exit-code) into
