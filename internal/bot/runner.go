@@ -21,12 +21,18 @@ type ClaudeRunner interface {
 // BotRunInput is the bot package's neutral input format. It carries the
 // resolved per-thread state (worktree, session) plus the rendered prompt;
 // session-mode (new vs resume) is implicit in IsResume.
+//
+// Mode reaches the runner so it can ro-bind the mode-specific role file
+// (~/.claude/rules/role.md) into the sandbox. Empty Mode falls back to the
+// Q&A role — the safest choice when the dispatcher could not resolve a
+// Project v2 Status.
 type BotRunInput struct {
 	Thread       ThreadKey
 	WorktreePath string
 	SessionID    string
 	IsResume     bool
 	Prompt       string
+	Mode         Mode
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
@@ -108,6 +114,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		Prompt:            in.Prompt,
 		LogPath:           logPath,
 		Timeout:           r.timeout,
+		Mode:              string(in.Mode),
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,

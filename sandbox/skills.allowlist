@@ -1,0 +1,37 @@
+# Symphony sandbox — host skill allowlist
+#
+# 1 行 1 skill 名（# 始まりはコメント、空行は無視）。
+# daemon 起動時に internal/runner/skillcache が ~/.claude/skills/<name>/ を
+# ~/.config/symphony/sandbox-cache/skills/<name>/ にコピーし、sandbox に
+# ro-bind する。host 側で skill を編集しても、daemon を再起動するまで sandbox
+# には反映されない（再現性の担保）。
+#
+# 追加するときの判定基準:
+#   - sandbox の Fine-grained PAT で動く gh コマンドだけを使うか
+#   - host 固有の絶対パス (~/code/..., ~/.config/symphony/... 等) を参照しないか
+#   - sandbox の network allow-list (tinyproxy) で許可される FQDN だけを叩くか
+#   - skill 内 script が ro-bind 下で実行可能か (execute bit がコピー先で残る前提)
+
+# --- Issue / PR 操作系 ---
+git.create-sub-issue
+git.create-issue-pr
+git.create-parent-issue
+git.fetch-issue
+git.fetch-pr
+git.update-pr
+git.create-pr
+git.edit-pr
+git.ready-pr
+git.reply-comment
+git.reply-issue-comment
+git.reply-pr-comments
+git.post-verification
+git.suggest-commit-message-ja
+git.analyze-issue
+
+# --- 開発作業系 ---
+ci.pass
+makefile
+golang
+python
+verify-citations

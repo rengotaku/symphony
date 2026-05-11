@@ -16,6 +16,7 @@ import (
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
 	"symphony/internal/runner"
+	"symphony/internal/runner/skillcache"
 	"symphony/internal/symphony"
 )
 
@@ -123,11 +124,30 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	if err != nil {
 		return nil, fmt.Errorf("get home dir for bot: %w", err)
 	}
+
+	// Materialize the host's ~/.claude/skills/ allowlist into the sandbox cache
+	// so bot runs see the same skill set as the human operator. Sync prunes
+	// stale entries and surfaces missing/unknown skills via the returned
+	// Report. A missing allowlist file is fatal — running the bot without an
+	// explicit skill manifest would silently bind nothing.
+	sandboxBaseDir := filepath.Join(home, ".config", "symphony", "sandbox")
+	skillCacheDir := filepath.Join(home, ".config", "symphony", "sandbox-cache", "skills")
+	hostSkillsDir := filepath.Join(home, ".claude", "skills")
+	skillReport, err := skillcache.Sync(sandboxBaseDir, hostSkillsDir, skillCacheDir)
+	if err != nil {
+		return nil, fmt.Errorf("sync sandbox skill cache: %w", err)
+	}
+	slog.InfoContext(ctx, "bot sandbox skill cache synced",
+		"allowed", len(skillReport.Allowed),
+		"copied", len(skillReport.Copied),
+		"missing", skillReport.Missing,
+		"pruned", skillReport.Pruned,
+	)
+
 	poster := bot.NewIssueResponseClient(hc)
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
 		Sessions:                bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
 		Worktrees:               bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
-		Issues:                  bot.NewIssueContextFetcher(hc),
 		Runner:                  bot.NewBotRunner(cfg, home),
 		Poster:                  poster,
 		Reactor:                 poster,

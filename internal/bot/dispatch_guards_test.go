@@ -105,7 +105,6 @@ func newGuardedDispatcher(guard *fakeGuard, run *fakeRunner, poster *fakePoster,
 	d := NewDispatcher(DispatcherDeps{
 		Sessions:  &fakeSessionResolver{id: "uuid"},
 		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
-		Issues:    &fakeIssues{},
 		Runner:    run,
 		Poster:    poster,
 		Guard:     guard,

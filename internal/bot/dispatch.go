@@ -30,13 +30,6 @@ type WorktreeResolver interface {
 	Resolve(ctx context.Context, key ThreadKey, status string) (string, error)
 }
 
-// IssueContextSource provides the issue body and recent comment history
-// the prompt builder consumes.
-type IssueContextSource interface {
-	FetchIssueBody(ctx context.Context, thread ThreadKey) (string, error)
-	FetchRecentComments(ctx context.Context, thread ThreadKey, count int) ([]Comment, error)
-}
-
 // CommentPoster abstracts (*IssueResponseClient).Post for testing.
 type CommentPoster interface {
 	Post(ctx context.Context, thread ThreadKey, body string) error
@@ -96,7 +89,6 @@ type ProjectStatusUpdater interface {
 type Dispatcher struct {
 	sessions      SessionResolver
 	worktrees     WorktreeResolver
-	issues        IssueContextSource
 	runner        ClaudeRunner
 	poster        CommentPoster
 	reactor       MentionReactor
@@ -109,8 +101,6 @@ type Dispatcher struct {
 	statusProcID  string
 	botName       string
 	now           func() time.Time
-
-	historyCount int
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -133,7 +123,6 @@ type Dispatcher struct {
 type DispatcherDeps struct {
 	Sessions                SessionResolver
 	Worktrees               WorktreeResolver
-	Issues                  IssueContextSource
 	Runner                  ClaudeRunner
 	Poster                  CommentPoster
 	Reactor                 MentionReactor
@@ -147,14 +136,11 @@ type DispatcherDeps struct {
 	BotName                 string
 }
 
-// NewDispatcher returns a Dispatcher with the given dependencies. The
-// history window defaults to PromptMaxHistory; tests can override via
-// WithHistoryCount.
+// NewDispatcher returns a Dispatcher with the given dependencies.
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	return &Dispatcher{
 		sessions:      deps.Sessions,
 		worktrees:     deps.Worktrees,
-		issues:        deps.Issues,
 		runner:        deps.Runner,
 		poster:        deps.Poster,
 		reactor:       deps.Reactor,
@@ -167,21 +153,12 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		statusProcID:  deps.ProjectStatusProcessing,
 		botName:       deps.BotName,
 		now:           time.Now,
-		historyCount:  PromptMaxHistory,
 	}
 }
 
 // WithNow swaps the wall-clock used by guard checks. Test-only.
 func (d *Dispatcher) WithNow(fn func() time.Time) *Dispatcher {
 	d.now = fn
-	return d
-}
-
-// WithHistoryCount overrides the number of historical comments included in
-// the prompt. Lower values are useful for tests; production keeps the
-// PromptMaxHistory default.
-func (d *Dispatcher) WithHistoryCount(n int) *Dispatcher {
-	d.historyCount = n
 	return d
 }
 
@@ -197,8 +174,8 @@ func (d *Dispatcher) WithHistoryCount(n int) *Dispatcher {
 // thread (or vice versa) would push to the wrong branch. The user gets a
 // fallback comment so the silence is explained.
 func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
-	if d.runner == nil || d.poster == nil || d.sessions == nil || d.worktrees == nil || d.issues == nil {
-		return errors.New("dispatcher: missing dependencies (sessions/worktrees/issues/runner/poster)")
+	if d.runner == nil || d.poster == nil || d.sessions == nil || d.worktrees == nil {
+		return errors.New("dispatcher: missing dependencies (sessions/worktrees/runner/poster)")
 	}
 
 	// Processing is a transient lock state, not a mode-bearing state. An
@@ -269,38 +246,15 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("session acquire %s: %w", ev.Thread.String(), err)
 	}
 
-	body, err := d.issues.FetchIssueBody(ctx, ev.Thread)
-	if err != nil {
-		// Issue body is best-effort: the prompt template degrades to title +
-		// comments + trigger when body is empty, so we log and continue
-		// rather than blanking the user out on a transient 5xx.
-		slog.WarnContext(ctx, "bot dispatch: fetch issue body failed",
-			"thread", ev.Thread.String(), "error", err)
-		body = ""
-	}
-
-	// History fetch routes to the source thread: PR-direct mentions
-	// (#37) carry a PR Source.Number while Thread holds the parent
-	// Issue, and Claude needs to see the PR conversation it is currently
-	// participating in, not the unrelated Issue history.
+	// Resolve the conversation surface up front so log lines and the
+	// post-reply path agree on which thread the dispatcher is operating
+	// on. The prompt itself routes via Trigger.ResolvedSource() inside
+	// BuildPrompt; we recompute here to feed postReply / log fields.
 	source := ev.ResolvedSource()
-	history, err := d.issues.FetchRecentComments(ctx, source, d.historyCount)
-	if err != nil {
-		// Same rationale as body: degrade to no history rather than fail
-		// the whole turn.
-		slog.WarnContext(ctx, "bot dispatch: fetch comments failed",
-			"thread", ev.Thread.String(), "source", source.String(), "error", err)
-		history = nil
-	}
 
 	prompt := BuildPrompt(IssueContext{
-		Thread:     ev.Thread,
-		Mode:       mode,
-		IssueTitle: ev.IssueTitle,
-		IssueBody:  body,
-		History:    history,
-		Trigger:    ev,
-		BotName:    d.botName,
+		Thread:  ev.Thread,
+		Trigger: ev,
 	})
 
 	out, err := d.runner.Run(ctx, BotRunInput{
@@ -309,6 +263,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		SessionID:    sessionID,
 		IsResume:     isResume,
 		Prompt:       prompt,
+		Mode:         mode,
 	})
 	if err != nil {
 		d.postFallback(ctx, ev, "claude run", err)

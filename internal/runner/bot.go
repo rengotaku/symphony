@@ -38,6 +38,13 @@ type BotRunOptions struct {
 	Prompt            string // sent to claude over stdin
 	LogPath           string // host path; stream-json + stderr are tee'd here
 	Timeout           time.Duration
+
+	// Mode picks the sandbox role file ro-bound onto ~/.claude/rules/role.md:
+	//   "issue_ops" → rules/issue-ops-role.md
+	//   "pr_ops"    → rules/pr-ops-role.md
+	//   "" / other  → rules/qa-role.md (read-only fallback)
+	// Bind paths resolve under <Home>/.config/symphony/sandbox/rules/.
+	Mode string
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -109,6 +116,11 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	}
 	defer cleanup()
 
+	sandboxBaseDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox")
+	rulesDir := filepath.Join(sandboxBaseDir, "rules")
+	skillCacheDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox-cache", "skills")
+	roleRulePath := filepath.Join(rulesDir, botRoleFile(opts.Mode))
+
 	sbCfg := sandboxConfig{
 		WorktreePath: opts.WorktreePath,
 		// Q&A mode injects a separate read-only PAT as GH_TOKEN. The
@@ -123,6 +135,9 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		MiseTrustedConfigPaths: opts.Cfg.Sandbox.MiseTrustedConfigPaths,
 		ContextFile:            ctxFile,
 		ClaudeProjectsDir:      opts.ClaudeProjectsDir,
+		RulesDir:               rulesDir,
+		SkillCacheDir:          skillCacheDir,
+		RoleRulePath:           roleRulePath,
 	}
 
 	bwrapArgs := buildBwrapArgs(sbCfg)
@@ -236,6 +251,22 @@ func validateBotOpts(opts BotRunOptions) error {
 		return errors.New("bot run: timeout must be positive")
 	}
 	return nil
+}
+
+// botRoleFile maps a bot Mode (string form) to the role file under
+// <sandboxDir>/rules/. Unknown / empty modes fall back to the Q&A role,
+// which is the read-only safe default — a runaway claude with PR Ops
+// privileges in a Backlog thread (or vice versa) would be far worse than
+// a claude that refuses to act because it loaded the Q&A role.
+func botRoleFile(mode string) string {
+	switch mode {
+	case "issue_ops":
+		return "issue-ops-role.md"
+	case "pr_ops":
+		return "pr-ops-role.md"
+	default:
+		return "qa-role.md"
+	}
 }
 
 // writeBotContextFile materialises the prompt as a temp file so it can be

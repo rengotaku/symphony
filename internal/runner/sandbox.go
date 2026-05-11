@@ -28,6 +28,30 @@ type sandboxConfig struct {
 	// thread's transcript across runs (DL #7, DL13: only this specific
 	// path, never the parent ~/.claude/projects/ as a whole).
 	ClaudeProjectsDir string
+
+	// RulesDir is the host path of the repo-versioned rules directory
+	// (`<repoSandboxDir>/rules/`). When non-empty it is ro-bound onto
+	// ~/.claude/rules/ so the sandbox claude reads the same rule set as
+	// the host (modulo sandbox-specific deletions like Context Compaction
+	// Recovery and tdd-guide agent references). Repo-versioned rather
+	// than live-bind so `git diff` of symphony captures every behavior
+	// change.
+	RulesDir string
+
+	// SkillCacheDir is the host path of the materialized skill cache
+	// (`<cacheDir>/skills/`, populated by skillcache.Sync at daemon
+	// startup). When non-empty it is ro-bound onto ~/.claude/skills/ so
+	// the sandbox claude can invoke the allowlisted skills. The cache —
+	// not ~/.claude/skills/ directly — is bound so live edits to host
+	// skills don't silently affect bot runs.
+	SkillCacheDir string
+
+	// RoleRulePath is the host path of the mode-specific role file
+	// (e.g. `<repoSandboxDir>/rules/pr-ops-role.md`). When non-empty it
+	// is ro-bound onto ~/.claude/rules/role.md so the dispatcher can
+	// inject Issue Ops / PR Ops / Q&A role guidance per run without
+	// duplicating it in the per-turn prompt.
+	RoleRulePath string
 }
 
 // buildBwrapArgs returns the argument list for `bwrap` (excluding the trailing `--` and actual command).
@@ -121,6 +145,42 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 		filepath.Join(cfg.Home, ".config", "symphony", "sandbox", "hooks"),
 		filepath.Join(cfg.Home, ".claude", "hooks"),
 	)
+
+	// Rules dir: repo-versioned <repoSandboxDir>/rules/ → ~/.claude/rules/
+	// so sandbox claude reads the same coding-style / git-workflow / security
+	// rules as the host (sandbox fork omits Context Compaction Recovery and
+	// tdd-guide references). Repo-versioned, not live-bound: edits to
+	// ~/.claude/rules/ on the host are invisible until the operator updates
+	// sandbox/rules/ in the symphony repo.
+	if cfg.RulesDir != "" {
+		args = append(args, "--ro-bind",
+			cfg.RulesDir,
+			filepath.Join(cfg.Home, ".claude", "rules"),
+		)
+	}
+
+	// Skill cache: <cacheDir>/skills/ → ~/.claude/skills/
+	// Populated by skillcache.Sync at daemon startup from the allowlist.
+	// We bind the cache (not ~/.claude/skills/ on the host) so live host
+	// edits don't silently flow into bot runs — reproducibility matches
+	// repo state, not host state.
+	if cfg.SkillCacheDir != "" {
+		args = append(args, "--ro-bind",
+			cfg.SkillCacheDir,
+			filepath.Join(cfg.Home, ".claude", "skills"),
+		)
+	}
+
+	// Mode-specific role rule: e.g. pr-ops-role.md → ~/.claude/rules/role.md.
+	// Mounted as a file inside the rules dir so the per-turn prompt can stay
+	// minimal; the role definition is delivered via @rules/role.md from
+	// CLAUDE.md instead of being duplicated in every dispatch.
+	if cfg.RoleRulePath != "" {
+		args = append(args, "--ro-bind",
+			cfg.RoleRulePath,
+			filepath.Join(cfg.Home, ".claude", "rules", "role.md"),
+		)
+	}
 
 	// Claude session JSONL store (#19, DL #7). The host directory is
 	// pre-created by the bot dispatch path (chmod 700) and rw-bound here
