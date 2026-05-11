@@ -11,14 +11,17 @@ import (
 
 // SessionResolver assigns a stable session_id to a thread and reports
 // whether the caller should pass `--session-id` (first turn) or `--resume`
-// (subsequent turns) to claude. status is the Project v2 Status the
-// dispatcher resolved for this mention; the production resolver uses it to
-// invalidate the cached session when the thread transitions Backlog ⇄ In
-// Review (#40 — the worktree cwd moves, so `--resume <old-uuid>` would fail
-// with `No conversation found with session ID`). Production wires
-// (*SessionManager).Acquire.
+// (subsequent turns) to claude. worktreePath is the cwd the dispatcher
+// will run claude in; the production resolver uses it to invalidate the
+// cached session when the worktree has rotated (Backlog ⇄ In Review, or
+// any other future cwd shift). Claude stores its JSONL transcript under
+// `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`, so an old UUID
+// against a new cwd would fail `claude --resume` with
+// `No conversation found with session ID` (#40 re-open). The dispatcher
+// MUST resolve the worktree before calling Acquire. Production wires
+// (*SessionManager).GetOrCreate via NewSessionResolver.
 type SessionResolver interface {
-	Acquire(ctx context.Context, key ThreadKey, status string) (sessionID string, isResume bool, err error)
+	Acquire(ctx context.Context, key ThreadKey, worktreePath string) (sessionID string, isResume bool, err error)
 }
 
 // WorktreeResolver returns the on-disk path the dispatcher should chdir
@@ -234,16 +237,21 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	}
 	defer restore()
 
-	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread, ev.ItemStatusOptionID)
-	if err != nil {
-		d.postFallback(ctx, ev, "session acquire", err)
-		return fmt.Errorf("session acquire %s: %w", ev.Thread.String(), err)
-	}
-
+	// Worktree must resolve BEFORE session acquire so the session can be
+	// keyed on the resolved cwd. The session_id is the JSONL filename under
+	// ~/.claude/projects/<encoded-cwd>/; if the cwd has changed since the
+	// previous turn (Backlog → In Review transition rotates the worktree),
+	// resuming the old UUID would fail (#40 re-open).
 	worktreePath, err := d.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID)
 	if err != nil {
 		d.postFallback(ctx, ev, "worktree resolve", err)
 		return fmt.Errorf("worktree resolve %s: %w", ev.Thread.String(), err)
+	}
+
+	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread, worktreePath)
+	if err != nil {
+		d.postFallback(ctx, ev, "session acquire", err)
+		return fmt.Errorf("session acquire %s: %w", ev.Thread.String(), err)
 	}
 
 	body, err := d.issues.FetchIssueBody(ctx, ev.Thread)
@@ -538,17 +546,18 @@ func NewSessionResolver(mgr *SessionManager, store SessionStore) SessionResolver
 	return &acquireSession{mgr: mgr, store: store}
 }
 
-func (a *acquireSession) Acquire(ctx context.Context, key ThreadKey, status string) (sessionID string, isResume bool, err error) {
+func (a *acquireSession) Acquire(ctx context.Context, key ThreadKey, worktreePath string) (sessionID string, isResume bool, err error) {
 	st, _, err := a.store.Get(ctx, key)
 	if err != nil {
 		return "", false, fmt.Errorf("session lookup: %w", err)
 	}
 	// hadSession mirrors GetOrCreate's cache-hit predicate so callers see
-	// isResume=false when a status change forces session_id rotation (#40).
-	// Without the status check the dispatcher would pass `--resume <new-uuid>`
-	// to claude — which fails since the new UUID has no JSONL transcript yet.
-	hadSession := st.SessionID != "" && st.Status == status
-	id, err := a.mgr.GetOrCreate(ctx, key, status)
+	// isResume=false when a worktree rotation forces session_id rotation
+	// (#40 re-open). Without the path check the dispatcher would pass
+	// `--resume <new-uuid>` to claude — which fails since the new UUID has
+	// no JSONL transcript yet.
+	hadSession := st.SessionID != "" && st.WorktreePath == worktreePath
+	id, err := a.mgr.GetOrCreate(ctx, key, worktreePath)
 	if err != nil {
 		return "", false, err
 	}

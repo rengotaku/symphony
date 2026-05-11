@@ -15,23 +15,23 @@ import (
 )
 
 // fakeSessionResolver tracks Acquire calls and returns canned values.
-// statuses captures the status arg the dispatcher forwarded so #40 tests
-// can assert the resolver receives the Project v2 Status (and not, say,
-// the empty string from a synthesized event).
+// worktrees captures the worktreePath arg the dispatcher forwarded so #40
+// re-open tests can assert the resolver receives the resolved cwd (not the
+// Status it used to receive, which was the source of the cache-key bug).
 type fakeSessionResolver struct {
-	mu       sync.Mutex
-	id       string
-	isResume bool
-	err      error
-	calls    int
-	statuses []string
+	mu        sync.Mutex
+	id        string
+	isResume  bool
+	err       error
+	calls     int
+	worktrees []string
 }
 
-func (f *fakeSessionResolver) Acquire(_ context.Context, _ ThreadKey, status string) (sessionID string, isResume bool, err error) {
+func (f *fakeSessionResolver) Acquire(_ context.Context, _ ThreadKey, worktreePath string) (sessionID string, isResume bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	f.statuses = append(f.statuses, status)
+	f.worktrees = append(f.worktrees, worktreePath)
 	return f.id, f.isResume, f.err
 }
 
@@ -292,15 +292,16 @@ func TestDispatcher_SessionAcquireError_PostsFallback(t *testing.T) {
 
 // TestSessionResolver_DetectsResumeOnExistingRow exercises the production
 // SessionResolver wired against a fake SessionStore: a row that already
-// has a session_id should report isResume=true without minting a new UUID.
+// has a session_id bound to the same worktree path should report
+// isResume=true without minting a new UUID.
 func TestSessionResolver_DetectsResumeOnExistingRow(t *testing.T) {
 	store := &dispatchFakeSessionStore{rows: map[string]ThreadState{}}
 	key := ThreadKey{NameWithOwner: "owner/repo", Number: 1}
-	store.rows[key.String()] = ThreadState{ThreadKey: key, SessionID: "fixed-uuid", Status: config.StatusBacklog}
+	store.rows[key.String()] = ThreadState{ThreadKey: key, SessionID: "fixed-uuid", WorktreePath: "/tmp/wt"}
 	mgr := NewSessionManager(store)
 
 	res := NewSessionResolver(mgr, store)
-	id, isResume, err := res.Acquire(context.Background(), key, config.StatusBacklog)
+	id, isResume, err := res.Acquire(context.Background(), key, "/tmp/wt")
 	require.NoError(t, err)
 	assert.Equal(t, "fixed-uuid", id)
 	assert.True(t, isResume, "row with session_id present must be reported as resume")
@@ -314,41 +315,41 @@ func TestSessionResolver_DetectsFreshSessionOnFirstCall(t *testing.T) {
 	mgr.newID = func() string { return "minted-uuid" }
 
 	res := NewSessionResolver(mgr, store)
-	id, isResume, err := res.Acquire(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 2}, config.StatusBacklog)
+	id, isResume, err := res.Acquire(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 2}, "/tmp/wt")
 	require.NoError(t, err)
 	assert.Equal(t, "minted-uuid", id)
 	assert.False(t, isResume, "first call must be reported as fresh, not resume")
 }
 
-// TestSessionResolver_StatusChangeReportsFreshNotResume is the #40
-// regression guard at the resolver layer. A row from a Backlog mention
-// must NOT be reported as resume when the next mention arrives with the
-// item already in In Review — otherwise the dispatcher passes
-// `--resume <stale-uuid>` and Claude exits 1 with
+// TestSessionResolver_WorktreeChangeReportsFreshNotResume is the #40
+// re-open regression guard at the resolver layer. A row whose session_id
+// was bound to a previous worktree path must NOT be reported as resume
+// when the next mention arrives after the cwd has rotated — otherwise
+// the dispatcher passes `--resume <stale-uuid>` and Claude exits 1 with
 // "No conversation found with session ID" because the JSONL lives at the
 // old worktree's projects dir.
-func TestSessionResolver_StatusChangeReportsFreshNotResume(t *testing.T) {
+func TestSessionResolver_WorktreeChangeReportsFreshNotResume(t *testing.T) {
 	store := &dispatchFakeSessionStore{rows: map[string]ThreadState{}}
 	key := ThreadKey{NameWithOwner: "owner/repo", Number: 3}
-	store.rows[key.String()] = ThreadState{ThreadKey: key, SessionID: "backlog-uuid", Status: config.StatusBacklog}
+	store.rows[key.String()] = ThreadState{ThreadKey: key, SessionID: "backlog-uuid", WorktreePath: "/tmp/wt-backlog"}
 
 	mgr := NewSessionManager(store)
 	mgr.newID = func() string { return "in-review-uuid" }
 
 	res := NewSessionResolver(mgr, store)
-	id, isResume, err := res.Acquire(context.Background(), key, config.StatusInReview)
+	id, isResume, err := res.Acquire(context.Background(), key, "/tmp/wt-pr")
 	require.NoError(t, err)
-	assert.Equal(t, "in-review-uuid", id, "status change must rotate session_id")
+	assert.Equal(t, "in-review-uuid", id, "worktree path change must rotate session_id")
 	assert.False(t, isResume, "rotated session_id must be reported as fresh — `--resume` would target a non-existent JSONL")
 }
 
-// TestDispatcher_ForwardsStatusToSessionResolver is a thin contract test
-// pinning the wiring: the dispatcher must hand the event's
-// ItemStatusOptionID to the resolver so the production resolver can
-// detect status transitions (#40).
-func TestDispatcher_ForwardsStatusToSessionResolver(t *testing.T) {
+// TestDispatcher_ForwardsWorktreePathToSessionResolver is a thin contract
+// test pinning the wiring: the dispatcher must resolve the worktree first
+// and hand the resolved path to the session resolver so the production
+// resolver can detect cwd rotation (#40 re-open).
+func TestDispatcher_ForwardsWorktreePathToSessionResolver(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt-resolved"}
 	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
@@ -358,7 +359,47 @@ func TestDispatcher_ForwardsStatusToSessionResolver(t *testing.T) {
 	ev.ItemStatusOptionID = config.StatusInReview
 	require.NoError(t, d.Handle(context.Background(), ev))
 
-	assert.Equal(t, []string{config.StatusInReview}, sess.statuses, "dispatcher must forward the event status to the session resolver")
+	assert.Equal(t, []string{"/tmp/wt-resolved"}, sess.worktrees, "dispatcher must forward the resolved worktree path to the session resolver")
+}
+
+// TestDispatcher_ResolvesWorktreeBeforeSession enforces the ordering
+// invariant introduced by the #40 re-open fix: worktree must be resolved
+// first so the session resolver can key its cache on the resolved cwd.
+// Reversing the order would put the cwd-rotation invalidation back into
+// a state where the session resolver sees the old path and returns a
+// stale UUID.
+func TestDispatcher_ResolvesWorktreeBeforeSession(t *testing.T) {
+	var order []string
+	sess := orderingSessionResolver{id: "uuid", record: func() { order = append(order, "session") }}
+	wt := orderingWorktreeResolver{path: "/tmp/wt", record: func() { order = append(order, "worktree") }}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: &sess, Worktrees: &wt, Issues: &fakeIssues{}, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	assert.Equal(t, []string{"worktree", "session"}, order, "worktree must resolve before session so the resolver can key on the resolved cwd")
+}
+
+type orderingSessionResolver struct {
+	id     string
+	record func()
+}
+
+func (r *orderingSessionResolver) Acquire(_ context.Context, _ ThreadKey, _ string) (sessionID string, isResume bool, err error) {
+	r.record()
+	return r.id, false, nil
+}
+
+type orderingWorktreeResolver struct {
+	path   string
+	record func()
+}
+
+func (r *orderingWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, _ string) (string, error) {
+	r.record()
+	return r.path, nil
 }
 
 // TestDispatcher_Processing_TransitionsAndRestores verifies #29's

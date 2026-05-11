@@ -141,7 +141,17 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / In Review)", status)
 	}
 
+	// When the worktree path is shifting (Backlog throwaway ↔ symphony PR
+	// worktree, see #40 re-open), invalidate the persisted session_id. The
+	// SessionManager keys its cache on WorktreePath, so leaving the old
+	// session_id alongside a new path would make the next session lookup
+	// return a UUID bound to the previous cwd → `claude --resume` fails
+	// with "No conversation found with session ID" because the JSONL lives
+	// at the old cwd's projects dir, not the new one.
 	st.ThreadKey = key
+	if st.WorktreePath != path {
+		st.SessionID = ""
+	}
 	st.WorktreePath = path
 	st.Status = status
 	st.PRNumber = prNumber
