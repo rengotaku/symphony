@@ -173,6 +173,10 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		EventsLogPath:          eventsLogPath,
 		StopAttemptsPath:       stopAttemptsPath,
 		StopMaxAttempts:        r.cfg.Runner.StopMaxAttempts,
+		// Coding flow uses the base sandbox CLAUDE.md (the bot path swaps
+		// it for CLAUDE-<mode>.md). buildBwrapArgs requires this field,
+		// so set it explicitly even though the path is fixed.
+		ClaudeMdPath: filepath.Join(r.home, ".config", "symphony", "sandbox", "CLAUDE.md"),
 	}
 
 	// 5b. Refresh Claude Code OAuth token on the host so the credentials

@@ -63,10 +63,13 @@ check: lint test
 ## ci: Run lint + test with coverage
 ci: lint test-cov
 
-## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist} to ~/.config/symphony/sandbox/
+## install-sandbox: Copy sandbox/{CLAUDE.md,CLAUDE-*.md,settings.json,hooks,rules,skills.allowlist} to ~/.config/symphony/sandbox/
 install-sandbox:
 	@mkdir -p $(SANDBOX_DST)/rules $(SANDBOX_DST)/hooks
 	cp $(SANDBOX_SRC)/CLAUDE.md $(SANDBOX_DST)/CLAUDE.md
+	cp $(SANDBOX_SRC)/CLAUDE-issue-ops.md $(SANDBOX_DST)/CLAUDE-issue-ops.md
+	cp $(SANDBOX_SRC)/CLAUDE-pr-ops.md $(SANDBOX_DST)/CLAUDE-pr-ops.md
+	cp $(SANDBOX_SRC)/CLAUDE-qa.md $(SANDBOX_DST)/CLAUDE-qa.md
 	cp $(SANDBOX_SRC)/settings.json $(SANDBOX_DST)/settings.json
 	cp $(SANDBOX_SRC)/skills.allowlist $(SANDBOX_DST)/skills.allowlist
 	rsync -a --delete $(SANDBOX_SRC)/rules/ $(SANDBOX_DST)/rules/
@@ -74,14 +77,14 @@ install-sandbox:
 	@echo "sandbox installed at $(SANDBOX_DST)"
 	@echo "skills cache will be (re)built on the next 'symphony daemon' start"
 
-## sandbox-check: Verify sandbox/{CLAUDE.md,settings.json,rules,skills.allowlist} are present at ~/.config/symphony/sandbox/
+## sandbox-check: Verify sandbox/{CLAUDE.md,CLAUDE-*.md,settings.json,rules,skills.allowlist} are present at ~/.config/symphony/sandbox/
 sandbox-check:
 	@missing=0; \
-	for f in CLAUDE.md settings.json skills.allowlist; do \
+	for f in CLAUDE.md CLAUDE-issue-ops.md CLAUDE-pr-ops.md CLAUDE-qa.md settings.json skills.allowlist; do \
 	  test -f $(SANDBOX_DST)/$$f || { echo "missing: $(SANDBOX_DST)/$$f"; missing=1; }; \
 	done; \
 	test -d $(SANDBOX_DST)/rules || { echo "missing: $(SANDBOX_DST)/rules/"; missing=1; }; \
-	test -f $(SANDBOX_DST)/rules/role.md && echo "warning: $(SANDBOX_DST)/rules/role.md exists; the daemon overrides it per-mode (issue-ops-role.md / pr-ops-role.md / qa-role.md)" || true; \
+	test -f $(SANDBOX_DST)/rules/role.md && echo "warning: $(SANDBOX_DST)/rules/role.md exists but is no longer used; per-mode role guidance is delivered via CLAUDE-<mode>.md instead" || true; \
 	if [ $$missing -ne 0 ]; then echo "run 'make install-sandbox' to fix"; exit 1; fi; \
 	echo "sandbox OK"
 

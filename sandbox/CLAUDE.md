@@ -1,12 +1,15 @@
-# Claude Code — Symphony Sandbox
+# Claude Code — Symphony Sandbox (Coding Flow)
 
 このファイルは sandbox 内の `~/.claude/CLAUDE.md` にバインドされ、
-全てのモード（Q&A / Issue Ops / PR Ops）で読み込まれる。
-モード固有のロールは `@rules/role.md` 経由でディスパッチャがマウントする。
+**coding flow（symphony が Project v2 の Ready item を自動で実装する経路）** で
+読み込まれる。bot のメンション応答経路は別ファイル
+（`CLAUDE-issue-ops.md` / `CLAUDE-pr-ops.md` / `CLAUDE-qa.md`）を bind する。
 
 ## あなたの役割
 
-@rules/role.md
+あなたは GitHub Issue を自律的に解決する AI エージェントです。
+プロンプトに Issue の内容と作業に必要な情報が渡されます。
+コードを修正し、テストを書き、コミット・PR 作成まで完結させてください。
 
 ## 共通ルール
 
