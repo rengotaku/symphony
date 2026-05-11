@@ -90,6 +90,120 @@ func TestAssertNoLeak_TokenNameAlone_Passes(t *testing.T) {
 	}
 }
 
+// TestIssueResponseClient_AddMentionReaction_PRConversation verifies the
+// PR-conversation surface hits /repos/.../issues/comments/{id}/reactions
+// (not the issue-comments endpoint, even though both share the path
+// prefix) with content=eyes.
+func TestIssueResponseClient_AddMentionReaction_PRConversation(t *testing.T) {
+	var capturedPath, capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		buf, _ := io.ReadAll(r.Body)
+		capturedBody = string(buf)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":99,"content":"eyes"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRConversation,
+		CommentID:  555,
+	}
+	require.NoError(t, c.AddMentionReaction(context.Background(), ev))
+
+	assert.Equal(t, "/repos/owner/repo/issues/comments/555/reactions", capturedPath)
+	var got map[string]string
+	require.NoError(t, json.Unmarshal([]byte(capturedBody), &got))
+	assert.Equal(t, "eyes", got["content"])
+}
+
+// TestIssueResponseClient_AddMentionReaction_PRReviewLine verifies the
+// review-line surface hits /repos/.../pulls/comments/{id}/reactions so
+// the 👀 appears on the diff-line comment instead of the conversation tab.
+func TestIssueResponseClient_AddMentionReaction_PRReviewLine(t *testing.T) {
+	var capturedPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":99,"content":"eyes"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRReviewLine,
+		CommentID:  777,
+	}
+	require.NoError(t, c.AddMentionReaction(context.Background(), ev))
+	assert.Equal(t, "/repos/owner/repo/pulls/comments/777/reactions", capturedPath)
+}
+
+// TestIssueResponseClient_AddMentionReaction_IssueConversation_NoOp keeps
+// reactions out of Issue threads (#46 scope): the Project Status arc
+// already conveys "received / processing / done" there.
+func TestIssueResponseClient_AddMentionReaction_IssueConversation_NoOp(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		t.Fatal("Issue-conversation mentions must NOT trigger reaction POST")
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		SourceKind: SourceKindIssueConversation,
+		CommentID:  333,
+	}
+	require.NoError(t, c.AddMentionReaction(context.Background(), ev))
+}
+
+// TestIssueResponseClient_AddMentionReaction_TreatsAlreadyReactedAsSuccess
+// covers GitHub returning 200 instead of 201 when the same (user,content)
+// already exists on the comment — must not be reported as an error so
+// retries on flapping dispatches don't trip the warn-log.
+func TestIssueResponseClient_AddMentionReaction_TreatsAlreadyReactedAsSuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":99,"content":"eyes"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRConversation,
+		CommentID:  111,
+	}
+	require.NoError(t, c.AddMentionReaction(context.Background(), ev))
+}
+
+// TestIssueResponseClient_AddMentionReaction_FailsWithBodyInError surfaces
+// the GitHub error payload so a `reactions:write` scope miss is easy to
+// diagnose in the warn-log.
+func TestIssueResponseClient_AddMentionReaction_FailsWithBodyInError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRConversation,
+		CommentID:  111,
+	}
+	err := c.AddMentionReaction(context.Background(), ev)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+	assert.Contains(t, err.Error(), "not accessible")
+}
+
 func TestAssertNoLeak_TokenWithValue_Blocks(t *testing.T) {
 	cases := []string{
 		"GH_TOKEN=ghp_xxxxxxxxxxxx",

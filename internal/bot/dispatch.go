@@ -53,6 +53,13 @@ type ReviewReplyPoster interface {
 	PostReviewReply(ctx context.Context, pr ThreadKey, inReplyToID int64, body string) error
 }
 
+// MentionReactor adds a 👀 reaction to the mention comment so PR pages
+// show "拾われた" feedback before the bot's reply arrives (#46). It is
+// best-effort: dispatcher logs failures and proceeds with the Q&A run.
+type MentionReactor interface {
+	AddMentionReaction(ctx context.Context, ev MentionEvent) error
+}
+
 // GuardStore is the slice of ThreadStore the dispatcher needs to enforce
 // throttle / cost-cap. Pulled out so dispatcher tests can substitute an
 // in-memory fake instead of standing up SQLite.
@@ -92,6 +99,7 @@ type Dispatcher struct {
 	issues        IssueContextSource
 	runner        ClaudeRunner
 	poster        CommentPoster
+	reactor       MentionReactor
 	guard         GuardStore
 	throttle      Throttle
 	costCap       CostCap
@@ -128,6 +136,7 @@ type DispatcherDeps struct {
 	Issues                  IssueContextSource
 	Runner                  ClaudeRunner
 	Poster                  CommentPoster
+	Reactor                 MentionReactor
 	Guard                   GuardStore
 	Throttle                Throttle
 	CostCap                 CostCap
@@ -148,6 +157,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		issues:        deps.Issues,
 		runner:        deps.Runner,
 		poster:        deps.Poster,
+		reactor:       deps.Reactor,
 		guard:         deps.Guard,
 		throttle:      deps.Throttle,
 		costCap:       deps.CostCap,
@@ -236,6 +246,11 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("processing transition %s: %w", ev.Thread.String(), err)
 	}
 	defer restore()
+
+	// #46: 👀 reaction on the PR mention. Issue mentions already get Project
+	// Status feedback; PR threads otherwise stay silent until reply lands.
+	// Best-effort — failures must not abort the run.
+	d.tryReact(ctx, ev)
 
 	// Worktree must resolve BEFORE session acquire so the session can be
 	// keyed on the resolved cwd. The session_id is the JSONL filename under
@@ -511,6 +526,25 @@ func (d *Dispatcher) recordTurn(ctx context.Context, ev MentionEvent, state Thre
 	if err := d.guard.RecordTurn(ctx, ev.Thread, turns, windowStart, now, totalIn, totalOut); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: record turn failed",
 			"thread", ev.Thread.String(), "error", err)
+	}
+}
+
+// tryReact fires the 👀 reaction add and swallows the result into a warn
+// log. Reactor==nil (legacy tests / pre-#46 wiring) is a no-op. The call
+// is sync so the reaction lands before the Q&A run begins — running it on
+// a goroutine would create a race where a fast claude run posts the reply
+// before GitHub sees the reaction, defeating the "拾われた" feedback.
+func (d *Dispatcher) tryReact(ctx context.Context, ev MentionEvent) {
+	if d.reactor == nil {
+		return
+	}
+	if err := d.reactor.AddMentionReaction(ctx, ev); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: add mention reaction failed",
+			"thread", ev.Thread.String(),
+			"source_kind", string(ev.SourceKind),
+			"comment_id", ev.CommentID,
+			"error", err,
+		)
 	}
 }
 
