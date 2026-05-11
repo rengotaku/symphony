@@ -92,18 +92,19 @@ func TestBuildBwrapArgs_BlockedPaths(t *testing.T) {
 
 func TestBuildBwrapArgs_SandboxConfigFiles(t *testing.T) {
 	home := "/home/user"
+	sandboxDir := filepath.Join(home, ".config", "symphony", "sandbox")
+	claudeMd := filepath.Join(sandboxDir, "CLAUDE.md")
 	cfg := sandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         home,
 		ContextFile:  "/tmp/symphony-context-rengotaku-dotfiles-ubuntu-1-1234567890.md",
+		ClaudeMdPath: claudeMd,
 	}
 	args := buildBwrapArgs(cfg)
 	argStr := strings.Join(args, " ")
 
-	sandboxDir := filepath.Join(home, ".config", "symphony", "sandbox")
-
-	// sandbox CLAUDE.md must be hard-bound to ~/.claude/CLAUDE.md (--ro-bind, not --ro-bind-try)
-	wantCLAUDE := "--ro-bind " + filepath.Join(sandboxDir, "CLAUDE.md") + " " + filepath.Join(home, ".claude", "CLAUDE.md")
+	// ClaudeMdPath must be hard-bound to ~/.claude/CLAUDE.md (--ro-bind, not --ro-bind-try)
+	wantCLAUDE := "--ro-bind " + claudeMd + " " + filepath.Join(home, ".claude", "CLAUDE.md")
 	if !strings.Contains(argStr, wantCLAUDE) {
 		t.Errorf("sandbox CLAUDE.md binding missing, want %q in args:\n%s", wantCLAUDE, argStr)
 	}
@@ -118,6 +119,64 @@ func TestBuildBwrapArgs_SandboxConfigFiles(t *testing.T) {
 	wantHooks := "--ro-bind " + filepath.Join(sandboxDir, "hooks") + " " + filepath.Join(home, ".claude", "hooks")
 	if !strings.Contains(argStr, wantHooks) {
 		t.Errorf("sandbox hooks binding missing, want %q in args:\n%s", wantHooks, argStr)
+	}
+}
+
+func TestBuildBwrapArgs_ClaudeMdPath_PerModeBind(t *testing.T) {
+	// Each Mode the bot dispatches in must bind its own CLAUDE-<mode>.md
+	// onto ~/.claude/CLAUDE.md so the role guidance arrives via a single
+	// file bind (not an overlay onto the ro-bound rules dir).
+	home := "/home/user"
+	guest := filepath.Join(home, ".claude", "CLAUDE.md")
+	sandboxDir := filepath.Join(home, ".config", "symphony", "sandbox")
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"coding flow", filepath.Join(sandboxDir, "CLAUDE.md")},
+		{"issue ops", filepath.Join(sandboxDir, "CLAUDE-issue-ops.md")},
+		{"pr ops", filepath.Join(sandboxDir, "CLAUDE-pr-ops.md")},
+		{"qa", filepath.Join(sandboxDir, "CLAUDE-qa.md")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := sandboxConfig{
+				WorktreePath: "/home/user/repos/proj--issue1",
+				Home:         home,
+				ContextFile:  "/tmp/symphony-context-test.md",
+				ClaudeMdPath: tc.path,
+			}
+			args := buildBwrapArgs(cfg)
+			argStr := strings.Join(args, " ")
+
+			want := "--ro-bind " + tc.path + " " + guest
+			if !strings.Contains(argStr, want) {
+				t.Errorf("CLAUDE.md bind missing, want %q in args:\n%s", want, argStr)
+			}
+		})
+	}
+}
+
+func TestBuildBwrapArgs_NeverBindsRoleMdInsideRulesDir(t *testing.T) {
+	// Defense for #52: bwrap cannot create new files under an already
+	// ro-bound parent (RulesDir). buildBwrapArgs must therefore never
+	// attempt to bind anything onto ~/.claude/rules/role.md, regardless of
+	// the bot Mode wiring.
+	home := "/home/user"
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         home,
+		ContextFile:  "/tmp/symphony-context-test.md",
+		RulesDir:     "/home/user/.config/symphony/sandbox/rules",
+		ClaudeMdPath: "/home/user/.config/symphony/sandbox/CLAUDE-issue-ops.md",
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	guestRoleMd := filepath.Join(home, ".claude", "rules", "role.md")
+	if strings.Contains(argStr, guestRoleMd) {
+		t.Errorf("role.md must not be bound under ro-bound rules dir (#52), got args:\n%s", argStr)
 	}
 }
 
@@ -659,40 +718,6 @@ func TestBuildBwrapArgs_SkillCacheDir_EmptySkipsBind(t *testing.T) {
 
 	if strings.Contains(argStr, "/home/user/.claude/skills") {
 		t.Errorf("no skills bind expected when SkillCacheDir empty:\n%s", argStr)
-	}
-}
-
-func TestBuildBwrapArgs_RoleRulePath_BoundAsRoleMd(t *testing.T) {
-	home := "/home/user"
-	rolePath := "/home/user/.config/symphony/sandbox/rules/pr-ops-role.md"
-	cfg := sandboxConfig{
-		WorktreePath: "/home/user/repos/proj--issue1",
-		Home:         home,
-		ContextFile:  "/tmp/symphony-context-test.md",
-		RoleRulePath: rolePath,
-	}
-	args := buildBwrapArgs(cfg)
-	argStr := strings.Join(args, " ")
-
-	// Role rule is delivered as ~/.claude/rules/role.md so CLAUDE.md can
-	// @import it once instead of the dispatcher embedding it per turn.
-	want := "--ro-bind " + rolePath + " " + filepath.Join(home, ".claude", "rules", "role.md")
-	if !strings.Contains(argStr, want) {
-		t.Errorf("role rule bind missing, want %q in args:\n%s", want, argStr)
-	}
-}
-
-func TestBuildBwrapArgs_RoleRulePath_EmptySkipsBind(t *testing.T) {
-	cfg := sandboxConfig{
-		WorktreePath: "/home/user/repos/proj--issue1",
-		Home:         "/home/user",
-		ContextFile:  "/tmp/symphony-context-test.md",
-	}
-	args := buildBwrapArgs(cfg)
-	argStr := strings.Join(args, " ")
-
-	if strings.Contains(argStr, "rules/role.md") {
-		t.Errorf("no role.md bind expected when RoleRulePath empty:\n%s", argStr)
 	}
 }
 

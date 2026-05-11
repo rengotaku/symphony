@@ -39,11 +39,16 @@ type BotRunOptions struct {
 	LogPath           string // host path; stream-json + stderr are tee'd here
 	Timeout           time.Duration
 
-	// Mode picks the sandbox role file ro-bound onto ~/.claude/rules/role.md:
-	//   "issue_ops" → rules/issue-ops-role.md
-	//   "pr_ops"    → rules/pr-ops-role.md
-	//   "" / other  → rules/qa-role.md (read-only fallback)
-	// Bind paths resolve under <Home>/.config/symphony/sandbox/rules/.
+	// Mode picks the sandbox CLAUDE.md ro-bound onto ~/.claude/CLAUDE.md:
+	//   "issue_ops" → CLAUDE-issue-ops.md
+	//   "pr_ops"    → CLAUDE-pr-ops.md
+	//   "" / other  → CLAUDE-qa.md (read-only fallback — same rationale as
+	//   before: misrouting to a more permissive role would be far worse
+	//   than misrouting to read-only Q&A)
+	// Bind paths resolve under <Home>/.config/symphony/sandbox/. Each
+	// CLAUDE-<mode>.md @imports its specific rules/<mode>-role.md so the
+	// dispatcher does not have to overlay role.md inside the ro-bound
+	// rules dir (#52: bwrap forbids creating files under ro-bound parents).
 	Mode string
 }
 
@@ -119,7 +124,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	sandboxBaseDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox")
 	rulesDir := filepath.Join(sandboxBaseDir, "rules")
 	skillCacheDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox-cache", "skills")
-	roleRulePath := filepath.Join(rulesDir, botRoleFile(opts.Mode))
+	claudeMdPath := filepath.Join(sandboxBaseDir, botClaudeMdFile(opts.Mode))
 
 	sbCfg := sandboxConfig{
 		WorktreePath: opts.WorktreePath,
@@ -137,7 +142,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		ClaudeProjectsDir:      opts.ClaudeProjectsDir,
 		RulesDir:               rulesDir,
 		SkillCacheDir:          skillCacheDir,
-		RoleRulePath:           roleRulePath,
+		ClaudeMdPath:           claudeMdPath,
 	}
 
 	bwrapArgs := buildBwrapArgs(sbCfg)
@@ -253,19 +258,20 @@ func validateBotOpts(opts BotRunOptions) error {
 	return nil
 }
 
-// botRoleFile maps a bot Mode (string form) to the role file under
-// <sandboxDir>/rules/. Unknown / empty modes fall back to the Q&A role,
-// which is the read-only safe default — a runaway claude with PR Ops
-// privileges in a Backlog thread (or vice versa) would be far worse than
-// a claude that refuses to act because it loaded the Q&A role.
-func botRoleFile(mode string) string {
+// botClaudeMdFile maps a bot Mode (string form) to the CLAUDE.md file
+// under <sandboxDir>/. Unknown / empty modes fall back to the Q&A
+// CLAUDE.md, which is the read-only safe default — a runaway claude with
+// PR Ops privileges in a Backlog thread (or vice versa) would be far
+// worse than a claude that refuses to act because it loaded the Q&A
+// CLAUDE.md.
+func botClaudeMdFile(mode string) string {
 	switch mode {
 	case "issue_ops":
-		return "issue-ops-role.md"
+		return "CLAUDE-issue-ops.md"
 	case "pr_ops":
-		return "pr-ops-role.md"
+		return "CLAUDE-pr-ops.md"
 	default:
-		return "qa-role.md"
+		return "CLAUDE-qa.md"
 	}
 }
 

@@ -46,12 +46,21 @@ type sandboxConfig struct {
 	// skills don't silently affect bot runs.
 	SkillCacheDir string
 
-	// RoleRulePath is the host path of the mode-specific role file
-	// (e.g. `<repoSandboxDir>/rules/pr-ops-role.md`). When non-empty it
-	// is ro-bound onto ~/.claude/rules/role.md so the dispatcher can
-	// inject Issue Ops / PR Ops / Q&A role guidance per run without
-	// duplicating it in the per-turn prompt.
-	RoleRulePath string
+	// ClaudeMdPath is the host path of the CLAUDE.md to ro-bind onto
+	// ~/.claude/CLAUDE.md. The coding flow points it at
+	// `<repoSandboxDir>/CLAUDE.md`; the bot dispatcher swaps it per Mode
+	// (`CLAUDE-issue-ops.md` / `CLAUDE-pr-ops.md` / `CLAUDE-qa.md`) so
+	// each mode's role guidance arrives via a single file bind.
+	//
+	// Required (non-empty): buildBwrapArgs always emits this bind, and a
+	// missing file makes bwrap abort with a clear "no such file" error
+	// rather than silently running with no instructions.
+	//
+	// Why a file swap and not a `~/.claude/rules/role.md` overlay: bwrap
+	// cannot create a new file inside an already-ro-bound parent (which
+	// `RulesDir` is), so a per-mode role file under `~/.claude/rules/`
+	// would crash the sandbox with "Read-only file system" (#52).
+	ClaudeMdPath string
 }
 
 // buildBwrapArgs returns the argument list for `bwrap` (excluding the trailing `--` and actual command).
@@ -62,7 +71,7 @@ type sandboxConfig struct {
 //   - SSL certs and resolv.conf for HTTPS/DNS
 //   - ~/.local ro-bind so the `claude` binary and mise shims/runtimes are accessible
 //   - ~/.claude/.credentials.json ro-bind for Claude Code OAuth (DL13: only credentials, not bulk-bind)
-//   - ~/.config/symphony/sandbox/CLAUDE.md ro-bind → ~/.claude/CLAUDE.md (sandbox-specific instructions)
+//   - cfg.ClaudeMdPath ro-bind → ~/.claude/CLAUDE.md (mode-specific instructions; coding flow uses <sandbox>/CLAUDE.md, bot uses <sandbox>/CLAUDE-<mode>.md)
 //   - ~/.config/symphony/sandbox/settings.json ro-bind → ~/.claude/settings.json (hooks definitions)
 //   - ~/.config/symphony/sandbox/hooks ro-bind → ~/.claude/hooks (hook scripts referenced by settings.json)
 //   - EventsLogPath rw-bind (pre-created empty file; hook writes land directly in logs/)
@@ -134,8 +143,10 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 		// sandbox 専用 CLAUDE.md / settings.json を ~/.claude/ にバインド (DL13: specific files only)
 		// ~/.config/symphony/sandbox/ はホスト側の固定パスで、インストール時にコピーされる
 		// --ro-bind（-try でない）: ファイルが存在しない場合は bwrap がエラー終了する（意図的）
+		// ClaudeMdPath は呼び出し側が必ず指定する: coding flow は <sandbox>/CLAUDE.md、
+		// bot は Mode に応じた <sandbox>/CLAUDE-<mode>.md を渡す。
 		"--ro-bind",
-		filepath.Join(cfg.Home, ".config", "symphony", "sandbox", "CLAUDE.md"),
+		cfg.ClaudeMdPath,
 		filepath.Join(cfg.Home, ".claude", "CLAUDE.md"),
 		"--ro-bind",
 		filepath.Join(cfg.Home, ".config", "symphony", "sandbox", "settings.json"),
@@ -168,17 +179,6 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 		args = append(args, "--ro-bind",
 			cfg.SkillCacheDir,
 			filepath.Join(cfg.Home, ".claude", "skills"),
-		)
-	}
-
-	// Mode-specific role rule: e.g. pr-ops-role.md → ~/.claude/rules/role.md.
-	// Mounted as a file inside the rules dir so the per-turn prompt can stay
-	// minimal; the role definition is delivered via @rules/role.md from
-	// CLAUDE.md instead of being duplicated in every dispatch.
-	if cfg.RoleRulePath != "" {
-		args = append(args, "--ro-bind",
-			cfg.RoleRulePath,
-			filepath.Join(cfg.Home, ".claude", "rules", "role.md"),
 		)
 	}
 
