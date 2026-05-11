@@ -588,6 +588,114 @@ func TestBuildBwrapArgs_skipsGitdirOutsideContainer(t *testing.T) {
 	}
 }
 
+func TestBuildBwrapArgs_RulesDir_BoundOntoClaudeRules(t *testing.T) {
+	home := "/home/user"
+	rulesDir := "/home/user/.config/symphony/sandbox/rules"
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         home,
+		ContextFile:  "/tmp/symphony-context-test.md",
+		RulesDir:     rulesDir,
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	// Repo-versioned rules dir mounts onto ~/.claude/rules so CLAUDE.md
+	// @import lines resolve identically to the host layout.
+	want := "--ro-bind " + rulesDir + " " + filepath.Join(home, ".claude", "rules")
+	if !strings.Contains(argStr, want) {
+		t.Errorf("rules dir bind missing, want %q in args:\n%s", want, argStr)
+	}
+}
+
+func TestBuildBwrapArgs_RulesDir_EmptySkipsBind(t *testing.T) {
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         "/home/user",
+		ContextFile:  "/tmp/symphony-context-test.md",
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	if strings.Contains(argStr, "/home/user/.claude/rules") {
+		t.Errorf("no rules bind expected when RulesDir empty:\n%s", argStr)
+	}
+}
+
+func TestBuildBwrapArgs_SkillCacheDir_BoundOntoClaudeSkills(t *testing.T) {
+	home := "/home/user"
+	cacheDir := "/home/user/.config/symphony/sandbox-cache/skills"
+	cfg := sandboxConfig{
+		WorktreePath:  "/home/user/repos/proj--issue1",
+		Home:          home,
+		ContextFile:   "/tmp/symphony-context-test.md",
+		SkillCacheDir: cacheDir,
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	// Cache dir (not ~/.claude/skills/) is bound so live host edits never
+	// affect bot runs — reproducibility matches repo state, not host state.
+	want := "--ro-bind " + cacheDir + " " + filepath.Join(home, ".claude", "skills")
+	if !strings.Contains(argStr, want) {
+		t.Errorf("skill cache bind missing, want %q in args:\n%s", want, argStr)
+	}
+
+	// Defense: the live host skills dir must NOT be bound directly.
+	hostSkills := filepath.Join(home, ".claude", "skills")
+	if strings.Contains(argStr, "--ro-bind "+hostSkills+" "+hostSkills) {
+		t.Errorf("~/.claude/skills must not be bulk-bound directly (use cache):\n%s", argStr)
+	}
+}
+
+func TestBuildBwrapArgs_SkillCacheDir_EmptySkipsBind(t *testing.T) {
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         "/home/user",
+		ContextFile:  "/tmp/symphony-context-test.md",
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	if strings.Contains(argStr, "/home/user/.claude/skills") {
+		t.Errorf("no skills bind expected when SkillCacheDir empty:\n%s", argStr)
+	}
+}
+
+func TestBuildBwrapArgs_RoleRulePath_BoundAsRoleMd(t *testing.T) {
+	home := "/home/user"
+	rolePath := "/home/user/.config/symphony/sandbox/rules/pr-ops-role.md"
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         home,
+		ContextFile:  "/tmp/symphony-context-test.md",
+		RoleRulePath: rolePath,
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	// Role rule is delivered as ~/.claude/rules/role.md so CLAUDE.md can
+	// @import it once instead of the dispatcher embedding it per turn.
+	want := "--ro-bind " + rolePath + " " + filepath.Join(home, ".claude", "rules", "role.md")
+	if !strings.Contains(argStr, want) {
+		t.Errorf("role rule bind missing, want %q in args:\n%s", want, argStr)
+	}
+}
+
+func TestBuildBwrapArgs_RoleRulePath_EmptySkipsBind(t *testing.T) {
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         "/home/user",
+		ContextFile:  "/tmp/symphony-context-test.md",
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	if strings.Contains(argStr, "rules/role.md") {
+		t.Errorf("no role.md bind expected when RoleRulePath empty:\n%s", argStr)
+	}
+}
+
 func TestBuildBwrapArgs_MiseTrustedConfigPaths(t *testing.T) {
 	cfg := sandboxConfig{
 		WorktreePath:           "/home/user/repos/proj--issue1",

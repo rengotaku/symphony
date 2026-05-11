@@ -55,12 +55,11 @@ func TestDispatcher_PRDirectMention_PostsOnPRThread(t *testing.T) {
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "issue body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
 	poster := &fakeReviewPoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	ev := MentionEvent{
 		Thread:             parent,
@@ -89,12 +88,11 @@ func TestDispatcher_PRReviewLine_UsesReviewReplyEndpoint(t *testing.T) {
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "issue body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "the answer"}}
 	poster := &fakeReviewPoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	ev := MentionEvent{
 		Thread:             parent,
@@ -148,13 +146,12 @@ func TestDispatcher_PRConversation_AddsEyesReaction(t *testing.T) {
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
 	poster := &fakeReviewPoster{}
 	reactor := &fakeReactor{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run,
+		Sessions: sess, Worktrees: wt, Runner: run,
 		Poster: poster, Reactor: reactor,
 	})
 	ev := MentionEvent{
@@ -180,13 +177,12 @@ func TestDispatcher_PRReviewLine_AddsEyesReaction(t *testing.T) {
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
 	poster := &fakeReviewPoster{}
 	reactor := &fakeReactor{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run,
+		Sessions: sess, Worktrees: wt, Runner: run,
 		Poster: poster, Reactor: reactor,
 	})
 	ev := MentionEvent{
@@ -215,13 +211,12 @@ func TestDispatcher_ReactionFailure_DoesNotAbortDispatch(t *testing.T) {
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "still answered"}}
 	poster := &fakeReviewPoster{}
 	reactor := &fakeReactor{err: assertReactionErr}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run,
+		Sessions: sess, Worktrees: wt, Runner: run,
 		Poster: poster, Reactor: reactor,
 	})
 	ev := MentionEvent{
@@ -253,12 +248,11 @@ func TestDispatcher_PRConversation_NoReactor_NoOp(t *testing.T) {
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
 	poster := &fakeReviewPoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	ev := MentionEvent{
 		Thread:             parent,
@@ -281,12 +275,11 @@ func TestDispatcher_PRReviewLine_TopLevelMention_UsesCommentIDAsAnchor(t *testin
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "top-level answer"}}
 	poster := &fakeReviewPoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	ev := MentionEvent{
 		Thread:             parent,

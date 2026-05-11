@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,23 +43,6 @@ type fakeWorktreeResolver struct {
 func (f *fakeWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, status string) (string, error) {
 	f.calls = append(f.calls, status)
 	return f.path, f.err
-}
-
-type fakeIssues struct {
-	body     string
-	bodyErr  error
-	comments []Comment
-	commErr  error
-	calls    int
-}
-
-func (f *fakeIssues) FetchIssueBody(_ context.Context, _ ThreadKey) (string, error) {
-	f.calls++
-	return f.body, f.bodyErr
-}
-
-func (f *fakeIssues) FetchRecentComments(_ context.Context, _ ThreadKey, _ int) ([]Comment, error) {
-	return f.comments, f.commErr
 }
 
 type fakeRunner struct {
@@ -147,11 +129,10 @@ func (f *fakeProjectStatusUpdater) snapshot() []fakeStatusCall {
 	return out
 }
 
-func dispatchDepsWithStatus(sess *fakeSessionResolver, wt *fakeWorktreeResolver, iss *fakeIssues, run *fakeRunner, poster *fakePoster, ps *fakeProjectStatusUpdater) DispatcherDeps {
+func dispatchDepsWithStatus(sess *fakeSessionResolver, wt *fakeWorktreeResolver, run *fakeRunner, poster *fakePoster, ps *fakeProjectStatusUpdater) DispatcherDeps {
 	return DispatcherDeps{
 		Sessions:                sess,
 		Worktrees:               wt,
-		Issues:                  iss,
 		Runner:                  run,
 		Poster:                  poster,
 		ProjectStatus:           ps,
@@ -167,12 +148,11 @@ func dispatchDepsWithStatus(sess *fakeSessionResolver, wt *fakeWorktreeResolver,
 func TestDispatcher_FirstMention_PassesSessionIDFlag(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid-new", isResume: false}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "issue body", comments: []Comment{{ID: 1, Body: "older", User: &CommentUser{Login: "bob"}}}}
 	run := &fakeRunner{out: BotRunOutput{Reply: "hello!", ExitCode: 0}}
 	poster := &fakePoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 
@@ -188,12 +168,11 @@ func TestDispatcher_FirstMention_PassesSessionIDFlag(t *testing.T) {
 func TestDispatcher_ResumeMention_PassesResumeFlag(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid-existing", isResume: true}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "second answer", ExitCode: 0}}
 	poster := &fakePoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 
@@ -208,12 +187,11 @@ func TestDispatcher_ResumeMention_PassesResumeFlag(t *testing.T) {
 func TestDispatcher_ClaudeFailure_PostsFallbackComment(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid-x"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{err: errors.New("claude crashed")}
 	poster := &fakePoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	err := d.Handle(context.Background(), sampleEvent())
 	require.Error(t, err, "Handle returns the underlying error so the poller logs it")
@@ -227,51 +205,36 @@ func TestDispatcher_ClaudeFailure_PostsFallbackComment(t *testing.T) {
 func TestDispatcher_PassesItemStatusToWorktreeResolver(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	ev := sampleEvent()
 	ev.ItemStatusOptionID = config.StatusInReview
 	require.NoError(t, d.Handle(context.Background(), ev))
 	require.Equal(t, []string{config.StatusInReview}, wt.calls)
 }
 
-// TestDispatcher_DegradesOnIssueFetchFailure asserts that body/history fetch
-// errors do NOT trigger fallback — the prompt builder degrades gracefully.
-func TestDispatcher_DegradesOnIssueFetchFailure(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{bodyErr: errors.New("boom"), commErr: errors.New("boom")}
-	run := &fakeRunner{out: BotRunOutput{Reply: "fallback-ish answer"}}
-	poster := &fakePoster{}
-
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
-	require.Len(t, poster.posts, 1, "successful claude run posts the actual reply, not the fallback")
-	assert.Equal(t, "fallback-ish answer", poster.posts[0])
-}
-
-// TestDispatcher_PromptCarriesIssueAndTriggerSpot-checks that the prompt
+// TestDispatcher_PromptCarriesTriggerVerbatim spot-checks that the prompt
 // builder is actually invoked with the trigger event so the runner sees
-// something containing the user's question.
-func TestDispatcher_PromptCarriesIssueAndTrigger(t *testing.T) {
+// something containing the user's question. The minimal prompt now omits
+// issue body / history (claude --resume holds prior context, first-turn
+// body lookup is via gh api inside the sandbox), so we only verify the
+// thread key, label, and trigger body land verbatim.
+func TestDispatcher_PromptCarriesTriggerVerbatim(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "issue body content"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 	require.Len(t, run.inputs, 1)
 	prompt := run.inputs[0].Prompt
-	assert.Contains(t, prompt, "issue body content")
-	assert.Contains(t, prompt, "@alice")
-	// sampleEvent uses StatusBacklog → ModeIssueOps post-#30. The system role
-	// is now Issue Ops, not the legacy Q&A-only.
-	assert.True(t, strings.Contains(prompt, "Issue Ops"), "system role present")
+	assert.Contains(t, prompt, "owner/repo#7", "thread surfaced as reply target")
+	assert.Contains(t, prompt, "(issue)", "issue mentions are labelled 'issue'")
+	assert.Contains(t, prompt, "@alice:", "trigger author surfaced verbatim")
+	assert.Contains(t, prompt, "ping", "trigger body surfaced verbatim")
 }
 
 // TestDispatcher_SessionAcquireError_PostsFallback ensures the user sees a
@@ -279,11 +242,10 @@ func TestDispatcher_PromptCarriesIssueAndTrigger(t *testing.T) {
 func TestDispatcher_SessionAcquireError_PostsFallback(t *testing.T) {
 	sess := &fakeSessionResolver{err: errors.New("db read-only")}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{}
 	poster := &fakePoster{}
 
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	err := d.Handle(context.Background(), sampleEvent())
 	require.Error(t, err)
 	require.Len(t, poster.posts, 1)
@@ -350,11 +312,10 @@ func TestSessionResolver_WorktreeChangeReportsFreshNotResume(t *testing.T) {
 func TestDispatcher_ForwardsWorktreePathToSessionResolver(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt-resolved"}
-	iss := &fakeIssues{}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	ev := sampleEvent()
 	ev.ItemStatusOptionID = config.StatusInReview
 	require.NoError(t, d.Handle(context.Background(), ev))
@@ -376,7 +337,7 @@ func TestDispatcher_ResolvesWorktreeBeforeSession(t *testing.T) {
 	poster := &fakePoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: &sess, Worktrees: &wt, Issues: &fakeIssues{}, Runner: run, Poster: poster,
+		Sessions: &sess, Worktrees: &wt, Runner: run, Poster: poster,
 	})
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 	assert.Equal(t, []string{"worktree", "session"}, order, "worktree must resolve before session so the resolver can key on the resolved cwd")
@@ -408,12 +369,11 @@ func (r *orderingWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, _ str
 func TestDispatcher_Processing_TransitionsAndRestores(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 	ps := &fakeProjectStatusUpdater{}
 
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 
 	calls := ps.snapshot()
@@ -432,7 +392,6 @@ func TestDispatcher_Processing_TransitionsAndRestores(t *testing.T) {
 func TestDispatcher_Processing_RestoresInReviewStatus(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 	ps := &fakeProjectStatusUpdater{}
@@ -440,7 +399,7 @@ func TestDispatcher_Processing_RestoresInReviewStatus(t *testing.T) {
 	ev := sampleEvent()
 	ev.ItemStatusOptionID = config.StatusInReview
 
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
 	require.NoError(t, d.Handle(context.Background(), ev))
 
 	calls := ps.snapshot()
@@ -454,12 +413,11 @@ func TestDispatcher_Processing_RestoresInReviewStatus(t *testing.T) {
 func TestDispatcher_Processing_RestoresOnRunFailure(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{err: errors.New("claude crashed")}
 	poster := &fakePoster{}
 	ps := &fakeProjectStatusUpdater{}
 
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
 	err := d.Handle(context.Background(), sampleEvent())
 	require.Error(t, err, "Handle returns the underlying error")
 
@@ -475,12 +433,11 @@ func TestDispatcher_Processing_RestoresOnRunFailure(t *testing.T) {
 func TestDispatcher_Processing_TransitionFailureAbortsRun(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "should-never-post"}}
 	poster := &fakePoster{}
 	ps := &fakeProjectStatusUpdater{failOn: 1, err: errors.New("graphql forbidden")}
 
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
 	err := d.Handle(context.Background(), sampleEvent())
 
 	require.Error(t, err)
@@ -496,12 +453,11 @@ func TestDispatcher_Processing_TransitionFailureAbortsRun(t *testing.T) {
 func TestDispatcher_Processing_DisabledWhenStatusUpdaterMissing(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 	require.Len(t, run.inputs, 1)
@@ -520,7 +476,6 @@ func TestDispatcher_Processing_DisabledWhenStatusUpdaterMissing(t *testing.T) {
 func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 	ps := &fakeProjectStatusUpdater{}
@@ -528,7 +483,7 @@ func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
 	ev := sampleEvent()
 	ev.ItemStatusOptionID = "OPT_processing" // matches ProjectStatusProcessing
 
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
 	require.NoError(t, d.Handle(context.Background(), ev))
 	assert.Empty(t, ps.snapshot(), "no transition/restore when already Processing")
 	assert.Empty(t, run.inputs, "claude must not run when source status is Processing")
@@ -543,14 +498,13 @@ func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
 func TestDispatcher_UnsupportedStatusAbortsAndPostsFallback(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "must-not-run"}}
 	poster := &fakePoster{}
 
 	ev := sampleEvent()
 	ev.ItemStatusOptionID = config.StatusInProgress
 
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	err := d.Handle(context.Background(), ev)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "mode resolve")
@@ -559,43 +513,40 @@ func TestDispatcher_UnsupportedStatusAbortsAndPostsFallback(t *testing.T) {
 	assert.Contains(t, poster.posts[0], "応答生成に失敗")
 }
 
-// TestDispatcher_BacklogPromptCarriesIssueOpsRole verifies that Backlog
-// events flow Mode=ModeIssueOps into BuildPrompt, producing the Issue Ops
-// system role rather than the legacy Q&A-only one.
-func TestDispatcher_BacklogPromptCarriesIssueOpsRole(t *testing.T) {
+// TestDispatcher_BacklogForwardsIssueOpsMode verifies that Backlog events
+// flow Mode=ModeIssueOps into the runner. Role text is no longer rendered
+// into the prompt — the sandbox ro-binds the mode-specific role file at
+// ~/.claude/rules/role.md and claude reads it on its own. So this test
+// asserts the dispatcher's mode resolution reaches BotRunInput.Mode, which
+// is the only signal the sandbox binder uses.
+func TestDispatcher_BacklogForwardsIssueOpsMode(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 
 	require.Len(t, run.inputs, 1)
-	prompt := run.inputs[0].Prompt
-	assert.Contains(t, prompt, "Issue Ops", "Backlog event must produce Issue Ops role")
-	assert.Contains(t, prompt, "addSubIssue", "Backlog event must include sub-issue capability")
+	assert.Equal(t, ModeIssueOps, run.inputs[0].Mode, "Backlog event must forward ModeIssueOps")
 }
 
-// TestDispatcher_InReviewPromptCarriesPROpsRole is the In Review counterpart.
-func TestDispatcher_InReviewPromptCarriesPROpsRole(t *testing.T) {
+// TestDispatcher_InReviewForwardsPROpsMode is the In Review counterpart.
+func TestDispatcher_InReviewForwardsPROpsMode(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
 	ev := sampleEvent()
 	ev.ItemStatusOptionID = config.StatusInReview
 
-	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster})
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	require.NoError(t, d.Handle(context.Background(), ev))
 
 	require.Len(t, run.inputs, 1)
-	prompt := run.inputs[0].Prompt
-	assert.Contains(t, prompt, "PR Ops", "In Review event must produce PR Ops role")
-	assert.Contains(t, prompt, "git push", "In Review event must include push capability")
+	assert.Equal(t, ModePROps, run.inputs[0].Mode, "In Review event must forward ModePROps")
 }
 
 // TestDispatcher_Processing_SkippedWhenItemIDMissing: a synthesized event
@@ -603,7 +554,6 @@ func TestDispatcher_InReviewPromptCarriesPROpsRole(t *testing.T) {
 func TestDispatcher_Processing_SkippedWhenItemIDMissing(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	iss := &fakeIssues{body: "body"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 	ps := &fakeProjectStatusUpdater{}
@@ -611,7 +561,7 @@ func TestDispatcher_Processing_SkippedWhenItemIDMissing(t *testing.T) {
 	ev := sampleEvent()
 	ev.ProjectItemID = ""
 
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, iss, run, poster, ps))
+	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
 	require.NoError(t, d.Handle(context.Background(), ev))
 	assert.Empty(t, ps.snapshot(), "no transition without ProjectItemID")
 }
