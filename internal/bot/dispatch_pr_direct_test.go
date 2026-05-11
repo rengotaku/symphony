@@ -118,6 +118,160 @@ func TestDispatcher_PRReviewLine_UsesReviewReplyEndpoint(t *testing.T) {
 	assert.Empty(t, poster.posts, "review-line mention must NOT fall back to /issues/comments")
 }
 
+// fakeReactor records every AddMentionReaction call and optionally fails.
+type fakeReactor struct {
+	mu    sync.Mutex
+	calls []MentionEvent
+	err   error
+}
+
+func (f *fakeReactor) AddMentionReaction(_ context.Context, ev MentionEvent) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, ev)
+	return f.err
+}
+
+func (f *fakeReactor) snapshot() []MentionEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]MentionEvent, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
+// TestDispatcher_PRConversation_AddsEyesReaction asserts #46: after the
+// Processing transition succeeds, the dispatcher invokes the reactor so
+// the user sees 👀 on the PR mention before the Q&A reply arrives.
+func TestDispatcher_PRConversation_AddsEyesReaction(t *testing.T) {
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{}
+	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
+	poster := &fakeReviewPoster{}
+	reactor := &fakeReactor{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run,
+		Poster: poster, Reactor: reactor,
+	})
+	ev := MentionEvent{
+		Thread:             parent,
+		Source:             pr,
+		SourceKind:         SourceKindPRConversation,
+		CommentID:          900,
+		ItemStatusOptionID: config.StatusInReview,
+		ProjectItemID:      "PVTI_parent",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	calls := reactor.snapshot()
+	require.Len(t, calls, 1, "reactor must fire once per PR mention")
+	assert.Equal(t, int64(900), calls[0].CommentID)
+	assert.Equal(t, SourceKindPRConversation, calls[0].SourceKind)
+}
+
+// TestDispatcher_PRReviewLine_AddsEyesReaction asserts the review-line
+// path also goes through the reactor so the 👀 lands on the diff thread.
+func TestDispatcher_PRReviewLine_AddsEyesReaction(t *testing.T) {
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{}
+	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
+	poster := &fakeReviewPoster{}
+	reactor := &fakeReactor{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run,
+		Poster: poster, Reactor: reactor,
+	})
+	ev := MentionEvent{
+		Thread:             parent,
+		Source:             pr,
+		SourceKind:         SourceKindPRReviewLine,
+		ReviewContext:      ReviewLineContext{Path: "foo.go", Line: 5, InReplyToID: 222},
+		CommentID:          800,
+		ItemStatusOptionID: config.StatusInReview,
+		ProjectItemID:      "PVTI_parent",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	calls := reactor.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, SourceKindPRReviewLine, calls[0].SourceKind)
+	assert.Equal(t, int64(800), calls[0].CommentID)
+}
+
+// TestDispatcher_ReactionFailure_DoesNotAbortDispatch covers the
+// best-effort guarantee: when GitHub returns 403 on the reactions
+// endpoint, the dispatcher logs and keeps going so the user still gets
+// the Q&A reply.
+func TestDispatcher_ReactionFailure_DoesNotAbortDispatch(t *testing.T) {
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{}
+	run := &fakeRunner{out: BotRunOutput{Reply: "still answered"}}
+	poster := &fakeReviewPoster{}
+	reactor := &fakeReactor{err: assertReactionErr}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run,
+		Poster: poster, Reactor: reactor,
+	})
+	ev := MentionEvent{
+		Thread:             parent,
+		Source:             pr,
+		SourceKind:         SourceKindPRConversation,
+		CommentID:          900,
+		ItemStatusOptionID: config.StatusInReview,
+		ProjectItemID:      "PVTI_parent",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev), "reaction failure must NOT bubble up")
+
+	require.Len(t, poster.posts, 1, "reply must still post when reaction fails")
+	assert.Equal(t, "still answered", poster.posts[0].Body)
+}
+
+// assertReactionErr is a sentinel used by the reaction failure test so
+// the err returned by the fake is visibly distinct from production codes.
+var assertReactionErr = errReact{}
+
+type errReact struct{}
+
+func (errReact) Error() string { return "react boom" }
+
+// TestDispatcher_PRConversation_NoReactor_NoOp ensures Reactor=nil (legacy
+// wiring / unit tests that don't care) stays a no-op instead of panicking.
+func TestDispatcher_PRConversation_NoReactor_NoOp(t *testing.T) {
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	iss := &fakeIssues{}
+	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
+	poster := &fakeReviewPoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Issues: iss, Runner: run, Poster: poster,
+	})
+	ev := MentionEvent{
+		Thread:             parent,
+		Source:             pr,
+		SourceKind:         SourceKindPRConversation,
+		CommentID:          900,
+		ItemStatusOptionID: config.StatusInReview,
+		ProjectItemID:      "PVTI_parent",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev))
+	require.Len(t, poster.posts, 1)
+}
+
 // TestDispatcher_PRReviewLine_TopLevelMention_UsesCommentIDAsAnchor covers
 // the case where the user starts a brand-new review thread (no InReplyToID):
 // the dispatcher anchors on the mention's own CommentID so the reply still

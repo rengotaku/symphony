@@ -138,6 +138,71 @@ func (c *IssueResponseClient) PostReviewReply(ctx context.Context, pr ThreadKey,
 	return nil
 }
 
+// AddMentionReaction posts a 👀 (eyes) reaction to the mention comment so
+// the user sees "拾われた / 処理中" on the PR page itself without waiting
+// for the bot's reply. #46: PR comments do not transition Project Status,
+// so the PR thread is otherwise silent until the Q&A run completes.
+//
+// Issue conversation mentions are skipped: the parent Issue's Project
+// Status already shows Backlog → Processing → In Review and adds reaction
+// noise on a surface that already has visible feedback. Only PR
+// conversation (issues/comments) and PR review-line (pulls/comments) get
+// the reaction.
+//
+// Best-effort by design: caller logs warnings on failure but does NOT
+// abort dispatch. A missing reaction is cosmetic; failing the run because
+// GitHub returned 5xx on the reaction endpoint would be a regression on
+// the silent-mention problem this is solving.
+func (c *IssueResponseClient) AddMentionReaction(ctx context.Context, ev MentionEvent) error {
+	if ev.CommentID == 0 {
+		return nil
+	}
+	source := ev.ResolvedSource()
+	if source.NameWithOwner == "" {
+		return nil
+	}
+	var endpoint string
+	switch ev.SourceKind {
+	case SourceKindPRConversation:
+		endpoint = fmt.Sprintf("%s/repos/%s/issues/comments/%d/reactions",
+			c.baseURL, source.NameWithOwner, ev.CommentID)
+	case SourceKindPRReviewLine:
+		endpoint = fmt.Sprintf("%s/repos/%s/pulls/comments/%d/reactions",
+			c.baseURL, source.NameWithOwner, ev.CommentID)
+	default:
+		return nil
+	}
+
+	payload, err := json.Marshal(map[string]string{"content": "eyes"})
+	if err != nil {
+		return fmt.Errorf("marshal reaction: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("post reaction: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	// 200 (already reacted) and 201 (newly created) are both success — the
+	// reaction surface is idempotent on (user, content) so a duplicate
+	// dispatch run on the same comment must not bubble up as an error.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return fmt.Errorf("post reaction %s comment_id=%d: HTTP %d body=%s",
+			source.String(), ev.CommentID, resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
 // FormatFallback is the user-facing reply posted when a Q&A turn fails
 // before claude could produce text. The wording is intentionally generic so
 // it does not leak the underlying error class (timeout vs. exit-code) into
