@@ -59,6 +59,7 @@ func init() {
 	rootCmd.AddCommand(statusCmd())
 	rootCmd.AddCommand(statsCmd())
 	rootCmd.AddCommand(logsCmd())
+	rootCmd.AddCommand(webCmd())
 }
 
 // Execute runs the root command with a background context.
