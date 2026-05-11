@@ -19,10 +19,11 @@ type SessionStore interface {
 // `claude -p --session-id <uuid>` / `--resume <uuid>` dispatch can continue
 // the same conversation across mention events.
 //
-// Per parent #12 Decision Log #7 a thread's session_id is generated exactly
-// once and persisted to the bot_threads table; subsequent calls return the
-// cached value. Re-issuing a UUID would orphan the JSONL transcript Claude
-// stored under ~/.claude/projects/<cwd-hash>/<old-uuid>.jsonl.
+// Per parent #12 Decision Log #7 a thread's session_id is generated once
+// per worktree cwd: as long as the worktree path matches what was used to
+// create the session, subsequent calls return the cached UUID. Re-issuing
+// a UUID would orphan the JSONL transcript Claude stored under
+// `~/.claude/projects/<encoded-cwd>/<old-uuid>.jsonl`.
 type SessionManager struct {
 	store SessionStore
 	// newID is overridable so tests can assert against a deterministic UUID.
@@ -37,32 +38,34 @@ func NewSessionManager(store SessionStore) *SessionManager {
 }
 
 // GetOrCreate returns the persisted session_id for a thread, generating and
-// storing a new UUID on first call. The returned UUID is suitable to pass to
+// storing a new UUID on first call (or whenever the bound worktree path has
+// shifted). The returned UUID is suitable to pass to
 // `claude -p --session-id <uuid>` (initial dispatch) or `--resume <uuid>`
 // (subsequent dispatches).
 //
-// status is the Project v2 Status the dispatcher resolved for this mention
-// (Backlog / In Review). When the persisted Status differs from the incoming
-// one — i.e. the thread has transitioned Backlog ⇄ In Review since the last
-// dispatch — the cached session_id is discarded and a fresh UUID is minted.
+// worktreePath is the cwd the dispatcher will run claude in. Claude stores
+// its JSONL transcript under `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`,
+// so the session_id must be bound to a specific cwd: when the persisted
+// WorktreePath differs from the incoming one — i.e. the thread has
+// transitioned Backlog ⇄ In Review and WorktreeManager has rotated the
+// worktree (see worktree.go) — the cached session_id is discarded and a
+// fresh UUID is minted. Without this, `claude --resume <old-uuid>` looks
+// for the transcript at the new cwd's projects dir and exits with
+// `No conversation found with session ID: <uuid>` (#40).
 //
-// The reason: Claude stores its JSONL transcript under
-// `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`, and a status change
-// moves the worktree cwd (Backlog throwaway → symphony PR worktree, or vice
-// versa, see worktree.go:109). `claude --resume <old-uuid>` would then look
-// for the transcript at the new cwd's projects dir and exit with
-// `No conversation found with session ID: <uuid>`. Resetting on status
-// change keeps the session lifecycle symmetric with the worktree's (#40).
-func (m *SessionManager) GetOrCreate(ctx context.Context, key ThreadKey, status string) (string, error) {
+// The caller MUST resolve the worktree path first; the dispatcher does so
+// before calling Acquire (see dispatch.go).
+func (m *SessionManager) GetOrCreate(ctx context.Context, key ThreadKey, worktreePath string) (string, error) {
 	st, _, err := m.store.Get(ctx, key)
 	if err != nil {
 		return "", fmt.Errorf("session get: %w", err)
 	}
-	if st.SessionID != "" && st.Status == status {
+	if st.SessionID != "" && st.WorktreePath == worktreePath {
 		return st.SessionID, nil
 	}
 	st.ThreadKey = key
 	st.SessionID = m.newID()
+	st.WorktreePath = worktreePath
 	if err := m.store.UpsertSession(ctx, st); err != nil {
 		return "", fmt.Errorf("session upsert: %w", err)
 	}

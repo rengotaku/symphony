@@ -176,6 +176,68 @@ func TestWorktreeManager_StatusChangeBypassesCache(t *testing.T) {
 	assert.Equal(t, 42, saved.PRNumber)
 }
 
+// TestWorktreeManager_StatusChangeClearsSessionID guards the #40 re-open
+// fix: when WorktreeManager re-resolves to a different path (e.g. Backlog
+// throwaway → symphony PR worktree), it must invalidate the persisted
+// session_id so SessionManager mints a fresh UUID bound to the new cwd.
+// Otherwise the previous session_id would survive alongside the new path
+// and `claude --resume <old-uuid>` at the new cwd fails with
+// "No conversation found with session ID".
+func TestWorktreeManager_StatusChangeClearsSessionID(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 8}
+
+	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	backlogWT := filepath.Join(repoDir, "myrepo--bot-issue-8-cafebabe")
+	require.NoError(t, os.MkdirAll(backlogWT, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: backlogWT,
+		Status:       config.StatusBacklog,
+		SessionID:    "backlog-uuid",
+	}
+
+	prWT := filepath.Join(repoDir, "myrepo--feat-issue-8-deadbeef")
+	require.NoError(t, os.MkdirAll(prWT, 0o700))
+
+	mgr := NewWorktreeManager(store, tmp)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42)
+	require.NoError(t, err)
+	assert.Equal(t, prWT, got)
+
+	saved := store.state[key.String()]
+	assert.Empty(t, saved.SessionID, "session_id must be cleared when worktree path rotates so the next mint is bound to the new cwd")
+}
+
+// TestWorktreeManager_SamePathPreservesSessionID is the symmetric guard:
+// a no-op resolve (status unchanged, path still on disk) MUST NOT touch
+// session_id. Cache-hit fast path never writes, but if the row drops
+// session_id under some future code path, claude's conversation memory
+// would reset on every mention.
+func TestWorktreeManager_SamePathPreservesSessionID(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 9}
+
+	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	wt := filepath.Join(repoDir, "myrepo--bot-issue-9-cafebabe")
+	require.NoError(t, os.MkdirAll(wt, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: wt,
+		Status:       config.StatusBacklog,
+		SessionID:    "stable-uuid",
+	}
+
+	mgr := NewWorktreeManager(store, tmp)
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	require.NoError(t, err)
+
+	saved := store.state[key.String()]
+	assert.Equal(t, "stable-uuid", saved.SessionID, "session_id must survive a cache-hit resolve")
+}
+
 func TestClaudeProjectsDir_FollowsClaudeConvention(t *testing.T) {
 	got := ClaudeProjectsDir("/home/u", "/home/u/Workspace/repo/repo--bot-issue-1-abc")
 	want := "/home/u/.claude/projects/-home-u-Workspace-repo-repo--bot-issue-1-abc"
