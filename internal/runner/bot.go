@@ -61,6 +61,13 @@ type BotRunOptions struct {
 	// "claude run" fallback fires without modification.
 	ActionLogPath    string
 	NoActionFlagPath string
+
+	// ModelAlias is the `:<suffix>` parsed from the bot mention (e.g.
+	// "opus", "sonnet"). RunBot resolves it via ResolveModel(Cfg,
+	// ModelAlias) and passes the result to `claude -p --model`. Empty
+	// means "no suffix supplied" → ResolveModel returns the configured
+	// Sonnet entry, preserving the pre-#55 default.
+	ModelAlias string
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -172,6 +179,14 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		NoActionFlagPath:       opts.NoActionFlagPath,
 	}
 
+	resolvedModel := ResolveModel(opts.Cfg, opts.ModelAlias)
+	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q resolved_model=%s\n", opts.ModelAlias, resolvedModel); err != nil {
+		// Logging is best-effort; a write failure here must not abort the
+		// run. The log file was just created above so this should never
+		// realistically happen, but we guard anyway.
+		_ = err
+	}
+
 	bwrapArgs := buildBwrapArgs(sbCfg)
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", opts.Timeout.Seconds()),
@@ -181,7 +196,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		// per thread without spinning up the full stream-json watchdog.
 		"--output-format", "json",
 		"--dangerously-skip-permissions",
-		"--model", claudeModel,
+		"--model", resolvedModel,
 	)
 	if opts.Resume {
 		bwrapArgs = append(bwrapArgs, "--resume", opts.SessionID)

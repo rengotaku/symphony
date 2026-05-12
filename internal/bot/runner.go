@@ -34,6 +34,13 @@ type BotRunInput struct {
 	IsResume     bool
 	Prompt       string
 	Mode         Mode
+
+	// ModelAlias is the optional `:<suffix>` parsed from the mention. The
+	// runner resolves it against cfg.BotModels (e.g. "opus" →
+	// claude-opus-4-7). Empty means "no suffix supplied" — the runner
+	// falls back to cfg.BotModels["sonnet"]. #55 keeps this propagation
+	// unidirectional: nothing on the bot/runner side rewrites the field.
+	ModelAlias string
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
@@ -135,6 +142,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		LogPath:           logPath,
 		Timeout:           r.timeout,
 		Mode:              string(in.Mode),
+		ModelAlias:        in.ModelAlias,
 		ActionLogPath:     actionLogPath,
 		NoActionFlagPath:  noActionFlagPath,
 	})

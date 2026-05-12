@@ -12,19 +12,33 @@ import (
 	"time"
 )
 
-// ContainsMention reports whether s is a bot trigger under #29's strict rule:
-// the comment's first line, trimmed, must equal "@" + one of the configured
-// aliases exactly. The aliases in config are bare names (e.g. "symphony", "s")
-// — the matcher prepends the "@" itself so the rule "@ is mandatory" lives in
-// code, not in every alias entry. A leading "@" in the config alias is
-// stripped before matching, so legacy `["@symphony"]` config keeps working.
+// ParseMention is the structured form of the #29 first-line-only trigger
+// rule, extended by #55 to recognize an optional `:<model-alias>` suffix
+// that selects which Claude model handles the run.
 //
-// Anything else (alias on a later line, alias mixed with other text on the
-// first line, partial match, missing "@") returns false. This is what keeps
-// short aliases like `s` from misfiring.
-func ContainsMention(s string, aliases []string) bool {
+// The comment's first line (trimmed, with trailing CR stripped) must match
+// exactly one of:
+//
+//   - `@<alias>`                  → matched=true, modelAlias=""
+//   - `@<alias>:<model-alias>`    → matched=true, modelAlias=<model-alias>
+//     where <model-alias> appears in validModelAliases.
+//
+// Any other shape — extra text on the first line, alias on a later line,
+// partial match, missing "@", `@<alias>:` with empty suffix, or
+// `@<alias>:<unknown>` — returns matched=false. #55 rejects unknown
+// suffixes on purpose: silently falling back to the default model on a
+// typo would burn billing on whichever model the user did NOT intend, with
+// no signal to the typo'er. With this rule the bot stays silent on
+// `@symphony:opsu`, which lets the typist notice and retry.
+//
+// aliases are bare names ("symphony", "s") or legacy "@symphony" forms;
+// both are accepted because the matcher always strips a leading "@".
+// validModelAliases is the set of suffix strings that count as valid —
+// production passes cfg.BotModelAliases(); legacy callers that don't care
+// about model selection pass nil, which makes any `:<suffix>` rejected.
+func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias string) {
 	if len(aliases) == 0 {
-		return false
+		return false, ""
 	}
 	firstLine, _, _ := strings.Cut(s, "\n")
 	firstLine = strings.TrimSpace(firstLine)
@@ -35,11 +49,52 @@ func ContainsMention(s string, aliases []string) bool {
 		if alias == "" {
 			continue
 		}
-		if firstLine == "@"+alias {
-			return true
+		bare := "@" + alias
+		if firstLine == bare {
+			return true, ""
 		}
+		// Only accept `@<alias>:<suffix>` when the prefix is exactly
+		// "@<alias>:" — no whitespace, no extra punctuation between the
+		// alias and the colon. This preserves the "strict first-line"
+		// rule for the bare form and just extends it with one optional
+		// suffix slot.
+		prefix := bare + ":"
+		if !strings.HasPrefix(firstLine, prefix) {
+			continue
+		}
+		suffix := firstLine[len(prefix):]
+		if suffix == "" {
+			// `@<alias>:` with no model-alias is rejected. We refuse to
+			// guess (default? error?) so the comment author is forced to
+			// either drop the colon or write a real suffix.
+			return false, ""
+		}
+		for _, m := range validModelAliases {
+			if suffix == m {
+				return true, m
+			}
+		}
+		// Suffix that is not in validModelAliases (typo or unconfigured
+		// model). Reject so the user notices the silence and fixes the
+		// suffix; falling back to a default would silently bill the
+		// wrong model.
+		return false, ""
 	}
-	return false
+	return false, ""
+}
+
+// ContainsMention reports whether s is a bot trigger under #29's strict
+// rule. It is a thin wrapper over ParseMention preserved for legacy
+// callers (the dispatcher tests, and historical poller code paths that
+// don't need the model alias). Callers that need the model alias should
+// call ParseMention directly with the configured validModelAliases set.
+//
+// Passing nil for validModelAliases means "no `:<suffix>` form accepted"
+// — i.e. behaviorally identical to pre-#55 ContainsMention, where
+// `@symphony:opus` would have failed the exact-match check anyway.
+func ContainsMention(s string, aliases []string) bool {
+	matched, _ := ParseMention(s, aliases, nil)
+	return matched
 }
 
 // Comment is the subset of GitHub's issue-comment payload the bot needs.
@@ -183,6 +238,15 @@ type MentionEvent struct {
 	IssueTitle         string
 	ItemStatusOptionID string
 	ProjectItemID      string
+
+	// ModelAlias is the optional `:<suffix>` from the mention (e.g.
+	// "opus" / "sonnet") parsed by ParseMention. Empty means "no suffix
+	// supplied" — the runner falls back to cfg.BotModels["sonnet"] (the
+	// default). The dispatcher does NOT rewrite this field anywhere
+	// downstream; #55 requires the propagation path to be unidirectional
+	// (poller → MentionEvent → dispatcher → BotRunInput → runner) so the
+	// user-specified value and the actually-used value never diverge.
+	ModelAlias string
 }
 
 // SourceKind enumerates the GitHub surface a mention came from. Issue and
@@ -219,11 +283,18 @@ func (e MentionEvent) ResolvedSource() ThreadKey {
 }
 
 // ExtractMentions filters comments to only those that (a) were not authored
-// by a bot and (b) match one of `aliases` per the #29 first-line-only rule.
-// Comments whose ID is not strictly greater than minCommentID are dropped,
-// which guards against re-emission when `since` is rounded down to the second
-// by the GitHub API and a previously-seen comment slips back into the response.
-func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, aliases []string) []MentionEvent {
+// by a bot and (b) match one of `aliases` per the #29 first-line-only rule,
+// including the optional `:<model-alias>` suffix from #55 when the suffix
+// is in validModelAliases. Comments whose ID is not strictly greater than
+// minCommentID are dropped, which guards against re-emission when `since`
+// is rounded down to the second by the GitHub API and a previously-seen
+// comment slips back into the response.
+//
+// Callers that don't need model-alias support (legacy tests) may pass nil
+// for validModelAliases; this preserves the pre-#55 behavior because
+// `@<alias>` with no suffix still matches and unknown suffixes were
+// already rejected.
+func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, aliases, validModelAliases []string) []MentionEvent {
 	out := make([]MentionEvent, 0, len(comments))
 	for _, c := range comments {
 		if c.ID <= minCommentID {
@@ -232,7 +303,8 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 		if c.IsBot() {
 			continue
 		}
-		if !ContainsMention(c.Body, aliases) {
+		matched, modelAlias := ParseMention(c.Body, aliases, validModelAliases)
+		if !matched {
 			continue
 		}
 		var login string
@@ -248,6 +320,7 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 			HTMLURL:     c.HTMLURL,
 			Body:        c.Body,
 			CreatedAt:   c.CreatedAt,
+			ModelAlias:  modelAlias,
 		})
 	}
 	return out

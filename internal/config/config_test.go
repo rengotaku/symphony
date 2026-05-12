@@ -495,6 +495,68 @@ project_status_processing = "from-toml-proc"
 	assert.Equal(t, "from-env-proc", cfg.BotProjectStatusProcessing, "env should override toml")
 }
 
+// TestLoad_BotModels_Defaults asserts the built-in opus/sonnet aliases
+// are present even without any TOML override, so the bot trigger
+// `@symphony:opus` works on a vanilla install.
+func TestLoad_BotModels_Defaults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "claude-opus-4-7", cfg.BotModels["opus"])
+	assert.Equal(t, "claude-sonnet-4-6", cfg.BotModels["sonnet"])
+	assert.Equal(t, []string{"opus", "sonnet"}, cfg.BotModelAliases())
+}
+
+// TestLoad_BotModels_TomlOverride confirms a user-supplied [bot.models]
+// entry overrides the built-in default for that alias and that other
+// defaults survive the merge.
+func TestLoad_BotModels_TomlOverride(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot.models]
+opus = "claude-opus-future"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "claude-opus-future", cfg.BotModels["opus"], "toml override should win")
+	assert.Equal(t, "claude-sonnet-4-6", cfg.BotModels["sonnet"], "default should survive when not overridden")
+}
+
+// TestLoad_BotModels_TomlEmptyDeletes is an escape hatch: setting an
+// alias to "" in TOML removes it from the map, which lets operators
+// disable an alias entirely (mention `@symphony:opus` becomes a noop
+// reject).
+func TestLoad_BotModels_TomlEmptyDeletes(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot.models]
+opus = ""
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	_, has := cfg.BotModels["opus"]
+	assert.False(t, has, "empty TOML value should delete the alias")
+	assert.Equal(t, []string{"sonnet"}, cfg.BotModelAliases())
+}
+
 func TestLoad_RunnerInvalidTomlFallsBack(t *testing.T) {
 	// Negative / zero / unparseable values are silently ignored so the env
 	// default remains in place. This protects against accidental misconfig.

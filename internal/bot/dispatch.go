@@ -266,6 +266,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		IsResume:     isResume,
 		Prompt:       prompt,
 		Mode:         mode,
+		ModelAlias:   ev.ModelAlias,
 	})
 	if err != nil {
 		// #50 salvage: distinguish "claude exited cleanly but did
@@ -279,7 +280,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			d.postFallback(ctx, ev, "claude run", err)
 			return fmt.Errorf("claude run %s: %w", ev.Thread.String(), err)
 		}
-		out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, mode)
+		out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, mode, ev.ModelAlias)
 		if err != nil {
 			d.postFallback(ctx, ev, "claude salvage retry", err)
 			return fmt.Errorf("claude salvage retry %s: %w", ev.Thread.String(), err)
@@ -296,6 +297,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		slog.InfoContext(ctx, "bot dispatch: claude self-acted (no reply to post)",
 			"thread", ev.Thread.String(),
 			"mode", string(mode),
+			"model_alias", ev.ModelAlias,
 			"comment_id", ev.CommentID,
 			"session", sessionID,
 			"resume", isResume,
@@ -318,6 +320,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	slog.InfoContext(ctx, "bot dispatch: replied",
 		"thread", ev.Thread.String(),
 		"mode", string(mode),
+		"model_alias", ev.ModelAlias,
 		"comment_id", ev.CommentID,
 		"session", sessionID,
 		"resume", isResume,
@@ -340,7 +343,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 // no-op turn surfaces as another ErrBotRunNoAction. The dispatcher
 // treats that as terminal: one retry is the budget, and the caller
 // will post the generic fallback.
-func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktreePath, sessionID string, mode Mode) (BotRunOutput, error) {
+func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktreePath, sessionID string, mode Mode, modelAlias string) (BotRunOutput, error) {
 	slog.WarnContext(ctx, "bot dispatch: no action recorded on first turn, attempting salvage retry",
 		"thread", ev.Thread.String(),
 		"session", sessionID,
@@ -353,6 +356,7 @@ func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktree
 		IsResume:     true,
 		Prompt:       BuildSalvageRetryPrompt(ev),
 		Mode:         mode,
+		ModelAlias:   modelAlias,
 	})
 }
 

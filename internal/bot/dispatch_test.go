@@ -552,6 +552,56 @@ func TestDispatcher_BacklogForwardsIssueOpsMode(t *testing.T) {
 	assert.Equal(t, ModeIssueOps, run.inputs[0].Mode, "Backlog event must forward ModeIssueOps")
 }
 
+// TestDispatcher_ForwardsModelAlias verifies #55's unidirectional
+// propagation: the model alias parsed by the poller (MentionEvent.ModelAlias)
+// reaches the runner via BotRunInput.ModelAlias verbatim. The dispatcher
+// must not rewrite or drop it — that guarantee is what keeps the
+// user-visible mention and the actually-billed model in sync.
+func TestDispatcher_ForwardsModelAlias(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	ev := sampleEvent()
+	ev.ModelAlias = "opus"
+
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, run.inputs, 1)
+	assert.Equal(t, "opus", run.inputs[0].ModelAlias, "ModelAlias must propagate unchanged from event to runner input")
+}
+
+// TestDispatcher_ForwardsModelAliasOnSalvageRetry confirms the salvage
+// retry path also carries the alias — otherwise a retried mention would
+// silently downgrade to the default model.
+func TestDispatcher_ForwardsModelAliasOnSalvageRetry(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-r"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{
+			{ExitCode: 0, NoAction: true},
+			{Reply: "対応しました", ExitCode: 0},
+		},
+		seqErr: []error{
+			fmt.Errorf("%w (exit=0)", runner.ErrBotRunNoAction),
+			nil,
+		},
+	}
+	poster := &fakePoster{}
+
+	ev := sampleEvent()
+	ev.ModelAlias = "opus"
+
+	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, run.inputs, 2)
+	assert.Equal(t, "opus", run.inputs[0].ModelAlias)
+	assert.Equal(t, "opus", run.inputs[1].ModelAlias, "salvage retry must reuse the user-specified model")
+}
+
 // TestDispatcher_InReviewForwardsPROpsMode is the In Review counterpart.
 func TestDispatcher_InReviewForwardsPROpsMode(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
