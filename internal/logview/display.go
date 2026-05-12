@@ -180,6 +180,143 @@ func Follow(ctx context.Context, w io.Writer, logPath string, raw bool) error {
 	}
 }
 
+// FollowLines polls logPath (and its companion <stem>-events.jsonl file)
+// and emits each newly-appended raw line on the returned channel. The two
+// files are multiplexed: callers see lines from both in arrival order. Used
+// by the SSE log endpoint (#8) where we need the JSON Lines verbatim
+// instead of the human-formatted output produced by Follow.
+//
+// The channel is closed when ctx is cancelled, the consumer falls behind
+// long enough to fill the buffer concurrently with ctx cancellation, or the
+// main log becomes unreadable after maxReadErrors consecutive failures.
+//
+// sinceLines controls backfill of the main log:
+//   - 0 (default) starts at the current end of file — the "live tail from
+//     here" mode required by #8 ("過去ログ全部を一気に流さない").
+//   - >0 emits up to that many of the most recent main-log lines first,
+//     then resumes from the current end of file.
+//
+// File rotation (a newer log file for the same item prefix appearing in
+// the same directory) is handled the same way Follow handles it — both
+// offsets reset and the stream continues against the new file.
+func FollowLines(ctx context.Context, logPath string, sinceLines int) <-chan string {
+	ch := make(chan string, 64)
+	go func() {
+		defer close(ch)
+		runFollowLines(ctx, ch, logPath, sinceLines)
+	}()
+	return ch
+}
+
+func runFollowLines(ctx context.Context, ch chan<- string, logPath string, sinceLines int) {
+	logsDir := filepath.Dir(logPath)
+	itemPrefix := ItemPrefixFromPath(logPath)
+	currentPath := logPath
+	eventsPath := eventsPathFrom(logPath)
+
+	var mainOffset int64
+	if sinceLines > 0 {
+		backfill, size := readTailLines(currentPath, sinceLines)
+		for _, line := range backfill {
+			if !emitLine(ctx, ch, line) {
+				return
+			}
+		}
+		mainOffset = size
+	} else if st, err := os.Stat(currentPath); err == nil {
+		mainOffset = st.Size()
+	}
+	var eventsOffset int64
+	if st, err := os.Stat(eventsPath); err == nil {
+		eventsOffset = st.Size()
+	}
+
+	errCount := 0
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if newer, _ := FindNewerLog(logsDir, itemPrefix, currentPath); newer != "" {
+				if _, err := os.Stat(newer); err == nil {
+					currentPath = newer
+					eventsPath = eventsPathFrom(newer)
+					mainOffset = 0
+					eventsOffset = 0
+					errCount = 0
+				}
+			}
+
+			data, off, err := readFrom(currentPath, mainOffset)
+			if err != nil {
+				errCount++
+				if errCount >= maxReadErrors {
+					return
+				}
+				continue
+			}
+			errCount = 0
+			if len(data) > 0 {
+				mainOffset = off
+				for _, line := range splitLines(data) {
+					if line == "" {
+						continue
+					}
+					if !emitLine(ctx, ch, line) {
+						return
+					}
+				}
+			}
+
+			if evData, evOff, evErr := readFrom(eventsPath, eventsOffset); evErr == nil && len(evData) > 0 {
+				eventsOffset = evOff
+				for _, line := range splitLines(evData) {
+					if line == "" {
+						continue
+					}
+					if !emitLine(ctx, ch, line) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+func emitLine(ctx context.Context, ch chan<- string, line string) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case ch <- line:
+		return true
+	}
+}
+
+// readTailLines returns the last n lines of path along with the file size
+// (post-read offset, suitable for resuming a follow loop without missing
+// lines appended during the read).
+func readTailLines(path string, n int) (lines []string, size int64) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0
+	}
+	defer func() { _ = f.Close() }()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	size, _ = f.Seek(0, io.SeekEnd)
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines, size
+}
+
 // readFrom opens path, seeks to offset, reads all remaining content, and returns
 // the new content and updated offset.
 func readFrom(path string, offset int64) (data []byte, newOffset int64, err error) {

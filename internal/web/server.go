@@ -33,9 +33,14 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 	}
 	defer api.close()
 
+	runsAPI, err := openRunsAPI()
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
 		Addr:         cfg.Addr,
-		Handler:      Routes(static.Handler(), api.api),
+		Handler:      Routes(static.Handler(), api.api, runsAPI),
 		ReadTimeout:  cfg.ReadTimeout,
 		WriteTimeout: cfg.WriteTimeout,
 		IdleTimeout:  cfg.IdleTimeout,
@@ -104,6 +109,22 @@ func openMetricsAPI(ctx context.Context) (*metricsResources, error) {
 	return &metricsResources{
 		api:   &MetricsAPI{Store: store, LogsDir: logsDir},
 		store: store,
+	}, nil
+}
+
+// openRunsAPI resolves the standard ~/.config/symphony paths used by the
+// run-listing and live-log endpoints. The directories may not exist yet
+// (the daemon creates them on first run); list/heartbeat handlers treat
+// the absence as "no runs" rather than 500.
+func openRunsAPI() (*RunsAPI, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home dir: %w", err)
+	}
+	base := filepath.Join(home, ".config", "symphony")
+	return &RunsAPI{
+		RunDir:  filepath.Join(base, "run"),
+		LogsDir: filepath.Join(base, "logs"),
 	}, nil
 }
 
