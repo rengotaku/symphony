@@ -1,0 +1,350 @@
+package web
+
+import (
+	"bufio"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"symphony/internal/logview"
+)
+
+// RunsAPI wires the `/api/runs*` endpoints. Both directories may be missing
+// at startup — the daemon creates them lazily — so handlers treat absent
+// paths as "no runs yet" (DoD: `/api/runs` returns an empty array) rather
+// than 500.
+type RunsAPI struct {
+	// RunDir is ~/.config/symphony/run/. Each active run leaves a
+	// <run_id>.conf file there (written by internal/proxy.Manager); the
+	// stem is the run_id this API uses.
+	RunDir string
+	// LogsDir is ~/.config/symphony/logs/. Live JSON Lines logs live at
+	// <LogsDir>/<run_id>.log with a sibling <run_id>-events.jsonl.
+	LogsDir string
+	// ActiveWindow defines how recent a log file's mtime must be for the
+	// run to be considered "active". Zero falls back to defaultActiveWindow
+	// (deliberately generous vs. the default 30s heartbeat to absorb
+	// hand-stop jitter).
+	ActiveWindow time.Duration
+	// Now is the clock used to compute staleness. Tests substitute a
+	// fixed time so the active-window assertion is deterministic.
+	Now func() time.Time
+	// SSEKeepAlive controls how often the live-log handler emits an SSE
+	// comment line so proxies/browsers do not time the connection out.
+	// Zero falls back to defaultKeepAlive.
+	SSEKeepAlive time.Duration
+}
+
+const (
+	defaultActiveWindow = 2 * time.Minute
+	defaultKeepAlive    = 15 * time.Second
+	maxSinceLines       = 500
+)
+
+// runIDRe restricts run_id to the conservative subset GitHub item-ids and
+// unix timestamps share. The proxy writes "<item>-<unix>" stems, so this
+// must accept letters, digits, underscore, and a single hyphen separator;
+// it rejects path separators and dotfile traversal.
+var runIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+func (a *RunsAPI) register(r *gin.Engine) {
+	g := r.Group("/api/runs")
+	g.GET("", a.list)
+	g.GET("/:run_id/log", a.logStream)
+	g.GET("/:run_id/heartbeat", a.heartbeat)
+}
+
+// ActiveRun is the JSON shape returned by GET /api/runs.
+type ActiveRun struct {
+	RunID         string `json:"run_id"`
+	ItemID        string `json:"item_id"`
+	StartedAt     string `json:"started_at"`
+	LogFile       string `json:"log_file"`
+	LogModifiedAt string `json:"log_modified_at"`
+}
+
+func (a *RunsAPI) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *RunsAPI) activeWindow() time.Duration {
+	if a.ActiveWindow > 0 {
+		return a.ActiveWindow
+	}
+	return defaultActiveWindow
+}
+
+func (a *RunsAPI) list(c *gin.Context) {
+	runs, err := a.scanActiveRuns()
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "SCAN_FAILED", err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": runs})
+}
+
+// scanActiveRuns walks RunDir, joins each <run_id>.conf with its log file
+// in LogsDir, and keeps only entries whose log mtime is within
+// ActiveWindow of Now. Missing directories are not an error (the daemon
+// has not run yet); they yield an empty list.
+func (a *RunsAPI) scanActiveRuns() ([]ActiveRun, error) {
+	if a.RunDir == "" {
+		return []ActiveRun{}, nil
+	}
+	entries, err := os.ReadDir(a.RunDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ActiveRun{}, nil
+		}
+		return nil, err
+	}
+
+	cutoff := a.now().Add(-a.activeWindow())
+	runs := make([]ActiveRun, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".conf") {
+			continue
+		}
+		runID := strings.TrimSuffix(name, ".conf")
+		if _, dup := seen[runID]; dup {
+			continue
+		}
+		if !runIDRe.MatchString(runID) {
+			continue
+		}
+		logPath := filepath.Join(a.LogsDir, runID+".log")
+		st, err := os.Stat(logPath)
+		if err != nil {
+			continue
+		}
+		if st.ModTime().Before(cutoff) {
+			continue
+		}
+		seen[runID] = struct{}{}
+		runs = append(runs, ActiveRun{
+			RunID:         runID,
+			ItemID:        itemIDFromRunID(runID),
+			StartedAt:     startedAtFromRunID(runID),
+			LogFile:       logPath,
+			LogModifiedAt: st.ModTime().UTC().Format(time.RFC3339),
+		})
+	}
+
+	sort.Slice(runs, func(i, j int) bool {
+		return runs[i].LogModifiedAt > runs[j].LogModifiedAt
+	})
+	return runs, nil
+}
+
+// itemIDFromRunID strips the trailing "-<unix-timestamp>" segment off a
+// run_id so callers can group multiple runs of the same item.
+func itemIDFromRunID(runID string) string {
+	idx := strings.LastIndex(runID, "-")
+	if idx <= 0 {
+		return runID
+	}
+	if !allDigits(runID[idx+1:]) {
+		return runID
+	}
+	return runID[:idx]
+}
+
+// startedAtFromRunID returns the RFC3339 form of the trailing unix
+// timestamp segment, or "" if the run_id has no parseable timestamp.
+func startedAtFromRunID(runID string) string {
+	idx := strings.LastIndex(runID, "-")
+	if idx <= 0 || !allDigits(runID[idx+1:]) {
+		return ""
+	}
+	sec, err := strconv.ParseInt(runID[idx+1:], 10, 64)
+	if err != nil {
+		return ""
+	}
+	return time.Unix(sec, 0).UTC().Format(time.RFC3339)
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// logStream is the SSE endpoint required by #8 DoD. It maps each new JSON
+// Lines log entry to a single `data:` SSE frame. The handler returns when
+// the client disconnects (gin propagates the cancellation through
+// c.Request.Context()), which terminates the goroutine spawned by
+// FollowLines and prevents the goroutine leak called out in #8 DoD.
+func (a *RunsAPI) logStream(c *gin.Context) {
+	runID := c.Param("run_id")
+	if !runIDRe.MatchString(runID) {
+		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "run_id must match [A-Za-z0-9_-]+")
+		return
+	}
+	logPath := filepath.Join(a.LogsDir, runID+".log")
+	if _, err := os.Stat(logPath); err != nil {
+		writeError(c, http.StatusNotFound, "NOT_FOUND", "run log not found")
+		return
+	}
+
+	since, err := parsePositiveInt(c.Query("since"), 0, maxSinceLines)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "since must be a non-negative integer")
+		return
+	}
+
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		writeError(c, http.StatusInternalServerError, "NO_FLUSHER", "response writer does not support flushing")
+		return
+	}
+
+	// Clear the per-connection write deadline so the long-lived SSE
+	// stream isn't force-closed by the server-wide cfg.WriteTimeout.
+	// Best-effort: not all ResponseWriters expose the deadline (e.g.
+	// httptest.ResponseRecorder).
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
+
+	h := c.Writer.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	// X-Accel-Buffering disables nginx response buffering when symphony
+	// sits behind a reverse proxy. Same-origin localhost setups (the only
+	// supported topology — see #6) ignore it harmlessly.
+	h.Set("X-Accel-Buffering", "no")
+	c.Writer.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	ctx := c.Request.Context()
+	lines := logview.FollowLines(ctx, logPath, since)
+
+	keepAlive := a.SSEKeepAlive
+	if keepAlive <= 0 {
+		keepAlive = defaultKeepAlive
+	}
+	ticker := time.NewTicker(keepAlive)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case line, ok := <-lines:
+			if !ok {
+				return
+			}
+			if _, err := c.Writer.WriteString("data: " + line + "\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := c.Writer.WriteString(": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+// Heartbeat is the JSON shape returned by GET /api/runs/:run_id/heartbeat.
+// Mirrors the on-disk heartbeatEvent record (internal/runner) but with
+// snake_case keys consistent with the rest of the web API.
+type Heartbeat struct {
+	Ts         string `json:"ts"`
+	ElapsedMin int    `json:"elapsed_min"`
+	Modified   int    `json:"modified"`
+	Tools      int    `json:"tools"`
+	LastTool   string `json:"last_tool,omitempty"`
+	API        int    `json:"api"`
+	Phase      string `json:"phase"`
+}
+
+func (a *RunsAPI) heartbeat(c *gin.Context) {
+	runID := c.Param("run_id")
+	if !runIDRe.MatchString(runID) {
+		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "run_id must match [A-Za-z0-9_-]+")
+		return
+	}
+	logPath := filepath.Join(a.LogsDir, runID+".log")
+	hb, err := latestHeartbeat(logPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeError(c, http.StatusNotFound, "NOT_FOUND", "run log not found")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		return
+	}
+	if hb == nil {
+		writeError(c, http.StatusNotFound, "NOT_FOUND", "no heartbeat recorded yet")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": hb})
+}
+
+// latestHeartbeat scans logPath for the most recent JSON object with
+// "kind":"heartbeat" and returns it parsed. Returns (nil, nil) when the
+// file exists but contains no heartbeat lines yet — distinct from the
+// not-exist case so the handler can return 404 with a precise message.
+func latestHeartbeat(logPath string) (*Heartbeat, error) {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+
+	type wire struct {
+		Ts         string `json:"ts"`
+		Kind       string `json:"kind"`
+		ElapsedMin int    `json:"elapsed_min"`
+		Modified   int    `json:"modified"`
+		Tools      int    `json:"tools"`
+		LastTool   string `json:"last_tool"`
+		API        int    `json:"api"`
+		Phase      string `json:"phase"`
+	}
+	var last *Heartbeat
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var w wire
+		if err := json.Unmarshal(line, &w); err != nil {
+			continue
+		}
+		if w.Kind != "heartbeat" {
+			continue
+		}
+		last = &Heartbeat{
+			Ts: w.Ts, ElapsedMin: w.ElapsedMin, Modified: w.Modified,
+			Tools: w.Tools, LastTool: w.LastTool, API: w.API, Phase: w.Phase,
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return last, nil
+}
