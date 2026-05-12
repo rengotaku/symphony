@@ -1,0 +1,250 @@
+package metrics
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strings"
+)
+
+// OpenReadOnly opens the SQLite metrics DB in read-only mode.
+//
+// Distinct from Open: no MkdirAll, no schema migration, no ALTER. Used by
+// `symphony web` API handlers (#7) which must coexist with the writer daemon
+// and must never mutate the file.
+//
+// If path does not exist, returns fs.ErrNotExist wrapped — callers should
+// treat that as "no data yet" (DoD #7: 200 + empty array), not a hard error.
+func OpenReadOnly(path string) (*Store, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("metrics db not found at %s: %w", path, fs.ErrNotExist)
+		}
+		return nil, fmt.Errorf("stat metrics db: %w", err)
+	}
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite read-only: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping metrics db: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// ListFilter holds query parameters for the web `/api/metrics` list endpoint.
+// Distinct from the CLI's Filter (which uses Month) — web uses RFC3339 range
+// + model + pagination.
+type ListFilter struct {
+	Repo      string
+	IssueKind string
+	Model     string
+	From      string // RFC3339; inclusive lower bound
+	To        string // RFC3339; exclusive upper bound
+	Limit     int
+	Offset    int
+}
+
+// ListRow is a metrics row exposed via the web API. Mirrors the columns of
+// the metrics table 1:1 — the web API is a thin projection.
+type ListRow struct {
+	ItemID       string
+	IssueURL     string
+	Repo         string
+	IssueKind    string
+	Model        string
+	InputTokens  int64
+	OutputTokens int64
+	CacheRead    int64
+	CacheWrite   int64
+	DurationSec  int64
+	ExitCode     int
+	Status       string
+	StartedAt    string
+	FinishedAt   string
+}
+
+// AggregateFilter holds query parameters for the `/api/metrics/aggregate`
+// endpoint. Same filters as ListFilter minus pagination.
+type AggregateFilter struct {
+	Repo      string
+	IssueKind string
+	Model     string
+	From      string
+	To        string
+}
+
+// TokenAgg is one row of an aggregate result. Key is the grouping value
+// (day "YYYY-MM-DD" / model name / repo name). All token fields are SUM
+// across the group.
+type TokenAgg struct {
+	Key          string
+	Runs         int64
+	InputTokens  int64
+	OutputTokens int64
+	CacheRead    int64
+	CacheWrite   int64
+}
+
+func listWhere(f ListFilter) (where string, args []any) {
+	var clauses []string
+	if f.Repo != "" {
+		clauses = append(clauses, "repo = ?")
+		args = append(args, f.Repo)
+	}
+	if f.IssueKind != "" {
+		clauses = append(clauses, "issue_kind = ?")
+		args = append(args, f.IssueKind)
+	}
+	if f.Model != "" {
+		clauses = append(clauses, "model = ?")
+		args = append(args, f.Model)
+	}
+	if f.From != "" {
+		clauses = append(clauses, "started_at >= ?")
+		args = append(args, f.From)
+	}
+	if f.To != "" {
+		clauses = append(clauses, "started_at < ?")
+		args = append(args, f.To)
+	}
+	if len(clauses) == 0 {
+		return "", args
+	}
+	return "WHERE " + strings.Join(clauses, " AND "), args
+}
+
+func aggWhere(f AggregateFilter) (where string, args []any) {
+	return listWhere(ListFilter{
+		Repo:      f.Repo,
+		IssueKind: f.IssueKind,
+		Model:     f.Model,
+		From:      f.From,
+		To:        f.To,
+	})
+}
+
+const listSelectCols = `item_id, issue_url, repo, issue_kind, model,
+    input_tokens, output_tokens, cache_read, cache_write,
+    duration_sec, exit_code, status, started_at, finished_at`
+
+// ListMetrics returns rows matching f, ordered by started_at DESC.
+// Limit ≤ 0 is treated as no limit; callers must clamp in the HTTP layer.
+func (s *Store) ListMetrics(ctx context.Context, f ListFilter) ([]ListRow, error) {
+	where, args := listWhere(f)
+	q := `SELECT ` + listSelectCols + ` FROM metrics ` + where + ` ORDER BY started_at DESC`
+	if f.Limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, f.Limit)
+		if f.Offset > 0 {
+			q += " OFFSET ?"
+			args = append(args, f.Offset)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list metrics query: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ListRow, 0)
+	for rows.Next() {
+		var r ListRow
+		if err := rows.Scan(
+			&r.ItemID, &r.IssueURL, &r.Repo, &r.IssueKind, &r.Model,
+			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite,
+			&r.DurationSec, &r.ExitCode, &r.Status, &r.StartedAt, &r.FinishedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan list row: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CountMetrics returns the total row count for f (ignoring Limit/Offset).
+// Used to populate meta.total for pagination.
+func (s *Store) CountMetrics(ctx context.Context, f ListFilter) (int64, error) {
+	cf := f
+	cf.Limit = 0
+	cf.Offset = 0
+	where, args := listWhere(cf)
+	q := `SELECT COUNT(*) FROM metrics ` + where
+	var n int64
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count metrics: %w", err)
+	}
+	return n, nil
+}
+
+// GetMetric returns the most recent row for the given item_id.
+// Returns sql.ErrNoRows when there is no match — callers translate to 404.
+func (s *Store) GetMetric(ctx context.Context, itemID string) (ListRow, error) {
+	q := `SELECT ` + listSelectCols + ` FROM metrics WHERE item_id = ? ORDER BY started_at DESC LIMIT 1`
+	row := s.db.QueryRowContext(ctx, q, itemID)
+	var r ListRow
+	if err := row.Scan(
+		&r.ItemID, &r.IssueURL, &r.Repo, &r.IssueKind, &r.Model,
+		&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite,
+		&r.DurationSec, &r.ExitCode, &r.Status, &r.StartedAt, &r.FinishedAt,
+	); err != nil {
+		return ListRow{}, err
+	}
+	return r, nil
+}
+
+func aggregateBy(ctx context.Context, s *Store, keyExpr string, f AggregateFilter) ([]TokenAgg, error) {
+	where, args := aggWhere(f)
+	q := fmt.Sprintf(`
+SELECT
+    %s AS key,
+    COUNT(*) AS runs,
+    COALESCE(SUM(input_tokens), 0)  AS input_tokens,
+    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+    COALESCE(SUM(cache_read), 0)    AS cache_read,
+    COALESCE(SUM(cache_write), 0)   AS cache_write
+FROM metrics
+%s
+GROUP BY key
+ORDER BY key`, keyExpr, where)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate query: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]TokenAgg, 0)
+	for rows.Next() {
+		var a TokenAgg
+		if err := rows.Scan(&a.Key, &a.Runs, &a.InputTokens, &a.OutputTokens, &a.CacheRead, &a.CacheWrite); err != nil {
+			return nil, fmt.Errorf("scan agg row: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// AggregateByDay groups by started_at[:10] (YYYY-MM-DD).
+func (s *Store) AggregateByDay(ctx context.Context, f AggregateFilter) ([]TokenAgg, error) {
+	return aggregateBy(ctx, s, "substr(started_at, 1, 10)", f)
+}
+
+// AggregateByModel groups by model column.
+func (s *Store) AggregateByModel(ctx context.Context, f AggregateFilter) ([]TokenAgg, error) {
+	return aggregateBy(ctx, s, "model", f)
+}
+
+// AggregateByRepo groups by repo column.
+//
+// Note: this is the SUM-based counterpart of RepoStats (which uses AVG for
+// the CLI `symphony stats` display). Both call sites coexist by design —
+// see #7 Q1.
+func (s *Store) AggregateByRepo(ctx context.Context, f AggregateFilter) ([]TokenAgg, error) {
+	return aggregateBy(ctx, s, "repo", f)
+}

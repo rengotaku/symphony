@@ -73,6 +73,34 @@ func ItemPrefixFromPath(logPath string) string {
 	return base
 }
 
+// LatestLogPathForItem returns the most recently modified main .log file path
+// for the given item-id prefix (proxy/debug files excluded). Returns "" with
+// no error when no matching file exists — used by the web API (#7) where a
+// missing log is a normal state, not a failure.
+//
+// logsDir is the absolute path to ~/.config/symphony/logs.
+func LatestLogPathForItem(logsDir, itemID string) (string, error) {
+	if itemID == "" {
+		return "", nil
+	}
+	if _, err := os.Stat(logsDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	p, err := latestLogForItem(logsDir, itemID)
+	if err != nil {
+		// latestLogForItem returns a descriptive error for "no files"; suppress
+		// that case so callers can treat empty-string as "no log".
+		if strings.Contains(err.Error(), "no log files found") || strings.Contains(err.Error(), "no readable log files") {
+			return "", nil
+		}
+		return "", err
+	}
+	return p, nil
+}
+
 // FindNewerLog returns a log path newer than currentPath for the same item prefix,
 // or "" if no newer file exists.
 func FindNewerLog(logsDir, itemPrefix, currentPath string) (string, error) {
