@@ -72,6 +72,75 @@ func TestBotRunner_Run_FirstTurnUsesNewSession(t *testing.T) {
 	assert.False(t, resumeFlag, "first turn must use --session-id (Resume=false)")
 }
 
+// TestBotRunner_Run_PROpsUsesClaudeTimeout asserts that Mode == ModePROps
+// causes the dispatcher to pass cfg.Runner.ClaudeTimeout (the streaming
+// watchdog's hard cap) instead of the Q&A 5-minute DefaultBotTimeout. The
+// streaming path inside runner.RunBot ignores opts.Timeout for actual
+// kill decisions, but the cap is still surfaced here so a misrouted call
+// (or a future downgrade to the simple path) cannot silently inherit a
+// 5-minute wall-clock.
+func TestBotRunner_Run_PROpsUsesClaudeTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	cfg := &config.Config{}
+	cfg.Runner.ClaudeTimeout = 30 * time.Minute
+
+	captured := make(chan runner.BotRunOptions, 1)
+	br := NewBotRunner(cfg, tmp).
+		WithTimeout(5 * time.Minute). // Q&A budget — must NOT be used for pr_ops
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured <- opts
+			return runner.BotRunResult{Reply: "ok"}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 58},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "make ci",
+		Mode:         ModePROps,
+	})
+	require.NoError(t, err)
+
+	opts := <-captured
+	assert.Equal(t, 30*time.Minute, opts.Timeout, "pr_ops must use cfg.Runner.ClaudeTimeout")
+	assert.Equal(t, string(ModePROps), opts.Mode, "Mode must propagate through")
+}
+
+// TestBotRunner_Run_IssueOpsKeepsDefaultTimeout asserts the non-pr_ops
+// modes still use WithTimeout / DefaultBotTimeout. Guards against an
+// over-eager change that switches all modes to ClaudeTimeout.
+func TestBotRunner_Run_IssueOpsKeepsDefaultTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	cfg := &config.Config{}
+	cfg.Runner.ClaudeTimeout = 30 * time.Minute
+
+	captured := make(chan runner.BotRunOptions, 1)
+	br := NewBotRunner(cfg, tmp).
+		WithTimeout(5 * time.Minute).
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured <- opts
+			return runner.BotRunResult{Reply: "ok"}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 58},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "rewrite the issue body",
+		Mode:         ModeIssueOps,
+	})
+	require.NoError(t, err)
+
+	opts := <-captured
+	assert.Equal(t, 5*time.Minute, opts.Timeout, "issue_ops must keep the Q&A timeout")
+}
+
 func TestBotLogName_DistinctPerInvocation(t *testing.T) {
 	in := BotRunInput{Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}}
 	a := botLogName(in)

@@ -20,14 +20,22 @@ import (
 // BotRunOptions configures a single Q&A invocation of `claude -p` from the
 // bot pipeline. All fields are required unless documented otherwise.
 //
-// Q&A mode differs from the symphony flow in three load-bearing ways:
+// Q&A / Issue Ops differs from the symphony flow in three load-bearing ways:
 //   - --session-id <uuid> on the first call, --resume <uuid> afterwards, so
 //     the conversation persists across mention events (parent #12 DL #7).
-//   - No watchdog. Q&A turns are short (no Edit / Bash loops), so the
-//     simpler timeout(1) wrapper around claude is enough; reproducing the
-//     full watchdog from claude.go would add risk for no observable gain.
+//   - No watchdog. Q&A / Issue Ops turns are short, so the simpler timeout(1)
+//     wrapper around claude is enough; reproducing the full watchdog from
+//     claude.go would add risk for no observable gain.
 //   - No proxy startup, no PR validation, no metrics — the caller wires
 //     only what Q&A needs.
+//
+// PR Ops (#58) is the exception: Mode == "pr_ops" switches RunBot to the
+// streaming-watchdog path used by the coding runner so that long Edit / Bash
+// / `make ci` loops are not killed by a 5-minute wall-clock. The PR Ops path
+// reads idle_timeout / tool_idle_timeout / heartbeat_check_interval /
+// claude_timeout from opts.Cfg.Runner; opts.Timeout is ignored for that
+// mode (the dispatcher still sets it to keep validateBotOpts happy and so
+// stale call sites that haven't been updated do not silently get a 0 cap).
 type BotRunOptions struct {
 	Cfg               *config.Config
 	Home              string
@@ -108,7 +116,7 @@ var ErrBotRunTimeout = errors.New("bot claude run timed out")
 // posting the fallback comment.
 var ErrBotRunNoAction = errors.New("bot claude run produced no reply and no action")
 
-// RunBot executes one Q&A turn inside the bubblewrap sandbox and returns
+// RunBot executes one bot turn inside the bubblewrap sandbox and returns
 // the assistant's plain-text reply.
 //
 // It reuses sandbox.go's buildBwrapArgs so the bot inherits the same mount
@@ -116,14 +124,12 @@ var ErrBotRunNoAction = errors.New("bot claude run produced no reply and no acti
 // to re-derive the filesystem layout. The session is persisted to
 // ClaudeProjectsDir (rw-bound) so the next mention can `--resume` it.
 //
-// #30 status: this runner is the Q&A / Issue Ops path. The prompt layer
-// (internal/bot/prompt.go) emits mode-specific system roles, but actual
-// write-capable execution (gh issue edit, addSubIssue mutation, git push)
-// requires (a) a write-capable token in the sandbox — currently
-// SandboxBotPAT is read-only by spec — and (b) for PR Ops, the streaming
-// watchdog from runner/claude.go to handle long Edit/Bash loops without a
-// 5-minute timeout. Both are follow-up sub-issues; this PR establishes the
-// mode dispatch foundation only.
+// Mode dispatch:
+//   - "" / "qa" / "issue_ops" → output-format json + wall-clock timeout(1)
+//     (the original Q&A path; short-read workloads).
+//   - "pr_ops" (#58) → output-format stream-json + idle/tool_idle watchdog
+//     (long Edit / Bash / make ci workloads that would otherwise be killed
+//     by the 5-minute wall-clock).
 func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	if err := validateBotOpts(opts); err != nil {
 		return BotRunResult{}, err
@@ -160,7 +166,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 
 	sbCfg := sandboxConfig{
 		WorktreePath: opts.WorktreePath,
-		// Q&A mode injects a separate read-only PAT as GH_TOKEN. The
+		// Bot modes inject a separate read-only PAT as GH_TOKEN. The
 		// coding flow's SandboxPAT (push/PR-write) is intentionally NOT
 		// referenced here so that even if claude ignores the prompt's
 		// "MUST NOT git push" guidance, the credential itself rejects
@@ -180,13 +186,23 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	}
 
 	resolvedModel := ResolveModel(opts.Cfg, opts.ModelAlias)
-	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q resolved_model=%s\n", opts.ModelAlias, resolvedModel); err != nil {
+	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q resolved_model=%s mode=%q\n", opts.ModelAlias, resolvedModel, opts.Mode); err != nil {
 		// Logging is best-effort; a write failure here must not abort the
 		// run. The log file was just created above so this should never
 		// realistically happen, but we guard anyway.
 		_ = err
 	}
 
+	if opts.Mode == "pr_ops" {
+		return runBotStreaming(ctx, opts, logFile, sbCfg, resolvedModel)
+	}
+	return runBotSimple(ctx, opts, logFile, sbCfg, resolvedModel)
+}
+
+// runBotSimple is the original Q&A / Issue Ops path: `claude -p
+// --output-format json` wrapped in `timeout(1)`. Reply / usage are parsed
+// from the single JSON envelope claude emits on stdout.
+func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg sandboxConfig, resolvedModel string) (BotRunResult, error) {
 	bwrapArgs := buildBwrapArgs(sbCfg)
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", opts.Timeout.Seconds()),
@@ -258,6 +274,113 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		// flow / tests that don't set the flag), preserve the historical
 		// "empty reply is an error" behavior so existing fallback wiring
 		// stays unchanged.
+		if opts.NoActionFlagPath == "" {
+			return res, fmt.Errorf("bot claude run: empty reply (exit=%d)", exitCode)
+		}
+		if res.NoAction {
+			return res, fmt.Errorf("%w (exit=%d)", ErrBotRunNoAction, exitCode)
+		}
+	}
+	return res, nil
+}
+
+// runBotStreaming is the PR Ops path (#58): `claude -p --output-format
+// stream-json` driven by the coding runner's streaming watchdog so a long
+// Edit / Bash / `make ci` loop is governed by idle_timeout +
+// tool_idle_timeout instead of a single wall-clock cap.
+//
+// claude_timeout (cfg.Runner.ClaudeTimeout) is retained as the outer
+// timeout(1) hard cap so a stuck process cannot run forever even if the
+// watchdog itself misbehaves.
+//
+// patternMonitor and countModifiedFiles are intentionally disabled here:
+// the bot is given a discrete PR-Ops task with no exploration phase, and
+// its worktree is the PR branch (modifications are expected), so neither
+// signal carries the same meaning as in the coding flow.
+func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg sandboxConfig, resolvedModel string) (BotRunResult, error) {
+	runnerCfg := opts.Cfg.Runner
+
+	bwrapArgs := buildBwrapArgs(sbCfg)
+	bwrapArgs = append(bwrapArgs, "--",
+		"timeout", fmt.Sprintf("%.0f", runnerCfg.ClaudeTimeout.Seconds()),
+		"claude", "-p",
+		"--output-format", "stream-json",
+		"--verbose",                  // required by claude CLI when --print is combined with stream-json
+		"--include-partial-messages", // SSE chunks keep lastActivity fresh during long assistant generation
+		"--dangerously-skip-permissions",
+		"--model", resolvedModel,
+	)
+	if opts.Resume {
+		bwrapArgs = append(bwrapArgs, "--resume", opts.SessionID)
+	} else {
+		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
+	}
+
+	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdin = strings.NewReader(opts.Prompt)
+	cmd.Stderr = logFile
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return BotRunResult{}, fmt.Errorf("bot claude run: stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return BotRunResult{}, fmt.Errorf("bot claude run: start bwrap: %w", err)
+	}
+
+	debugPath := opts.LogPath + ".debug.txt"
+	sres := runClaudeStreamingLoop(cmd, stdoutPipe, runnerCfg, logFile, streamingLoopOptions{
+		debugPath: debugPath,
+	})
+	runErr := cmd.Wait()
+
+	exitCode := 0
+	if runErr != nil {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+
+	reply, in, out := parseBotJSONResponse(sres.rawResponse)
+	res := BotRunResult{
+		Reply:        reply,
+		ExitCode:     exitCode,
+		RawResult:    sres.rawResponse,
+		InputTokens:  in,
+		OutputTokens: out,
+	}
+	if opts.NoActionFlagPath != "" {
+		if data, readErr := os.ReadFile(opts.NoActionFlagPath); readErr == nil {
+			res.NoAction = len(bytes.TrimSpace(data)) > 0
+		}
+	}
+
+	// Surface watchdog-driven kills with ErrBotRunTimeout so the dispatcher's
+	// existing fallback wiring (post "応答生成に失敗しました") fires the same
+	// way it does for the Q&A timeout(1) path. heartbeat_killed (idle /
+	// tool_idle exceeded) is functionally a timeout from the dispatcher's
+	// perspective; rate_limit_exceeded is a separate signal but the bot's
+	// caller does not yet branch on it, so map it to a generic error.
+	if sres.heartbeatKilled {
+		return res, fmt.Errorf("%w (idle_timeout=%s tool_idle_timeout=%s)",
+			ErrBotRunTimeout, runnerCfg.IdleTimeout, runnerCfg.ToolIdleTimeout)
+	}
+	if exitCode == 124 {
+		return res, fmt.Errorf("%w (claude_timeout=%s)", ErrBotRunTimeout, runnerCfg.ClaudeTimeout)
+	}
+	if sres.rateLimitExceeded {
+		return res, fmt.Errorf("bot claude run: rate limit exceeded (threshold=%s)", runnerCfg.RateLimitMaxWait)
+	}
+	if runErr != nil {
+		return res, fmt.Errorf("bot claude run: exit=%d: %w", exitCode, runErr)
+	}
+	if sres.isError {
+		return res, fmt.Errorf("bot claude run: claude reported error in output")
+	}
+	if res.Reply == "" {
 		if opts.NoActionFlagPath == "" {
 			return res, fmt.Errorf("bot claude run: empty reply (exit=%d)", exitCode)
 		}
