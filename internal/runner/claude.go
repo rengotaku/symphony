@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -139,6 +141,66 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 		return claudeOutput{}, fmt.Errorf("start bwrap: %w", err)
 	}
 
+	sres := runClaudeStreamingLoop(cmd, stdoutPipe, runnerCfg, logFile, streamingLoopOptions{
+		debugPath:    debugPath,
+		worktreePath: worktreePath,
+		pm:           newPatternMonitor(runnerCfg),
+	})
+
+	runErr := cmd.Wait()
+	return finalizeClaudeRun(runErr, sres, runnerCfg, debugPath)
+}
+
+// streamingLoopOptions configures runClaudeStreamingLoop. All fields are
+// optional; the zero value disables the corresponding feature.
+//
+// worktreePath enables `git diff --name-only` tracking in heartbeat events.
+// PR Ops bot runs leave this empty: the bot's worktree is the PR branch
+// (modifications are expected), so a non-zero modified count carries no
+// "did claude do something" signal the way it does for the coding flow.
+//
+// pm enables explore-loop / no-code-change pattern detection. The bot path
+// passes nil — it has no exploration concept (the model is given a discrete
+// PR-Ops task), so the detector would either misfire or stay silent.
+//
+// debugPath is the path captureDiagnostics writes to on heartbeat kill.
+// Empty disables diagnostic capture (used in unit tests; the bot leaves it
+// non-empty to retain pstree/lsof/ss on watchdog kill).
+type streamingLoopOptions struct {
+	debugPath    string
+	worktreePath string
+	pm           *patternMonitor
+}
+
+// streamingLoopResult captures every signal the scanner+watchdog produced.
+// finalizeClaudeRun combines it with cmd.Wait()'s exit status to return the
+// caller-facing claudeOutput.
+type streamingLoopResult struct {
+	rawResponse       []byte
+	isError           bool
+	rateLimitWaits    []rateLimitWait
+	modifiedFiles     int
+	heartbeatKilled   bool
+	rateLimitExceeded bool
+}
+
+// runClaudeStreamingLoop reads stream-json events from stdoutPipe, tees them
+// to logFile, runs the idle / tool_idle watchdog against cmd's process group,
+// and handles rate_limit_event. The caller owns cmd construction (bwrap +
+// claude args, Stdin, Stderr, --model, --session-id/--resume), Start()s the
+// command before calling, and calls Wait() after this returns.
+//
+// Extracted from runClaude so the bot's PR Ops path (#58) can reuse the same
+// watchdog / streaming policy without duplicating the body. Coding-only
+// behaviour (countModifiedFiles + patternMonitor) is gated on opts so the
+// bot path can opt out cleanly.
+func runClaudeStreamingLoop(
+	cmd *exec.Cmd,
+	stdoutPipe io.Reader,
+	runnerCfg config.RunnerConfig,
+	logFile io.Writer,
+	opts streamingLoopOptions,
+) streamingLoopResult {
 	var (
 		mu                sync.Mutex
 		lastActivity      = time.Now()
@@ -159,7 +221,6 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 	pendingBashCmds := make(map[string]string)
 
 	runStart := time.Now()
-	pm := newPatternMonitor(runnerCfg)
 
 	stopWatchdog := make(chan struct{})
 	watchdogDone := make(chan struct{})
@@ -173,7 +234,10 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 				return
 			case <-ticker.C:
 				elapsedMin := int(time.Since(runStart).Minutes())
-				modified := countModifiedFiles(worktreePath)
+				modified := 0
+				if opts.worktreePath != "" {
+					modified = countModifiedFiles(opts.worktreePath)
+				}
 
 				mu.Lock()
 				lastModifiedCount = modified
@@ -215,7 +279,9 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 					mu.Lock()
 					heartbeatKilled = true
 					mu.Unlock()
-					captureDiagnostics(cmd.Process.Pid, debugPath)
+					if opts.debugPath != "" && cmd.Process != nil {
+						captureDiagnostics(cmd.Process.Pid, opts.debugPath)
+					}
 					killProcessGroup(cmd)
 					return
 				}
@@ -286,16 +352,18 @@ scanLoop:
 							pendingBashCmds[block.ID] = bashCmd
 						}
 					}
-					det := pm.record(block.Name, bashCmd)
-					if det.ExploreLoop {
-						_, _ = fmt.Fprintf(logFile,
-							"[pattern] 探索ループ検出: 直近%d件に探索系コマンドが%d件以上、Write/Edit=0\n",
-							runnerCfg.PatternExploreWindow, runnerCfg.PatternExploreMinMatch)
-					}
-					if det.NoCodeChange {
-						_, _ = fmt.Fprintf(logFile,
-							"[pattern] コード変更なし探索検出: 直近%d件がすべてBashでWrite/Edit=0\n",
-							runnerCfg.PatternExploreWindow)
+					if opts.pm != nil {
+						det := opts.pm.record(block.Name, bashCmd)
+						if det.ExploreLoop {
+							_, _ = fmt.Fprintf(logFile,
+								"[pattern] 探索ループ検出: 直近%d件に探索系コマンドが%d件以上、Write/Edit=0\n",
+								runnerCfg.PatternExploreWindow, runnerCfg.PatternExploreMinMatch)
+						}
+						if det.NoCodeChange {
+							_, _ = fmt.Fprintf(logFile,
+								"[pattern] コード変更なし探索検出: 直近%d件がすべてBashでWrite/Edit=0\n",
+								runnerCfg.PatternExploreWindow)
+						}
 					}
 				}
 			}
@@ -370,40 +438,50 @@ scanLoop:
 	close(stopWatchdog)
 	<-watchdogDone
 
-	runErr := cmd.Wait()
+	mu.Lock()
+	res := streamingLoopResult{
+		rawResponse:       rawResponse,
+		isError:           isError,
+		rateLimitWaits:    rateLimitWaits,
+		modifiedFiles:     lastModifiedCount,
+		heartbeatKilled:   heartbeatKilled,
+		rateLimitExceeded: rateLimitExceeded,
+	}
+	mu.Unlock()
+	return res
+}
 
+// finalizeClaudeRun maps cmd.Wait() + streamingLoopResult onto the
+// caller-facing claudeOutput. Shared between runClaude and the bot's PR Ops
+// streaming path so kill-cause classification stays consistent.
+func finalizeClaudeRun(runErr error, sres streamingLoopResult, runnerCfg config.RunnerConfig, debugPath string) (claudeOutput, error) {
 	exitCode := 0
 	if runErr != nil {
-		if ee, ok := runErr.(*exec.ExitError); ok {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
 			exitCode = ee.ExitCode()
 		} else {
 			exitCode = 1
 		}
 	}
 
-	mu.Lock()
-	killed := heartbeatKilled
-	rateLimited := rateLimitExceeded
-	modFiles := lastModifiedCount
-	mu.Unlock()
-
-	if rateLimited {
-		return claudeOutput{exitCode: 1, rawResponse: rawResponse, cause: killCauseRateLimitExceeded, rateLimitWaits: rateLimitWaits, modifiedFiles: modFiles},
+	if sres.rateLimitExceeded {
+		return claudeOutput{exitCode: 1, rawResponse: sres.rawResponse, cause: killCauseRateLimitExceeded, rateLimitWaits: sres.rateLimitWaits, modifiedFiles: sres.modifiedFiles},
 			fmt.Errorf("%s (threshold=%ds)", killCauseRateLimitExceeded, int(runnerCfg.RateLimitMaxWait.Seconds()))
 	}
 
 	if runErr != nil {
-		cause := determineCause(runErr, killed, rateLimited)
-		return claudeOutput{exitCode: exitCode, rawResponse: rawResponse, cause: cause, rateLimitWaits: rateLimitWaits, modifiedFiles: modFiles},
+		cause := determineCause(runErr, sres.heartbeatKilled, sres.rateLimitExceeded)
+		return claudeOutput{exitCode: exitCode, rawResponse: sres.rawResponse, cause: cause, rateLimitWaits: sres.rateLimitWaits, modifiedFiles: sres.modifiedFiles},
 			fmt.Errorf("%s (exit=%d, debug=%s)", cause, exitCode, debugPath)
 	}
 
-	if isError {
-		return claudeOutput{exitCode: 1, rawResponse: rawResponse, cause: killCauseRuntime, rateLimitWaits: rateLimitWaits, modifiedFiles: modFiles},
+	if sres.isError {
+		return claudeOutput{exitCode: 1, rawResponse: sres.rawResponse, cause: killCauseRuntime, rateLimitWaits: sres.rateLimitWaits, modifiedFiles: sres.modifiedFiles},
 			fmt.Errorf("claude reported error in output")
 	}
 
-	return claudeOutput{exitCode: 0, rawResponse: rawResponse, rateLimitWaits: rateLimitWaits, modifiedFiles: modFiles}, nil
+	return claudeOutput{exitCode: 0, rawResponse: sres.rawResponse, rateLimitWaits: sres.rateLimitWaits, modifiedFiles: sres.modifiedFiles}, nil
 }
 
 // countModifiedFiles runs git diff --name-only in worktreePath and returns the number of
@@ -520,6 +598,11 @@ func evaluateRateLimit(rl *rateLimitInfo, now time.Time, maxWait time.Duration) 
 	return rateLimitActionWait
 }
 
+// killProcessGroupGrace is the wait between SIGTERM and SIGKILL in
+// killProcessGroup. Production keeps the original 3s; watchdog unit tests
+// override it via a t.Cleanup to keep test wall-clock bounded.
+var killProcessGroupGrace = 3 * time.Second
+
 // killProcessGroup terminates cmd's process group with SIGTERM, sleeps briefly
 // to let children exit cleanly, then SIGKILLs anything still running. Falls
 // back to signaling the parent process directly if pgid lookup fails.
@@ -529,12 +612,12 @@ func killProcessGroup(cmd *exec.Cmd) {
 	}
 	if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
-		time.Sleep(3 * time.Second)
+		time.Sleep(killProcessGroupGrace)
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		return
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
-	time.Sleep(3 * time.Second)
+	time.Sleep(killProcessGroupGrace)
 	_ = cmd.Process.Kill()
 }
 

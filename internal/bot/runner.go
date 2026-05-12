@@ -76,8 +76,12 @@ type BotRunner struct {
 	runFn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
 }
 
-// DefaultBotTimeout is the per-Q&A-turn budget. Q&A turns are short reads,
-// so this is well below the symphony flow's 30 minute claude timeout.
+// DefaultBotTimeout is the per-Q&A-turn budget. Q&A / Issue Ops turns are
+// short reads, so this is well below the symphony flow's 30 minute claude
+// timeout. PR Ops bypasses this and uses cfg.Runner.ClaudeTimeout instead
+// (the same hard cap the coding runner uses), because PR Ops drives long
+// Edit / Bash / make ci loops that would otherwise be killed by 5 minutes
+// — see Run() below for the per-mode dispatch.
 const DefaultBotTimeout = 5 * time.Minute
 
 // NewBotRunner wires a BotRunner against the host's home directory. cfg is
@@ -131,6 +135,16 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 
 	logPath := filepath.Join(r.logDir, botLogName(in))
 
+	// PR Ops uses the streaming watchdog inside runner.RunBot, which reads
+	// idle/tool_idle/claude_timeout from cfg.Runner. opts.Timeout still has
+	// to satisfy validateBotOpts (> 0); pass ClaudeTimeout here so a future
+	// downgrade of pr_ops to the simple path (or a misrouted call) does not
+	// silently inherit a 5-minute wall-clock.
+	timeout := r.timeout
+	if in.Mode == ModePROps {
+		timeout = r.cfg.Runner.ClaudeTimeout
+	}
+
 	res, err := r.runFn(ctx, runner.BotRunOptions{
 		Cfg:               r.cfg,
 		Home:              r.home,
@@ -140,7 +154,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		Resume:            in.IsResume,
 		Prompt:            in.Prompt,
 		LogPath:           logPath,
-		Timeout:           r.timeout,
+		Timeout:           timeout,
 		Mode:              string(in.Mode),
 		ModelAlias:        in.ModelAlias,
 		ActionLogPath:     actionLogPath,
