@@ -154,3 +154,25 @@ mise_trusted_config_paths = [
 # [bot.models]
 # opus = "claude-opus-4-7"
 # sonnet = "claude-sonnet-4-6"
+
+# [web] は `symphony web` サブコマンドの HTTP サーバ設定 (#6)。
+# GitHub 認証は不要で、ローカル UI 配信専用。env でも上書き可:
+#   SYMPHONY_WEB_ADDR             (例: 127.0.0.1:7117 / localhost:8080)
+#   SYMPHONY_WEB_SHUTDOWN_TIMEOUT (例: 10s)
+#   SYMPHONY_WEB_READ_TIMEOUT     (例: 10s)
+#   SYMPHONY_WEB_WRITE_TIMEOUT    (例: 10s)
+#   SYMPHONY_WEB_IDLE_TIMEOUT     (例: 60s)
+#
+# bind 先は **ループバックアドレスのみ受け付ける** (#6 やってはいけないこと #1):
+#   - 127.0.0.1:* / localhost:* / [::1]:* → OK
+#   - 0.0.0.0:* / :PORT (全インタフェース) / 外部 IP → 起動時に拒否
+# 外部公開時の認証は別 issue 範疇のため、UI を露出させない設計を強制している。
+#
+# addr のデフォルト 127.0.0.1:7117 は仮置き (#6 Decision Log D1)。
+# ポート割り当て戦略 (#43) 完了後に決定論的アロケーションへ差し替え予定。
+# [web]
+# addr = "127.0.0.1:7117"
+# shutdown_timeout = "10s"
+# read_timeout = "10s"
+# write_timeout = "10s"
+# idle_timeout = "60s"

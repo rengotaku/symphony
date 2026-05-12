@@ -1,4 +1,4 @@
-.PHONY: install build build-frontend run genqlient lint lint-frontend test test-frontend test-cov check ci clean help install-sandbox sandbox-check
+.PHONY: install build build-frontend run genqlient lint lint-frontend test test-frontend test-cov test-cov-check check ci clean help install-sandbox sandbox-check
 
 SANDBOX_SRC := sandbox
 SANDBOX_DST := $(HOME)/.config/symphony/sandbox
@@ -11,6 +11,7 @@ BINARY_NAME := symphony
 BIN_DIR := bin
 COVERAGE_FILE := coverage.out
 FRONTEND_DIR := frontend
+MIN_COVERAGE ?= 39
 
 ## install: Install Go modules and frontend deps
 install:
@@ -57,11 +58,18 @@ test-cov:
 	go test -coverprofile=$(COVERAGE_FILE) $(GO_PKGS)
 	go tool cover -func=$(COVERAGE_FILE)
 
+## test-cov-check: Run test-cov and fail if total coverage < MIN_COVERAGE (default $(MIN_COVERAGE)%)
+test-cov-check: test-cov
+	@total=$$(go tool cover -func=$(COVERAGE_FILE) | awk '/^total:/ {print $$3}' | tr -d '%'); \
+	echo "Total coverage: $$total% (minimum: $(MIN_COVERAGE)%)"; \
+	awk -v t="$$total" -v m="$(MIN_COVERAGE)" 'BEGIN { if (t+0 < m+0) exit 1 }' || { \
+		echo "FAIL: coverage $$total% is below minimum $(MIN_COVERAGE)%"; exit 1; }
+
 ## check: Run lint + test
 check: lint test
 
-## ci: Run lint + test with coverage
-ci: lint test-cov
+## ci: Run lint + test with coverage threshold check
+ci: lint test-cov-check
 
 ## install-sandbox: Copy sandbox/{CLAUDE.md,CLAUDE-*.md,settings.json,hooks,rules,skills.allowlist} to ~/.config/symphony/sandbox/
 install-sandbox:
