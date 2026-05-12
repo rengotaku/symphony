@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
+	"symphony/internal/runner"
 )
 
 // fakeSessionResolver tracks Acquire calls and returns canned values.
@@ -50,12 +52,30 @@ type fakeRunner struct {
 	out    BotRunOutput
 	err    error
 	inputs []BotRunInput
+	// seqOut / seqErr override out / err on a per-call basis when set.
+	// Index N is consumed on the (N+1)th Run() call; callers must size
+	// the slices to cover every expected call. Used by #50 salvage tests
+	// that need different results for the first turn vs the retry.
+	seqOut []BotRunOutput
+	seqErr []error
 }
 
 func (f *fakeRunner) Run(_ context.Context, in BotRunInput) (BotRunOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	idx := len(f.inputs)
 	f.inputs = append(f.inputs, in)
+	if idx < len(f.seqOut) || idx < len(f.seqErr) {
+		var out BotRunOutput
+		var err error
+		if idx < len(f.seqOut) {
+			out = f.seqOut[idx]
+		}
+		if idx < len(f.seqErr) {
+			err = f.seqErr[idx]
+		}
+		return out, err
+	}
 	return f.out, f.err
 }
 
@@ -564,6 +584,146 @@ func TestDispatcher_Processing_SkippedWhenItemIDMissing(t *testing.T) {
 	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
 	require.NoError(t, d.Handle(context.Background(), ev))
 	assert.Empty(t, ps.snapshot(), "no transition without ProjectItemID")
+}
+
+// TestDispatcher_NoActionFirstTurn_RetriesAndSucceedsOnReply verifies the
+// #50 salvage happy-path-A: the first claude turn ends with no recorded
+// action (ErrBotRunNoAction), the dispatcher fires one --resume retry
+// with the salvage prompt, that retry produces a normal reply, and the
+// reply is posted. No fallback comment is emitted.
+func TestDispatcher_NoActionFirstTurn_RetriesAndSucceedsOnReply(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-x"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{
+			{ExitCode: 0, NoAction: true},
+			{Reply: "対応できませんでした。理由: 権限不足", ExitCode: 0},
+		},
+		seqErr: []error{
+			fmt.Errorf("%w (exit=0)", runner.ErrBotRunNoAction),
+			nil,
+		},
+	}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 2, "salvage retry must invoke runner twice")
+	assert.False(t, run.inputs[0].IsResume, "first call must use --session-id")
+	assert.True(t, run.inputs[1].IsResume, "retry must use --resume")
+	assert.Contains(t, run.inputs[1].Prompt, "直前のターンで GitHub/git の書き込み",
+		"retry prompt must be the structured salvage prompt, not the original mention")
+	require.Len(t, poster.posts, 1, "exactly one comment posted (the retry's reply)")
+	assert.Contains(t, poster.posts[0], "対応できませんでした")
+	for _, body := range poster.posts {
+		assert.NotContains(t, body, "応答生成に失敗", "no fallback when retry recovered the reply")
+	}
+}
+
+// TestDispatcher_NoActionFirstTurn_RetrySelfActsNoExtraPost verifies the
+// salvage happy-path-B: the retry posts a comment itself via Bash
+// (NoAction=false, empty Reply) — the dispatcher must NOT post anything
+// additional, since the user has already been notified.
+func TestDispatcher_NoActionFirstTurn_RetrySelfActsNoExtraPost(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-y"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{
+			{ExitCode: 0, NoAction: true},
+			{ExitCode: 0, NoAction: false}, // retry self-acted via Bash, empty reply
+		},
+		seqErr: []error{
+			fmt.Errorf("%w (exit=0)", runner.ErrBotRunNoAction),
+			nil,
+		},
+	}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 2)
+	assert.Empty(t, poster.posts, "claude self-acted; dispatcher must not double-post")
+}
+
+// TestDispatcher_NoActionPersistsThroughRetry_PostsFallback verifies the
+// terminal case: both the first turn and the salvage retry exit with
+// ErrBotRunNoAction. The dispatcher must give up after exactly one retry
+// (no infinite loop) and post the generic fallback so the user is never
+// left staring at a silent thread.
+func TestDispatcher_NoActionPersistsThroughRetry_PostsFallback(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-z"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{
+			{ExitCode: 0, NoAction: true},
+			{ExitCode: 0, NoAction: true},
+		},
+		seqErr: []error{
+			fmt.Errorf("%w (exit=0)", runner.ErrBotRunNoAction),
+			fmt.Errorf("%w (exit=0)", runner.ErrBotRunNoAction),
+		},
+	}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "salvage retry")
+
+	require.Len(t, run.inputs, 2, "exactly one retry (no infinite loop)")
+	require.Len(t, poster.posts, 1, "user must see the fallback once")
+	assert.Contains(t, poster.posts[0], "応答生成に失敗")
+}
+
+// TestDispatcher_FirstTurnSelfActs_NoRetryNoExtraPost verifies the
+// "claude self-acted on the first turn" path: the runner returns
+// success with NoAction=false and an empty reply (claude called
+// `gh issue comment` itself). The dispatcher must NOT post anything
+// additional and must NOT trigger the salvage retry.
+func TestDispatcher_FirstTurnSelfActs_NoRetryNoExtraPost(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-self"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{out: BotRunOutput{ExitCode: 0, NoAction: false}}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 1, "no retry when first turn already succeeded")
+	assert.Empty(t, poster.posts, "claude already commented via Bash; dispatcher must stay silent")
+}
+
+// TestDispatcher_HardClaudeError_SkipsSalvageRetry verifies that errors
+// other than ErrBotRunNoAction (timeout, exec crash, …) skip the salvage
+// retry entirely and go straight to the fallback. Retrying a crashed
+// run would just burn another claude turn for nothing.
+func TestDispatcher_HardClaudeError_SkipsSalvageRetry(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-crash"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{err: errors.New("bot claude run: exit=137: signal: killed")}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "claude run")
+	assert.NotContains(t, err.Error(), "salvage retry", "hard error must not trigger salvage retry")
+
+	require.Len(t, run.inputs, 1, "no retry on hard claude error")
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], "応答生成に失敗")
 }
 
 // dispatchFakeSessionStore is a tiny in-memory SessionStore so the resolver tests

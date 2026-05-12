@@ -127,6 +127,57 @@ The bot's sandbox receives two credentials:
 > loops without the current bot runner's 5-minute timeout. The mode
 > dispatch foundation lives in this PR; the runner switch is a follow-up.
 
+## Salvage on silent runs (#50)
+
+Some Q&A turns end without claude producing any visible action — no
+comment, no commit, no `gh pr edit`, and an empty stdout reply. Pre-#50
+this surfaced as either silence on the GitHub thread or a generic
+"応答生成に失敗しました" fallback that did not distinguish "claude
+crashed" from "claude decided it had nothing to do". The salvage path
+adds a 3-stage flow so the user always sees a meaningful reply:
+
+1. **Detect.** The sandbox runs two hooks during each Q&A turn.
+   - `record-action.sh` (PostToolUse, matcher `Bash`) inspects every
+     successful Bash command and appends a one-line JSON record to
+     `SYMPHONY_ACTION_LOG` when the command writes to GitHub or pushes
+     to git: `gh issue comment`, `gh pr comment`, `gh pr create/edit
+     --body[-file]`, `gh api .../comments -X POST`, `gh api .../pulls/...
+     -X PATCH|PUT`, or `git push`. Failed Bash calls (exit_code != 0)
+     are ignored because a 4xx response from GitHub does not change the
+     thread state.
+   - `check-action-recorded.sh` (Stop) reads `SYMPHONY_ACTION_LOG` after
+     claude's final turn. When the file is empty it writes `1\n` to
+     `SYMPHONY_NO_ACTION_FLAG`; otherwise it clears the flag. Both
+     hooks exit 0 unconditionally so a hook bug cannot pin claude to
+     a non-zero status. The flag is idempotent across multiple Stop
+     firings (other Stop hooks may emit `decision:block` and trigger a
+     re-Stop).
+2. **Retry once.** The dispatcher reads the flag file after `claude -p`
+   exits. When it is set AND the reply is empty, `runner.RunBot`
+   returns `ErrBotRunNoAction`, which the dispatcher recognises with
+   `errors.Is`. It then issues exactly one `claude -p --resume
+   <session_id>` with a structured salvage prompt (see
+   `internal/bot/prompt.go::BuildSalvageRetryPrompt`) that asks claude
+   to commit to one of three outcomes:
+   - **(1)** "already completed" — say nothing further.
+   - **(2)** "tried and was blocked" — post a 1-line reason comment.
+   - **(3)** "no further action needed" — post a 1-line acknowledgement.
+   The retry inherits the same timeout / sandbox / hook set as the
+   first turn. The retry counter is dispatcher-local: at most one
+   retry per mention, never recursive.
+3. **Fallback.** When the retry also fails (still no action recorded,
+   or hard error), the dispatcher posts the generic
+   "応答生成に失敗しました" comment so the user is never left silent.
+   Hard errors (timeout, exec crash) on the first turn skip the retry
+   entirely — there is no reason to think a second `--resume` would
+   recover from them.
+
+The two host-side state files (action log + flag) live under a
+per-run dir at `<home>/.config/symphony/run-state/<thread>-<unix-nano>/`
+and are removed via `defer os.RemoveAll` when the run returns. The
+sandbox `--bind`s them at the same host paths so the hook scripts and
+the dispatcher see one filesystem view.
+
 ## Observability
 
 Each turn appends one structured log line at level INFO with `mode`,

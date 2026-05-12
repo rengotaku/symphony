@@ -50,6 +50,17 @@ type BotRunOptions struct {
 	// dispatcher does not have to overlay role.md inside the ro-bound
 	// rules dir (#52: bwrap forbids creating files under ro-bound parents).
 	Mode string
+
+	// ActionLogPath / NoActionFlagPath wire the #50 salvage hooks. Both
+	// must be pre-existing empty files on the host (caller pre-creates
+	// them via the bot dispatcher's per-run state dir). When both are
+	// non-empty the run records GitHub/git write actions in ActionLogPath
+	// and the Stop hook writes "1\n" to NoActionFlagPath when no action
+	// occurred. When either is empty the salvage path is inactive — empty
+	// Reply continues to surface as an error so the dispatcher's existing
+	// "claude run" fallback fires without modification.
+	ActionLogPath    string
+	NoActionFlagPath string
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -69,12 +80,26 @@ type BotRunResult struct {
 	RawResult    []byte
 	InputTokens  int64
 	OutputTokens int64
+
+	// NoAction is true when the #50 salvage hook reported that claude
+	// finished without recording any GitHub/git write action (the
+	// SYMPHONY_NO_ACTION_FLAG file is non-empty). Always false when
+	// NoActionFlagPath was not configured; the bot dispatcher uses this
+	// to decide whether the empty Reply path warrants a salvage retry.
+	NoAction bool
 }
 
 // ErrBotRunTimeout signals that timeout(1) killed claude before it produced
 // a response. Wrapped so callers can errors.Is against it for the user-facing
 // "応答生成に失敗しました" comment without hard-coding a string compare.
 var ErrBotRunTimeout = errors.New("bot claude run timed out")
+
+// ErrBotRunNoAction signals that claude exited successfully with an empty
+// reply AND the #50 salvage hook detected no GitHub/git write action. The
+// bot dispatcher uses errors.Is to distinguish this salvageable error from
+// a hard error (timeout, crash) and attempt a single resume-retry before
+// posting the fallback comment.
+var ErrBotRunNoAction = errors.New("bot claude run produced no reply and no action")
 
 // RunBot executes one Q&A turn inside the bubblewrap sandbox and returns
 // the assistant's plain-text reply.
@@ -143,6 +168,8 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		RulesDir:               rulesDir,
 		SkillCacheDir:          skillCacheDir,
 		ClaudeMdPath:           claudeMdPath,
+		ActionLogPath:          opts.ActionLogPath,
+		NoActionFlagPath:       opts.NoActionFlagPath,
 	}
 
 	bwrapArgs := buildBwrapArgs(sbCfg)
@@ -189,6 +216,16 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		InputTokens:  in,
 		OutputTokens: out,
 	}
+	// Populate NoAction from the salvage flag file regardless of exit code
+	// so the dispatcher can inspect "did claude self-act?" even when
+	// timeout/crash also took the run down. Read failure is treated as
+	// "couldn't tell" (NoAction stays false) — failing closed here would
+	// trigger spurious salvage retries.
+	if opts.NoActionFlagPath != "" {
+		if data, readErr := os.ReadFile(opts.NoActionFlagPath); readErr == nil {
+			res.NoAction = len(bytes.TrimSpace(data)) > 0
+		}
+	}
 	if exitCode == 124 {
 		return res, fmt.Errorf("%w (timeout=%s)", ErrBotRunTimeout, opts.Timeout)
 	}
@@ -196,7 +233,22 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		return res, fmt.Errorf("bot claude run: exit=%d: %w", exitCode, runErr)
 	}
 	if res.Reply == "" {
-		return res, fmt.Errorf("bot claude run: empty reply (exit=%d)", exitCode)
+		// When the salvage hooks are configured, distinguish two empty-reply
+		// shapes so the dispatcher can decide whether to retry:
+		//   - NoAction == true  → ErrBotRunNoAction (salvageable: retry once)
+		//   - NoAction == false → no error (claude self-acted via Bash; the
+		//     user already sees an action on GitHub, so the dispatcher does
+		//     not need to post anything)
+		// When the salvage hooks are NOT configured (legacy path / coding
+		// flow / tests that don't set the flag), preserve the historical
+		// "empty reply is an error" behavior so existing fallback wiring
+		// stays unchanged.
+		if opts.NoActionFlagPath == "" {
+			return res, fmt.Errorf("bot claude run: empty reply (exit=%d)", exitCode)
+		}
+		if res.NoAction {
+			return res, fmt.Errorf("%w (exit=%d)", ErrBotRunNoAction, exitCode)
+		}
 	}
 	return res, nil
 }
