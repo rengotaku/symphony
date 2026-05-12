@@ -294,7 +294,7 @@ func (e MentionEvent) ResolvedSource() ThreadKey {
 // for validModelAliases; this preserves the pre-#55 behavior because
 // `@<alias>` with no suffix still matches and unknown suffixes were
 // already rejected.
-func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, aliases []string, validModelAliases []string) []MentionEvent {
+func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, aliases, validModelAliases []string) []MentionEvent {
 	out := make([]MentionEvent, 0, len(comments))
 	for _, c := range comments {
 		if c.ID <= minCommentID {
