@@ -25,13 +25,15 @@
 
 ## CI 状況の確認 — Actions API only
 
-このサンドボックスに渡されている Fine-grained PAT は Checks/Statuses の read
-権限を持てない。Fine-grained PAT には UI 上「Checks」項目が出ず、Check Runs /
-Statuses API は GitHub App credential でしか叩けない（GitHub Support 公式回答:
+サンドボックスには GitHub App の installation token (#59) が渡って
+いるが、App permission に `checks: read` / `statuses: read` を含めて
+いない構成では Check Runs / Statuses API は 403 を返す。Fine-grained
+PAT 時代と同様に Actions API へフォールバックする（参考:
 https://github.com/orgs/community/discussions/129512 ）。
 
-以下は **常に HTTP 403** が返る。叩いた挙句「PAT に `checks: read` を付けて」
-とユーザーに言うのは誤った診断ループなので、絶対に実行しない:
+以下は権限不足時に **HTTP 403** が返る。叩いた挙句「`checks: read` を
+権限に追加してほしい」とユーザーに言うのは誤った診断ループなので、
+絶対に実行しない:
 
 - `gh pr checks ...`
 - `gh api repos/{owner}/{repo}/commits/{sha}/check-runs`

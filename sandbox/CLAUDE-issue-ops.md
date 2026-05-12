@@ -29,10 +29,14 @@ ro-bind 親配下に重ね bind できない問題を回避）。
 
 ## GitHub CLI
 
-Fine-grained PAT を使用しているため:
+`GH_TOKEN` は GitHub App の installation token (write 可能)。Issue Ops
+で必要な `gh issue edit` / `gh issue comment` / GraphQL `addSubIssue`
+mutation はそのまま叩いてよい。投稿は GitHub App の bot 識別子として
+記録される。
 
 - `gh issue view` / `gh issue list` は使わない → `gh api repos/{owner}/{repo}/issues/...` を使う
-- CI 状態の確認: `gh pr checks` / `gh api .../check-runs` / `gh api .../statuses` は **403 になるので使わない** → `gh api repos/{owner}/{repo}/actions/runs?branch=<branch>&per_page=5` を使う（参考: https://github.com/orgs/community/discussions/129512）
+- CI 状態の確認: GitHub App permission の構成次第で `gh api .../check-runs` /
+  `.../statuses` が 403 になることがある → `gh api repos/{owner}/{repo}/actions/runs?branch=<branch>&per_page=5` を使う（参考: https://github.com/orgs/community/discussions/129512）
 - `gh pr view` / `gh pr create` / `gh pr list` は OK
 
 ## コメント・PR 投稿ルール

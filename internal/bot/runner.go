@@ -72,6 +72,13 @@ type BotRunner struct {
 	logDir  string
 	timeout time.Duration
 
+	// tokenSource mints a fresh GitHub App installation token just before
+	// each Issue Ops / PR Ops run (#59). nil → no install token injected,
+	// only the read-only SandboxBotPAT reaches the sandbox; that matches
+	// historical Q&A-only deployments and is enforced in Run() to forbid
+	// write-mode dispatch without a token source.
+	tokenSource InstallationTokenSource
+
 	// runFn is overridable for tests; production sets it to runner.RunBot.
 	runFn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
 }
@@ -106,6 +113,16 @@ func (r *BotRunner) WithRunFn(fn func(ctx context.Context, opts runner.BotRunOpt
 // timeout column in log lines deterministic.
 func (r *BotRunner) WithTimeout(d time.Duration) *BotRunner {
 	r.timeout = d
+	return r
+}
+
+// WithTokenSource wires the GitHub App installation token mint hook used by
+// Issue Ops / PR Ops (#59). Production passes the source built from
+// bot.NewClient's http.Client; tests can pass a closure that returns a
+// canned token. Nil disables write-mode dispatch (Run errors before bwrap
+// starts) so a misconfigured daemon never silently skips the credential.
+func (r *BotRunner) WithTokenSource(ts InstallationTokenSource) *BotRunner {
+	r.tokenSource = ts
 	return r
 }
 
@@ -145,6 +162,31 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		timeout = r.cfg.Runner.ClaudeTimeout
 	}
 
+	// #59: mint an installation token for Issue Ops / PR Ops so the sandbox
+	// drives GitHub writes as the App's [bot] identity instead of a long-
+	// lived write PAT. Q&A intentionally skips the mint — the runner-side
+	// validation gate ensures Q&A cannot carry a write token even if a
+	// future caller wires it.
+	var (
+		installToken   string
+		gitAuthorName  string
+		gitAuthorEmail string
+	)
+	if in.Mode == ModeIssueOps || in.Mode == ModePROps {
+		if r.tokenSource == nil {
+			return BotRunOutput{}, fmt.Errorf("bot run: mode=%s requires an installation token source; daemon must wire bot.NewInstallationTokenSource", in.Mode)
+		}
+		tok, mintErr := r.tokenSource.InstallationToken(ctx)
+		if mintErr != nil {
+			return BotRunOutput{}, fmt.Errorf("mint installation token: %w", mintErr)
+		}
+		if tok == "" {
+			return BotRunOutput{}, fmt.Errorf("bot run: mode=%s installation token mint returned empty string", in.Mode)
+		}
+		installToken = tok
+		gitAuthorName, gitAuthorEmail = botGitIdentity(r.cfg.BotName)
+	}
+
 	res, err := r.runFn(ctx, runner.BotRunOptions{
 		Cfg:               r.cfg,
 		Home:              r.home,
@@ -159,6 +201,9 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		ModelAlias:        in.ModelAlias,
 		ActionLogPath:     actionLogPath,
 		NoActionFlagPath:  noActionFlagPath,
+		InstallationToken: installToken,
+		GitAuthorName:     gitAuthorName,
+		GitAuthorEmail:    gitAuthorEmail,
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,
@@ -198,6 +243,32 @@ func ensureRunStateDir(home string, thread ThreadKey) (dir, actionLog, noActionF
 		return "", "", "", fmt.Errorf("create no_action flag: %w", err)
 	}
 	return dir, actionLog, noActionFlag, nil
+}
+
+// botGitIdentity derives the (name, email) pair used as
+// GIT_AUTHOR_*/GIT_COMMITTER_* inside the sandbox when the bot mints an
+// installation token (#59). The shape mirrors GitHub's noreply convention
+// for App bots so the resulting commits surface as the App in the PR UI.
+//
+// The canonical email format also includes a numeric user-id prefix
+// (`<id>+<bot-name>[bot]@users.noreply.github.com`) that links the commit
+// to the bot's profile. Resolving that ID requires an extra API call at
+// startup and is intentionally out of scope here — the simpler form still
+// satisfies the acceptance criterion "commit author is the bot identity"
+// (name is correct, email is bot-shaped) and operators can override via
+// the worktree's git config if they need profile linkage today.
+//
+// Empty botName returns empty strings; the runner-side gate then leaves
+// GIT_* env vars unset, and the worktree's inherited identity wins. That
+// is the safest fallback for a misconfigured daemon — better an obviously
+// human-attributed commit than a silent attribution to "[bot]" with no
+// name.
+func botGitIdentity(botName string) (name, email string) {
+	if botName == "" {
+		return "", ""
+	}
+	tagged := botName + "[bot]"
+	return tagged, tagged + "@users.noreply.github.com"
 }
 
 // botLogName returns a per-thread / per-mention log file name. The unix
