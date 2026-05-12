@@ -141,3 +141,16 @@ mise_trusted_config_paths = [
 # mention_aliases = ["symphony", "s"]  # `@` を書かない。コード側で必ず付与する
 # bot_name = "symphony-bot-acme"  # GitHub App の bot login。`[bot]` 接尾辞は付けない
 # project_status_processing = "ad82d645"  # 8 桁 hex の Status option ID
+#
+# モデル選択 (#55):
+#   コメント先頭行が `@symphony:<alias>` の場合、ここで定義した alias →
+#   モデル ID のマップに従って `claude -p --model` が決まる。alias を
+#   未指定 (`@symphony` のみ) の場合は `sonnet` がデフォルト。設定で
+#   override しないかぎりは下記の組み込みデフォルトが入る。
+#   - opus   : claude-opus-4-7
+#   - sonnet : claude-sonnet-4-6
+#   alias を空文字列にすると削除扱いとなり、対応する `@symphony:<alias>`
+#   は不明な suffix として黙って棄却される。
+# [bot.models]
+# opus = "claude-opus-4-7"
+# sonnet = "claude-sonnet-4-6"

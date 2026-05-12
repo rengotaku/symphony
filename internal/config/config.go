@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -74,6 +75,17 @@ type Config struct {
 	// than spread across config entries. Env override accepts CSV:
 	// SYMPHONY_BOT_MENTION_ALIASES="symphony,s".
 	BotMentionAliases []string `env:"SYMPHONY_BOT_MENTION_ALIASES,default=symphony"`
+	// BotModels maps a mention model alias (the suffix after ":" in
+	// `@<alias>:<model-alias>`, e.g. "opus" / "sonnet") to the full Claude
+	// model ID passed to `claude -p --model`. The keys of this map define
+	// the set of valid suffixes — a mention with an unknown suffix is
+	// rejected upstream (ParseMention returns matched=false) so the user
+	// sees the bot silently fail to react and notices the typo, rather
+	// than silently being billed for the default model. Loaded from the
+	// `[bot.models]` TOML table and merged on top of built-in defaults
+	// ("opus" → claude-opus-4-7, "sonnet" → claude-sonnet-4-6) so adding a
+	// third alias does not force the operator to re-list the originals.
+	BotModels map[string]string
 	// BotName is the GitHub App's bot login (e.g. "symphony-bot-rengotaku")
 	// without the "[bot]" suffix. Used as the bot's identity in the system
 	// prompt so the model addresses itself by the right name. Required when
@@ -164,17 +176,48 @@ type tomlFile struct {
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
 	Bot struct {
-		Enabled                 *bool    `toml:"enabled"`
-		Interval                string   `toml:"interval"`
-		Cooldown                string   `toml:"cooldown"`
-		MaxTurnsPerWindow       int      `toml:"max_turns_per_window"`
-		TurnWindow              string   `toml:"turn_window"`
-		TokenCapInput           int64    `toml:"token_cap_input"`
-		TokenCapOutput          int64    `toml:"token_cap_output"`
-		MentionAliases          []string `toml:"mention_aliases"`
-		Name                    string   `toml:"bot_name"`
-		ProjectStatusProcessing string   `toml:"project_status_processing"`
+		Enabled                 *bool             `toml:"enabled"`
+		Interval                string            `toml:"interval"`
+		Cooldown                string            `toml:"cooldown"`
+		MaxTurnsPerWindow       int               `toml:"max_turns_per_window"`
+		TurnWindow              string            `toml:"turn_window"`
+		TokenCapInput           int64             `toml:"token_cap_input"`
+		TokenCapOutput          int64             `toml:"token_cap_output"`
+		MentionAliases          []string          `toml:"mention_aliases"`
+		Models                  map[string]string `toml:"models"`
+		Name                    string            `toml:"bot_name"`
+		ProjectStatusProcessing string            `toml:"project_status_processing"`
 	} `toml:"bot"`
+}
+
+// DefaultBotModels returns the built-in alias → full Claude model ID map
+// for bot mention model selection. Used as the base layer that any TOML
+// `[bot.models]` overrides merge into per-key, so an operator who only
+// wants to bump the opus pin does not have to re-list sonnet.
+//
+// Keep this in sync with the bot mention docs in docs/bot.md.
+func DefaultBotModels() map[string]string {
+	return map[string]string{
+		"opus":   "claude-opus-4-7",
+		"sonnet": "claude-sonnet-4-6",
+	}
+}
+
+// BotModelAliases returns the sorted set of model-alias suffixes the bot
+// recognizes after the ":" in a mention (e.g. []string{"opus", "sonnet"}).
+// The bot parser uses this to decide whether `@<alias>:<suffix>` is a
+// valid mention or should be silently dropped (unknown suffix → not a
+// trigger, per #55: typo'd suffix MUST NOT fall back to the default model).
+func (c *Config) BotModelAliases() []string {
+	if len(c.BotModels) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(c.BotModels))
+	for k := range c.BotModels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Load reads configuration, with config.toml providing defaults that env vars
@@ -184,6 +227,8 @@ func Load(ctx context.Context) (*Config, error) {
 	if err := envconfig.Process(ctx, &cfg); err != nil {
 		return nil, err
 	}
+
+	cfg.BotModels = DefaultBotModels()
 
 	tf, ok := loadTomlFile()
 	if !ok {
@@ -233,6 +278,17 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_INPUT", tf.Bot.TokenCapInput, &cfg.BotTokenCapInput)
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_OUTPUT", tf.Bot.TokenCapOutput, &cfg.BotTokenCapOutput)
 	applyTomlStringSlice("SYMPHONY_BOT_MENTION_ALIASES", tf.Bot.MentionAliases, &cfg.BotMentionAliases)
+	// Merge TOML overrides on top of the built-in defaults per-key so an
+	// operator who only wants to bump one alias does not have to re-list
+	// the others. Empty value drops the key (lets operators remove an
+	// alias if they really want to — `opus = ""` in TOML).
+	for k, v := range tf.Bot.Models {
+		if v == "" {
+			delete(cfg.BotModels, k)
+			continue
+		}
+		cfg.BotModels[k] = v
+	}
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
 	applyTomlString("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING", tf.Bot.ProjectStatusProcessing, &cfg.BotProjectStatusProcessing)
 

@@ -11,12 +11,34 @@ comments on each item. A comment fires the bot when:
 
 1. The item is a tracked Project v2 entry.
 2. The item's **Status** is `Backlog` or `In Review`.
-3. The first line of the comment is exactly `@<alias>` (alias matching is
-   strict; aliases come from `SYMPHONY_BOT_MENTION_ALIASES`, default
-   `symphony`).
+3. The first line of the comment is exactly `@<alias>` or
+   `@<alias>:<model>` (alias matching is strict; aliases come from
+   `SYMPHONY_BOT_MENTION_ALIASES`, default `symphony`).
 4. The author is not the bot itself (bot-authored comments are filtered).
 5. No other mention is currently `Processing` for the same item (#29
    exclusive lock).
+
+### Model selection (#55)
+
+The optional `:<model>` suffix picks which Claude model handles the run.
+Only suffixes configured in `[bot.models]` are accepted — an unknown
+suffix (e.g. `@symphony:opsu` typo) is silently rejected so the user
+notices the silence and corrects it rather than paying for the wrong
+model.
+
+| Mention | Model used |
+|---------|-----------|
+| `@symphony` | `claude-sonnet-4-6` (default) |
+| `@symphony:sonnet` | `claude-sonnet-4-6` |
+| `@symphony:opus` | `claude-opus-4-7` |
+| `@symphony:haiku` | not matched — bot stays silent |
+| `@symphony:` | not matched — empty suffix is rejected |
+| `@symphony:opus please look` | not matched — extra text after the suffix |
+
+Operators can override or extend the alias → model map under `[bot.models]`
+in `~/.config/symphony/config.toml`. Setting an alias to the empty string
+removes it (the corresponding `@symphony:<alias>` mention will then be
+rejected like any unknown suffix).
 
 ### Surfaces (#37)
 

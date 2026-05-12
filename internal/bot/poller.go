@@ -319,7 +319,8 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		if !ok {
 			continue
 		}
-		if !ContainsMention(c.Body, p.cfg.BotMentionAliases) {
+		matched, modelAlias := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		if !matched {
 			continue
 		}
 		// PR vs Issue: the issues/comments endpoint returns both. For
@@ -347,6 +348,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			IssueTitle:         item.Title,
 			ItemStatusOptionID: item.StatusOptionID,
 			ProjectItemID:      item.ProjectItemID,
+			ModelAlias:         modelAlias,
 		}
 		if err := p.sink.Handle(ctx, ev); err != nil {
 			slog.WarnContext(ctx, "bot mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)
@@ -427,7 +429,8 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		if !ok {
 			continue
 		}
-		if !ContainsMention(c.Body, p.cfg.BotMentionAliases) {
+		matched, modelAlias := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		if !matched {
 			continue
 		}
 		// A review-line comment is always on a PR by construction, so
@@ -461,6 +464,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			IssueTitle:         item.Title,
 			ItemStatusOptionID: item.StatusOptionID,
 			ProjectItemID:      item.ProjectItemID,
+			ModelAlias:         modelAlias,
 		}
 		if err := p.sink.Handle(ctx, ev); err != nil {
 			slog.WarnContext(ctx, "bot review mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)

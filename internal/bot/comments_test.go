@@ -163,7 +163,7 @@ func TestExtractMentions_Filtering(t *testing.T) {
 		{ID: 6, Body: "@symphony\nquestion", User: &CommentUser{Login: "carol"}},                          // kept
 	}
 
-	events := ExtractMentions(thread, comments, 1, aliases)
+	events := ExtractMentions(thread, comments, 1, aliases, nil)
 
 	require.Len(t, events, 2)
 	assert.Equal(t, int64(3), events[0].CommentID)
@@ -171,6 +171,75 @@ func TestExtractMentions_Filtering(t *testing.T) {
 	assert.Equal(t, thread, events[0].Thread)
 	assert.Equal(t, int64(6), events[1].CommentID)
 	assert.Equal(t, "carol", events[1].AuthorLogin)
+}
+
+// TestParseMention_ModelAliasSuffix covers #55's `:<model-alias>` extension.
+// The bare `@<alias>` form still matches (no suffix → empty modelAlias). A
+// known suffix yields the resolved alias. Unknown / empty / extra-text
+// shapes all reject with matched=false so a typo'd suffix surfaces as
+// silence rather than billing the wrong model.
+func TestParseMention_ModelAliasSuffix(t *testing.T) {
+	aliases := []string{"symphony"}
+	validModels := []string{"opus", "sonnet"}
+	cases := []struct {
+		name       string
+		body       string
+		wantMatch  bool
+		wantSuffix string
+	}{
+		{"bare alias", "@symphony", true, ""},
+		{"opus suffix", "@symphony:opus", true, "opus"},
+		{"sonnet suffix", "@symphony:sonnet", true, "sonnet"},
+		{"opus suffix with body", "@symphony:opus\nplease review", true, "opus"},
+		{"unknown suffix rejected", "@symphony:haiku", false, ""},
+		{"empty suffix rejected", "@symphony:", false, ""},
+		{"trailing text after suffix rejected", "@symphony:opus please", false, ""},
+		{"whitespace before colon rejected", "@symphony :opus", false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMatch, gotSuffix := ParseMention(tc.body, aliases, validModels)
+			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
+			assert.Equal(t, tc.wantSuffix, gotSuffix, "suffix mismatch for %q", tc.body)
+		})
+	}
+}
+
+// TestParseMention_NoValidModels confirms backward-compat: when callers
+// pass nil for validModelAliases, the bare `@<alias>` form still matches
+// but every `:<suffix>` form is rejected. This matches what
+// ContainsMention sees today.
+func TestParseMention_NoValidModels(t *testing.T) {
+	aliases := []string{"symphony"}
+	gotMatch, gotSuffix := ParseMention("@symphony", aliases, nil)
+	assert.True(t, gotMatch)
+	assert.Equal(t, "", gotSuffix)
+
+	gotMatch, gotSuffix = ParseMention("@symphony:opus", aliases, nil)
+	assert.False(t, gotMatch, "no validModels → :<suffix> form rejected")
+	assert.Equal(t, "", gotSuffix)
+}
+
+// TestExtractMentions_ModelAlias verifies the per-event ModelAlias is
+// populated from ParseMention so the dispatcher can route mentions to the
+// requested model. Bare `@symphony` keeps ModelAlias empty (= default).
+func TestExtractMentions_ModelAlias(t *testing.T) {
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	aliases := []string{"symphony"}
+	validModels := []string{"opus", "sonnet"}
+	comments := []Comment{
+		{ID: 10, Body: "@symphony", User: &CommentUser{Login: "alice"}},
+		{ID: 11, Body: "@symphony:opus", User: &CommentUser{Login: "bob"}},
+		{ID: 12, Body: "@symphony:sonnet\nplease look", User: &CommentUser{Login: "carol"}},
+		{ID: 13, Body: "@symphony:haiku", User: &CommentUser{Login: "dave"}}, // dropped: unknown suffix
+	}
+
+	events := ExtractMentions(thread, comments, 0, aliases, validModels)
+
+	require.Len(t, events, 3)
+	assert.Equal(t, "", events[0].ModelAlias)
+	assert.Equal(t, "opus", events[1].ModelAlias)
+	assert.Equal(t, "sonnet", events[2].ModelAlias)
 }
 
 // TestCommentClient_FetchRepoStream_200Decodes verifies a happy-path repo-
