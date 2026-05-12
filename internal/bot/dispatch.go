@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"symphony/internal/runner"
 )
 
 // SessionResolver assigns a stable session_id to a thread and reports
@@ -266,8 +268,42 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		Mode:         mode,
 	})
 	if err != nil {
-		d.postFallback(ctx, ev, "claude run", err)
-		return fmt.Errorf("claude run %s: %w", ev.Thread.String(), err)
+		// #50 salvage: distinguish "claude exited cleanly but did
+		// nothing visible" from a hard failure. The former is the only
+		// shape worth retrying — every other error (timeout, exec crash,
+		// resume-of-stale-session) means the user is staring at a silent
+		// thread for reasons a second `claude -p --resume` would not
+		// help with. We bail to fallback in those cases without spending
+		// another claude turn.
+		if !errors.Is(err, runner.ErrBotRunNoAction) {
+			d.postFallback(ctx, ev, "claude run", err)
+			return fmt.Errorf("claude run %s: %w", ev.Thread.String(), err)
+		}
+		out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, mode)
+		if err != nil {
+			d.postFallback(ctx, ev, "claude salvage retry", err)
+			return fmt.Errorf("claude salvage retry %s: %w", ev.Thread.String(), err)
+		}
+	}
+
+	if out.Reply == "" {
+		// Empty reply on the success path means claude self-acted via
+		// Bash (record-action.sh saw `gh issue comment`, `git push`, …)
+		// — the user already sees an action on GitHub, so re-posting
+		// would just be a duplicate. We still record the turn so the
+		// throttle and cost-cap counters reflect the work that ran.
+		d.recordTurn(ctx, ev, state, throttleDecision, out)
+		slog.InfoContext(ctx, "bot dispatch: claude self-acted (no reply to post)",
+			"thread", ev.Thread.String(),
+			"mode", string(mode),
+			"comment_id", ev.CommentID,
+			"session", sessionID,
+			"resume", isResume,
+			"exit_code", out.ExitCode,
+			"input_tokens", out.InputTokens,
+			"output_tokens", out.OutputTokens,
+		)
+		return nil
 	}
 
 	if err := d.postReply(ctx, ev, source, out.Reply); err != nil {
@@ -290,6 +326,34 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		"output_tokens", out.OutputTokens,
 	)
 	return nil
+}
+
+// salvageRetry runs a single `claude -p --resume <session>` retry with
+// a constrained prompt (BuildSalvageRetryPrompt) when the first turn
+// produced no recorded action. It is called only when the first run
+// returned errors.Is(err, runner.ErrBotRunNoAction); any other error
+// shape (timeout, exec crash, NoActionFlag unconfigured) skips the
+// retry path entirely and goes straight to fallback.
+//
+// The retry shares the same runner abstraction — production timeout,
+// sandbox binds, and salvage hooks all apply identically — so a second
+// no-op turn surfaces as another ErrBotRunNoAction. The dispatcher
+// treats that as terminal: one retry is the budget, and the caller
+// will post the generic fallback.
+func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktreePath, sessionID string, mode Mode) (BotRunOutput, error) {
+	slog.WarnContext(ctx, "bot dispatch: no action recorded on first turn, attempting salvage retry",
+		"thread", ev.Thread.String(),
+		"session", sessionID,
+		"comment_id", ev.CommentID,
+	)
+	return d.runner.Run(ctx, BotRunInput{
+		Thread:       ev.Thread,
+		WorktreePath: worktreePath,
+		SessionID:    sessionID,
+		IsResume:     true,
+		Prompt:       BuildSalvageRetryPrompt(ev),
+		Mode:         mode,
+	})
 }
 
 // postReply dispatches the assistant reply to the right surface based on

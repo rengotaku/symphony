@@ -21,6 +21,18 @@ type sandboxConfig struct {
 	StopAttemptsPath       string   // host path of stop-attempts counter; rw-bound for stop-ci-check hook
 	StopMaxAttempts        int      // max retries before draft conversion (passed as SYMPHONY_STOP_MAX_ATTEMPTS)
 
+	// ActionLogPath / NoActionFlagPath wire the #50 salvage detection hooks
+	// into the sandbox. record-action.sh (PostToolUse matcher=Bash) appends
+	// one JSON line per GitHub/git write action to ActionLogPath;
+	// check-action-recorded.sh (Stop) inspects that log and writes "1\n" to
+	// NoActionFlagPath when no action was recorded. Both files are rw-bound
+	// at the host path so the dispatcher can read the post-run state after
+	// claude exits without an extra extract step. Only honoured by the bot
+	// path — the coding flow leaves both fields empty (it has its own
+	// success signal via PR push + comment).
+	ActionLogPath    string
+	NoActionFlagPath string
+
 	// ClaudeProjectsDir is the host-side directory that holds Claude's
 	// per-cwd session JSONL files (~/.claude/projects/<cwd-hash>/). When
 	// non-empty the bot rw-binds it into the sandbox so `claude -p
@@ -227,6 +239,26 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 	if cfg.StopMaxAttempts > 0 {
 		args = append(args,
 			"--setenv", "SYMPHONY_STOP_MAX_ATTEMPTS", strconv.Itoa(cfg.StopMaxAttempts),
+		)
+	}
+
+	// ActionLogPath: bot 経路のみ。record-action.sh が GitHub/git の書き込み
+	// 系コマンドを 1 行 JSON で追記する。事前に空ファイルが用意されている前提で
+	// rw-bind するため、bind 自体が存在しないファイル参照で失敗することはない。
+	if cfg.ActionLogPath != "" {
+		args = append(args,
+			"--bind", cfg.ActionLogPath, cfg.ActionLogPath,
+			"--setenv", "SYMPHONY_ACTION_LOG", cfg.ActionLogPath,
+		)
+	}
+
+	// NoActionFlagPath: bot 経路のみ。check-action-recorded.sh が「アクション
+	// なし」のときだけ "1\n" を書き込む。dispatcher は run 後にこのファイルを
+	// 読んで salvage retry / fallback を判定する。
+	if cfg.NoActionFlagPath != "" {
+		args = append(args,
+			"--bind", cfg.NoActionFlagPath, cfg.NoActionFlagPath,
+			"--setenv", "SYMPHONY_NO_ACTION_FLAG", cfg.NoActionFlagPath,
 		)
 	}
 

@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -38,11 +39,18 @@ type BotRunInput struct {
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
 // text to post, plus the exit code for log fields and the token counts
 // the cost-cap guard accumulates per thread (#21).
+//
+// NoAction surfaces the #50 salvage hook signal: claude exited without
+// recording any GitHub/git write action (no `gh issue comment`, no
+// `gh pr edit --body`, no `git push`). The dispatcher uses this in
+// combination with errors.Is(err, runner.ErrBotRunNoAction) to decide
+// between salvage retry and immediate fallback.
 type BotRunOutput struct {
 	Reply        string
 	ExitCode     int
 	InputTokens  int64
 	OutputTokens int64
+	NoAction     bool
 }
 
 // BotRunner is the production ClaudeRunner. It bridges bot-side state into
@@ -91,7 +99,9 @@ func (r *BotRunner) WithTimeout(d time.Duration) *BotRunner {
 }
 
 // Run executes one Q&A turn. It ensures the host-side claude session
-// directory exists (chmod 700), then delegates to runner.RunBot.
+// directory exists (chmod 700), pre-creates the #50 salvage state files
+// (action log + no-action flag) under a per-run state dir, then delegates
+// to runner.RunBot.
 func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, error) {
 	if r.runFn == nil {
 		r.runFn = runner.RunBot
@@ -101,6 +111,16 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 	if err != nil {
 		return BotRunOutput{}, fmt.Errorf("ensure claude projects dir: %w", err)
 	}
+
+	stateDir, actionLogPath, noActionFlagPath, err := ensureRunStateDir(r.home, in.Thread)
+	if err != nil {
+		return BotRunOutput{}, fmt.Errorf("ensure run state dir: %w", err)
+	}
+	// Clean up the per-run state dir on exit. Failures are swallowed: a
+	// leftover empty file under run-state/ is harmless (the next run
+	// generates a new unique dir name) and we'd rather not surface a cleanup
+	// error after a successful Q&A turn.
+	defer func() { _ = os.RemoveAll(stateDir) }()
 
 	logPath := filepath.Join(r.logDir, botLogName(in))
 
@@ -115,17 +135,47 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		LogPath:           logPath,
 		Timeout:           r.timeout,
 		Mode:              string(in.Mode),
+		ActionLogPath:     actionLogPath,
+		NoActionFlagPath:  noActionFlagPath,
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,
 		ExitCode:     res.ExitCode,
 		InputTokens:  res.InputTokens,
 		OutputTokens: res.OutputTokens,
+		NoAction:     res.NoAction,
 	}
 	if err != nil {
 		return out, err
 	}
 	return out, nil
+}
+
+// ensureRunStateDir pre-creates the per-run state directory under
+// <home>/.config/symphony/run-state/<thread>-<unix-nano>/ and the two
+// empty files the #50 salvage hooks expect to find rw-bound at the
+// matching path inside the sandbox. The unix-nano suffix keeps repeat
+// mentions on the same thread from colliding when they race within the
+// same second. Returns the dir + both file paths; the caller is
+// responsible for cleaning the dir up via defer os.RemoveAll.
+func ensureRunStateDir(home string, thread ThreadKey) (dir, actionLog, noActionFlag string, err error) {
+	base := filepath.Join(home, ".config", "symphony", "run-state")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", "", "", fmt.Errorf("mkdir run-state base: %w", err)
+	}
+	dir = filepath.Join(base, fmt.Sprintf("%s-%d", safeFilename(thread.String()), time.Now().UnixNano()))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", "", fmt.Errorf("mkdir run state dir: %w", err)
+	}
+	actionLog = filepath.Join(dir, "action.log")
+	if err := os.WriteFile(actionLog, nil, 0o600); err != nil {
+		return "", "", "", fmt.Errorf("create action log: %w", err)
+	}
+	noActionFlag = filepath.Join(dir, "no_action.flag")
+	if err := os.WriteFile(noActionFlag, nil, 0o600); err != nil {
+		return "", "", "", fmt.Errorf("create no_action flag: %w", err)
+	}
+	return dir, actionLog, noActionFlag, nil
 }
 
 // botLogName returns a per-thread / per-mention log file name. The unix

@@ -86,6 +86,99 @@ func TestSafeFilename_ReplacesShellMetacharacters(t *testing.T) {
 	assert.Equal(t, "owner_repo_42", got)
 }
 
+// TestBotRunner_Run_CreatesSalvageStateFiles asserts the #50 salvage
+// state-file plumbing: a per-run dir is created and both ActionLogPath
+// and NoActionFlagPath are passed to runner.RunBot as pre-existing
+// empty files. The runner.RunBot call site needs both to be ready
+// before bwrap starts (bwrap rejects --bind on missing paths).
+func TestBotRunner_Run_CreatesSalvageStateFiles(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	var captured runner.BotRunOptions
+	br := NewBotRunner(&config.Config{}, tmp).
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured = opts
+			return runner.BotRunResult{Reply: "ok"}, nil
+		})
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 9},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "hello",
+	})
+	require.NoError(t, err)
+
+	require.NotEmpty(t, captured.ActionLogPath, "action log path must be set")
+	require.NotEmpty(t, captured.NoActionFlagPath, "no_action flag path must be set")
+
+	// Both paths must point at pre-existing empty files at the time
+	// runner.RunBot was called. We cannot observe the inside-runFn state
+	// after the defer cleanup, but we can verify the captured paths
+	// lived under the per-run state dir layout.
+	assert.Contains(t, captured.ActionLogPath, "run-state",
+		"action log must live under <home>/.config/symphony/run-state/")
+	assert.Contains(t, captured.NoActionFlagPath, "run-state",
+		"no_action flag must live under <home>/.config/symphony/run-state/")
+}
+
+// TestBotRunner_Run_PropagatesNoActionFlag asserts BotRunOutput.NoAction
+// mirrors runner.BotRunResult.NoAction so the dispatcher's salvage
+// branch sees what the Stop hook recorded.
+func TestBotRunner_Run_PropagatesNoActionFlag(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	br := NewBotRunner(&config.Config{}, tmp).
+		WithRunFn(func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "", NoAction: true}, nil
+		})
+	out, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 11},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "hello",
+	})
+	require.NoError(t, err)
+	assert.True(t, out.NoAction, "NoAction must propagate from runner.BotRunResult to BotRunOutput")
+}
+
+// TestBotRunner_Run_CleansUpStateDir verifies the per-run state dir is
+// removed once Run returns, so /run-state/ does not accumulate empty
+// dirs on a long-lived daemon.
+func TestBotRunner_Run_CleansUpStateDir(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	var captured runner.BotRunOptions
+	br := NewBotRunner(&config.Config{}, tmp).
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured = opts
+			// Sanity check: the state files exist at the runFn callsite.
+			if _, statErr := os.Stat(opts.ActionLogPath); statErr != nil {
+				t.Errorf("ActionLogPath must exist during runFn: %v", statErr)
+			}
+			if _, statErr := os.Stat(opts.NoActionFlagPath); statErr != nil {
+				t.Errorf("NoActionFlagPath must exist during runFn: %v", statErr)
+			}
+			return runner.BotRunResult{Reply: "ok"}, nil
+		})
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 12},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "hello",
+	})
+	require.NoError(t, err)
+
+	if _, statErr := os.Stat(captured.ActionLogPath); !os.IsNotExist(statErr) {
+		t.Errorf("ActionLogPath must be cleaned up after Run (stat err=%v)", statErr)
+	}
+}
+
 func mkdirAll(path string) error {
 	return os.MkdirAll(path, 0o700)
 }
