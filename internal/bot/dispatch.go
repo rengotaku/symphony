@@ -58,12 +58,16 @@ type MentionReactor interface {
 // GuardStore is the slice of ThreadStore the dispatcher needs to enforce
 // throttle / cost-cap. Pulled out so dispatcher tests can substitute an
 // in-memory fake instead of standing up SQLite.
+//
+// All methods key on QuotaKey (= ThreadKey + QuotaMode) so per-mode caps
+// can accumulate independently (#60). Production wires *ThreadStore via
+// QuotaStore's per-mode methods.
 type GuardStore interface {
-	Get(ctx context.Context, key ThreadKey) (ThreadState, bool, error)
-	RecordTurn(ctx context.Context, key ThreadKey, turnsInWindow int, windowStartedAt, lastResponseAt time.Time, totalIn, totalOut int64) error
-	MarkWarningPosted(ctx context.Context, key ThreadKey, at time.Time) error
-	MarkCostCapNotified(ctx context.Context, key ThreadKey, at time.Time) error
-	ResetWindow(ctx context.Context, key ThreadKey) error
+	GetQuota(ctx context.Context, key QuotaKey) (QuotaState, bool, error)
+	RecordQuotaTurn(ctx context.Context, key QuotaKey, turnsInWindow int, windowStartedAt, lastResponseAt time.Time, totalIn, totalOut int64) error
+	MarkQuotaWarning(ctx context.Context, key QuotaKey, at time.Time) error
+	MarkQuotaCostCap(ctx context.Context, key QuotaKey, at time.Time) error
+	ResetQuotaWindow(ctx context.Context, key QuotaKey) error
 }
 
 // ProjectStatusUpdater toggles a Project v2 item's Status field. The
@@ -95,8 +99,8 @@ type Dispatcher struct {
 	poster        CommentPoster
 	reactor       MentionReactor
 	guard         GuardStore
-	throttle      Throttle
-	costCap       CostCap
+	throttles     map[QuotaMode]Throttle
+	costCaps      map[QuotaMode]CostCap
 	projectStatus ProjectStatusUpdater
 	projectID     string
 	statusFieldID string
@@ -123,14 +127,20 @@ type Dispatcher struct {
 // the right name. Empty is tolerated — the prompt falls back to a generic
 // label — but production wiring must set it.
 type DispatcherDeps struct {
-	Sessions                SessionResolver
-	Worktrees               WorktreeResolver
-	Runner                  ClaudeRunner
-	Poster                  CommentPoster
-	Reactor                 MentionReactor
-	Guard                   GuardStore
+	Sessions  SessionResolver
+	Worktrees WorktreeResolver
+	Runner    ClaudeRunner
+	Poster    CommentPoster
+	Reactor   MentionReactor
+	Guard     GuardStore
+	// Throttle / CostCap supply mode-agnostic caps applied to every mode.
+	// They are kept for back-compat with pre-#60 callers; pass per-mode
+	// overrides via Throttles / CostCaps which take precedence on the
+	// modes they cover.
 	Throttle                Throttle
 	CostCap                 CostCap
+	Throttles               map[QuotaMode]Throttle
+	CostCaps                map[QuotaMode]CostCap
 	ProjectStatus           ProjectStatusUpdater
 	ProjectID               string
 	StatusFieldID           string
@@ -139,7 +149,13 @@ type DispatcherDeps struct {
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
+//
+// Mode-aware Throttles / CostCaps win when both are supplied; otherwise
+// the legacy mode-agnostic Throttle / CostCap is broadcast across all
+// QuotaModes so pre-#60 callers keep their current semantics.
 func NewDispatcher(deps DispatcherDeps) *Dispatcher {
+	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
+	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
 		sessions:      deps.Sessions,
 		worktrees:     deps.Worktrees,
@@ -147,8 +163,8 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		poster:        deps.Poster,
 		reactor:       deps.Reactor,
 		guard:         deps.Guard,
-		throttle:      deps.Throttle,
-		costCap:       deps.CostCap,
+		throttles:     throttles,
+		costCaps:      costCaps,
 		projectStatus: deps.ProjectStatus,
 		projectID:     deps.ProjectID,
 		statusFieldID: deps.StatusFieldID,
@@ -156,6 +172,54 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		botName:       deps.BotName,
 		now:           time.Now,
 	}
+}
+
+// buildThrottleMap broadcasts the mode-agnostic Throttle across every
+// QuotaMode, then layers any explicit per-mode overrides on top. An
+// empty zero-valued base (legacy callers that did not set Throttle at
+// all) is intentionally allowed — Throttle.Check is a no-op when
+// MaxTurns / Cooldown are zero.
+func buildThrottleMap(base Throttle, overrides map[QuotaMode]Throttle) map[QuotaMode]Throttle {
+	out := map[QuotaMode]Throttle{
+		QuotaModeQA:       base,
+		QuotaModeIssueOps: base,
+		QuotaModePROps:    base,
+	}
+	for mode, t := range overrides {
+		out[mode] = t
+	}
+	return out
+}
+
+// buildCostCapMap mirrors buildThrottleMap for CostCap.
+func buildCostCapMap(base CostCap, overrides map[QuotaMode]CostCap) map[QuotaMode]CostCap {
+	out := map[QuotaMode]CostCap{
+		QuotaModeQA:       base,
+		QuotaModeIssueOps: base,
+		QuotaModePROps:    base,
+	}
+	for mode, c := range overrides {
+		out[mode] = c
+	}
+	return out
+}
+
+// throttleFor returns the per-mode Throttle, or the zero Throttle if the
+// dispatcher was constructed without any caps for this mode. The zero
+// value is treated as "disabled" by Throttle.Check.
+func (d *Dispatcher) throttleFor(mode QuotaMode) Throttle {
+	if d.throttles == nil {
+		return Throttle{}
+	}
+	return d.throttles[mode]
+}
+
+// costCapFor mirrors throttleFor for CostCap.
+func (d *Dispatcher) costCapFor(mode QuotaMode) CostCap {
+	if d.costCaps == nil {
+		return CostCap{}
+	}
+	return d.costCaps[mode]
 }
 
 // WithNow swaps the wall-clock used by guard checks. Test-only.
@@ -207,7 +271,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		mode = ""
 	}
 
-	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev)
+	quotaMode := quotaModeFromMode(mode)
+	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev, quotaMode)
 	if err != nil {
 		return err
 	}
@@ -293,7 +358,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		// — the user already sees an action on GitHub, so re-posting
 		// would just be a duplicate. We still record the turn so the
 		// throttle and cost-cap counters reflect the work that ran.
-		d.recordTurn(ctx, ev, state, throttleDecision, out)
+		d.recordTurn(ctx, ev, quotaMode, state, throttleDecision, out)
 		slog.InfoContext(ctx, "bot dispatch: claude self-acted (no reply to post)",
 			"thread", ev.Thread.String(),
 			"mode", string(mode),
@@ -315,7 +380,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("post reply %s: %w", source.String(), err)
 	}
 
-	d.recordTurn(ctx, ev, state, throttleDecision, out)
+	d.recordTurn(ctx, ev, quotaMode, state, throttleDecision, out)
 
 	slog.InfoContext(ctx, "bot dispatch: replied",
 		"thread", ev.Thread.String(),
@@ -437,46 +502,51 @@ func (d *Dispatcher) acquireProcessing(ctx context.Context, ev MentionEvent) (fu
 }
 
 // checkGuards is the throttle + cost-cap gate. It returns the loaded
-// thread state (so Handle does not have to re-read it), a gateOK flag
-// signalling whether the dispatcher should proceed, and the throttle
-// decision (carried forward so recordTurn can persist the rolled-over
-// window). When Guard is nil — callers exercising the legacy unguarded
-// path in tests — the gate is a no-op.
-func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent) (ThreadState, bool, ThrottleDecision, error) {
-	state := ThreadState{ThreadKey: ev.Thread}
+// per-(thread, mode) quota state (so Handle does not have to re-read it),
+// a gateOK flag signalling whether the dispatcher should proceed, and the
+// throttle decision (carried forward so recordTurn can persist the
+// rolled-over window). When Guard is nil — callers exercising the legacy
+// unguarded path in tests — the gate is a no-op.
+func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode QuotaMode) (QuotaState, bool, ThrottleDecision, error) {
+	qkey := QuotaKey{Thread: ev.Thread, Mode: mode}
+	state := QuotaState{Key: qkey}
 	allowDecision := ThrottleDecision{Action: ThrottleAllow}
 	if d.guard == nil {
 		return state, true, allowDecision, nil
 	}
 
-	loaded, _, err := d.guard.Get(ctx, ev.Thread)
+	loaded, _, err := d.guard.GetQuota(ctx, qkey)
 	if err != nil {
 		// A guard read failure is not fatal: failing closed would silently
 		// black-hole the user's mention. Log and proceed without throttle
 		// state — the next successful read will catch up.
 		slog.WarnContext(ctx, "bot dispatch: guard read failed, proceeding without throttle",
-			"thread", ev.Thread.String(), "error", err)
+			"thread", ev.Thread.String(), "mode", string(mode), "error", err)
 		return state, true, allowDecision, nil
 	}
 	state = loaded
 
+	throttle := d.throttleFor(mode)
+	costCap := d.costCapFor(mode)
+
 	// Cost cap fires before throttle so a frozen-thread mention does not
 	// burn a turn slot.
-	costDecision := d.costCap.Check(state)
+	costDecision := costCap.Check(state)
 	if costDecision.Action != CostCapAllow {
 		now := d.now()
 		if costDecision.Action == CostCapSkipNotify {
-			notice := FormatCostCapNotice(d.costCap, state)
+			notice := FormatCostCapNotice(costCap, state)
 			if err := d.poster.Post(ctx, ev.ResolvedSource(), notice); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: cost cap notice post failed",
-					"thread", ev.Thread.String(), "error", err)
-			} else if err := d.guard.MarkCostCapNotified(ctx, ev.Thread, now); err != nil {
+					"thread", ev.Thread.String(), "mode", string(mode), "error", err)
+			} else if err := d.guard.MarkQuotaCostCap(ctx, qkey, now); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: mark cost cap notified failed",
-					"thread", ev.Thread.String(), "error", err)
+					"thread", ev.Thread.String(), "mode", string(mode), "error", err)
 			}
 		}
 		slog.InfoContext(ctx, "bot dispatch: skipped (cost cap)",
 			"thread", ev.Thread.String(),
+			"mode", string(mode),
 			"comment_id", ev.CommentID,
 			"breach", costDecision.BreachField,
 			"action", costDecision.Action,
@@ -484,26 +554,28 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent) (ThreadSt
 		return state, false, allowDecision, nil
 	}
 
-	throttleDecision := d.throttle.Check(state, d.now())
+	throttleDecision := throttle.Check(state, d.now())
 	switch throttleDecision.Action {
 	case ThrottleSkipCooldown:
 		slog.InfoContext(ctx, "bot dispatch: skipped (cooldown)",
 			"thread", ev.Thread.String(),
+			"mode", string(mode),
 			"comment_id", ev.CommentID,
 		)
 		return state, false, throttleDecision, nil
 	case ThrottleSkipTurnCap:
 		if !throttleDecision.WarningAlreadyPosted {
-			if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatTurnCapWarning(d.throttle)); err != nil {
+			if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatTurnCapWarning(throttle)); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: turn cap warning post failed",
-					"thread", ev.Thread.String(), "error", err)
-			} else if err := d.guard.MarkWarningPosted(ctx, ev.Thread, d.now()); err != nil {
+					"thread", ev.Thread.String(), "mode", string(mode), "error", err)
+			} else if err := d.guard.MarkQuotaWarning(ctx, qkey, d.now()); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: mark warning posted failed",
-					"thread", ev.Thread.String(), "error", err)
+					"thread", ev.Thread.String(), "mode", string(mode), "error", err)
 			}
 		}
 		slog.InfoContext(ctx, "bot dispatch: skipped (turn cap)",
 			"thread", ev.Thread.String(),
+			"mode", string(mode),
 			"comment_id", ev.CommentID,
 			"turns_in_window", state.TurnsInWindow,
 		)
@@ -520,10 +592,11 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent) (ThreadSt
 //
 // When the throttle decision rolled the 24h window over, warning_posted_at
 // is also cleared so the next cap breach posts a fresh warning.
-func (d *Dispatcher) recordTurn(ctx context.Context, ev MentionEvent, state ThreadState, decision ThrottleDecision, out BotRunOutput) {
+func (d *Dispatcher) recordTurn(ctx context.Context, ev MentionEvent, mode QuotaMode, state QuotaState, decision ThrottleDecision, out BotRunOutput) {
 	if d.guard == nil {
 		return
 	}
+	qkey := QuotaKey{Thread: ev.Thread, Mode: mode}
 	now := d.now()
 	totalIn := state.TotalInputTokens + out.InputTokens
 	totalOut := state.TotalOutputTokens + out.OutputTokens
@@ -541,14 +614,14 @@ func (d *Dispatcher) recordTurn(ctx context.Context, ev MentionEvent, state Thre
 		}
 	}
 	if decision.WindowRolled {
-		if err := d.guard.ResetWindow(ctx, ev.Thread); err != nil {
+		if err := d.guard.ResetQuotaWindow(ctx, qkey); err != nil {
 			slog.WarnContext(ctx, "bot dispatch: reset window failed",
-				"thread", ev.Thread.String(), "error", err)
+				"thread", ev.Thread.String(), "mode", string(mode), "error", err)
 		}
 	}
-	if err := d.guard.RecordTurn(ctx, ev.Thread, turns, windowStart, now, totalIn, totalOut); err != nil {
+	if err := d.guard.RecordQuotaTurn(ctx, qkey, turns, windowStart, now, totalIn, totalOut); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: record turn failed",
-			"thread", ev.Thread.String(), "error", err)
+			"thread", ev.Thread.String(), "mode", string(mode), "error", err)
 	}
 }
 

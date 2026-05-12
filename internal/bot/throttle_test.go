@@ -16,7 +16,7 @@ func TestThrottle_Allow_ZeroState(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	tt := DefaultThrottle()
 
-	d := tt.Check(ThreadState{}, now)
+	d := tt.Check(QuotaState{}, now)
 	assert.Equal(t, ThrottleAllow, d.Action)
 	assert.True(t, d.WindowRolled, "first turn rolls a fresh window")
 	assert.Equal(t, now, d.NextWindowStartedAt)
@@ -27,7 +27,7 @@ func TestThrottle_Allow_ZeroState(t *testing.T) {
 func TestThrottle_Cooldown_Skips(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	tt := DefaultThrottle()
-	state := ThreadState{
+	state := QuotaState{
 		LastResponseAt: now.Add(-30 * time.Second),
 	}
 	d := tt.Check(state, now)
@@ -40,7 +40,7 @@ func TestThrottle_Cooldown_Skips(t *testing.T) {
 func TestThrottle_PastCooldown_Allows(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	tt := DefaultThrottle()
-	state := ThreadState{
+	state := QuotaState{
 		LastResponseAt:  now.Add(-2 * time.Minute),
 		WindowStartedAt: now.Add(-time.Hour),
 		TurnsInWindow:   3,
@@ -60,7 +60,7 @@ func TestThrottle_TurnCap_Skips_AndReportsWarningFlag(t *testing.T) {
 	tt := DefaultThrottle()
 
 	// First breach: warning has not been posted.
-	state := ThreadState{
+	state := QuotaState{
 		LastResponseAt:  now.Add(-2 * time.Minute),
 		WindowStartedAt: now.Add(-time.Hour),
 		TurnsInWindow:   DefaultBotMaxTurns,
@@ -81,7 +81,7 @@ func TestThrottle_TurnCap_Skips_AndReportsWarningFlag(t *testing.T) {
 func TestThrottle_WindowExpired_Rolls(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	tt := DefaultThrottle()
-	state := ThreadState{
+	state := QuotaState{
 		LastResponseAt:  now.Add(-2 * time.Hour),
 		WindowStartedAt: now.Add(-25 * time.Hour),
 		TurnsInWindow:   DefaultBotMaxTurns,
@@ -98,7 +98,7 @@ func TestThrottle_WindowExpired_Rolls(t *testing.T) {
 func TestThrottle_DisabledMaxTurns_AlwaysAllows(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	tt := Throttle{Cooldown: time.Minute, MaxTurns: 0, WindowWidth: 24 * time.Hour}
-	state := ThreadState{
+	state := QuotaState{
 		LastResponseAt:  now.Add(-2 * time.Minute),
 		WindowStartedAt: now.Add(-time.Hour),
 		TurnsInWindow:   1_000_000, // would otherwise trigger turn cap
@@ -129,6 +129,43 @@ func TestThrottle_FromConfig_FallsBackOnZero(t *testing.T) {
 	assert.Equal(t, DefaultBotCooldown, tt.Cooldown)
 	assert.Equal(t, DefaultBotMaxTurns, tt.MaxTurns)
 	assert.Equal(t, DefaultBotTurnWindow, tt.WindowWidth)
+}
+
+// TestThrottlesByMode_FallsBackToModeAgnostic asserts that an unset
+// per-mode override (#60) falls back to the existing mode-agnostic
+// MaxTurns. This is the #60 back-compat guarantee: an operator who has
+// only configured `max_turns_per_window` continues to get the same cap
+// applied to every mode.
+func TestThrottlesByMode_FallsBackToModeAgnostic(t *testing.T) {
+	cfg := &config.Config{
+		BotCooldown:          90 * time.Second,
+		BotMaxTurnsPerWindow: 11,
+		BotTurnWindow:        12 * time.Hour,
+		// Per-mode overrides intentionally zero so the base wins.
+	}
+	m := ThrottlesByMode(cfg)
+	require.Contains(t, m, QuotaModeQA)
+	require.Contains(t, m, QuotaModeIssueOps)
+	require.Contains(t, m, QuotaModePROps)
+	for _, mode := range []QuotaMode{QuotaModeQA, QuotaModeIssueOps, QuotaModePROps} {
+		assert.Equal(t, 11, m[mode].MaxTurns, "mode %s must inherit base MaxTurns when override is zero", mode)
+		assert.Equal(t, 90*time.Second, m[mode].Cooldown)
+		assert.Equal(t, 12*time.Hour, m[mode].WindowWidth)
+	}
+}
+
+// TestThrottlesByMode_PerModeOverridesOnly asserts that a per-mode
+// override applies to that mode only — the other two stay on the base.
+func TestThrottlesByMode_PerModeOverridesOnly(t *testing.T) {
+	cfg := &config.Config{
+		BotMaxTurnsPerWindow:      20,
+		BotTurnWindow:             24 * time.Hour,
+		BotPROpsMaxTurnsPerWindow: 3, // tight cap on PR Ops only
+	}
+	m := ThrottlesByMode(cfg)
+	assert.Equal(t, 20, m[QuotaModeQA].MaxTurns)
+	assert.Equal(t, 20, m[QuotaModeIssueOps].MaxTurns)
+	assert.Equal(t, 3, m[QuotaModePROps].MaxTurns, "pr_ops override must not bleed into other modes")
 }
 
 // TestThrottle_Validate_RejectsImpossibleConfig guards the validator.

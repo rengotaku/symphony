@@ -130,6 +130,28 @@ mise_trusted_config_paths = [
 #     500k 入力 / 100k 出力 = Q&A 1 turn を 5k 入力 / 1k 出力で見積もった場合
 #     約 100 turn 分。turn 数上限 (20/24h) より十分上に置くことで、
 #     turn 数キャップが先に効いてユーザに通知が届くようにしている。
+#
+# Mode 別カウンタ (#60):
+#   turn / token 上限は `(thread, mode)` ごとに独立してカウントされる。
+#   PR Ops は Q&A よりも 1 turn あたりのトークン消費が大きい (コード読み込み /
+#   CI ログ解析) ため、共通カウンタだと Q&A 側の予算を食い潰す。バケットは
+#   `qa` (synthesized event / 互換 fallback) / `issue_ops` (Backlog) /
+#   `pr_ops` (In Review) の 3 種類。
+#
+#   既存の `max_turns_per_window` / `token_cap_input` / `token_cap_output` は
+#   そのまま「3 mode 共通の base」として機能し、下記 per-mode キーを 0 のまま
+#   にしておくと base が引き継がれる (#60 後方互換性)。1 モードだけ厳しくしたい
+#   ときに override する。
+#   - SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW       / qa_max_turns_per_window
+#   - SYMPHONY_BOT_QA_TOKEN_CAP_INPUT            / qa_token_cap_input
+#   - SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT           / qa_token_cap_output
+#   - SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW / issue_ops_max_turns_per_window
+#   - SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT     / issue_ops_token_cap_input
+#   - SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT    / issue_ops_token_cap_output
+#   - SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW   / pr_ops_max_turns_per_window
+#   - SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT        / pr_ops_token_cap_input
+#   - SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT       / pr_ops_token_cap_output
+#   cooldown と turn_window は thread の属性なので全 mode 共通のまま。
 # [bot]
 # enabled = false
 # interval = "60s"

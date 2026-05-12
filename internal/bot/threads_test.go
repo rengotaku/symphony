@@ -124,76 +124,119 @@ func TestThreadStore_UpsertSessionDoesNotResetCursor(t *testing.T) {
 	assert.Equal(t, "session-xyz", got.SessionID)
 }
 
-// TestThreadStore_RecordTurn_AccumulatesAndPreservesSession asserts the
-// throttle / cost-cap counter writes do NOT clobber session_id or
-// cursor columns owned by other code paths.
-func TestThreadStore_RecordTurn_AccumulatesAndPreservesSession(t *testing.T) {
+// TestThreadStore_RecordQuotaTurn_AccumulatesPerMode asserts that
+// quota writes target one (thread, mode) bucket and a second mode for
+// the same thread accumulates independently — the #60 invariant.
+func TestThreadStore_RecordQuotaTurn_AccumulatesPerMode(t *testing.T) {
 	s, cleanup := openTestThreadStore(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	key := ThreadKey{NameWithOwner: "owner/repo", Number: 5}
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 5}
+	issueOps := QuotaKey{Thread: thread, Mode: QuotaModeIssueOps}
+	prOps := QuotaKey{Thread: thread, Mode: QuotaModePROps}
 
 	require.NoError(t, s.UpsertSession(ctx, ThreadState{
-		ThreadKey:    key,
+		ThreadKey:    thread,
 		SessionID:    "session-rt",
 		WorktreePath: "/tmp/wt",
 		Status:       "Backlog",
 	}))
 
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
-	require.NoError(t, s.RecordTurn(ctx, key, 1, now, now, 5_000, 1_000))
-	require.NoError(t, s.RecordTurn(ctx, key, 2, now, now.Add(time.Minute), 10_000, 2_500))
+	require.NoError(t, s.RecordQuotaTurn(ctx, issueOps, 1, now, now, 5_000, 1_000))
+	require.NoError(t, s.RecordQuotaTurn(ctx, issueOps, 2, now, now.Add(time.Minute), 10_000, 2_500))
+	require.NoError(t, s.RecordQuotaTurn(ctx, prOps, 1, now, now.Add(2*time.Minute), 80_000, 20_000))
 
-	got, ok, err := s.Get(ctx, key)
+	gotIssue, ok, err := s.GetQuota(ctx, issueOps)
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Equal(t, "session-rt", got.SessionID, "RecordTurn must not reset session_id")
-	assert.Equal(t, 2, got.TurnsInWindow)
-	assert.Equal(t, int64(10_000), got.TotalInputTokens)
-	assert.Equal(t, int64(2_500), got.TotalOutputTokens)
-	assert.True(t, got.WindowStartedAt.Equal(now))
-	assert.True(t, got.LastResponseAt.Equal(now.Add(time.Minute)))
+	assert.Equal(t, 2, gotIssue.TurnsInWindow)
+	assert.Equal(t, int64(10_000), gotIssue.TotalInputTokens)
+	assert.Equal(t, int64(2_500), gotIssue.TotalOutputTokens)
+	assert.True(t, gotIssue.WindowStartedAt.Equal(now))
+	assert.True(t, gotIssue.LastResponseAt.Equal(now.Add(time.Minute)))
+
+	gotPR, ok, err := s.GetQuota(ctx, prOps)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, 1, gotPR.TurnsInWindow, "pr_ops counter must not include issue_ops turns")
+	assert.Equal(t, int64(80_000), gotPR.TotalInputTokens)
+	assert.Equal(t, int64(20_000), gotPR.TotalOutputTokens)
+
+	// The shared bot_threads row stays intact across quota writes.
+	thr, ok, err := s.Get(ctx, thread)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "session-rt", thr.SessionID, "RecordQuotaTurn must not touch bot_threads.session_id")
 }
 
-// TestThreadStore_MarkAndResetWarning covers the one-shot warning flag:
-// MarkWarningPosted writes a timestamp; ResetWindow clears it on roll.
-func TestThreadStore_MarkAndResetWarning(t *testing.T) {
+// TestThreadStore_MarkAndResetQuotaWarning covers the one-shot warning
+// flag in the (thread, mode) bucket: MarkQuotaWarning writes a
+// timestamp; ResetQuotaWindow clears it on roll.
+func TestThreadStore_MarkAndResetQuotaWarning(t *testing.T) {
 	s, cleanup := openTestThreadStore(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	key := ThreadKey{NameWithOwner: "owner/repo", Number: 6}
+	key := QuotaKey{
+		Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 6},
+		Mode:   QuotaModePROps,
+	}
 	at := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
-	require.NoError(t, s.MarkWarningPosted(ctx, key, at))
+	require.NoError(t, s.MarkQuotaWarning(ctx, key, at))
 
-	got, ok, err := s.Get(ctx, key)
+	got, ok, err := s.GetQuota(ctx, key)
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.True(t, got.WarningPostedAt.Equal(at))
 
-	require.NoError(t, s.ResetWindow(ctx, key))
+	require.NoError(t, s.ResetQuotaWindow(ctx, key))
 
-	got, _, err = s.Get(ctx, key)
+	got, _, err = s.GetQuota(ctx, key)
 	require.NoError(t, err)
-	assert.True(t, got.WarningPostedAt.IsZero(), "ResetWindow must clear warning_posted_at")
+	assert.True(t, got.WarningPostedAt.IsZero(), "ResetQuotaWindow must clear warning_posted_at")
 }
 
-// TestThreadStore_MarkCostCapNotified persists the cost-cap notice flag
-// so the dispatcher can post-once across daemon restarts.
-func TestThreadStore_MarkCostCapNotified(t *testing.T) {
+// TestThreadStore_MarkQuotaCostCap persists the cost-cap notice flag
+// against a (thread, mode) bucket so the dispatcher can post-once
+// across daemon restarts.
+func TestThreadStore_MarkQuotaCostCap(t *testing.T) {
 	s, cleanup := openTestThreadStore(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	key := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	key := QuotaKey{
+		Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Mode:   QuotaModeIssueOps,
+	}
 	at := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
-	require.NoError(t, s.MarkCostCapNotified(ctx, key, at))
+	require.NoError(t, s.MarkQuotaCostCap(ctx, key, at))
 
-	got, ok, err := s.Get(ctx, key)
+	got, ok, err := s.GetQuota(ctx, key)
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.True(t, got.CostCapNotifiedAt.Equal(at))
+}
+
+// TestThreadStore_GetQuotaMissingReturnsZero asserts the
+// "first turn for this (thread, mode)" path returns ok=false instead
+// of erroring, mirroring ThreadStore.Get's contract.
+func TestThreadStore_GetQuotaMissingReturnsZero(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	key := QuotaKey{
+		Thread: ThreadKey{NameWithOwner: "o/r", Number: 1},
+		Mode:   QuotaModeQA,
+	}
+	got, ok, err := s.GetQuota(context.Background(), key)
+
+	require.NoError(t, err)
+	assert.False(t, ok, "missing (thread, mode) rows must report ok=false")
+	assert.Equal(t, 0, got.TurnsInWindow)
+	assert.True(t, got.WindowStartedAt.IsZero())
+	assert.True(t, got.WarningPostedAt.IsZero())
 }
 
 // TestThreadStore_UpsertReplacesCursor verifies that a second Upsert for the

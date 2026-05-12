@@ -13,16 +13,21 @@ import (
 
 // fakeGuard is the in-memory GuardStore used by the dispatcher tests in
 // this file. It records every mutation so tests can assert on call order
-// (e.g. "was MarkWarningPosted called exactly once?").
+// (e.g. "was MarkQuotaWarning called exactly once?").
+//
+// Since #60 the store is keyed by (thread, mode); the recordedXxx fields
+// hold the most recent RecordQuotaTurn arguments for backwards-compatible
+// assertions in tests that only exercise a single mode.
 type fakeGuard struct {
 	mu                  sync.Mutex
-	state               map[string]ThreadState
+	state               map[string]QuotaState
 	recordedTurns       int
 	recordedTotalIn     int64
 	recordedTotalOut    int64
 	recordedTurnsArg    int
 	recordedWindowStart time.Time
 	recordedLastResp    time.Time
+	recordedMode        QuotaMode
 	warningCalls        int
 	costCapCalls        int
 	resetCalls          int
@@ -30,23 +35,27 @@ type fakeGuard struct {
 }
 
 func newFakeGuard() *fakeGuard {
-	return &fakeGuard{state: map[string]ThreadState{}}
+	return &fakeGuard{state: map[string]QuotaState{}}
 }
 
-func (f *fakeGuard) Get(_ context.Context, key ThreadKey) (ThreadState, bool, error) {
+func (f *fakeGuard) keyOf(k QuotaKey) string {
+	return k.Thread.String() + "|" + string(k.Mode)
+}
+
+func (f *fakeGuard) GetQuota(_ context.Context, key QuotaKey) (QuotaState, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.getErr != nil {
-		return ThreadState{ThreadKey: key}, false, f.getErr
+		return QuotaState{Key: key}, false, f.getErr
 	}
-	st, ok := f.state[key.String()]
+	st, ok := f.state[f.keyOf(key)]
 	if !ok {
-		return ThreadState{ThreadKey: key}, false, nil
+		return QuotaState{Key: key}, false, nil
 	}
 	return st, true, nil
 }
 
-func (f *fakeGuard) RecordTurn(_ context.Context, key ThreadKey, turnsInWindow int, windowStartedAt, lastResponseAt time.Time, totalIn, totalOut int64) error {
+func (f *fakeGuard) RecordQuotaTurn(_ context.Context, key QuotaKey, turnsInWindow int, windowStartedAt, lastResponseAt time.Time, totalIn, totalOut int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.recordedTurns++
@@ -55,47 +64,56 @@ func (f *fakeGuard) RecordTurn(_ context.Context, key ThreadKey, turnsInWindow i
 	f.recordedLastResp = lastResponseAt
 	f.recordedTotalIn = totalIn
 	f.recordedTotalOut = totalOut
-	st := f.state[key.String()]
-	st.ThreadKey = key
+	f.recordedMode = key.Mode
+	st := f.state[f.keyOf(key)]
+	st.Key = key
 	st.TurnsInWindow = turnsInWindow
 	st.WindowStartedAt = windowStartedAt
 	st.LastResponseAt = lastResponseAt
 	st.TotalInputTokens = totalIn
 	st.TotalOutputTokens = totalOut
-	f.state[key.String()] = st
+	f.state[f.keyOf(key)] = st
 	return nil
 }
 
-func (f *fakeGuard) MarkWarningPosted(_ context.Context, key ThreadKey, at time.Time) error {
+func (f *fakeGuard) MarkQuotaWarning(_ context.Context, key QuotaKey, at time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.warningCalls++
-	st := f.state[key.String()]
-	st.ThreadKey = key
+	st := f.state[f.keyOf(key)]
+	st.Key = key
 	st.WarningPostedAt = at
-	f.state[key.String()] = st
+	f.state[f.keyOf(key)] = st
 	return nil
 }
 
-func (f *fakeGuard) MarkCostCapNotified(_ context.Context, key ThreadKey, at time.Time) error {
+func (f *fakeGuard) MarkQuotaCostCap(_ context.Context, key QuotaKey, at time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.costCapCalls++
-	st := f.state[key.String()]
-	st.ThreadKey = key
+	st := f.state[f.keyOf(key)]
+	st.Key = key
 	st.CostCapNotifiedAt = at
-	f.state[key.String()] = st
+	f.state[f.keyOf(key)] = st
 	return nil
 }
 
-func (f *fakeGuard) ResetWindow(_ context.Context, key ThreadKey) error {
+func (f *fakeGuard) ResetQuotaWindow(_ context.Context, key QuotaKey) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resetCalls++
-	st := f.state[key.String()]
+	st := f.state[f.keyOf(key)]
 	st.WarningPostedAt = time.Time{}
-	f.state[key.String()] = st
+	f.state[f.keyOf(key)] = st
 	return nil
+}
+
+// seedQuota writes a starting QuotaState into the fake guard at the
+// given (thread, mode) bucket. Used by the dispatcher tests below to
+// pre-position counters before invoking Handle.
+func (f *fakeGuard) seedQuota(thread ThreadKey, mode QuotaMode, state QuotaState) {
+	state.Key = QuotaKey{Thread: thread, Mode: mode}
+	f.state[f.keyOf(state.Key)] = state
 }
 
 // fixedNow is a deterministic time source for the guarded dispatcher tests.
@@ -114,12 +132,20 @@ func newGuardedDispatcher(guard *fakeGuard, run *fakeRunner, poster *fakePoster,
 	return d.WithNow(fixedNow(now))
 }
 
+// thread7 is the canonical ThreadKey used by these tests; it lines up
+// with sampleEvent() in dispatch_test.go.
+var thread7 = ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+
+// sampleEventBacklog returns the same MentionEvent as sampleEvent() —
+// the Status is Backlog, so the dispatcher resolves Mode = IssueOps and
+// the quota bucket is QuotaModeIssueOps.
+func sampleEventQuotaMode() QuotaMode { return QuotaModeIssueOps }
+
 // TestDispatcher_BotComment_NotEvenSeen asserts the comment-extraction
 // layer drops bot-authored comments before they ever reach the dispatcher.
 // This is the load-bearing infinite-loop guard from #21 ("無限ループ防止")
 // — it is structurally impossible for the bot to react to its own posts.
 func TestDispatcher_BotComment_NotEvenSeen(t *testing.T) {
-	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
 	cases := []struct {
 		name string
 		user *CommentUser
@@ -134,7 +160,7 @@ func TestDispatcher_BotComment_NotEvenSeen(t *testing.T) {
 				Body: "@symphony",
 				User: c.user,
 			}}
-			out := ExtractMentions(thread, comments, 0, []string{"@symphony"}, nil)
+			out := ExtractMentions(thread7, comments, 0, []string{"@symphony"}, nil)
 			assert.Empty(t, out, "bot-authored mentions must be filtered out before the dispatcher sees them")
 		})
 	}
@@ -146,10 +172,9 @@ func TestDispatcher_BotComment_NotEvenSeen(t *testing.T) {
 func TestDispatcher_Cooldown_SkipsAndDoesNotPost(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
-	guard.state["owner/repo#7"] = ThreadState{
-		ThreadKey:      ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
 		LastResponseAt: now.Add(-30 * time.Second), // inside the 60s cooldown
-	}
+	})
 	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
 	poster := &fakePoster{}
 
@@ -168,12 +193,11 @@ func TestDispatcher_Cooldown_SkipsAndDoesNotPost(t *testing.T) {
 func TestDispatcher_TurnCap_PostsWarningOnceAndSkips(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
-	guard.state["owner/repo#7"] = ThreadState{
-		ThreadKey:       ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
 		LastResponseAt:  now.Add(-2 * time.Minute),
 		WindowStartedAt: now.Add(-time.Hour),
 		TurnsInWindow:   DefaultBotMaxTurns,
-	}
+	})
 	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
 	poster := &fakePoster{}
 
@@ -198,10 +222,9 @@ func TestDispatcher_TurnCap_PostsWarningOnceAndSkips(t *testing.T) {
 func TestDispatcher_CostCap_NotifiesOnceAndSkips(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
-	guard.state["owner/repo#7"] = ThreadState{
-		ThreadKey:        ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
 		TotalInputTokens: DefaultBotTokenCapInput,
-	}
+	})
 	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
 	poster := &fakePoster{}
 
@@ -224,14 +247,13 @@ func TestDispatcher_CostCap_NotifiesOnceAndSkips(t *testing.T) {
 func TestDispatcher_HappyPath_RecordsTurnAndAccumulatesTokens(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
-	guard.state["owner/repo#7"] = ThreadState{
-		ThreadKey:         ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
 		LastResponseAt:    now.Add(-2 * time.Minute),
 		WindowStartedAt:   now.Add(-time.Hour),
 		TurnsInWindow:     3,
 		TotalInputTokens:  10_000,
 		TotalOutputTokens: 2_000,
-	}
+	})
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok", InputTokens: 5_000, OutputTokens: 1_500}}
 	poster := &fakePoster{}
 
@@ -243,6 +265,7 @@ func TestDispatcher_HappyPath_RecordsTurnAndAccumulatesTokens(t *testing.T) {
 	assert.Equal(t, int64(15_000), guard.recordedTotalIn, "input tokens accumulate")
 	assert.Equal(t, int64(3_500), guard.recordedTotalOut, "output tokens accumulate")
 	assert.Equal(t, now, guard.recordedLastResp, "last_response_at uses dispatcher's clock")
+	assert.Equal(t, sampleEventQuotaMode(), guard.recordedMode, "turn lands in the resolved mode's bucket")
 }
 
 // TestDispatcher_WindowRoll_ResetsWarningFlag asserts that when the 24h
@@ -251,13 +274,12 @@ func TestDispatcher_HappyPath_RecordsTurnAndAccumulatesTokens(t *testing.T) {
 func TestDispatcher_WindowRoll_ResetsWarningFlag(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
-	guard.state["owner/repo#7"] = ThreadState{
-		ThreadKey:       ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
 		LastResponseAt:  now.Add(-25 * time.Hour),
 		WindowStartedAt: now.Add(-25 * time.Hour),
 		TurnsInWindow:   DefaultBotMaxTurns,
 		WarningPostedAt: now.Add(-24 * time.Hour),
-	}
+	})
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
@@ -293,10 +315,9 @@ func TestDispatcher_GuardReadFailure_ProceedsUnguarded(t *testing.T) {
 func TestDispatcher_ConfigOverride_TightCooldownFires(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
-	guard.state["owner/repo#7"] = ThreadState{
-		ThreadKey:      ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
 		LastResponseAt: now.Add(-90 * time.Second),
-	}
+	})
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
 	poster := &fakePoster{}
 
@@ -305,4 +326,68 @@ func TestDispatcher_ConfigOverride_TightCooldownFires(t *testing.T) {
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 
 	assert.Empty(t, run.inputs, "tighter cooldown override must skip a turn the default would have allowed")
+}
+
+// TestDispatcher_ModeBuckets_IndependentCounters asserts that turns
+// recorded under one mode do NOT affect another mode's bucket. This is
+// the load-bearing #60 guarantee: PR Ops consuming turns must not
+// freeze Q&A and vice versa.
+func TestDispatcher_ModeBuckets_IndependentCounters(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	// pr_ops bucket already at the cap; issue_ops bucket is fresh.
+	guard.seedQuota(thread7, QuotaModePROps, QuotaState{
+		WindowStartedAt: now.Add(-time.Hour),
+		TurnsInWindow:   DefaultBotMaxTurns,
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	d := newGuardedDispatcher(guard, run, poster, DefaultThrottle(), DefaultCostCap(), now)
+
+	// sampleEvent uses Status=Backlog → mode=issue_ops, so the pr_ops
+	// cap must not interfere.
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 1, "issue_ops mention must not be gated by pr_ops counters")
+	assert.Equal(t, QuotaModeIssueOps, guard.recordedMode, "turn lands in issue_ops bucket")
+	assert.Equal(t, 1, guard.recordedTurnsArg)
+}
+
+// TestDispatcher_PerModeOverride_TightCapFiresInOneMode_NotAnother
+// covers the per-mode cap override surface: setting a tighter
+// max_turns_per_window on PR Ops only must not affect the Issue Ops
+// path on the same thread.
+func TestDispatcher_PerModeOverride_TightCapFiresInOneMode_NotAnother(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	// issue_ops bucket is at 5 turns. Default cap is 20 — would allow.
+	// Per-mode override below sets issue_ops cap to 5 — should now block.
+	guard.seedQuota(thread7, QuotaModeIssueOps, QuotaState{
+		WindowStartedAt: now.Add(-time.Hour),
+		TurnsInWindow:   5,
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
+	poster := &fakePoster{}
+
+	tight := Throttle{Cooldown: time.Minute, MaxTurns: 5, WindowWidth: 24 * time.Hour}
+	loose := DefaultThrottle()
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{id: "uuid"},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    run,
+		Poster:    poster,
+		Guard:     guard,
+		Throttle:  loose,
+		CostCap:   DefaultCostCap(),
+		Throttles: map[QuotaMode]Throttle{
+			QuotaModeIssueOps: tight,
+		},
+	}).WithNow(fixedNow(now))
+
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	assert.Empty(t, run.inputs, "issue_ops cap=5 must fire on the 6th attempt")
+	require.Len(t, poster.posts, 1, "turn cap warning posts once")
+	assert.Contains(t, poster.posts[0], "上限")
 }

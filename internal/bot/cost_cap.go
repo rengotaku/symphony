@@ -11,6 +11,9 @@ import (
 // CostCap. Zero / negative values fall back to the spec defaults so an
 // operator who only overrides one cap does not accidentally remove the
 // other.
+//
+// This is the mode-agnostic constructor; see CostCapsByMode for the
+// per-mode (#60) version that the dispatcher consumes.
 func CostCapFromConfig(cfg *config.Config) CostCap {
 	c := DefaultCostCap()
 	if cfg == nil {
@@ -23,6 +26,42 @@ func CostCapFromConfig(cfg *config.Config) CostCap {
 		c.OutputTokens = cfg.BotTokenCapOutput
 	}
 	return c
+}
+
+// CostCapsByMode builds the per-mode CostCap map the dispatcher uses to
+// gate token budgets by Mode. The base (mode-agnostic) cap is taken from
+// CostCapFromConfig; per-mode `..._token_cap_input/output` overrides
+// replace the corresponding field only. All three QuotaModes are always
+// populated.
+func CostCapsByMode(cfg *config.Config) map[QuotaMode]CostCap {
+	base := CostCapFromConfig(cfg)
+	out := map[QuotaMode]CostCap{
+		QuotaModeQA:       base,
+		QuotaModeIssueOps: base,
+		QuotaModePROps:    base,
+	}
+	if cfg == nil {
+		return out
+	}
+	for _, p := range []struct {
+		mode QuotaMode
+		in   int64
+		out  int64
+	}{
+		{QuotaModeQA, cfg.BotQATokenCapInput, cfg.BotQATokenCapOutput},
+		{QuotaModeIssueOps, cfg.BotIssueOpsTokenCapInput, cfg.BotIssueOpsTokenCapOutput},
+		{QuotaModePROps, cfg.BotPROpsTokenCapInput, cfg.BotPROpsTokenCapOutput},
+	} {
+		c := out[p.mode]
+		if p.in > 0 {
+			c.InputTokens = p.in
+		}
+		if p.out > 0 {
+			c.OutputTokens = p.out
+		}
+		out[p.mode] = c
+	}
+	return out
 }
 
 // CostCap gates per-thread Q&A invocations against accumulated token usage.
@@ -83,7 +122,7 @@ type CostCapDecision struct {
 // non-positive budget is treated as "no cap" — passing CostCap{} disables
 // the guard entirely, which is what tests want when they exercise the
 // dispatcher's other layers.
-func (c CostCap) Check(state ThreadState) CostCapDecision {
+func (c CostCap) Check(state QuotaState) CostCapDecision {
 	exceededIn := c.InputTokens > 0 && state.TotalInputTokens >= c.InputTokens
 	exceededOut := c.OutputTokens > 0 && state.TotalOutputTokens >= c.OutputTokens
 	if !exceededIn && !exceededOut {
@@ -123,7 +162,7 @@ func (c CostCap) Validate() error {
 // once per thread; subsequent mentions are dropped silently. Numbers are
 // included so the operator can quickly compare against config and decide
 // whether to lift the cap or close the thread.
-func FormatCostCapNotice(c CostCap, state ThreadState) string {
+func FormatCostCapNotice(c CostCap, state QuotaState) string {
 	in := c.InputTokens
 	out := c.OutputTokens
 	if in == 0 {

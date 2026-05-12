@@ -22,14 +22,10 @@ import (
 // session and worktree managers (#19) on the first dispatch for a thread.
 // Cursor-only writes via Upsert leave them untouched.
 //
-// TurnsInWindow / WindowStartedAt / LastResponseAt / TotalInputTokens /
-// TotalOutputTokens / WarningPostedAt / CostCapNotifiedAt are added in #21
-// for the throttle / token cap guards. WindowStartedAt anchors the rolling
-// 24h turn-count window: when the bot records a turn, it rolls over to
-// `now` and resets TurnsInWindow to 1 if the previous window has expired.
-// WarningPostedAt is set the first time the turn cap fires so the cap
-// warning is posted exactly once per window. CostCapNotifiedAt plays the
-// same role for the token cap. Both clear on rollover.
+// Cap counters (turns / tokens / warning flags) were originally fields here
+// (#21) but moved to the per-mode bot_quota table in #60 — see QuotaState.
+// The legacy columns on bot_threads remain for back-compat but are no
+// longer read at runtime.
 type ThreadState struct {
 	ThreadKey         ThreadKey
 	LastPolledAt      time.Time
@@ -39,13 +35,6 @@ type ThreadState struct {
 	WorktreePath      string
 	Status            string
 	PRNumber          int
-	TurnsInWindow     int
-	WindowStartedAt   time.Time
-	LastResponseAt    time.Time
-	TotalInputTokens  int64
-	TotalOutputTokens int64
-	WarningPostedAt   time.Time
-	CostCapNotifiedAt time.Time
 }
 
 // ThreadStore persists ThreadState rows in the bot_threads SQLite table. The
@@ -69,18 +58,11 @@ func NewThreadStore(db *sql.DB) *ThreadStore {
 // found but cursor is zero".
 func (s *ThreadStore) Get(ctx context.Context, key ThreadKey) (ThreadState, bool, error) {
 	const q = `SELECT last_polled_at, last_etag, last_seen_comment_id,
-                  session_id, worktree_path, status, pr_number,
-                  turns_in_window, window_started_at, last_response_at,
-                  total_input_tokens, total_output_tokens,
-                  warning_posted_at, cost_cap_notified_at
+                  session_id, worktree_path, status, pr_number
               FROM bot_threads WHERE thread_key = ?`
 	var (
-		st              = ThreadState{ThreadKey: key}
-		lastPolledText  string
-		windowStartText string
-		lastRespText    string
-		warningText     string
-		costCapText     string
+		st             = ThreadState{ThreadKey: key}
+		lastPolledText string
 	)
 	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(
 		&lastPolledText,
@@ -90,13 +72,6 @@ func (s *ThreadStore) Get(ctx context.Context, key ThreadKey) (ThreadState, bool
 		&st.WorktreePath,
 		&st.Status,
 		&st.PRNumber,
-		&st.TurnsInWindow,
-		&windowStartText,
-		&lastRespText,
-		&st.TotalInputTokens,
-		&st.TotalOutputTokens,
-		&warningText,
-		&costCapText,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, false, nil
@@ -104,23 +79,11 @@ func (s *ThreadStore) Get(ctx context.Context, key ThreadKey) (ThreadState, bool
 	if err != nil {
 		return st, false, fmt.Errorf("query bot_threads: %w", err)
 	}
-	for _, p := range []struct {
-		col  string
-		text string
-		into *time.Time
-	}{
-		{"last_polled_at", lastPolledText, &st.LastPolledAt},
-		{"window_started_at", windowStartText, &st.WindowStartedAt},
-		{"last_response_at", lastRespText, &st.LastResponseAt},
-		{"warning_posted_at", warningText, &st.WarningPostedAt},
-		{"cost_cap_notified_at", costCapText, &st.CostCapNotifiedAt},
-	} {
-		t, perr := parseStoredTime(p.text)
-		if perr != nil {
-			return st, true, fmt.Errorf("parse %s %q: %w", p.col, p.text, perr)
-		}
-		*p.into = t
+	t, perr := parseStoredTime(lastPolledText)
+	if perr != nil {
+		return st, true, fmt.Errorf("parse last_polled_at %q: %w", lastPolledText, perr)
 	}
+	st.LastPolledAt = t
 	return st, true, nil
 }
 
@@ -186,80 +149,6 @@ ON CONFLICT(thread_key) DO UPDATE SET
 		st.PRNumber,
 	); err != nil {
 		return fmt.Errorf("upsert bot_threads session: %w", err)
-	}
-	return nil
-}
-
-// RecordTurn persists a successful Q&A turn against the throttle/cost-cap
-// counters. tokensIn / tokensOut are accumulated; turn count rolls over
-// when windowResetTo is non-zero (indicating the caller has detected the
-// previous 24h window expired). The row is created if absent so the
-// dispatcher can call this without ordering against UpsertSession.
-//
-// Counters are written via dedicated columns rather than computed from the
-// metrics table because the bot does not always have item_id / issue_url
-// (Q&A turns can predate any symphony run on the issue).
-func (s *ThreadStore) RecordTurn(ctx context.Context, key ThreadKey, turnsInWindow int, windowStartedAt, lastResponseAt time.Time, totalIn, totalOut int64) error {
-	const q = `
-INSERT INTO bot_threads (thread_key, turns_in_window, window_started_at, last_response_at, total_input_tokens, total_output_tokens, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-ON CONFLICT(thread_key) DO UPDATE SET
-    turns_in_window = excluded.turns_in_window,
-    window_started_at = excluded.window_started_at,
-    last_response_at = excluded.last_response_at,
-    total_input_tokens = excluded.total_input_tokens,
-    total_output_tokens = excluded.total_output_tokens,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
-	if _, err := s.db.ExecContext(ctx, q,
-		key.String(),
-		turnsInWindow,
-		formatStoredTime(windowStartedAt),
-		formatStoredTime(lastResponseAt),
-		totalIn,
-		totalOut,
-	); err != nil {
-		return fmt.Errorf("record bot_threads turn: %w", err)
-	}
-	return nil
-}
-
-// MarkWarningPosted records the time the turn-cap warning was emitted.
-// Idempotent: the dispatcher gates the post on WarningPostedAt being zero,
-// so the column should only ever go from zero to a real timestamp.
-func (s *ThreadStore) MarkWarningPosted(ctx context.Context, key ThreadKey, at time.Time) error {
-	return s.markFlag(ctx, key, "warning_posted_at", at)
-}
-
-// MarkCostCapNotified records the time the token-cap notification was
-// emitted. Same idempotency contract as MarkWarningPosted.
-func (s *ThreadStore) MarkCostCapNotified(ctx context.Context, key ThreadKey, at time.Time) error {
-	return s.markFlag(ctx, key, "cost_cap_notified_at", at)
-}
-
-// ResetWindow clears the warning flag when the 24h window rolls over.
-// Called by the dispatcher when it detects WindowStartedAt has expired —
-// keeping the bookkeeping inside ThreadStore avoids leaking the column
-// names to the dispatch layer.
-func (s *ThreadStore) ResetWindow(ctx context.Context, key ThreadKey) error {
-	const q = `UPDATE bot_threads SET warning_posted_at = '', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE thread_key = ?`
-	if _, err := s.db.ExecContext(ctx, q, key.String()); err != nil {
-		return fmt.Errorf("reset bot_threads window: %w", err)
-	}
-	return nil
-}
-
-// markFlag is the shared upsert for warning_posted_at / cost_cap_notified_at.
-// Column name is interpolated because both targets are static identifiers
-// owned by this file — never user input.
-func (s *ThreadStore) markFlag(ctx context.Context, key ThreadKey, column string, at time.Time) error {
-	q := fmt.Sprintf(`
-INSERT INTO bot_threads (thread_key, %s, created_at, updated_at)
-VALUES (?, ?, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'), strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'))
-ON CONFLICT(thread_key) DO UPDATE SET
-    %s = excluded.%s,
-    updated_at = strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now')`, column, column, column)
-	if _, err := s.db.ExecContext(ctx, q, key.String(), formatStoredTime(at)); err != nil {
-		return fmt.Errorf("mark bot_threads %s: %w", column, err)
 	}
 	return nil
 }

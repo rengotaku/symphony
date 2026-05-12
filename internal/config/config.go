@@ -67,6 +67,20 @@ type Config struct {
 	// before the cap fires — comfortably above the turn-count cap.
 	BotTokenCapInput  int64 `env:"SYMPHONY_BOT_TOKEN_CAP_INPUT,default=500000"`
 	BotTokenCapOutput int64 `env:"SYMPHONY_BOT_TOKEN_CAP_OUTPUT,default=100000"`
+	// Per-mode cap overrides (#60). Each defaults to 0; when non-positive
+	// the dispatcher falls back to the mode-agnostic value above so an
+	// operator who only overrides one mode does not have to re-declare
+	// the others. The three modes are `qa` (synthesized events / legacy
+	// fallback bucket), `issue_ops` (Backlog), and `pr_ops` (In Review).
+	BotQAMaxTurnsPerWindow       int   `env:"SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW"`
+	BotQATokenCapInput           int64 `env:"SYMPHONY_BOT_QA_TOKEN_CAP_INPUT"`
+	BotQATokenCapOutput          int64 `env:"SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT"`
+	BotIssueOpsMaxTurnsPerWindow int   `env:"SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW"`
+	BotIssueOpsTokenCapInput     int64 `env:"SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT"`
+	BotIssueOpsTokenCapOutput    int64 `env:"SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT"`
+	BotPROpsMaxTurnsPerWindow    int   `env:"SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW"`
+	BotPROpsTokenCapInput        int64 `env:"SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT"`
+	BotPROpsTokenCapOutput       int64 `env:"SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT"`
 	// BotMentionAliases is the list of bare aliases (without leading "@")
 	// that trigger the bot when they appear alone on the first line of a
 	// comment (#29). The matcher always prepends "@" before comparing, so
@@ -183,6 +197,17 @@ type tomlFile struct {
 		TurnWindow              string            `toml:"turn_window"`
 		TokenCapInput           int64             `toml:"token_cap_input"`
 		TokenCapOutput          int64             `toml:"token_cap_output"`
+		// Per-mode caps (#60). Zero / negative means "use the mode-agnostic
+		// value above"; positive values override on that mode only.
+		QAMaxTurnsPerWindow       int   `toml:"qa_max_turns_per_window"`
+		QATokenCapInput           int64 `toml:"qa_token_cap_input"`
+		QATokenCapOutput          int64 `toml:"qa_token_cap_output"`
+		IssueOpsMaxTurnsPerWindow int   `toml:"issue_ops_max_turns_per_window"`
+		IssueOpsTokenCapInput     int64 `toml:"issue_ops_token_cap_input"`
+		IssueOpsTokenCapOutput    int64 `toml:"issue_ops_token_cap_output"`
+		PROpsMaxTurnsPerWindow    int   `toml:"pr_ops_max_turns_per_window"`
+		PROpsTokenCapInput        int64 `toml:"pr_ops_token_cap_input"`
+		PROpsTokenCapOutput       int64 `toml:"pr_ops_token_cap_output"`
 		MentionAliases          []string          `toml:"mention_aliases"`
 		Models                  map[string]string `toml:"models"`
 		Name                    string            `toml:"bot_name"`
@@ -284,6 +309,15 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlDuration("SYMPHONY_BOT_TURN_WINDOW", tf.Bot.TurnWindow, &cfg.BotTurnWindow)
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_INPUT", tf.Bot.TokenCapInput, &cfg.BotTokenCapInput)
 	applyTomlInt64("SYMPHONY_BOT_TOKEN_CAP_OUTPUT", tf.Bot.TokenCapOutput, &cfg.BotTokenCapOutput)
+	applyTomlInt("SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW", tf.Bot.QAMaxTurnsPerWindow, &cfg.BotQAMaxTurnsPerWindow)
+	applyTomlInt64("SYMPHONY_BOT_QA_TOKEN_CAP_INPUT", tf.Bot.QATokenCapInput, &cfg.BotQATokenCapInput)
+	applyTomlInt64("SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT", tf.Bot.QATokenCapOutput, &cfg.BotQATokenCapOutput)
+	applyTomlInt("SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW", tf.Bot.IssueOpsMaxTurnsPerWindow, &cfg.BotIssueOpsMaxTurnsPerWindow)
+	applyTomlInt64("SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT", tf.Bot.IssueOpsTokenCapInput, &cfg.BotIssueOpsTokenCapInput)
+	applyTomlInt64("SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT", tf.Bot.IssueOpsTokenCapOutput, &cfg.BotIssueOpsTokenCapOutput)
+	applyTomlInt("SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW", tf.Bot.PROpsMaxTurnsPerWindow, &cfg.BotPROpsMaxTurnsPerWindow)
+	applyTomlInt64("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT", tf.Bot.PROpsTokenCapInput, &cfg.BotPROpsTokenCapInput)
+	applyTomlInt64("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT", tf.Bot.PROpsTokenCapOutput, &cfg.BotPROpsTokenCapOutput)
 	applyTomlStringSlice("SYMPHONY_BOT_MENTION_ALIASES", tf.Bot.MentionAliases, &cfg.BotMentionAliases)
 	// Merge TOML overrides on top of the built-in defaults per-key so an
 	// operator who only wants to bump one alias does not have to re-list
