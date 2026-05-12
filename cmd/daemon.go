@@ -108,6 +108,15 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		}
 		return nil, fmt.Errorf("build bot github client: %w", err)
 	}
+	// #59: the same ghinstallation transport that drives the host-side
+	// http.Client also mints the installation tokens we inject into Issue
+	// Ops / PR Ops sandboxes. Building the source here ties the two
+	// together so a misconfigured daemon can't reach the dispatcher
+	// without a working mint hook.
+	tokenSource, err := bot.NewInstallationTokenSource(hc)
+	if err != nil {
+		return nil, fmt.Errorf("build bot installation token source: %w", err)
+	}
 	// Projects v2 GraphQL is not exposed to GitHub Apps with the granular
 	// permissions we need; even with Organization Projects=Read the API
 	// returns "Resource not accessible by integration" for user-owned
@@ -148,7 +157,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
 		Sessions:                bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
 		Worktrees:               bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
-		Runner:                  bot.NewBotRunner(cfg, home),
+		Runner:                  bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
 		Poster:                  poster,
 		Reactor:                 poster,
 		Guard:                   threads,

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -90,6 +91,7 @@ func TestBotRunner_Run_PROpsUsesClaudeTimeout(t *testing.T) {
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
 		WithTimeout(5 * time.Minute). // Q&A budget — must NOT be used for pr_ops
+		WithTokenSource(stubTokenSource("ghs_stub")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			captured <- opts
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -123,6 +125,7 @@ func TestBotRunner_Run_IssueOpsKeepsDefaultTimeout(t *testing.T) {
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
 		WithTimeout(5 * time.Minute).
+		WithTokenSource(stubTokenSource("ghs_stub")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			captured <- opts
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -250,4 +253,193 @@ func TestBotRunner_Run_CleansUpStateDir(t *testing.T) {
 
 func mkdirAll(path string) error {
 	return os.MkdirAll(path, 0o700)
+}
+
+// stubTokenSource returns a deterministic installation token without hitting
+// the network. Used by every test that exercises Issue Ops / PR Ops dispatch
+// — production wires bot.NewInstallationTokenSource against the
+// ghinstallation.Transport.
+func stubTokenSource(tok string) InstallationTokenSource {
+	return installationTokenSourceFunc(func(_ context.Context) (string, error) {
+		return tok, nil
+	})
+}
+
+// TestBotRunner_Run_PROpsMintsInstallationToken guards the #59 wiring: PR
+// Ops must mint a token and forward it (plus the bot's git identity) to
+// runner.RunBot. The Q&A read-only SandboxBotPAT path must not be
+// activated when the install token is present.
+func TestBotRunner_Run_PROpsMintsInstallationToken(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	cfg := &config.Config{BotName: "symphony-bot-acme"}
+	cfg.Runner.ClaudeTimeout = 30 * time.Minute
+
+	captured := make(chan runner.BotRunOptions, 1)
+	br := NewBotRunner(cfg, tmp).
+		WithTokenSource(stubTokenSource("ghs_install_abc")).
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured <- opts
+			return runner.BotRunResult{Reply: "pushed"}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "fix the failing CI",
+		Mode:         ModePROps,
+	})
+	require.NoError(t, err)
+
+	opts := <-captured
+	assert.Equal(t, "ghs_install_abc", opts.InstallationToken,
+		"PR Ops must forward the minted install token to runner.RunBot")
+	assert.Equal(t, "symphony-bot-acme[bot]", opts.GitAuthorName)
+	assert.Equal(t, "symphony-bot-acme[bot]@users.noreply.github.com", opts.GitAuthorEmail)
+}
+
+// TestBotRunner_Run_IssueOpsMintsInstallationToken mirrors the PR Ops case
+// for Issue Ops — `addSubIssue` mutations and `gh issue edit` need the
+// same write credential.
+func TestBotRunner_Run_IssueOpsMintsInstallationToken(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	cfg := &config.Config{BotName: "symphony-bot-acme"}
+
+	captured := make(chan runner.BotRunOptions, 1)
+	br := NewBotRunner(cfg, tmp).
+		WithTokenSource(stubTokenSource("ghs_install_iop")).
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured <- opts
+			return runner.BotRunResult{Reply: "ok"}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "split this into sub-issues",
+		Mode:         ModeIssueOps,
+	})
+	require.NoError(t, err)
+
+	opts := <-captured
+	assert.Equal(t, "ghs_install_iop", opts.InstallationToken)
+	assert.Equal(t, "symphony-bot-acme[bot]", opts.GitAuthorName)
+}
+
+// TestBotRunner_Run_QAModeNoInstallationToken locks in the defense-in-depth
+// gate: Q&A mode (Mode == "" / unknown) must never carry an install token,
+// even when the dispatcher has a working token source configured. Reason:
+// a hallucinating Q&A claude with the App's write rights would defeat the
+// read-only PAT split.
+func TestBotRunner_Run_QAModeNoInstallationToken(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	cfg := &config.Config{BotName: "symphony-bot-acme"}
+
+	captured := make(chan runner.BotRunOptions, 1)
+	br := NewBotRunner(cfg, tmp).
+		WithTokenSource(stubTokenSource("ghs_must_not_leak")).
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured <- opts
+			return runner.BotRunResult{Reply: "ok"}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "what does this code do?",
+		// Mode intentionally empty (Q&A fallback).
+	})
+	require.NoError(t, err)
+
+	opts := <-captured
+	assert.Empty(t, opts.InstallationToken,
+		"Q&A must not carry an installation token even when one can be minted")
+	assert.Empty(t, opts.GitAuthorName,
+		"Q&A must not override git identity (no commits expected)")
+}
+
+// TestBotRunner_Run_PROpsRequiresTokenSource locks in the production-config
+// hard-error: spinning up a daemon that wired PR Ops/Issue Ops but forgot
+// to call WithTokenSource must fail fast, not silently degrade.
+func TestBotRunner_Run_PROpsRequiresTokenSource(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	br := NewBotRunner(&config.Config{}, tmp).
+		WithRunFn(func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			t.Fatal("runFn must not be invoked when token source is missing")
+			return runner.BotRunResult{}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "fix CI",
+		Mode:         ModePROps,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "installation token source")
+}
+
+// TestBotRunner_Run_TokenMintFailureIsHardError guards against the mint hook
+// silently degrading: when the GitHub App credential is misconfigured (e.g.
+// expired private key) the bot must surface the error rather than fall
+// through to "no token in sandbox".
+func TestBotRunner_Run_TokenMintFailureIsHardError(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	cfg := &config.Config{BotName: "symphony-bot-acme"}
+	failingSrc := installationTokenSourceFunc(func(_ context.Context) (string, error) {
+		return "", errors.New("private key expired")
+	})
+
+	br := NewBotRunner(cfg, tmp).
+		WithTokenSource(failingSrc).
+		WithRunFn(func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			t.Fatal("runFn must not be invoked when mint fails")
+			return runner.BotRunResult{}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "edit issue",
+		Mode:         ModeIssueOps,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mint installation token")
+	assert.Contains(t, err.Error(), "private key expired")
+}
+
+// TestBotGitIdentity covers the bot identity derivation rules. The
+// canonical [bot] suffix + noreply email is what GIT_AUTHOR_* env vars
+// land on inside the sandbox.
+func TestBotGitIdentity(t *testing.T) {
+	cases := []struct {
+		botName, wantName, wantEmail string
+	}{
+		{"", "", ""},
+		{"symphony-bot-acme", "symphony-bot-acme[bot]", "symphony-bot-acme[bot]@users.noreply.github.com"},
+	}
+	for _, tc := range cases {
+		name, email := botGitIdentity(tc.botName)
+		assert.Equal(t, tc.wantName, name)
+		assert.Equal(t, tc.wantEmail, email)
+	}
 }

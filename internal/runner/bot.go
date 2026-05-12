@@ -76,6 +76,22 @@ type BotRunOptions struct {
 	// means "no suffix supplied" → ResolveModel returns the configured
 	// Sonnet entry, preserving the pre-#55 default.
 	ModelAlias string
+
+	// InstallationToken is the GitHub App installation token minted by the
+	// dispatcher just before the run starts (#59). When non-empty it
+	// replaces the read-only SandboxBotPAT as the sandbox's GH_TOKEN so
+	// `gh issue edit` / `gh pr edit` / `git push` inside the sandbox run
+	// as the App's [bot] user. Required for Issue Ops / PR Ops modes,
+	// MUST be empty for Q&A — RunBot enforces both directions so a
+	// silent fallback can never give Q&A write credentials.
+	InstallationToken string
+
+	// GitAuthorName / GitAuthorEmail set GIT_AUTHOR_* / GIT_COMMITTER_*
+	// inside the sandbox so PR Ops commits are attributed to the App's
+	// [bot] identity even when the worktree's git config points at a
+	// human operator. Empty in Q&A / Issue Ops where no commits happen.
+	GitAuthorName  string
+	GitAuthorEmail string
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -137,6 +153,22 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	if opts.Cfg.SandboxBotPAT == "" {
 		return BotRunResult{}, errors.New("bot run: SandboxBotPAT is empty (set SYMPHONY_SANDBOX_BOT_PAT to a read-only PAT)")
 	}
+	// #59: Issue Ops / PR Ops require a write-capable installation token so
+	// `gh issue edit` / `gh pr edit` / `git push` work without a long-lived
+	// PAT. Q&A MUST NOT carry the install token (defense-in-depth: a
+	// runaway Q&A claude with the App's write rights would defeat the
+	// read-only PAT split). Both directions are hard errors so neither
+	// shape can silently degrade.
+	switch opts.Mode {
+	case "issue_ops", "pr_ops":
+		if opts.InstallationToken == "" {
+			return BotRunResult{}, fmt.Errorf("bot run: mode=%s requires an installation token (write credential); did the dispatcher fail to mint?", opts.Mode)
+		}
+	default:
+		if opts.InstallationToken != "" {
+			return BotRunResult{}, fmt.Errorf("bot run: mode=%q must not carry an installation token (Q&A is read-only)", opts.Mode)
+		}
+	}
 
 	if err := os.MkdirAll(filepath.Dir(opts.LogPath), 0o700); err != nil {
 		return BotRunResult{}, fmt.Errorf("mkdir log dir: %w", err)
@@ -164,14 +196,21 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	skillCacheDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox-cache", "skills")
 	claudeMdPath := filepath.Join(sandboxBaseDir, botClaudeMdFile(opts.Mode))
 
+	// #59: For Issue Ops / PR Ops the sandbox's GH_TOKEN is the GitHub App
+	// installation token (write-capable, attributed to the App's [bot]
+	// identity). For Q&A it is the read-only SandboxBotPAT — the defense-
+	// in-depth split that prevents a hallucinating Q&A claude from
+	// pushing commits or editing issues even if the prompt is ignored.
+	// The selection happens once here so neither path can leak through to
+	// the other (the validation block above also guards each direction).
+	sandboxGHToken := opts.Cfg.SandboxBotPAT
+	if opts.InstallationToken != "" {
+		sandboxGHToken = opts.InstallationToken
+	}
+
 	sbCfg := sandboxConfig{
-		WorktreePath: opts.WorktreePath,
-		// Bot modes inject a separate read-only PAT as GH_TOKEN. The
-		// coding flow's SandboxPAT (push/PR-write) is intentionally NOT
-		// referenced here so that even if claude ignores the prompt's
-		// "MUST NOT git push" guidance, the credential itself rejects
-		// state-changing GitHub operations.
-		SandboxPAT:             opts.Cfg.SandboxBotPAT,
+		WorktreePath:           opts.WorktreePath,
+		SandboxPAT:             sandboxGHToken,
 		Home:                   opts.Home,
 		CacheDirs:              opts.Cfg.Sandbox.CacheDirs,
 		RoBinds:                opts.Cfg.Sandbox.RoBinds,
@@ -183,6 +222,8 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		ClaudeMdPath:           claudeMdPath,
 		ActionLogPath:          opts.ActionLogPath,
 		NoActionFlagPath:       opts.NoActionFlagPath,
+		GitAuthorName:          opts.GitAuthorName,
+		GitAuthorEmail:         opts.GitAuthorEmail,
 	}
 
 	resolvedModel := ResolveModel(opts.Cfg, opts.ModelAlias)

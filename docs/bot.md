@@ -128,21 +128,30 @@ further mentions on that thread until the window rolls over.
 
 ## Credential model
 
-The bot's sandbox receives two credentials:
+The bot's sandbox `GH_TOKEN` depends on the mode (#59):
 
-- `SYMPHONY_SANDBOX_BOT_PAT` — a Fine-grained PAT used as `GH_TOKEN` inside
-  the sandbox. **Currently read-only**: Q&A is the only mode that has a
-  guaranteed-safe credential profile.
-- The GitHub App's installation token — used by the host-side GraphQL /
-  REST clients that drive Project v2 polling, comment posting, and
-  (post-#30 follow-up) sub-issue creation.
+- **Q&A** — `SYMPHONY_SANDBOX_BOT_PAT`, a Fine-grained PAT scoped to
+  read-only. A hallucinating or jail-broken Q&A claude has no credential
+  to push commits or open PRs even if the prompt is ignored.
+- **Issue Ops / PR Ops** — a freshly-minted GitHub App installation token
+  (~1h TTL). `gh issue edit` / `addSubIssue` / `gh pr edit` / `git push`
+  run as the App's `[bot]` identity so the resulting writes are
+  attributed correctly without a second long-lived write-capable PAT.
+  `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are also pre-populated from
+  `SYMPHONY_BOT_NAME` so commits do not inherit the worktree's git
+  config identity.
 
-> **#30 follow-up:** Issue Ops (`gh issue edit`, `addSubIssue` mutation)
-> and PR Ops (`git push`) require a write-capable credential inside the
-> sandbox. The agreed approach is to inject the GitHub App's installation
-> token directly (rather than minting a second long-lived PAT) so commit
-> author / PR comment author align with the bot identity. The wiring is a
-> follow-up sub-issue.
+The mint hook is `bot.NewInstallationTokenSource(*http.Client)`. The
+daemon wires it onto `BotRunner` at startup; if the GitHub App
+credentials are misconfigured, the daemon refuses to start rather than
+silently falling back to no write credential. Q&A is locked out of the
+write token by a two-way validation gate in `runner.RunBot`: write modes
+must carry a token and Q&A must not.
+
+The installation token is **never persisted** (no SQLite row, no on-disk
+cache). Long PR Ops runs that outlive the 1h TTL rely on the snapshot
+at sandbox launch — the spec accepts this trade-off rather than
+refreshing mid-run.
 
 > **#30 follow-up:** PR Ops also needs the streaming watchdog from the
 > coding runner (`internal/runner/claude.go`) to tolerate long Edit/Bash

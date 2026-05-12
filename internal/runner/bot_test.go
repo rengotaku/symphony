@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,6 +106,91 @@ func TestParseBotJSONResponse_HandlesEmptyInput(t *testing.T) {
 	assert.Empty(t, reply)
 	assert.Zero(t, in)
 	assert.Zero(t, out)
+}
+
+// TestRunBot_QAModeRejectsInstallationToken locks in the #59 defense-in-depth
+// gate: even with all required fields set, RunBot must refuse to start when
+// the Q&A path is asked to carry a write credential.
+func TestRunBot_QAModeRejectsInstallationToken(t *testing.T) {
+	opts := BotRunOptions{
+		Cfg:               &config.Config{SandboxBotPAT: "ghp_ro"},
+		Home:              "/home/test",
+		WorktreePath:      "/tmp/wt",
+		ClaudeProjectsDir: "/tmp/claude",
+		SessionID:         "uuid",
+		Prompt:            "hi",
+		LogPath:           "/tmp/log",
+		Timeout:           time.Minute,
+		InstallationToken: "ghs_must_not_appear",
+		Mode:              "", // Q&A
+	}
+	_, err := RunBot(context.Background(), opts)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must not carry an installation token")
+}
+
+// TestRunBot_PROpsRequiresInstallationToken locks in the same gate from the
+// other direction: PR Ops dispatch with a missing install token must abort
+// before bwrap runs.
+func TestRunBot_PROpsRequiresInstallationToken(t *testing.T) {
+	opts := BotRunOptions{
+		Cfg:               &config.Config{SandboxBotPAT: "ghp_ro"},
+		Home:              "/home/test",
+		WorktreePath:      "/tmp/wt",
+		ClaudeProjectsDir: "/tmp/claude",
+		SessionID:         "uuid",
+		Prompt:            "hi",
+		LogPath:           "/tmp/log",
+		Timeout:           time.Minute,
+		Mode:              "pr_ops",
+	}
+	_, err := RunBot(context.Background(), opts)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires an installation token")
+}
+
+func TestBuildBwrapArgs_GitIdentityEnv(t *testing.T) {
+	cfg := sandboxConfig{
+		WorktreePath:   "/home/user/repos/proj--issue1",
+		Home:           "/home/user",
+		ContextFile:    "/tmp/symphony-context-test.md",
+		GitAuthorName:  "symphony-bot-acme[bot]",
+		GitAuthorEmail: "symphony-bot-acme[bot]@users.noreply.github.com",
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	for _, want := range []string{
+		"--setenv GIT_AUTHOR_NAME symphony-bot-acme[bot]",
+		"--setenv GIT_COMMITTER_NAME symphony-bot-acme[bot]",
+		"--setenv GIT_AUTHOR_EMAIL symphony-bot-acme[bot]@users.noreply.github.com",
+		"--setenv GIT_COMMITTER_EMAIL symphony-bot-acme[bot]@users.noreply.github.com",
+	} {
+		if !strings.Contains(argStr, want) {
+			t.Errorf("missing %q in args:\n%s", want, argStr)
+		}
+	}
+}
+
+func TestBuildBwrapArgs_GitIdentityEnvOmittedWhenEmpty(t *testing.T) {
+	cfg := sandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         "/home/user",
+		ContextFile:  "/tmp/symphony-context-test.md",
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	for _, banned := range []string{
+		"GIT_AUTHOR_NAME",
+		"GIT_AUTHOR_EMAIL",
+		"GIT_COMMITTER_NAME",
+		"GIT_COMMITTER_EMAIL",
+	} {
+		if strings.Contains(argStr, banned) {
+			t.Errorf("env %q must not appear when GitAuthor* are empty:\n%s", banned, argStr)
+		}
+	}
 }
 
 func TestWriteBotContextFile_RoundTrip(t *testing.T) {

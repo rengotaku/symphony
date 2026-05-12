@@ -4,6 +4,7 @@
 package bot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -51,6 +52,52 @@ func NewClient(cfg config.GithubAppConfig) (*http.Client, error) {
 		Transport: tr,
 		Timeout:   30 * time.Second,
 	}, nil
+}
+
+// InstallationTokenSource mints a GitHub App installation token on demand.
+// The returned string is the same short-lived (~1h) token the bot's host-side
+// http.Client uses; injecting it into the bot sandbox lets Issue Ops / PR Ops
+// drive `gh issue edit` / `git push` / `gh pr edit` as the App's bot identity
+// (#59) without keeping a long-lived write-capable PAT around.
+//
+// The token is minted just before each sandbox launch — there is no caching
+// here. Long PR Ops runs that outlive the 1h TTL rely on the underlying
+// ghinstallation transport's auto-refresh, but the in-sandbox token is the
+// snapshot at launch time and will not be refreshed mid-run; the spec accepts
+// this trade-off (mint-on-demand, no second long-lived PAT).
+type InstallationTokenSource interface {
+	InstallationToken(ctx context.Context) (string, error)
+}
+
+// installationTokenSourceFunc is the closure adapter for
+// InstallationTokenSource. Callers wrap a `func(context.Context) (string,
+// error)` literal so test wiring does not need a separate struct.
+type installationTokenSourceFunc func(ctx context.Context) (string, error)
+
+func (f installationTokenSourceFunc) InstallationToken(ctx context.Context) (string, error) {
+	return f(ctx)
+}
+
+// NewInstallationTokenSource builds an InstallationTokenSource from the
+// http.Client returned by NewClient. The Transport must be the
+// ghinstallation transport (i.e. the client returned by NewClient — not a
+// plain PAT-authenticated client) because only that transport exposes
+// `Token(ctx)` for on-demand minting.
+//
+// Returns an error when the transport is not ghinstallation so misconfigured
+// callers fail loudly rather than silently shipping no write credential to
+// the sandbox.
+func NewInstallationTokenSource(hc *http.Client) (InstallationTokenSource, error) {
+	if hc == nil {
+		return nil, errors.New("installation token source: http client is nil")
+	}
+	tr, ok := hc.Transport.(*ghinstallation.Transport)
+	if !ok {
+		return nil, fmt.Errorf("installation token source: transport is %T, want *ghinstallation.Transport", hc.Transport)
+	}
+	return installationTokenSourceFunc(func(ctx context.Context) (string, error) {
+		return tr.Token(ctx)
+	}), nil
 }
 
 // expandHome replaces a leading "~/" with the user's home directory so callers

@@ -58,6 +58,16 @@ type sandboxConfig struct {
 	// skills don't silently affect bot runs.
 	SkillCacheDir string
 
+	// GitAuthorName / GitAuthorEmail are emitted as GIT_AUTHOR_NAME /
+	// GIT_AUTHOR_EMAIL (and the matching GIT_COMMITTER_* pair) so commits
+	// made inside the sandbox carry the configured identity regardless of
+	// whatever git config the worktree inherits. The bot path (#59) sets
+	// both to the GitHub App's bot identity so Issue Ops / PR Ops commits
+	// align with the App's [bot] user. Both empty → no env vars emitted
+	// (coding flow keeps its existing git-config-based identity).
+	GitAuthorName  string
+	GitAuthorEmail string
+
 	// ClaudeMdPath is the host path of the CLAUDE.md to ro-bind onto
 	// ~/.claude/CLAUDE.md. The coding flow points it at
 	// `<repoSandboxDir>/CLAUDE.md`; the bot dispatcher swaps it per Mode
@@ -259,6 +269,24 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 		args = append(args,
 			"--bind", cfg.NoActionFlagPath, cfg.NoActionFlagPath,
 			"--setenv", "SYMPHONY_NO_ACTION_FLAG", cfg.NoActionFlagPath,
+		)
+	}
+
+	// Git identity env vars (#59). When the bot is operating as the GitHub
+	// App's [bot] user we set both AUTHOR and COMMITTER explicitly so a
+	// stray `git config user.email` inside the worktree does not silently
+	// re-attribute commits to a human operator. Coding flow leaves these
+	// empty and inherits identity from the worktree's git config.
+	if cfg.GitAuthorName != "" {
+		args = append(args,
+			"--setenv", "GIT_AUTHOR_NAME", cfg.GitAuthorName,
+			"--setenv", "GIT_COMMITTER_NAME", cfg.GitAuthorName,
+		)
+	}
+	if cfg.GitAuthorEmail != "" {
+		args = append(args,
+			"--setenv", "GIT_AUTHOR_EMAIL", cfg.GitAuthorEmail,
+			"--setenv", "GIT_COMMITTER_EMAIL", cfg.GitAuthorEmail,
 		)
 	}
 
