@@ -56,13 +56,68 @@ See `install/config.toml` for the full `[web]` example.
 
 ## Endpoints
 
-| Path        | Method | Response                                                            |
-|-------------|--------|---------------------------------------------------------------------|
-| `/healthz`  | GET    | `200 OK` with body `{"status":"ok"}`. Liveness check, no auth.      |
-| `/*` (any)  | GET    | Embedded SPA. Unknown paths fall back to `index.html` for client-side routing on hard refresh. |
+| Path                       | Method | Response                                                            |
+|----------------------------|--------|---------------------------------------------------------------------|
+| `/healthz`                 | GET    | `200 OK` with body `{"status":"ok"}`. Liveness check, no auth.      |
+| `/api/metrics`             | GET    | Paged list of `metrics` rows (see below).                           |
+| `/api/metrics/{item_id}`   | GET    | One row + latest log file path. `404` when not found.               |
+| `/api/metrics/aggregate`   | GET    | SUM aggregates grouped by `day` / `model` / `repo`.                 |
+| `/*` (any)                 | GET    | Embedded SPA. Unknown paths fall back to `index.html` for client-side routing on hard refresh. |
 
-Additional API endpoints (metrics, SSE) attach to the same gin engine in
-later issues (#3, #4).
+SSE live log endpoints attach to the same gin engine in #8.
+
+### Metrics API conventions
+
+All `/api/metrics*` endpoints read `~/.config/symphony/metrics.db` in
+read-only mode (`?mode=ro&_pragma=query_only(1)`). The daemon's writer
+connection is not affected. When the DB file does not exist yet (fresh
+install), list / aggregate return `200` with an empty array; detail returns
+`404`.
+
+Envelope (success):
+
+```json
+{"data": <row | row[] | agg[]>, "meta": {...}}
+```
+
+Envelope (error):
+
+```json
+{"error": {"code": "INVALID_PARAM" | "NOT_FOUND" | "QUERY_FAILED", "message": "..."}}
+```
+
+#### `GET /api/metrics`
+
+| Param        | Type     | Notes                                                       |
+|--------------|----------|-------------------------------------------------------------|
+| `repo`       | string   | Exact match (`owner/name`).                                 |
+| `issue_kind` | string   | Exact match (`feat` / `fix` / `docs` / ...).                |
+| `model`      | string   | Exact match (`claude-sonnet-4-6` / ...).                    |
+| `from`       | RFC3339  | Inclusive lower bound on `started_at`.                      |
+| `to`         | RFC3339  | Exclusive upper bound on `started_at`.                      |
+| `limit`      | int      | Default `50`, max `500`. Values above max are clamped.      |
+| `offset`     | int      | Default `0`.                                                |
+
+`meta = {total, limit, offset}`. Rows are ordered by `started_at` DESC.
+
+#### `GET /api/metrics/{item_id}`
+
+Returns the most recent `metrics` row for the given item_id plus a
+`log_file` field (string or `null`) pointing to the latest
+`~/.config/symphony/logs/<item_id>-*.log`. Proxy and debug log files are
+excluded; the newest by mtime wins.
+
+#### `GET /api/metrics/aggregate`
+
+| Param        | Type     | Notes                                                       |
+|--------------|----------|-------------------------------------------------------------|
+| `groupBy`    | enum     | Required. One of `day`, `model`, `repo`.                    |
+| `repo`, `issue_kind`, `model`, `from`, `to` | — | Same semantics as list.        |
+
+Each row: `{key, runs, input_tokens, output_tokens, cache_read, cache_write}`.
+All token fields are SUM across the group. Ordered by `key` ASC.
+
+`meta = {groupBy, from, to}`.
 
 ## Localhost-only enforcement
 
@@ -89,10 +144,12 @@ The server is built on `github.com/gin-gonic/gin`, mirroring the
 `rengotaku/my-boilerplate` `go-react-spa` template:
 
 ```
-cmd/web.go               cobra subcommand (thin wrapper)
-internal/web/server.go   server lifecycle (timeouts, graceful shutdown, addr validation)
-internal/web/handler.go  Routes(staticHandler) — gin engine with /healthz + SPA fallback
-internal/static/         //go:embed of frontend/dist build output (PR #13)
+cmd/web.go                          cobra subcommand (thin wrapper)
+internal/web/server.go              server lifecycle (timeouts, graceful shutdown, addr validation, RO db open)
+internal/web/handler.go             Routes(staticHandler, *MetricsAPI) — gin engine
+internal/web/metrics_handler.go     /api/metrics list / detail / aggregate
+internal/metrics/store_readonly.go  OpenReadOnly + list / count / get / aggregate (SUM)
+internal/static/                    //go:embed of frontend/dist build output (PR #13)
 ```
 
 `internal/web.Run(ctx, cfg)` owns the lifecycle. Cobra's `RunE` calls it
@@ -109,7 +166,7 @@ flag and `SYMPHONY_WEB_ADDR` env var remain the operator's escape hatch.
 ## Related issues
 
 - Parent #1 — Web UI overview and decision log.
-- #3 — Metrics HTTP API (consumes this server's gin engine).
-- #4 — Live run SSE stream (consumes this server's gin engine).
+- #7 — Metrics HTTP API (this document, third section onward).
+- #8 — Live run SSE stream (attaches to the same gin engine).
 - #5 / PR #13 — Frontend scaffold and `internal/static` embed glue.
 - #43 — Port allocation strategy across repos and issues.

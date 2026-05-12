@@ -13,16 +13,20 @@ import (
 )
 
 // Routes builds the HTTP handler stack: logger / recovery middleware, the
-// /healthz health endpoint, and an SPA fallback that delegates unmatched
-// routes to the embedded static handler.
+// /healthz health endpoint, the /api/metrics* endpoints, and an SPA fallback
+// that delegates unmatched routes to the embedded static handler.
 //
-// API endpoints (#3 metrics, #4 SSE) attach to the same engine in later
-// issues by adding routes before NoRoute.
-func Routes(staticHandler http.Handler) http.Handler {
+// metricsAPI may be nil for tests that only exercise the static / healthz
+// surface; production code passes a populated MetricsAPI from Run.
+func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI) http.Handler {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
 	r.GET("/healthz", healthz)
+
+	if metricsAPI != nil {
+		metricsAPI.register(r)
+	}
 
 	r.NoRoute(gin.WrapH(staticHandler))
 

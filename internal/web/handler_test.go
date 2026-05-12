@@ -23,7 +23,7 @@ func staticStub() http.Handler {
 }
 
 func TestRoutes_Healthz(t *testing.T) {
-	h := Routes(staticStub())
+	h := Routes(staticStub(), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -37,7 +37,7 @@ func TestRoutes_Healthz(t *testing.T) {
 func TestRoutes_HealthzPOSTNotAllowed(t *testing.T) {
 	// /healthz is GET-only; POST should NOT match the route and instead fall
 	// through to the SPA static handler (gin's NoRoute behavior).
-	h := Routes(staticStub())
+	h := Routes(staticStub(), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/healthz", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -49,7 +49,7 @@ func TestRoutes_HealthzPOSTNotAllowed(t *testing.T) {
 }
 
 func TestRoutes_UnknownPathFallsBackToStatic(t *testing.T) {
-	h := Routes(staticStub())
+	h := Routes(staticStub(), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/some/spa/route", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -60,7 +60,7 @@ func TestRoutes_UnknownPathFallsBackToStatic(t *testing.T) {
 }
 
 func TestRoutes_RootFallsBackToStatic(t *testing.T) {
-	h := Routes(staticStub())
+	h := Routes(staticStub(), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
 	rec := httptest.NewRecorder()

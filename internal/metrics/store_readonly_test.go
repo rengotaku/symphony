@@ -1,0 +1,248 @@
+package metrics
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"io/fs"
+	"path/filepath"
+	"testing"
+)
+
+func seedRows(t *testing.T, s *Store, rows []Row) {
+	t.Helper()
+	ctx := context.Background()
+	for i := range rows {
+		if err := s.Insert(ctx, rows[i]); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+}
+
+func TestOpenReadOnly_NotExist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "does-not-exist.db")
+	_, err := OpenReadOnly(path)
+	if err == nil {
+		t.Fatal("expected error for non-existent file")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("err = %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestOpenReadOnly_RejectsWrites(t *testing.T) {
+	// Seed a writable DB, then re-open read-only and confirm INSERT fails.
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	w, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := w.Insert(context.Background(), sampleRow("seed", "owner/repo", "feat", "In review", 0, 100, 50)); err != nil {
+		t.Fatalf("seed Insert: %v", err)
+	}
+	_ = w.Close()
+
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	err = ro.Insert(context.Background(), sampleRow("write-attempt", "owner/repo", "feat", "In review", 0, 1, 1))
+	if err == nil {
+		t.Fatal("Insert on read-only DB should fail")
+	}
+}
+
+func TestListMetrics_Pagination(t *testing.T) {
+	s := openMemoryStore(t)
+	rows := make([]Row, 0, 5)
+	for i := 0; i < 5; i++ {
+		r := sampleRow("item"+string(rune('A'+i)), "owner/repo", "feat", "In review", 0, int64(100*(i+1)), 0)
+		// stagger started_at so DESC ordering is deterministic.
+		r.StartedAt = "2025-05-04T1" + string(rune('0'+i)) + ":00:00+09:00"
+		rows = append(rows, r)
+	}
+	seedRows(t, s, rows)
+
+	ctx := context.Background()
+
+	// limit=2 → 2 most recent (itemE, itemD)
+	out, err := s.ListMetrics(ctx, ListFilter{Limit: 2})
+	if err != nil {
+		t.Fatalf("ListMetrics: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("len=%d, want 2", len(out))
+	}
+	if out[0].ItemID != "itemE" || out[1].ItemID != "itemD" {
+		t.Errorf("got %s,%s; want itemE,itemD", out[0].ItemID, out[1].ItemID)
+	}
+
+	// offset=2,limit=2 → itemC, itemB
+	out, err = s.ListMetrics(ctx, ListFilter{Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatalf("ListMetrics offset: %v", err)
+	}
+	if len(out) != 2 || out[0].ItemID != "itemC" || out[1].ItemID != "itemB" {
+		t.Errorf("offset paging got %v", out)
+	}
+
+	// total via CountMetrics
+	n, err := s.CountMetrics(ctx, ListFilter{Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatalf("CountMetrics: %v", err)
+	}
+	if n != 5 {
+		t.Errorf("CountMetrics=%d, want 5", n)
+	}
+}
+
+func TestListMetrics_Filters(t *testing.T) {
+	s := openMemoryStore(t)
+	rows := []Row{
+		sampleRow("a", "owner/x", "feat", "In review", 0, 100, 0),
+		sampleRow("b", "owner/x", "fix", "In review", 0, 100, 0),
+		sampleRow("c", "owner/y", "feat", "In review", 0, 100, 0),
+	}
+	rows[2].Model = "claude-opus-4-7"
+	rows[0].StartedAt = "2025-04-30T10:00:00+09:00"
+	rows[1].StartedAt = "2025-05-04T10:00:00+09:00"
+	rows[2].StartedAt = "2025-05-05T10:00:00+09:00"
+	seedRows(t, s, rows)
+
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		f    ListFilter
+		want []string
+	}{
+		{"repo", ListFilter{Repo: "owner/x"}, []string{"b", "a"}},
+		{"kind", ListFilter{IssueKind: "feat"}, []string{"c", "a"}},
+		{"model", ListFilter{Model: "claude-opus-4-7"}, []string{"c"}},
+		{"from", ListFilter{From: "2025-05-01T00:00:00+09:00"}, []string{"c", "b"}},
+		{"to", ListFilter{To: "2025-05-05T00:00:00+09:00"}, []string{"b", "a"}},
+		{"range", ListFilter{From: "2025-05-01T00:00:00+09:00", To: "2025-05-05T00:00:00+09:00"}, []string{"b"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := s.ListMetrics(ctx, c.f)
+			if err != nil {
+				t.Fatalf("ListMetrics: %v", err)
+			}
+			if len(out) != len(c.want) {
+				t.Fatalf("len=%d, want %d (%v)", len(out), len(c.want), c.want)
+			}
+			for i, want := range c.want {
+				if out[i].ItemID != want {
+					t.Errorf("[%d] = %q, want %q", i, out[i].ItemID, want)
+				}
+			}
+		})
+	}
+}
+
+func TestGetMetric(t *testing.T) {
+	s := openMemoryStore(t)
+	r := sampleRow("item1", "owner/repo", "feat", "In review", 0, 1000, 500)
+	r.CacheRead = 200
+	seedRows(t, s, []Row{r})
+
+	got, err := s.GetMetric(context.Background(), "item1")
+	if err != nil {
+		t.Fatalf("GetMetric: %v", err)
+	}
+	if got.ItemID != "item1" || got.InputTokens != 1000 || got.OutputTokens != 500 || got.CacheRead != 200 {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestGetMetric_NoRows(t *testing.T) {
+	s := openMemoryStore(t)
+	_, err := s.GetMetric(context.Background(), "absent")
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("err = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestAggregateByDay_SUM(t *testing.T) {
+	s := openMemoryStore(t)
+	// Two rows on day1, one on day2.
+	r1 := sampleRow("a", "owner/r", "feat", "In review", 0, 1000, 500)
+	r1.CacheRead = 100
+	r1.CacheWrite = 50
+	r1.StartedAt = "2025-05-04T08:00:00+09:00"
+
+	r2 := sampleRow("b", "owner/r", "fix", "In review", 0, 200, 100)
+	r2.StartedAt = "2025-05-04T09:00:00+09:00"
+
+	r3 := sampleRow("c", "owner/r", "feat", "In review", 0, 300, 150)
+	r3.CacheRead = 10
+	r3.StartedAt = "2025-05-05T10:00:00+09:00"
+	seedRows(t, s, []Row{r1, r2, r3})
+
+	got, err := s.AggregateByDay(context.Background(), AggregateFilter{})
+	if err != nil {
+		t.Fatalf("AggregateByDay: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len=%d, want 2", len(got))
+	}
+	// ORDER BY key ascending → 2025-05-04 first.
+	day1, day2 := got[0], got[1]
+	if day1.Key != "2025-05-04" || day1.Runs != 2 {
+		t.Errorf("day1 = %+v", day1)
+	}
+	if day1.InputTokens != 1200 || day1.OutputTokens != 600 || day1.CacheRead != 100 || day1.CacheWrite != 50 {
+		t.Errorf("day1 sums wrong: %+v", day1)
+	}
+	if day2.Key != "2025-05-05" || day2.Runs != 1 || day2.InputTokens != 300 || day2.OutputTokens != 150 {
+		t.Errorf("day2 = %+v", day2)
+	}
+}
+
+func TestAggregateByModel_AndRepo(t *testing.T) {
+	s := openMemoryStore(t)
+	r1 := sampleRow("a", "owner/x", "feat", "In review", 0, 100, 50)
+	r2 := sampleRow("b", "owner/x", "fix", "In review", 0, 200, 100)
+	r3 := sampleRow("c", "owner/y", "feat", "In review", 0, 300, 150)
+	r3.Model = "claude-opus-4-7"
+	seedRows(t, s, []Row{r1, r2, r3})
+
+	byModel, err := s.AggregateByModel(context.Background(), AggregateFilter{})
+	if err != nil {
+		t.Fatalf("AggregateByModel: %v", err)
+	}
+	if len(byModel) != 2 {
+		t.Fatalf("len=%d, want 2", len(byModel))
+	}
+	// keys sorted asc: claude-opus-4-7, claude-sonnet-4-6
+	if byModel[0].Key != "claude-opus-4-7" || byModel[0].InputTokens != 300 {
+		t.Errorf("opus row = %+v", byModel[0])
+	}
+	if byModel[1].Key != "claude-sonnet-4-6" || byModel[1].InputTokens != 300 {
+		t.Errorf("sonnet row = %+v", byModel[1])
+	}
+
+	byRepo, err := s.AggregateByRepo(context.Background(), AggregateFilter{})
+	if err != nil {
+		t.Fatalf("AggregateByRepo: %v", err)
+	}
+	if len(byRepo) != 2 {
+		t.Fatalf("len=%d, want 2", len(byRepo))
+	}
+	if byRepo[0].Key != "owner/x" || byRepo[0].InputTokens != 300 || byRepo[0].OutputTokens != 150 {
+		t.Errorf("repo x = %+v", byRepo[0])
+	}
+}
+
+func TestAggregate_Empty(t *testing.T) {
+	s := openMemoryStore(t)
+	got, err := s.AggregateByDay(context.Background(), AggregateFilter{})
+	if err != nil {
+		t.Fatalf("AggregateByDay: %v", err)
+	}
+	if got == nil || len(got) != 0 {
+		t.Errorf("want non-nil empty slice, got %v", got)
+	}
+}

@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"symphony/internal/config"
+	"symphony/internal/metrics"
 	"symphony/internal/static"
 )
 
@@ -23,9 +27,15 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
+	api, err := openMetricsAPI(ctx)
+	if err != nil {
+		return err
+	}
+	defer api.close()
+
 	srv := &http.Server{
 		Addr:         cfg.Addr,
-		Handler:      Routes(static.Handler()),
+		Handler:      Routes(static.Handler(), api.api),
 		ReadTimeout:  cfg.ReadTimeout,
 		WriteTimeout: cfg.WriteTimeout,
 		IdleTimeout:  cfg.IdleTimeout,
@@ -51,6 +61,50 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 	case err := <-errCh:
 		return err
 	}
+}
+
+// metricsResources is the lifecycle wrapper for the read-only metrics DB
+// handle and the API struct. We own Close here so server.Run can defer
+// cleanup in one line regardless of whether the DB existed at startup.
+type metricsResources struct {
+	api   *MetricsAPI
+	store *metrics.Store // may be nil when the DB file does not exist yet
+}
+
+func (m *metricsResources) close() {
+	if m == nil || m.store == nil {
+		return
+	}
+	_ = m.store.Close()
+}
+
+// openMetricsAPI resolves the standard ~/.config/symphony paths and opens
+// metrics.db in read-only mode. A missing DB is not an error — the API will
+// serve empty responses (DoD #7) until the daemon writes the first row.
+//
+// Note: this hard-codes the path under $HOME. Moving the data root to
+// SYMPHONY_HOME or similar is tracked separately; doing it here would
+// expand #7's scope into config plumbing.
+func openMetricsAPI(ctx context.Context) (*metricsResources, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home dir: %w", err)
+	}
+	dbPath := filepath.Join(home, ".config", "symphony", "metrics.db")
+	logsDir := filepath.Join(home, ".config", "symphony", "logs")
+
+	store, err := metrics.OpenReadOnly(dbPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			slog.InfoContext(ctx, "metrics db not present; API will return empty data until daemon writes", "path", dbPath)
+			return &metricsResources{api: &MetricsAPI{Store: nil, LogsDir: logsDir}}, nil
+		}
+		return nil, fmt.Errorf("open metrics db: %w", err)
+	}
+	return &metricsResources{
+		api:   &MetricsAPI{Store: store, LogsDir: logsDir},
+		store: store,
+	}, nil
 }
 
 // validateAddr rejects non-loopback bind addresses. Issue #6 "やってはいけ
