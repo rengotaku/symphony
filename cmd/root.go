@@ -26,8 +26,10 @@ var rootCmd = &cobra.Command{
 	Use:   "symphony",
 	Short: "GitHub Projects v2 daemon for automated Claude agent dispatch",
 	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-		// version does not need config.
-		if cmd.Name() == "version" || cmd.Name() == "logs" {
+		// version does not need config; logs reads its own state; web runs
+		// without GitHub credentials and loads its own [web] config inside
+		// the subcommand (see internal/config.LoadWeb).
+		if cmd.Name() == "version" || cmd.Name() == "logs" || cmd.Name() == "web" {
 			return nil
 		}
 		c, err := config.Load(cmd.Context())
@@ -59,6 +61,7 @@ func init() {
 	rootCmd.AddCommand(statusCmd())
 	rootCmd.AddCommand(statsCmd())
 	rootCmd.AddCommand(logsCmd())
+	rootCmd.AddCommand(webCmd())
 }
 
 // Execute runs the root command with a background context.

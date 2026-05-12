@@ -188,6 +188,13 @@ type tomlFile struct {
 		Name                    string            `toml:"bot_name"`
 		ProjectStatusProcessing string            `toml:"project_status_processing"`
 	} `toml:"bot"`
+	Web struct {
+		Addr            string `toml:"addr"`
+		ShutdownTimeout string `toml:"shutdown_timeout"`
+		ReadTimeout     string `toml:"read_timeout"`
+		WriteTimeout    string `toml:"write_timeout"`
+		IdleTimeout     string `toml:"idle_timeout"`
+	} `toml:"web"`
 }
 
 // DefaultBotModels returns the built-in alias → full Claude model ID map
