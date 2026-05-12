@@ -14,10 +14,10 @@ export function Layout() {
     <div className="flex min-h-screen flex-col bg-background">
       <header className="bg-primary text-primary-foreground shadow">
         <div className="mx-auto flex h-14 max-w-5xl items-center px-4">
-          <span className="mr-6 text-lg font-semibold">React SPA</span>
+          <span className="mr-6 text-lg font-semibold">Symphony</span>
           <nav className="flex items-center gap-1">
             <NavLink to="/" end className={navLinkClass}>
-              Home
+              Runs
             </NavLink>
           </nav>
         </div>

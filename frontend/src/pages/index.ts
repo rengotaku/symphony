@@ -1,2 +1,3 @@
-export { HomePage } from "./HomePage";
+export { MetricsListPage } from "./MetricsListPage";
+export { MetricsDetailPage } from "./MetricsDetailPage";
 export { NotFoundPage } from "./NotFoundPage";

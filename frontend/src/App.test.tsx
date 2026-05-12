@@ -3,13 +3,13 @@ import { describe, it, expect } from "vitest";
 import App from "./App";
 
 describe("App", () => {
-  it("renders home page by default", () => {
+  it("renders the runs page title by default", async () => {
     render(<App />);
-    expect(screen.getByText("React SPA Boilerplate")).toBeInTheDocument();
+    expect(await screen.findByText("Run history")).toBeInTheDocument();
   });
 
-  it("shows navigation links", () => {
+  it("shows the Runs navigation link", () => {
     render(<App />);
-    expect(screen.getByRole("link", { name: "Home" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Runs" })).toBeInTheDocument();
   });
 });
