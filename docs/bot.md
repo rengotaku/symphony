@@ -120,11 +120,48 @@ Each thread has a rolling 24-hour window with a per-thread turn cap
 either is exceeded, the dispatcher posts a one-off warning and skips
 further mentions on that thread until the window rolls over.
 
-> **#30 follow-up:** the current cap counters are mode-agnostic. PR Ops
-> turns are expected to consume an order of magnitude more input tokens
-> than Q&A turns (code reading, CI log inspection), so the caps will need
-> per-mode counters and per-mode limits. That schema migration is out of
-> scope for the foundation PR and tracked separately.
+### Per-mode buckets (#60)
+
+Counters accumulate independently per `(thread, mode)` bucket so a PR Ops
+turn (which can consume an order of magnitude more input tokens than a
+Q&A turn) does not drain the Issue Ops or Q&A budget on the same thread,
+and vice-versa. Three buckets exist: `qa` (synthesized events / legacy
+fallback), `issue_ops` (Backlog), and `pr_ops` (In Review). Rows are
+stored in the `bot_quota` SQLite table keyed on `(thread_key, mode)`.
+The schema is migrated idempotently — opening an existing metrics DB
+issues `CREATE TABLE IF NOT EXISTS bot_quota`, and the legacy
+`bot_threads` cap columns remain in place for back-compat (they are no
+longer read at runtime).
+
+Each bucket has its own one-shot warning flag, so a thread that has
+exhausted its PR Ops turn budget still gets a fresh warning the first
+time its Issue Ops bucket exceeds the cap.
+
+### Per-mode overrides
+
+The defaults are mode-agnostic. To tighten one mode without touching
+the others, set the corresponding env var (`SYMPHONY_BOT_<MODE>_*`) or
+the matching key under `[bot]` in `~/.config/symphony/config.toml`:
+
+| Env / TOML | Effect |
+|------------|--------|
+| `SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW` / `qa_max_turns_per_window` | Override `MaxTurns` for the `qa` bucket only |
+| `SYMPHONY_BOT_QA_TOKEN_CAP_INPUT` / `qa_token_cap_input` | Override input-token cap for `qa` only |
+| `SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT` / `qa_token_cap_output` | Override output-token cap for `qa` only |
+| `SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW` / `issue_ops_max_turns_per_window` | Override turn cap for `issue_ops` only |
+| `SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT` / `issue_ops_token_cap_input` | Override input-token cap for `issue_ops` only |
+| `SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT` / `issue_ops_token_cap_output` | Override output-token cap for `issue_ops` only |
+| `SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW` / `pr_ops_max_turns_per_window` | Override turn cap for `pr_ops` only |
+| `SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT` / `pr_ops_token_cap_input` | Override input-token cap for `pr_ops` only |
+| `SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT` / `pr_ops_token_cap_output` | Override output-token cap for `pr_ops` only |
+
+Any per-mode value left unset (zero) falls back to the existing
+mode-agnostic cap (`SYMPHONY_BOT_MAX_TURNS_PER_WINDOW` /
+`SYMPHONY_BOT_TOKEN_CAP_INPUT` / `SYMPHONY_BOT_TOKEN_CAP_OUTPUT`), so an
+operator who has only configured the base knobs keeps the pre-#60
+behaviour. Cooldown (`SYMPHONY_BOT_COOLDOWN`) and rolling-window width
+(`SYMPHONY_BOT_TURN_WINDOW`) stay shared across modes — they are
+properties of the thread, not of the operational mode.
 
 ## Credential model
 

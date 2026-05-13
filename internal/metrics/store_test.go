@@ -2,8 +2,60 @@ package metrics
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 )
+
+// TestStore_BotQuota_MigrationIdempotent guards #60's schema migration.
+// Opening the same file twice must succeed (CREATE TABLE IF NOT EXISTS),
+// preserve any rows that already lived in bot_quota, and end with the
+// composite primary key (thread_key, mode) intact.
+func TestStore_BotQuota_MigrationIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+
+	// First Open creates the schema.
+	s1, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open #1: %v", err)
+	}
+	// Seed a row so we can confirm reopen does not blow it away.
+	_, err = s1.DB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
+		"o/r#1", "issue_ops", 3)
+	if err != nil {
+		t.Fatalf("seed bot_quota: %v", err)
+	}
+	_ = s1.Close()
+
+	// Second Open must not error and must preserve the row.
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open #2 (idempotency): %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	var turns int
+	row := s2.DB().QueryRow(`SELECT turns_in_window FROM bot_quota WHERE thread_key = ? AND mode = ?`,
+		"o/r#1", "issue_ops")
+	if err := row.Scan(&turns); err != nil {
+		t.Fatalf("read seeded row: %v", err)
+	}
+	if turns != 3 {
+		t.Errorf("turns_in_window = %d, want 3 (reopen must preserve rows)", turns)
+	}
+
+	// The composite primary key must reject a duplicate (thread_key, mode).
+	_, err = s2.DB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
+		"o/r#1", "issue_ops", 99)
+	if err == nil {
+		t.Fatal("expected primary key conflict on duplicate (thread_key, mode); got nil")
+	}
+
+	// A different mode for the same thread must coexist (independent buckets).
+	if _, err := s2.DB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
+		"o/r#1", "pr_ops", 5); err != nil {
+		t.Fatalf("insert pr_ops bucket for same thread: %v", err)
+	}
+}
 
 // openMemoryStore は :memory: SQLite でテスト用 Store を開く。
 func openMemoryStore(t *testing.T) *Store {

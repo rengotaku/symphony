@@ -14,7 +14,7 @@ import (
 // is allowed.
 func TestCostCap_Allow_BelowThreshold(t *testing.T) {
 	c := DefaultCostCap()
-	d := c.Check(ThreadState{
+	d := c.Check(QuotaState{
 		TotalInputTokens:  100_000,
 		TotalOutputTokens: 50_000,
 	})
@@ -25,7 +25,7 @@ func TestCostCap_Allow_BelowThreshold(t *testing.T) {
 // notice the first time the cap is exceeded (CostCapNotifiedAt is zero).
 func TestCostCap_NotifyOnFirstBreach(t *testing.T) {
 	c := DefaultCostCap()
-	d := c.Check(ThreadState{
+	d := c.Check(QuotaState{
 		TotalInputTokens: DefaultBotTokenCapInput,
 	})
 	assert.Equal(t, CostCapSkipNotify, d.Action)
@@ -36,7 +36,7 @@ func TestCostCap_NotifyOnFirstBreach(t *testing.T) {
 // dispatcher's log fields show which limit fired.
 func TestCostCap_OutputBreachIsLabelled(t *testing.T) {
 	c := DefaultCostCap()
-	d := c.Check(ThreadState{
+	d := c.Check(QuotaState{
 		TotalOutputTokens: DefaultBotTokenCapOutput + 1,
 	})
 	assert.Equal(t, CostCapSkipNotify, d.Action)
@@ -47,7 +47,7 @@ func TestCostCap_OutputBreachIsLabelled(t *testing.T) {
 // CostCapSkipSilent so the dispatcher does not double-post.
 func TestCostCap_SilentAfterNotify(t *testing.T) {
 	c := DefaultCostCap()
-	d := c.Check(ThreadState{
+	d := c.Check(QuotaState{
 		TotalInputTokens:  DefaultBotTokenCapInput,
 		CostCapNotifiedAt: time.Now(),
 	})
@@ -58,7 +58,7 @@ func TestCostCap_SilentAfterNotify(t *testing.T) {
 // fires (used by tests that want to exercise other dispatch paths).
 func TestCostCap_DisabledWhenZero(t *testing.T) {
 	c := CostCap{}
-	d := c.Check(ThreadState{
+	d := c.Check(QuotaState{
 		TotalInputTokens:  10_000_000,
 		TotalOutputTokens: 10_000_000,
 	})
@@ -90,13 +90,50 @@ func TestCostCap_FromConfig_FallsBackOnZero(t *testing.T) {
 // triage from the GitHub UI alone.
 func TestCostCap_FormatNotice_ContainsActuals(t *testing.T) {
 	c := DefaultCostCap()
-	state := ThreadState{
+	state := QuotaState{
 		TotalInputTokens:  600_000,
 		TotalOutputTokens: 50_000,
 	}
 	body := FormatCostCapNotice(c, state)
 	assert.Contains(t, body, "600000")
 	assert.Contains(t, body, "500000")
+}
+
+// TestCostCapsByMode_FallsBackToModeAgnostic mirrors the throttle
+// fallback test for the token cap: per-mode zero must defer to the
+// existing mode-agnostic cap so operators who only set the base get
+// uniform behavior across every QuotaMode.
+func TestCostCapsByMode_FallsBackToModeAgnostic(t *testing.T) {
+	cfg := &config.Config{
+		BotTokenCapInput:  1_111,
+		BotTokenCapOutput: 222,
+	}
+	m := CostCapsByMode(cfg)
+	for _, mode := range []QuotaMode{QuotaModeQA, QuotaModeIssueOps, QuotaModePROps} {
+		assert.Equal(t, int64(1_111), m[mode].InputTokens, "mode %s must inherit base InputTokens", mode)
+		assert.Equal(t, int64(222), m[mode].OutputTokens, "mode %s must inherit base OutputTokens", mode)
+	}
+}
+
+// TestCostCapsByMode_PerModeOverridesOnly asserts the override scope is
+// the single mode that supplied it.
+func TestCostCapsByMode_PerModeOverridesOnly(t *testing.T) {
+	cfg := &config.Config{
+		BotTokenCapInput:          500_000,
+		BotTokenCapOutput:         100_000,
+		BotPROpsTokenCapInput:     50_000,
+		BotIssueOpsTokenCapOutput: 25_000,
+	}
+	m := CostCapsByMode(cfg)
+	// Base survives where no override exists.
+	assert.Equal(t, int64(500_000), m[QuotaModeQA].InputTokens)
+	assert.Equal(t, int64(100_000), m[QuotaModeQA].OutputTokens)
+	// Issue Ops overrides OUTPUT only; input stays on base.
+	assert.Equal(t, int64(500_000), m[QuotaModeIssueOps].InputTokens)
+	assert.Equal(t, int64(25_000), m[QuotaModeIssueOps].OutputTokens)
+	// PR Ops overrides INPUT only; output stays on base.
+	assert.Equal(t, int64(50_000), m[QuotaModePROps].InputTokens)
+	assert.Equal(t, int64(100_000), m[QuotaModePROps].OutputTokens)
 }
 
 // TestCostCap_Validate guards the validator.

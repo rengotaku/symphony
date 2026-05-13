@@ -163,6 +163,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		Guard:                   threads,
 		Throttle:                bot.ThrottleFromConfig(cfg),
 		CostCap:                 bot.CostCapFromConfig(cfg),
+		Throttles:               bot.ThrottlesByMode(cfg),
+		CostCaps:                bot.CostCapsByMode(cfg),
 		ProjectStatus:           botProjects,
 		ProjectID:               cfg.ProjectID,
 		StatusFieldID:           cfg.StatusFieldID,

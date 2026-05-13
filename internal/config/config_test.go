@@ -557,6 +557,112 @@ opus = ""
 	assert.Equal(t, []string{"sonnet"}, cfg.BotModelAliases())
 }
 
+// TestLoad_BotPerModeCaps_Defaults asserts the per-mode override fields
+// (#60) stay zero when neither env nor toml provide a value. Zero is the
+// sentinel the dispatcher reads as "fall back to the mode-agnostic cap",
+// so the existing `max_turns_per_window` knob still drives every mode by
+// default — the back-compat guarantee in #60's acceptance criteria.
+func TestLoad_BotPerModeCaps_Defaults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	for _, k := range []string{
+		"SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_QA_TOKEN_CAP_INPUT", "SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT",
+		"SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT",
+		"SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT", "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT",
+	} {
+		require.NoError(t, os.Unsetenv(k))
+	}
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 0, cfg.BotQAMaxTurnsPerWindow, "unset per-mode override must remain zero")
+	assert.Equal(t, int64(0), cfg.BotQATokenCapInput)
+	assert.Equal(t, int64(0), cfg.BotQATokenCapOutput)
+	assert.Equal(t, 0, cfg.BotIssueOpsMaxTurnsPerWindow)
+	assert.Equal(t, int64(0), cfg.BotIssueOpsTokenCapInput)
+	assert.Equal(t, int64(0), cfg.BotIssueOpsTokenCapOutput)
+	assert.Equal(t, 0, cfg.BotPROpsMaxTurnsPerWindow)
+	assert.Equal(t, int64(0), cfg.BotPROpsTokenCapInput)
+	assert.Equal(t, int64(0), cfg.BotPROpsTokenCapOutput)
+}
+
+// TestLoad_BotPerModeCaps_FromEnv confirms each per-mode override is
+// wired to its own env var so an operator can tighten one mode without
+// touching the others.
+func TestLoad_BotPerModeCaps_FromEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW", "7")
+	t.Setenv("SYMPHONY_BOT_QA_TOKEN_CAP_INPUT", "111")
+	t.Setenv("SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT", "222")
+	t.Setenv("SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW", "8")
+	t.Setenv("SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT", "333")
+	t.Setenv("SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT", "444")
+	t.Setenv("SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW", "9")
+	t.Setenv("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT", "555")
+	t.Setenv("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT", "666")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 7, cfg.BotQAMaxTurnsPerWindow)
+	assert.Equal(t, int64(111), cfg.BotQATokenCapInput)
+	assert.Equal(t, int64(222), cfg.BotQATokenCapOutput)
+	assert.Equal(t, 8, cfg.BotIssueOpsMaxTurnsPerWindow)
+	assert.Equal(t, int64(333), cfg.BotIssueOpsTokenCapInput)
+	assert.Equal(t, int64(444), cfg.BotIssueOpsTokenCapOutput)
+	assert.Equal(t, 9, cfg.BotPROpsMaxTurnsPerWindow)
+	assert.Equal(t, int64(555), cfg.BotPROpsTokenCapInput)
+	assert.Equal(t, int64(666), cfg.BotPROpsTokenCapOutput)
+}
+
+// TestLoad_BotPerModeCaps_FromTomlFile mirrors the env test for TOML so
+// operators can pin per-mode caps via config.toml without exporting nine
+// new env vars in their service unit.
+func TestLoad_BotPerModeCaps_FromTomlFile(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot]
+qa_max_turns_per_window = 7
+qa_token_cap_input = 111
+qa_token_cap_output = 222
+issue_ops_max_turns_per_window = 8
+issue_ops_token_cap_input = 333
+issue_ops_token_cap_output = 444
+pr_ops_max_turns_per_window = 9
+pr_ops_token_cap_input = 555
+pr_ops_token_cap_output = 666
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	for _, k := range []string{
+		"SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_QA_TOKEN_CAP_INPUT", "SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT",
+		"SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT",
+		"SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT", "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT",
+	} {
+		require.NoError(t, os.Unsetenv(k))
+	}
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 7, cfg.BotQAMaxTurnsPerWindow)
+	assert.Equal(t, int64(111), cfg.BotQATokenCapInput)
+	assert.Equal(t, int64(222), cfg.BotQATokenCapOutput)
+	assert.Equal(t, 8, cfg.BotIssueOpsMaxTurnsPerWindow)
+	assert.Equal(t, int64(333), cfg.BotIssueOpsTokenCapInput)
+	assert.Equal(t, int64(444), cfg.BotIssueOpsTokenCapOutput)
+	assert.Equal(t, 9, cfg.BotPROpsMaxTurnsPerWindow)
+	assert.Equal(t, int64(555), cfg.BotPROpsTokenCapInput)
+	assert.Equal(t, int64(666), cfg.BotPROpsTokenCapOutput)
+}
+
 func TestLoad_RunnerInvalidTomlFallsBack(t *testing.T) {
 	// Negative / zero / unparseable values are silently ignored so the env
 	// default remains in place. This protects against accidental misconfig.

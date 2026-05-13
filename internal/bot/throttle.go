@@ -12,6 +12,9 @@ import (
 // Throttle. Zero / negative values fall back to the spec defaults so an
 // operator who only overrides one field does not unintentionally disable
 // the others.
+//
+// This is the mode-agnostic constructor; see ThrottlesByMode for the
+// per-mode (#60) version that the dispatcher consumes.
 func ThrottleFromConfig(cfg *config.Config) Throttle {
 	t := DefaultThrottle()
 	if cfg == nil {
@@ -27,6 +30,41 @@ func ThrottleFromConfig(cfg *config.Config) Throttle {
 		t.WindowWidth = cfg.BotTurnWindow
 	}
 	return t
+}
+
+// ThrottlesByMode builds the per-mode Throttle map the dispatcher uses to
+// gate cap counters by Mode. The base (mode-agnostic) Throttle is taken
+// from ThrottleFromConfig; per-mode `..._max_turns_per_window` overrides
+// only the MaxTurns field. Cooldown and WindowWidth stay shared so a tight
+// cooldown does not silently fragment by mode.
+//
+// All three QuotaModes are always populated so callers never have to
+// nil-check on map miss.
+func ThrottlesByMode(cfg *config.Config) map[QuotaMode]Throttle {
+	base := ThrottleFromConfig(cfg)
+	out := map[QuotaMode]Throttle{
+		QuotaModeQA:       base,
+		QuotaModeIssueOps: base,
+		QuotaModePROps:    base,
+	}
+	if cfg == nil {
+		return out
+	}
+	for _, p := range []struct {
+		mode QuotaMode
+		max  int
+	}{
+		{QuotaModeQA, cfg.BotQAMaxTurnsPerWindow},
+		{QuotaModeIssueOps, cfg.BotIssueOpsMaxTurnsPerWindow},
+		{QuotaModePROps, cfg.BotPROpsMaxTurnsPerWindow},
+	} {
+		if p.max > 0 {
+			t := out[p.mode]
+			t.MaxTurns = p.max
+			out[p.mode] = t
+		}
+	}
+	return out
 }
 
 // Throttle gates per-thread Q&A invocations against a short-burst cooldown
@@ -101,7 +139,7 @@ type ThrottleDecision struct {
 //
 // Cooldown is checked against LastResponseAt only; LastPolledAt is the
 // cursor for the comment poller and unrelated.
-func (t Throttle) Check(state ThreadState, now time.Time) ThrottleDecision {
+func (t Throttle) Check(state QuotaState, now time.Time) ThrottleDecision {
 	if t.Cooldown > 0 && !state.LastResponseAt.IsZero() {
 		if now.Sub(state.LastResponseAt) < t.Cooldown {
 			return ThrottleDecision{
