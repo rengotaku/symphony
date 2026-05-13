@@ -143,7 +143,47 @@ function applyFilters(
   return { filtered: slice, limit, offset, total: filtered.length };
 }
 
+export interface MockActiveRun {
+  run_id: string;
+  item_id: string;
+  started_at: string;
+  log_file: string;
+  log_modified_at: string;
+}
+
+export const mockActiveRuns: MockActiveRun[] = [
+  {
+    run_id: "PVTI_abc-1778444770",
+    item_id: "PVTI_abc",
+    started_at: "2026-05-13T07:26:10Z",
+    log_file: "/home/u/.config/symphony/logs/PVTI_abc-1778444770.log",
+    log_modified_at: "2026-05-13T07:29:40Z",
+  },
+];
+
+export const mockHeartbeat = {
+  ts: "2026-05-13T07:29:00Z",
+  elapsed_min: 5,
+  modified: 2,
+  tools: 12,
+  last_tool: "Bash",
+  api: 4,
+  phase: "writing",
+};
+
 export const handlers = [
+  http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: mockActiveRuns })),
+
+  http.get(`${API_BASE}/api/runs/:runId/heartbeat`, ({ params }) => {
+    if (params.runId === "missing") {
+      return HttpResponse.json(
+        { error: { code: "NOT_FOUND", message: "no heartbeat recorded yet" } },
+        { status: 404 }
+      );
+    }
+    return HttpResponse.json({ data: mockHeartbeat });
+  }),
+
   http.get(`${API_BASE}/api/metrics`, ({ request }) => {
     const url = new URL(request.url);
     const { filtered, limit, offset, total } = applyFilters(mockMetrics, url);

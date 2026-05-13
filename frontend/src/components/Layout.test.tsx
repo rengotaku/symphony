@@ -12,6 +12,7 @@ describe("Layout", () => {
     );
 
     expect(screen.getByRole("link", { name: "Runs" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Live" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Charts" })).toBeInTheDocument();
   });
 
