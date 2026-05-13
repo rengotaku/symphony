@@ -14,11 +14,17 @@ export const apiClient = ky.create({
         const { response } = error;
         if (response) {
           try {
-            const body = await response.json();
-            const message =
-              (body as { message?: string; error?: string }).message ||
-              (body as { error?: string }).error ||
-              error.message;
+            const body = (await response.json()) as {
+              message?: string;
+              error?: string | { message?: string };
+            };
+            const nestedError =
+              typeof body.error === "object" && body.error !== null
+                ? body.error.message
+                : typeof body.error === "string"
+                  ? body.error
+                  : undefined;
+            const message = body.message || nestedError || error.message;
             logger.error(`API ${response.url} failed: ${response.status}`, message);
             error.message = message;
           } catch {

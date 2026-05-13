@@ -2,95 +2,97 @@ import { http, HttpResponse } from "msw";
 
 const API_BASE = "http://localhost:8080";
 
-export const mockUsers = [
+interface MockMetric {
+  item_id: string;
+  issue_url: string;
+  repo: string;
+  issue_kind: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  duration_sec: number;
+  exit_code: number;
+  status: string;
+  started_at: string;
+  finished_at: string;
+}
+
+export const mockMetrics: MockMetric[] = [
   {
-    id: "1",
-    name: "John Doe",
-    email: "john@example.com",
-    createdAt: "2024-01-01T00:00:00Z",
-    updatedAt: "2024-01-01T00:00:00Z",
+    item_id: "PVTI_1",
+    issue_url: "https://github.com/rengotaku/symphony/issues/9",
+    repo: "rengotaku/symphony",
+    issue_kind: "feature",
+    model: "claude-sonnet-4-6",
+    input_tokens: 12345,
+    output_tokens: 678,
+    cache_read: 0,
+    cache_write: 4096,
+    duration_sec: 75,
+    exit_code: 0,
+    status: "In review",
+    started_at: "2026-05-12T10:00:00Z",
+    finished_at: "2026-05-12T10:01:15Z",
   },
   {
-    id: "2",
-    name: "Jane Smith",
-    email: "jane@example.com",
-    createdAt: "2024-01-02T00:00:00Z",
-    updatedAt: "2024-01-02T00:00:00Z",
+    item_id: "PVTI_2",
+    issue_url: "https://github.com/rengotaku/symphony/issues/8",
+    repo: "rengotaku/symphony",
+    issue_kind: "bug",
+    model: "claude-sonnet-4-6",
+    input_tokens: 9876,
+    output_tokens: 543,
+    cache_read: 1024,
+    cache_write: 2048,
+    duration_sec: 30,
+    exit_code: 1,
+    status: "Failed",
+    started_at: "2026-05-11T09:00:00Z",
+    finished_at: "2026-05-11T09:00:30Z",
   },
 ];
 
-export const MOCK_VALID_EMAIL = "user@example.com";
-export const MOCK_VALID_PASSWORD = "password123";
-export const MOCK_TOKEN = "mock-jwt-token";
+function applyFilters(
+  rows: MockMetric[],
+  url: URL
+): { filtered: MockMetric[]; limit: number; offset: number; total: number } {
+  const repo = url.searchParams.get("repo") ?? "";
+  const kind = url.searchParams.get("issue_kind") ?? "";
+  const model = url.searchParams.get("model") ?? "";
+  const limit = Number(url.searchParams.get("limit") ?? 50);
+  const offset = Number(url.searchParams.get("offset") ?? 0);
+  const filtered = rows.filter((row) => {
+    if (repo && row.repo !== repo) return false;
+    if (kind && row.issue_kind !== kind) return false;
+    if (model && row.model !== model) return false;
+    return true;
+  });
+  const slice = filtered.slice(offset, offset + limit);
+  return { filtered: slice, limit, offset, total: filtered.length };
+}
 
 export const handlers = [
-  http.post(`${API_BASE}/api/v1/auth/login`, async ({ request }) => {
-    const body = (await request.json()) as { email: string; password: string };
-    if (body.email === MOCK_VALID_EMAIL && body.password === MOCK_VALID_PASSWORD) {
-      return HttpResponse.json({ token: MOCK_TOKEN });
-    }
-    return HttpResponse.json({ error: "invalid credentials" }, { status: 401 });
-  }),
-
-  http.get(`${API_BASE}/api/v1/users`, () => {
-    return HttpResponse.json(mockUsers);
-  }),
-
-  http.get(`${API_BASE}/api/v1/users/:id`, ({ params }) => {
-    const user = mockUsers.find((u) => u.id === params.id);
-    if (!user) {
-      return HttpResponse.json({ error: "User not found" }, { status: 404 });
-    }
-    return HttpResponse.json(user);
-  }),
-
-  http.post(`${API_BASE}/api/v1/users`, async ({ request }) => {
-    const body = (await request.json()) as {
-      name: string;
-      email: string;
-      password: string;
-    };
-    if (!body.password || body.password.length < 8) {
-      return HttpResponse.json(
-        { error: "password must be at least 8 characters" },
-        { status: 400 }
-      );
-    }
-    const newUser = {
-      id: "3",
-      name: body.name,
-      email: body.email,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    return HttpResponse.json(newUser, { status: 201 });
-  }),
-
-  http.put(`${API_BASE}/api/v1/users/:id`, async ({ params, request }) => {
-    if (!request.headers.get("Authorization")) {
-      return HttpResponse.json({ error: "unauthorized" }, { status: 401 });
-    }
-    const body = (await request.json()) as { name: string; email: string };
-    const user = mockUsers.find((u) => u.id === params.id);
-    if (!user) {
-      return HttpResponse.json({ error: "User not found" }, { status: 404 });
-    }
+  http.get(`${API_BASE}/api/metrics`, ({ request }) => {
+    const url = new URL(request.url);
+    const { filtered, limit, offset, total } = applyFilters(mockMetrics, url);
     return HttpResponse.json({
-      ...user,
-      name: body.name,
-      email: body.email,
-      updatedAt: new Date().toISOString(),
+      data: filtered,
+      meta: { total, limit, offset },
     });
   }),
 
-  http.delete(`${API_BASE}/api/v1/users/:id`, ({ params, request }) => {
-    if (!request.headers.get("Authorization")) {
-      return HttpResponse.json({ error: "unauthorized" }, { status: 401 });
+  http.get(`${API_BASE}/api/metrics/:itemId`, ({ params }) => {
+    const row = mockMetrics.find((m) => m.item_id === params.itemId);
+    if (!row) {
+      return HttpResponse.json(
+        { error: { code: "NOT_FOUND", message: "metric not found" } },
+        { status: 404 }
+      );
     }
-    const user = mockUsers.find((u) => u.id === params.id);
-    if (!user) {
-      return HttpResponse.json({ error: "User not found" }, { status: 404 });
-    }
-    return new HttpResponse(null, { status: 204 });
+    return HttpResponse.json({
+      data: { ...row, log_file: `~/.config/symphony/logs/${row.item_id}.log` },
+    });
   }),
 ];

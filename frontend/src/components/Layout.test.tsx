@@ -11,7 +11,7 @@ describe("Layout", () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByRole("link", { name: "Home" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Runs" })).toBeInTheDocument();
   });
 
   it("renders header and main sections", () => {
