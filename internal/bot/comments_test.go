@@ -163,7 +163,8 @@ func TestExtractMentions_Filtering(t *testing.T) {
 		{ID: 6, Body: "@symphony\nquestion", User: &CommentUser{Login: "carol"}},                          // kept
 	}
 
-	events := ExtractMentions(thread, comments, 1, aliases, nil)
+	allowed := []string{"alice", "bob", "carol"}
+	events := ExtractMentions(thread, comments, 1, aliases, nil, allowed)
 
 	require.Len(t, events, 2)
 	assert.Equal(t, int64(3), events[0].CommentID)
@@ -234,7 +235,8 @@ func TestExtractMentions_ModelAlias(t *testing.T) {
 		{ID: 13, Body: "@symphony:haiku", User: &CommentUser{Login: "dave"}}, // dropped: unknown suffix
 	}
 
-	events := ExtractMentions(thread, comments, 0, aliases, validModels)
+	allowed := []string{"alice", "bob", "carol", "dave"}
+	events := ExtractMentions(thread, comments, 0, aliases, validModels, allowed)
 
 	require.Len(t, events, 3)
 	assert.Equal(t, "", events[0].ModelAlias)

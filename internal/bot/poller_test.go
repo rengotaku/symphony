@@ -81,6 +81,11 @@ func botTestConfig() *config.Config {
 		BotEnabled:        true,
 		BotPollInterval:   100 * time.Millisecond,
 		BotMentionAliases: []string{"symphony"},
+		// Tests use a fixed set of synthetic logins. List them all so the
+		// #75 allowlist filter does not silent-drop pre-existing fixtures
+		// (which would mask regressions unrelated to authorisation).
+		// Allowlist-specific tests construct their own config to override.
+		BotAllowedAuthors: []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"},
 	}
 }
 

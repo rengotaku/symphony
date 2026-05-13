@@ -96,6 +96,7 @@ mise_trusted_config_paths = [
 #   SYMPHONY_BOT_TOKEN_CAP_INPUT      (例: 500000)
 #   SYMPHONY_BOT_TOKEN_CAP_OUTPUT     (例: 100000)
 #   SYMPHONY_BOT_MENTION_ALIASES        (CSV、例: "symphony,s" / default: "symphony")
+#   SYMPHONY_BOT_ALLOWED_AUTHORS        (CSV、例: "alice,bob" / default: 未設定なら repo owner のみ — fail-secure)
 #   SYMPHONY_BOT_NAME                   (GitHub App の bot login。`[bot]` 接尾辞は付けない。例: "symphony-bot-acme")
 #   SYMPHONY_BOT_PROJECT_STATUS_PROCESSING (Project v2 Status の Processing option ID, 必須)
 #
@@ -104,6 +105,10 @@ mise_trusted_config_paths = [
 #     完全一致した場合のみ trigger する。`@` は配列に書かない（コード側で必ず付与する）。
 #     `@symphony hello` のように同一行に追加文字があれば反応しない。短い alias (`s` 等)
 #     も先頭行 only ルールにより誤爆しない。
+#   - allowed_authors (#75): mention できる GitHub login の allowlist。case-insensitive で
+#     比較し、リスト外のユーザは silent drop される（返信もエラーコメントも出さない）。
+#     未設定 / 空配列の場合は **fail-secure** に倒し、リポジトリ owner のみが許可される。
+#     「空 = 全許可」は意図的に採用しない（第三者によるプロンプトインジェクション対策）。
 #   - bot_name: GitHub App の bot login（`-rengotaku[bot]` のような `[bot]` 接尾辞は
 #     付けない）。Q&A プロンプトのシステムロールに埋め込まれ、Claude が自分の名前として
 #     認識する。env で必ず指定すること（未設定で SYMPHONY_BOT_ENABLED=true にすると
@@ -161,6 +166,7 @@ mise_trusted_config_paths = [
 # token_cap_input = 500000
 # token_cap_output = 100000
 # mention_aliases = ["symphony", "s"]  # `@` を書かない。コード側で必ず付与する
+# allowed_authors = ["rengotaku"]  # 未設定だと repo owner のみ。case-insensitive
 # bot_name = "symphony-bot-acme"  # GitHub App の bot login。`[bot]` 接尾辞は付けない
 # project_status_processing = "ad82d645"  # 8 桁 hex の Status option ID
 #

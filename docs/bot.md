@@ -15,8 +15,40 @@ comments on each item. A comment fires the bot when:
    `@<alias>:<model>` (alias matching is strict; aliases come from
    `SYMPHONY_BOT_MENTION_ALIASES`, default `symphony`).
 4. The author is not the bot itself (bot-authored comments are filtered).
-5. No other mention is currently `Processing` for the same item (#29
+5. The author is on the **author allowlist** (#75 — see below). Anyone
+   off the list is silently dropped before any rate-limit-consuming
+   lookup runs.
+6. No other mention is currently `Processing` for the same item (#29
    exclusive lock).
+
+### Author allowlist (#75)
+
+Anyone on GitHub can comment on a public issue, so without an allowlist
+a third party can fire the bot — and any text they write feeds into a
+prompt the bot then acts on. The allowlist closes that door:
+
+| Setting | Type | Behaviour |
+|---------|------|-----------|
+| `SYMPHONY_BOT_ALLOWED_AUTHORS` (env) | CSV | List of GitHub logins permitted to mention the bot. Env wins over TOML. |
+| `[bot] allowed_authors` (TOML) | array of strings | Same effect as the env var. |
+| _unset (empty)_ | — | **Fail-secure default**: only the repo owner half of `owner/repo` may mention the bot. "Empty = wide open" is intentionally NOT supported. |
+
+Comparison is case-insensitive (GitHub logins are case-insensitive — so
+`Rengotaku` and `rengotaku` are the same person). Whitespace and a
+leading `@` are stripped from each entry, so `["@alice", " bob "]`
+behaves the same as `["alice", "bob"]`.
+
+A mention from an off-list author is **silently dropped**: the bot does
+not reply, does not post a warning, does not transition the Project
+status. The off-list author sees only silence, so a probing third party
+gets no signal that an allowlist exists or that they were rejected.
+This is deliberate — feedback would just turn the bot into an oracle
+for enumerating who is allowed.
+
+The `[bot]` GitHub App identity does **not** need to be on the list —
+the IsBot filter (login `[bot]` suffix or `User.Type == "Bot"`) runs
+before the allowlist check, so the bot still cannot fire on its own
+posts even if the allowlist is misconfigured.
 
 ### Model selection (#55)
 

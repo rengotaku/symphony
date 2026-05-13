@@ -261,6 +261,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		slog.WarnContext(ctx, "bot repos get failed", "repo", repo, "error", err)
 		return
 	}
+	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
 
 	since := cursor.LastPolledAt
 	// First-poll seeding: avoid scanning unbounded history. Issue #31
@@ -323,6 +324,17 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		if !matched {
 			continue
 		}
+		var login string
+		if c.User != nil {
+			login = c.User.Login
+		}
+		// #75: silent-drop comments from authors not in the allowlist
+		// before resolving the parent Issue / Project lookups. Resolving
+		// first would consume rate-limit budget on attacker-driven
+		// traffic and could leak side-channel timing.
+		if !authorAllowed(login, allowedAuthors) {
+			continue
+		}
 		// PR vs Issue: the issues/comments endpoint returns both. For
 		// PR-direct mentions (#37) we resolve to the parent Issue's
 		// ThreadKey so the dispatcher's state (session/worktree/lock)
@@ -331,10 +343,6 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, num, c.IsPullRequest(), SourceKindPRConversation, scope)
 		if !ok {
 			continue
-		}
-		var login string
-		if c.User != nil {
-			login = c.User.Login
 		}
 		ev := MentionEvent{
 			Thread:             stateThread,
@@ -381,6 +389,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		slog.WarnContext(ctx, "bot pulls-stream repos get failed", "repo", repo, "error", err)
 		return
 	}
+	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
 
 	since := cursor.LastPolledAt
 	firstPoll := since.IsZero()
@@ -433,6 +442,16 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		if !matched {
 			continue
 		}
+		var login string
+		if c.User != nil {
+			login = c.User.Login
+		}
+		// #75: silent-drop authors outside the allowlist before parent-
+		// Issue resolution so attacker-driven traffic does not consume
+		// the GraphQL rate limit budget.
+		if !authorAllowed(login, allowedAuthors) {
+			continue
+		}
 		// A review-line comment is always on a PR by construction, so
 		// resolveTopic always takes the PR branch. SourceKind is set to
 		// PR review-line so the prompt builder renders the diff-anchor
@@ -441,10 +460,6 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, num, true, SourceKindPRReviewLine, scope)
 		if !ok {
 			continue
-		}
-		var login string
-		if c.User != nil {
-			login = c.User.Login
 		}
 		ev := MentionEvent{
 			Thread:      stateThread,

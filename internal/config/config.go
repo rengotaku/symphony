@@ -89,6 +89,17 @@ type Config struct {
 	// than spread across config entries. Env override accepts CSV:
 	// SYMPHONY_BOT_MENTION_ALIASES="symphony,s".
 	BotMentionAliases []string `env:"SYMPHONY_BOT_MENTION_ALIASES,default=symphony"`
+	// BotAllowedAuthors is the allowlist of GitHub login names whose
+	// `@<bot>` mentions are honored (#75). Anyone outside the list is
+	// silent-dropped — the bot does not reply, post a warning, or hint
+	// that an allowlist exists, so a third party probing the bot via
+	// prompt-injection sees only silence. An empty list means
+	// "repo-owner only" (fail-secure, resolved at filter time per repo);
+	// the legacy "empty = wide open" interpretation is intentionally NOT
+	// supported. Comparison is case-insensitive at the call site since
+	// GitHub logins are case-insensitive. Env override accepts CSV:
+	// SYMPHONY_BOT_ALLOWED_AUTHORS="alice,bob".
+	BotAllowedAuthors []string `env:"SYMPHONY_BOT_ALLOWED_AUTHORS"`
 	// BotModels maps a mention model alias (the suffix after ":" in
 	// `@<alias>:<model-alias>`, e.g. "opus" / "sonnet") to the full Claude
 	// model ID passed to `claude -p --model`. The keys of this map define
@@ -209,6 +220,7 @@ type tomlFile struct {
 		PROpsTokenCapInput        int64             `toml:"pr_ops_token_cap_input"`
 		PROpsTokenCapOutput       int64             `toml:"pr_ops_token_cap_output"`
 		MentionAliases            []string          `toml:"mention_aliases"`
+		AllowedAuthors            []string          `toml:"allowed_authors"`
 		Models                    map[string]string `toml:"models"`
 		Name                      string            `toml:"bot_name"`
 		ProjectStatusProcessing   string            `toml:"project_status_processing"`
@@ -319,6 +331,7 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt64("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT", tf.Bot.PROpsTokenCapInput, &cfg.BotPROpsTokenCapInput)
 	applyTomlInt64("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT", tf.Bot.PROpsTokenCapOutput, &cfg.BotPROpsTokenCapOutput)
 	applyTomlStringSlice("SYMPHONY_BOT_MENTION_ALIASES", tf.Bot.MentionAliases, &cfg.BotMentionAliases)
+	applyTomlStringSlice("SYMPHONY_BOT_ALLOWED_AUTHORS", tf.Bot.AllowedAuthors, &cfg.BotAllowedAuthors)
 	// Merge TOML overrides on top of the built-in defaults per-key so an
 	// operator who only wants to bump one alias does not have to re-list
 	// the others. Empty value drops the key (lets operators remove an
