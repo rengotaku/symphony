@@ -160,6 +160,25 @@ The embedded SPA exposes the following routes:
 
 Aggregations on `model` / `repo` are sorted by `input + output + cache` total descending and capped at the top 10 entries; the remainder collapses into a single `Other (N)` bar. `cache` is the sum of `cache_read + cache_write` returned by the API (client-side addition only — no re-aggregation).
 
+### API base URL resolution (#71)
+
+フロントエンドの API 呼び出しは **常に絶対パス `/api/...` に解決される** こと。
+`apiClient` (ky) の `prefixUrl` を `window.location.origin + "/"` にすることで、
+SPA のネストルート (`/runs/<itemId>` 等) で `apiClient.get("api/metrics/...")`
+を呼んでも、ブラウザが「現在ページ URL からの相対」として
+`/runs/api/metrics/<itemId>` のような誤 URL を解決してしまう事故を防ぐ。
+
+実装は `frontend/src/api/baseUrl.ts` の `resolveApiBaseUrl()` に集約しており、
+`VITE_API_BASE_URL` が **未定義** または **空文字** のときは
+`window.location.origin + "/"` にフォールバックする。
+明示的な値が set されているとき (例: `vite dev` 経由で
+`http://localhost:8080` を叩く dev 経路) はそちらを優先する。
+
+`VITE_API_BASE_URL` を **空文字で set しない** こと (未定義のままにする)。
+`/` 始まりや空文字を ky の `prefixUrl` に渡すと「root 相対」と
+「絶対 URL」で微妙に挙動が違うため、絶対 URL に揃えるのが prod / dev 両方で
+最も予測可能。
+
 ## Localhost-only enforcement
 
 The server refuses to start when bound to anything other than a loopback

@@ -1,7 +1,6 @@
 import ky from "ky";
 import { logger } from "../lib/logger";
-
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8080";
+import { API_BASE_URL } from "./baseUrl";
 
 export const apiClient = ky.create({
   prefixUrl: API_BASE_URL,

@@ -1,4 +1,5 @@
 import { apiClient } from "./client";
+import { API_BASE_URL } from "./baseUrl";
 import {
   activeRunsResponseSchema,
   heartbeatResponseSchema,
@@ -17,8 +18,6 @@ export async function getRunHeartbeat(runId: string): Promise<Heartbeat> {
     .json();
   return heartbeatResponseSchema.parse(json).data;
 }
-
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8080";
 
 export function runLogStreamURL(runId: string, since = 0): string {
   const base = API_BASE_URL.replace(/\/$/, "");

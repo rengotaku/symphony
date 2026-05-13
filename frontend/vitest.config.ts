@@ -12,6 +12,12 @@ export default defineConfig({
   test: {
     globals: true,
     environment: "jsdom",
+    // jsdom デフォルトの `http://localhost/` だと `API_BASE_URL` フォールバック
+    // (`window.location.origin + "/"`) が MSW handlers (`http://localhost:8080`) と
+    // 一致しない。テスト環境では :8080 を origin として固定する。
+    environmentOptions: {
+      jsdom: { url: "http://localhost:8080/" },
+    },
     setupFiles: ["./src/test/setup.ts"],
     coverage: {
       provider: "v8",
