@@ -27,7 +27,6 @@ func runRoot(t *testing.T, args ...string) (stdout, stderr string, err error) {
 
 func TestVersionCommand(t *testing.T) {
 	t.Setenv("GH_CLASSIC_TOKEN", "test-token")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	out, _, err := runRoot(t, "version")
 
 	require.NoError(t, err)

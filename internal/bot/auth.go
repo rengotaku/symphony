@@ -56,26 +56,57 @@ func NewClient(cfg config.GithubAppConfig) (*http.Client, error) {
 
 // InstallationTokenSource mints a GitHub App installation token on demand.
 // The returned string is the same short-lived (~1h) token the bot's host-side
-// http.Client uses; injecting it into the bot sandbox lets Issue Ops / PR Ops
-// drive `gh issue edit` / `git push` / `gh pr edit` as the App's bot identity
-// (#59) without keeping a long-lived write-capable PAT around.
+// http.Client uses; injecting it into the sandbox lets the coding flow and
+// bot dispatcher drive `git push` / `gh issue edit` / `gh pr edit` as the
+// App's bot identity (#59 / #76) without keeping a long-lived write-capable
+// PAT around.
 //
-// The token is minted just before each sandbox launch — there is no caching
-// here. Long PR Ops runs that outlive the 1h TTL rely on the underlying
-// ghinstallation transport's auto-refresh, but the in-sandbox token is the
-// snapshot at launch time and will not be refreshed mid-run; the spec accepts
-// this trade-off (mint-on-demand, no second long-lived PAT).
+// InstallationToken returns whatever the cached transport currently has.
+// InstallationTokenWithMinTTL adds a freshness guarantee: when the cached
+// token has less than minRemaining time left before expiry it mints a fresh
+// token via a NEW transport instance (so the cache held by other callers is
+// not perturbed). Long-running sandbox commands (`make ci`, large `git
+// push`) use the WithMinTTL variant so a token minted just before launch
+// does not expire mid-operation. The spec's threshold is 10 minutes — see
+// #76 for derivation.
 type InstallationTokenSource interface {
 	InstallationToken(ctx context.Context) (string, error)
+	InstallationTokenWithMinTTL(ctx context.Context, minRemaining time.Duration) (string, error)
 }
 
 // installationTokenSourceFunc is the closure adapter for
-// InstallationTokenSource. Callers wrap a `func(context.Context) (string,
-// error)` literal so test wiring does not need a separate struct.
+// InstallationTokenSource used by tests. The closure produces the token;
+// InstallationTokenWithMinTTL just delegates because tests typically do not
+// care about TTL semantics (they assert on what mint was called with).
 type installationTokenSourceFunc func(ctx context.Context) (string, error)
 
 func (f installationTokenSourceFunc) InstallationToken(ctx context.Context) (string, error) {
 	return f(ctx)
+}
+
+func (f installationTokenSourceFunc) InstallationTokenWithMinTTL(ctx context.Context, _ time.Duration) (string, error) {
+	return f(ctx)
+}
+
+// installationTokenSource is the production adapter. It holds the cached
+// ghinstallation Transport for plain InstallationToken calls AND the App's
+// credential coordinates so InstallationTokenWithMinTTL can spin up a fresh
+// transport when the cached token is close to expiry.
+//
+// Why a fresh transport rather than poking the existing one:
+//   - ghinstallation's `Transport.refreshToken` is unexported.
+//   - We want the host-side http.Client (which embeds the cached transport)
+//     to keep using the longer-cached value if it has not expired yet — only
+//     the in-sandbox snapshot needs to be force-refreshed.
+//
+// keyPath stores the expanded form (~ → $HOME) so a force-mint never has to
+// re-resolve the home dir; appID / installID mirror what the cached
+// transport was constructed with.
+type installationTokenSource struct {
+	tr        *ghinstallation.Transport
+	appID     int64
+	installID int64
+	keyPath   string
 }
 
 // NewInstallationTokenSource builds an InstallationTokenSource from the
@@ -84,10 +115,11 @@ func (f installationTokenSourceFunc) InstallationToken(ctx context.Context) (str
 // plain PAT-authenticated client) because only that transport exposes
 // `Token(ctx)` for on-demand minting.
 //
-// Returns an error when the transport is not ghinstallation so misconfigured
-// callers fail loudly rather than silently shipping no write credential to
-// the sandbox.
-func NewInstallationTokenSource(hc *http.Client) (InstallationTokenSource, error) {
+// cfg supplies the App credential coordinates needed to spin up a fresh
+// transport in InstallationTokenWithMinTTL when the cached token is close
+// to expiry. They MUST match the cfg used to build hc; this is a
+// developer-side invariant (the daemon wires both from the same source).
+func NewInstallationTokenSource(hc *http.Client, cfg config.GithubAppConfig) (InstallationTokenSource, error) {
 	if hc == nil {
 		return nil, errors.New("installation token source: http client is nil")
 	}
@@ -95,9 +127,62 @@ func NewInstallationTokenSource(hc *http.Client) (InstallationTokenSource, error
 	if !ok {
 		return nil, fmt.Errorf("installation token source: transport is %T, want *ghinstallation.Transport", hc.Transport)
 	}
-	return installationTokenSourceFunc(func(ctx context.Context) (string, error) {
-		return tr.Token(ctx)
-	}), nil
+	if cfg.AppID == 0 || cfg.InstallationID == 0 || cfg.PrivateKeyPath == "" {
+		return nil, fmt.Errorf("%w: installation token source needs full GithubApp config (app_id=%d installation_id=%d private_key_path=%q)",
+			ErrIncomplete, cfg.AppID, cfg.InstallationID, cfg.PrivateKeyPath)
+	}
+	keyPath, err := expandHome(cfg.PrivateKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("expand private key path: %w", err)
+	}
+	return &installationTokenSource{
+		tr:        tr,
+		appID:     cfg.AppID,
+		installID: cfg.InstallationID,
+		keyPath:   keyPath,
+	}, nil
+}
+
+// InstallationToken returns the cached token from the underlying transport.
+// ghinstallation auto-refreshes on expiry, so a stale cache cannot leak —
+// but the refresh window is "expiry - 1m", which is too tight for long
+// sandbox runs. Use InstallationTokenWithMinTTL for those.
+func (s *installationTokenSource) InstallationToken(ctx context.Context) (string, error) {
+	return s.tr.Token(ctx)
+}
+
+// InstallationTokenWithMinTTL returns a token guaranteed to be valid for at
+// least minRemaining from now. When the cached token has less time left it
+// mints a fresh token via a NEW transport — the cached transport is left
+// untouched so the host-side http.Client does not pay the round-trip cost
+// for its own request stream.
+//
+// Implementation detail: Token(ctx) is called on the cached transport first
+// to prime the cache (Expiry() returns "unknown" when the cache is empty);
+// only then is the expiry inspected. When we need to force-mint, the fresh
+// transport copies the BaseURL of the cached transport so test wiring (which
+// points BaseURL at httptest.NewServer) is preserved.
+func (s *installationTokenSource) InstallationTokenWithMinTTL(ctx context.Context, minRemaining time.Duration) (string, error) {
+	cached, err := s.tr.Token(ctx)
+	if err != nil {
+		return "", fmt.Errorf("installation token: prime cache: %w", err)
+	}
+	expiresAt, _, err := s.tr.Expiry()
+	if err == nil && time.Until(expiresAt) >= minRemaining {
+		return cached, nil
+	}
+	fresh, err := ghinstallation.NewKeyFromFile(http.DefaultTransport, s.appID, s.installID, s.keyPath)
+	if err != nil {
+		return "", fmt.Errorf("installation token: build fresh transport: %w", err)
+	}
+	if base := s.tr.BaseURL; base != "" {
+		fresh.BaseURL = base
+	}
+	tok, err := fresh.Token(ctx)
+	if err != nil {
+		return "", fmt.Errorf("installation token: fresh mint: %w", err)
+	}
+	return tok, nil
 }
 
 // resolveAllowedAuthors returns the case-insensitive set of GitHub logins

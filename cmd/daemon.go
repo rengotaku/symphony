@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,15 +43,31 @@ func daemonCmd() *cobra.Command {
 			defer func() { _ = store.Close() }()
 			rec := metrics.NewRecorder(metricsDir, store)
 
+			// #76: the GitHub App installation token now powers the
+			// sandbox GH_TOKEN for both coding and bot flows. Build the
+			// shared http.Client + token source once so a misconfigured
+			// daemon cannot reach either path.
+			hc, err := bot.NewClient(cfg.GithubApp)
+			if err != nil {
+				if errors.Is(err, bot.ErrIncomplete) {
+					return fmt.Errorf("GitHub App config is incomplete (#76 made it mandatory for the coding sandbox GH_TOKEN): %w", err)
+				}
+				return fmt.Errorf("build github app client: %w", err)
+			}
+			tokenSource, err := bot.NewInstallationTokenSource(hc, cfg.GithubApp)
+			if err != nil {
+				return fmt.Errorf("build installation token source: %w", err)
+			}
+
 			client := projects.NewClient(cfg.GHClassicToken)
 			state := symphony.NewState()
-			r, err := runner.NewRunner(cfg, rec)
+			r, err := runner.NewRunner(cfg, rec, tokenSource)
 			if err != nil {
 				return fmt.Errorf("create runner: %w", err)
 			}
 			poller := symphony.NewPoller(client, r, state, cfg)
 
-			botDone, err := startBotIfEnabled(ctx, cmd, store)
+			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource)
 			if err != nil {
 				return err
 			}
@@ -69,20 +86,12 @@ func daemonCmd() *cobra.Command {
 // Returns the goroutine's completion channel so the daemon can wait for it
 // during shutdown. Returns (nil, nil) when the bot is disabled.
 //
-// Misconfiguration of the GitHub App credentials while BotEnabled=true is a
-// hard error: silent fallback would mask a config mistake the operator
-// almost certainly wants to know about.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store) (<-chan struct{}, error) {
+// hc and tokenSource are built once at the daemon level (#76: the same
+// installation token now powers the coding sandbox too) and threaded in
+// here so the bot does not re-mint a parallel transport.
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource) (<-chan struct{}, error) {
 	if !cfg.BotEnabled {
 		return nil, nil
-	}
-
-	// Defense-in-depth: bot's sandbox GH_TOKEN must be a read-only PAT,
-	// distinct from the coding flow's SandboxPAT. Refuse to start the bot
-	// if it is missing — silently falling back to SandboxPAT would give
-	// claude push/PR rights in Q&A mode (#26 review).
-	if cfg.SandboxBotPAT == "" {
-		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_SANDBOX_BOT_PAT is unset; mint a read-only Fine-grained PAT (Contents/Metadata/Issues/PullRequests = Read) and export it before enabling the bot")
 	}
 
 	// #29: the Processing Status option ID is required for the dispatcher's
@@ -101,22 +110,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_BOT_NAME is unset; export the GitHub App's bot login (e.g. `symphony-bot-acme`, without the `[bot]` suffix) before enabling the bot")
 	}
 
-	hc, err := bot.NewClient(cfg.GithubApp)
-	if err != nil {
-		if errors.Is(err, bot.ErrIncomplete) {
-			return nil, fmt.Errorf("SYMPHONY_BOT_ENABLED=true but GitHub App config is incomplete: %w", err)
-		}
-		return nil, fmt.Errorf("build bot github client: %w", err)
-	}
-	// #59: the same ghinstallation transport that drives the host-side
-	// http.Client also mints the installation tokens we inject into Issue
-	// Ops / PR Ops sandboxes. Building the source here ties the two
-	// together so a misconfigured daemon can't reach the dispatcher
-	// without a working mint hook.
-	tokenSource, err := bot.NewInstallationTokenSource(hc)
-	if err != nil {
-		return nil, fmt.Errorf("build bot installation token source: %w", err)
-	}
 	// Projects v2 GraphQL is not exposed to GitHub Apps with the granular
 	// permissions we need; even with Organization Projects=Read the API
 	// returns "Resource not accessible by integration" for user-owned

@@ -40,12 +40,11 @@ func TestWebCmd_RejectsNonLoopbackAddr(t *testing.T) {
 }
 
 func TestWebCmd_BypassesPersistentPreRun(t *testing.T) {
-	// `symphony web` must not require GH_CLASSIC_TOKEN / SYMPHONY_SANDBOX_PAT
-	// since the web UI runs without GitHub credentials. Force unset to prove
-	// the bypass: web.Run rejects 0.0.0.0 in validateAddr (NOT a config.Load
-	// "GH_CLASSIC_TOKEN required" error from envconfig).
+	// `symphony web` must not require GH_CLASSIC_TOKEN since the web UI runs
+	// without GitHub credentials. Force unset to prove the bypass: web.Run
+	// rejects 0.0.0.0 in validateAddr (NOT a config.Load "GH_CLASSIC_TOKEN
+	// required" error from envconfig).
 	t.Setenv("GH_CLASSIC_TOKEN", "")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "")
 
 	_, _, err := runRoot(t, "web", "--addr", "0.0.0.0:7117")
 

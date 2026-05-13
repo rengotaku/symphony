@@ -10,8 +10,7 @@ import (
 // WebConfig holds runtime configuration for the `symphony web` subcommand.
 //
 // Loaded separately from the main Config because the web UI runs without
-// GitHub credentials and must not fail when GH_CLASSIC_TOKEN /
-// SYMPHONY_SANDBOX_PAT are unset.
+// GitHub credentials and must not fail when GH_CLASSIC_TOKEN is unset.
 //
 // Override via SYMPHONY_WEB_* env vars or the [web] section of
 // ~/.config/symphony/config.toml.

@@ -292,7 +292,7 @@ func TestAssertNoLeak(t *testing.T) {
 		{"Workspace path", "path: ~/Workspace/repo/repo--feat", true},
 		{".ssh reference", "cp ~/.ssh/id_rsa /tmp/key", true},
 		{"GH_CLASSIC_TOKEN env name", "set GH_CLASSIC_TOKEN=...", true},
-		{"SYMPHONY_SANDBOX_PAT env name", "SYMPHONY_SANDBOX_PAT is missing", true},
+		{"SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH env name", "SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH is missing", true},
 		{"branch name with feat", "branch: `feat/issue-42-abc123`", false},
 		{"rate limit section", "### Rate Limit 待機\n- `token_limit`", false},
 	}
@@ -335,7 +335,7 @@ func TestFormatPreClaudeFailureComment_noHintSection(t *testing.T) {
 		if strings.Contains(body, "~/.config/symphony") {
 			t.Errorf("stage %q: expected no internal path in body, got:\n%s", stage, body)
 		}
-		if strings.Contains(body, "GH_CLASSIC_TOKEN") || strings.Contains(body, "SYMPHONY_SANDBOX_PAT") {
+		if strings.Contains(body, "GH_CLASSIC_TOKEN") || strings.Contains(body, "SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH") {
 			t.Errorf("stage %q: expected no env var name in body, got:\n%s", stage, body)
 		}
 	}

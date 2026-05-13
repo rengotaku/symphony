@@ -72,8 +72,10 @@ mise_trusted_config_paths = [
   "~/Workspace",
 ]
 
-# [github_app] は bot 機能（issue/PR コメントへの自動返信）を有効化するときだけ
-# 設定する。Projects v2 駆動の通常フローは GithubApp 無しでも動作する。
+# [github_app] は **必須** (#76)。coding sandbox の GH_TOKEN は GitHub App
+# installation token を `InstallationTokenWithMinTTL(10m)` で都度発行して
+# 注入する設計に統一されたため、Projects v2 駆動の通常フローでも GithubApp
+# 設定は欠かせない。未設定で daemon を起動すると ErrIncomplete で fail-fast。
 # 全フィールド env でも上書き可:
 #   SYMPHONY_GITHUB_APP_ID
 #   SYMPHONY_GITHUB_INSTALLATION_ID
@@ -85,8 +87,9 @@ mise_trusted_config_paths = [
 # private_key_path = "~/.config/symphony/github-app.pem"
 
 # [bot] は GitHub bot 機能（mention 検知 → Claude 継続セッション返信）の
-# on/off と poll 間隔を制御する。デフォルト off。enabled=true にする前に
-# [github_app] を設定しておくこと（installation token なしでは起動失敗）。
+# on/off と poll 間隔を制御する。デフォルト off。`SYMPHONY_SANDBOX_BOT_PAT`
+# は #76 で廃止され、bot サンドボックスの GH_TOKEN も coding 経路と同じ
+# installation token で統一された。
 # env でも上書き可:
 #   SYMPHONY_BOT_ENABLED              (true/false)
 #   SYMPHONY_BOT_POLL_INTERVAL        (例: 60s, 2m)

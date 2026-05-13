@@ -26,6 +26,7 @@ func TestBotRunner_Run_PassesSessionFlagsThrough(t *testing.T) {
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(&config.Config{}, tmp).
 		WithTimeout(2 * time.Minute).
+		WithTokenSource(stubTokenSource("ghs_qa")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			captured <- opts
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -58,6 +59,7 @@ func TestBotRunner_Run_FirstTurnUsesNewSession(t *testing.T) {
 
 	var resumeFlag bool
 	br := NewBotRunner(&config.Config{}, tmp).
+		WithTokenSource(stubTokenSource("ghs_qa")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			resumeFlag = opts.Resume
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -170,6 +172,7 @@ func TestBotRunner_Run_CreatesSalvageStateFiles(t *testing.T) {
 
 	var captured runner.BotRunOptions
 	br := NewBotRunner(&config.Config{}, tmp).
+		WithTokenSource(stubTokenSource("ghs_qa")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			captured = opts
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -204,6 +207,7 @@ func TestBotRunner_Run_PropagatesNoActionFlag(t *testing.T) {
 	require.NoError(t, mkdirAll(wt))
 
 	br := NewBotRunner(&config.Config{}, tmp).
+		WithTokenSource(stubTokenSource("ghs_qa")).
 		WithRunFn(func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: "", NoAction: true}, nil
 		})
@@ -227,6 +231,7 @@ func TestBotRunner_Run_CleansUpStateDir(t *testing.T) {
 
 	var captured runner.BotRunOptions
 	br := NewBotRunner(&config.Config{}, tmp).
+		WithTokenSource(stubTokenSource("ghs_qa")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			captured = opts
 			// Sanity check: the state files exist at the runFn callsite.
@@ -267,8 +272,8 @@ func stubTokenSource(tok string) InstallationTokenSource {
 
 // TestBotRunner_Run_PROpsMintsInstallationToken guards the #59 wiring: PR
 // Ops must mint a token and forward it (plus the bot's git identity) to
-// runner.RunBot. The Q&A read-only SandboxBotPAT path must not be
-// activated when the install token is present.
+// runner.RunBot. Post-#76 every mode forwards the installation token; the
+// pre-#76 separate read-only PAT path is gone.
 func TestBotRunner_Run_PROpsMintsInstallationToken(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
@@ -333,12 +338,13 @@ func TestBotRunner_Run_IssueOpsMintsInstallationToken(t *testing.T) {
 	assert.Equal(t, "symphony-bot-acme[bot]", opts.GitAuthorName)
 }
 
-// TestBotRunner_Run_QAModeNoInstallationToken locks in the defense-in-depth
-// gate: Q&A mode (Mode == "" / unknown) must never carry an install token,
-// even when the dispatcher has a working token source configured. Reason:
-// a hallucinating Q&A claude with the App's write rights would defeat the
-// read-only PAT split.
-func TestBotRunner_Run_QAModeNoInstallationToken(t *testing.T) {
+// TestBotRunner_Run_QAModeForwardsInstallationTokenWithoutGitIdentity locks
+// in the #76 wiring change: every mode (Q&A included) drives the sandbox
+// via the App's installation token now that the read-only Q&A PAT was
+// retired (read-only defense moved to the author allowlist #75). Q&A must
+// still NOT set GIT_AUTHOR_*/GIT_COMMITTER_* — it does not push, and
+// keeping the worktree's inherited identity matches non-bot runs.
+func TestBotRunner_Run_QAModeForwardsInstallationTokenWithoutGitIdentity(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
@@ -347,7 +353,7 @@ func TestBotRunner_Run_QAModeNoInstallationToken(t *testing.T) {
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
-		WithTokenSource(stubTokenSource("ghs_must_not_leak")).
+		WithTokenSource(stubTokenSource("ghs_install_qa")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			captured <- opts
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -363,10 +369,12 @@ func TestBotRunner_Run_QAModeNoInstallationToken(t *testing.T) {
 	require.NoError(t, err)
 
 	opts := <-captured
-	assert.Empty(t, opts.InstallationToken,
-		"Q&A must not carry an installation token even when one can be minted")
+	assert.Equal(t, "ghs_install_qa", opts.InstallationToken,
+		"Q&A must forward the installation token (#76 retired the read-only Q&A PAT)")
 	assert.Empty(t, opts.GitAuthorName,
 		"Q&A must not override git identity (no commits expected)")
+	assert.Empty(t, opts.GitAuthorEmail,
+		"Q&A must not override git committer (no commits expected)")
 }
 
 // TestBotRunner_Run_PROpsRequiresTokenSource locks in the production-config

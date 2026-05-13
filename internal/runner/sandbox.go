@@ -9,9 +9,14 @@ import (
 )
 
 type sandboxConfig struct {
-	WorktreePath           string
-	ProxyEnvVars           []string // from proxy.Manager.EnvVars()
-	SandboxPAT             string
+	WorktreePath string
+	ProxyEnvVars []string // from proxy.Manager.EnvVars()
+	// SandboxGHToken is set as GH_TOKEN inside the sandbox so `gh` /
+	// `git` use the App's installation token rather than picking up the
+	// host's credentials. Always sourced from
+	// InstallationTokenWithMinTTL(10m) at the call site (#76); the field
+	// itself just propagates the resulting string.
+	SandboxGHToken         string
 	Home                   string   // host home dir ($HOME)
 	CacheDirs              []string // $HOME-relative paths; nil/empty = defaultCacheDirs
 	RoBinds                []string // $HOME-relative paths to ro-bind; symlinks resolved automatically
@@ -223,7 +228,7 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 		"--setenv", "HOME", cfg.Home,
 		"--setenv", "PATH",
 		filepath.Join(cfg.Home, ".local", "share", "mise", "shims")+":"+filepath.Join(cfg.Home, ".local", "bin")+":/usr/local/bin:/usr/bin:/bin",
-		"--setenv", "GH_TOKEN", cfg.SandboxPAT,
+		"--setenv", "GH_TOKEN", cfg.SandboxGHToken,
 	)
 
 	// EventsLogPath: hook script が JSON Lines を追記するファイル。

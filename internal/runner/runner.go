@@ -18,6 +18,21 @@ import (
 	"symphony/internal/workflow"
 )
 
+// codingInstallTokenMinTTL is the freshness floor for GH_TOKEN injected into
+// the coding sandbox: a token minted just before launch must still be valid
+// for at least this long, otherwise we force-mint a fresh one. The value
+// must match the bot path (botInstallTokenMinTTL in internal/bot/runner.go);
+// keeping them in sync is part of the #76 spec.
+const codingInstallTokenMinTTL = 10 * time.Minute
+
+// installTokenSource is the slice of bot.InstallationTokenSource the coding
+// flow actually consumes. Defining a local interface (rather than importing
+// the bot package) avoids the import cycle that would form if internal/bot
+// — which already imports internal/runner — were a dependency here.
+type installTokenSource interface {
+	InstallationTokenWithMinTTL(ctx context.Context, minRemaining time.Duration) (string, error)
+}
+
 // Runner executes the work for a single GitHub Project item.
 // It satisfies symphony.Runner via Run(ctx, item) error.
 type Runner struct {
@@ -25,11 +40,18 @@ type Runner struct {
 	home     string
 	logDir   string
 	recorder *metrics.Recorder // nil は許容（記録しない）
+	tokenSrc installTokenSource
 }
 
 // NewRunner creates a Runner.
 // recorder が nil の場合は metrics の記録を行わない。
-func NewRunner(cfg *config.Config, recorder *metrics.Recorder) (*Runner, error) {
+// tokenSrc must be a working bot.InstallationTokenSource — the coding flow's
+// sandbox GH_TOKEN is now exclusively the GitHub App installation token (#76),
+// so a nil source is a hard configuration error.
+func NewRunner(cfg *config.Config, recorder *metrics.Recorder, tokenSrc installTokenSource) (*Runner, error) {
+	if tokenSrc == nil {
+		return nil, fmt.Errorf("runner: installation token source is required (sandbox GH_TOKEN is now the GitHub App installation token; wire bot.NewInstallationTokenSource)")
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("get home dir: %w", err)
@@ -39,6 +61,7 @@ func NewRunner(cfg *config.Config, recorder *metrics.Recorder) (*Runner, error) 
 		home:     home,
 		logDir:   filepath.Join(home, ".config", "symphony"),
 		recorder: recorder,
+		tokenSrc: tokenSrc,
 	}, nil
 }
 
@@ -161,10 +184,19 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 	defer pm.Stop()
 	slog.InfoContext(ctx, "proxy started", "port", pm.Port(), "log", pm.LogPath())
 
+	// #76: mint the sandbox GH_TOKEN from the GitHub App installation token
+	// just before launch, with a 10-minute freshness floor so a long claude
+	// run (`make ci`, big `git push`) does not race the token's 1-hour TTL.
+	sandboxGHToken, err := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
+	if err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "install_token", err)
+		return fmt.Errorf("mint sandbox installation token: %w", err)
+	}
+
 	sbCfg := sandboxConfig{
 		WorktreePath:           worktreePath,
 		ProxyEnvVars:           pm.EnvVars(),
-		SandboxPAT:             r.cfg.SandboxPAT,
+		SandboxGHToken:         sandboxGHToken,
 		Home:                   r.home,
 		CacheDirs:              r.cfg.Sandbox.CacheDirs,
 		RoBinds:                r.cfg.Sandbox.RoBinds,
