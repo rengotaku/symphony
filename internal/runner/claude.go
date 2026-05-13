@@ -106,7 +106,7 @@ type rateLimitWait struct {
 // runnerCfg supplies all timeout/heartbeat thresholds (configurable via env or
 // config.toml; see config.RunnerConfig). The previous compile-time defaults are
 // reproduced when no overrides are set.
-func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath, prompt, logPath, debugPath string, sbCfg sandboxConfig) (claudeOutput, error) {
+func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath, prompt, logPath, debugPath string, sbCfg WorkSandboxConfig) (claudeOutput, error) {
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return claudeOutput{}, fmt.Errorf("mkdir log dir: %w", err)
 	}

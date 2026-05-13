@@ -17,25 +17,26 @@ import (
 	"symphony/internal/config"
 )
 
-// BotRunOptions configures a single Q&A invocation of `claude -p` from the
-// bot pipeline. All fields are required unless documented otherwise.
+// BotRunOptions configures a single invocation of `claude -p` from the bot
+// pipeline. All fields are required unless documented otherwise.
 //
-// Q&A / Issue Ops differs from the symphony flow in three load-bearing ways:
+// The bot path differs from the coding flow in three load-bearing ways:
 //   - --session-id <uuid> on the first call, --resume <uuid> afterwards, so
 //     the conversation persists across mention events (parent #12 DL #7).
-//   - No watchdog. Q&A / Issue Ops turns are short, so the simpler timeout(1)
-//     wrapper around claude is enough; reproducing the full watchdog from
-//     claude.go would add risk for no observable gain.
+//   - The unified sandbox CLAUDE.md is ro-bound onto ~/.claude/CLAUDE.md
+//     (#77 work sandbox unification). There is no per-role file swap.
 //   - No proxy startup, no PR validation, no metrics — the caller wires
-//     only what Q&A needs.
+//     only what the bot needs.
 //
-// PR Ops (#58) is the exception: Mode == "pr_ops" switches RunBot to the
-// streaming-watchdog path used by the coding runner so that long Edit / Bash
-// / `make ci` loops are not killed by a 5-minute wall-clock. The PR Ops path
-// reads idle_timeout / tool_idle_timeout / heartbeat_check_interval /
-// claude_timeout from opts.Cfg.Runner; opts.Timeout is ignored for that
-// mode (the dispatcher still sets it to keep validateBotOpts happy and so
-// stale call sites that haven't been updated do not silently get a 0 cap).
+// Streaming selects the long-running watchdog path (output-format
+// stream-json + idle/tool_idle watchdog) instead of the default
+// output-format json + timeout(1) wall-clock. The dispatcher sets it true
+// for In Review (PR Ops) so long Edit / Bash / `make ci` loops are not
+// killed by a 5-minute wall-clock; for Backlog and Q&A it stays false. The
+// streaming path reads idle_timeout / tool_idle_timeout /
+// heartbeat_check_interval / claude_timeout from opts.Cfg.Runner; opts.Timeout
+// is ignored when Streaming is true (the dispatcher still sets it to keep
+// validateBotOpts happy).
 type BotRunOptions struct {
 	Cfg               *config.Config
 	Home              string
@@ -47,17 +48,10 @@ type BotRunOptions struct {
 	LogPath           string // host path; stream-json + stderr are tee'd here
 	Timeout           time.Duration
 
-	// Mode picks the sandbox CLAUDE.md ro-bound onto ~/.claude/CLAUDE.md:
-	//   "issue_ops" → CLAUDE-issue-ops.md
-	//   "pr_ops"    → CLAUDE-pr-ops.md
-	//   "" / other  → CLAUDE-qa.md (read-only fallback — same rationale as
-	//   before: misrouting to a more permissive role would be far worse
-	//   than misrouting to read-only Q&A)
-	// Bind paths resolve under <Home>/.config/symphony/sandbox/. Each
-	// CLAUDE-<mode>.md @imports its specific rules/<mode>-role.md so the
-	// dispatcher does not have to overlay role.md inside the ro-bound
-	// rules dir (#52: bwrap forbids creating files under ro-bound parents).
-	Mode string
+	// Streaming switches between the simple wall-clock path (false) and
+	// the streaming watchdog path (true). #77: orthogonal to role; the
+	// dispatcher derives it from Project v2 Status (In Review → true).
+	Streaming bool
 
 	// ActionLogPath / NoActionFlagPath wire the #50 salvage hooks. Both
 	// must be pre-existing empty files on the host (caller pre-creates
@@ -80,17 +74,16 @@ type BotRunOptions struct {
 	// InstallationToken is the GitHub App installation token minted by the
 	// dispatcher just before the run starts via
 	// InstallationTokenWithMinTTL(10m) (#76). It becomes the sandbox's
-	// GH_TOKEN for every Mode — Q&A no longer takes a separate read-only
-	// PAT (read-only defense is provided by the author allowlist #75). All
-	// modes are hard-rejected when the token is empty so a misconfigured
-	// dispatcher can never silently leave the sandbox without GitHub
-	// credentials.
+	// GH_TOKEN for every bot run — Q&A no longer takes a separate
+	// read-only PAT (read-only defense is provided by the author allowlist
+	// #75). Empty token is a hard error so a misconfigured dispatcher can
+	// never silently leave the sandbox without GitHub credentials.
 	InstallationToken string
 
 	// GitAuthorName / GitAuthorEmail set GIT_AUTHOR_* / GIT_COMMITTER_*
-	// inside the sandbox so PR Ops commits are attributed to the App's
-	// [bot] identity even when the worktree's git config points at a
-	// human operator. Empty in Q&A / Issue Ops where no commits happen.
+	// inside the sandbox so bot commits are attributed to the App's [bot]
+	// identity even when the worktree's git config points at a human
+	// operator.
 	GitAuthorName  string
 	GitAuthorEmail string
 }
@@ -141,24 +134,24 @@ var ErrBotRunNoAction = errors.New("bot claude run produced no reply and no acti
 // to re-derive the filesystem layout. The session is persisted to
 // ClaudeProjectsDir (rw-bound) so the next mention can `--resume` it.
 //
-// Mode dispatch:
-//   - "" / "qa" / "issue_ops" → output-format json + wall-clock timeout(1)
-//     (the original Q&A path; short-read workloads).
-//   - "pr_ops" (#58) → output-format stream-json + idle/tool_idle watchdog
-//     (long Edit / Bash / make ci workloads that would otherwise be killed
-//     by the 5-minute wall-clock).
+// Streaming dispatch (#77):
+//   - false → output-format json + wall-clock timeout(1) (short-read
+//     workloads; Q&A and Issue Ops).
+//   - true  → output-format stream-json + idle/tool_idle watchdog (long
+//     Edit / Bash / make ci workloads that would otherwise be killed by
+//     the 5-minute wall-clock; PR Ops).
 func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	if err := validateBotOpts(opts); err != nil {
 		return BotRunResult{}, err
 	}
-	// #76: every Mode (including Q&A) drives the sandbox via the GitHub
-	// App's installation token; Q&A's defense against runaway writes is
-	// the author allowlist (#75), not a separate read-only PAT. An empty
+	// #76: every bot run drives the sandbox via the GitHub App's
+	// installation token; Q&A's defense against runaway writes is the
+	// author allowlist (#75), not a separate read-only PAT. An empty
 	// token here means the dispatcher misfired — refuse the run so the
 	// operator notices instead of silently shipping a sandbox with no
 	// GitHub credentials.
 	if opts.InstallationToken == "" {
-		return BotRunResult{}, fmt.Errorf("bot run: mode=%q requires an installation token; did the dispatcher fail to mint via InstallationTokenWithMinTTL?", opts.Mode)
+		return BotRunResult{}, fmt.Errorf("bot run: streaming=%t requires an installation token; did the dispatcher fail to mint via InstallationTokenWithMinTTL?", opts.Streaming)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(opts.LogPath), 0o700); err != nil {
@@ -182,38 +175,28 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	}
 	defer cleanup()
 
-	sandboxBaseDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox")
-	rulesDir := filepath.Join(sandboxBaseDir, "rules")
-	skillCacheDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox-cache", "skills")
-	claudeMdPath := filepath.Join(sandboxBaseDir, botClaudeMdFile(opts.Mode))
-
-	sbCfg := sandboxConfig{
-		WorktreePath:           opts.WorktreePath,
-		SandboxGHToken:         opts.InstallationToken,
-		Home:                   opts.Home,
-		CacheDirs:              opts.Cfg.Sandbox.CacheDirs,
-		RoBinds:                opts.Cfg.Sandbox.RoBinds,
-		MiseTrustedConfigPaths: opts.Cfg.Sandbox.MiseTrustedConfigPaths,
-		ContextFile:            ctxFile,
-		ClaudeProjectsDir:      opts.ClaudeProjectsDir,
-		RulesDir:               rulesDir,
-		SkillCacheDir:          skillCacheDir,
-		ClaudeMdPath:           claudeMdPath,
-		ActionLogPath:          opts.ActionLogPath,
-		NoActionFlagPath:       opts.NoActionFlagPath,
-		GitAuthorName:          opts.GitAuthorName,
-		GitAuthorEmail:         opts.GitAuthorEmail,
-	}
+	sbCfg := BuildWorkSandboxConfig(WorkSandboxInputs{
+		Cfg:               opts.Cfg,
+		Home:              opts.Home,
+		WorktreePath:      opts.WorktreePath,
+		SandboxGHToken:    opts.InstallationToken,
+		ContextFile:       ctxFile,
+		ClaudeProjectsDir: opts.ClaudeProjectsDir,
+		ActionLogPath:     opts.ActionLogPath,
+		NoActionFlagPath:  opts.NoActionFlagPath,
+		GitAuthorName:     opts.GitAuthorName,
+		GitAuthorEmail:    opts.GitAuthorEmail,
+	})
 
 	resolvedModel := ResolveModel(opts.Cfg, opts.ModelAlias)
-	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q resolved_model=%s mode=%q\n", opts.ModelAlias, resolvedModel, opts.Mode); err != nil {
+	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q resolved_model=%s streaming=%t\n", opts.ModelAlias, resolvedModel, opts.Streaming); err != nil {
 		// Logging is best-effort; a write failure here must not abort the
 		// run. The log file was just created above so this should never
 		// realistically happen, but we guard anyway.
 		_ = err
 	}
 
-	if opts.Mode == "pr_ops" {
+	if opts.Streaming {
 		return runBotStreaming(ctx, opts, logFile, sbCfg, resolvedModel)
 	}
 	return runBotSimple(ctx, opts, logFile, sbCfg, resolvedModel)
@@ -222,7 +205,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 // runBotSimple is the original Q&A / Issue Ops path: `claude -p
 // --output-format json` wrapped in `timeout(1)`. Reply / usage are parsed
 // from the single JSON envelope claude emits on stdout.
-func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg sandboxConfig, resolvedModel string) (BotRunResult, error) {
+func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg WorkSandboxConfig, resolvedModel string) (BotRunResult, error) {
 	bwrapArgs := buildBwrapArgs(sbCfg)
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", opts.Timeout.Seconds()),
@@ -317,7 +300,7 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 // the bot is given a discrete PR-Ops task with no exploration phase, and
 // its worktree is the PR branch (modifications are expected), so neither
 // signal carries the same meaning as in the coding flow.
-func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg sandboxConfig, resolvedModel string) (BotRunResult, error) {
+func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg WorkSandboxConfig, resolvedModel string) (BotRunResult, error) {
 	runnerCfg := opts.Cfg.Runner
 
 	bwrapArgs := buildBwrapArgs(sbCfg)
@@ -468,25 +451,8 @@ func validateBotOpts(opts BotRunOptions) error {
 	return nil
 }
 
-// botClaudeMdFile maps a bot Mode (string form) to the CLAUDE.md file
-// under <sandboxDir>/. Unknown / empty modes fall back to the Q&A
-// CLAUDE.md, which is the read-only safe default — a runaway claude with
-// PR Ops privileges in a Backlog thread (or vice versa) would be far
-// worse than a claude that refuses to act because it loaded the Q&A
-// CLAUDE.md.
-func botClaudeMdFile(mode string) string {
-	switch mode {
-	case "issue_ops":
-		return "CLAUDE-issue-ops.md"
-	case "pr_ops":
-		return "CLAUDE-pr-ops.md"
-	default:
-		return "CLAUDE-qa.md"
-	}
-}
-
 // writeBotContextFile materialises the prompt as a temp file so it can be
-// ro-bound into the sandbox via sandboxConfig.ContextFile (which is a hard
+// ro-bound into the sandbox via WorkSandboxConfig.ContextFile (which is a hard
 // requirement of buildBwrapArgs). The cleanup func unlinks the file when
 // the run finishes; it is a no-op when called more than once.
 func writeBotContextFile(prompt string) (path string, cleanup func(), err error) {

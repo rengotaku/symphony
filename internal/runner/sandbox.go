@@ -6,9 +6,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"symphony/internal/config"
 )
 
-type sandboxConfig struct {
+// WorkSandboxConfig is the single data-driven sandbox spec used by both the
+// coding flow (Runner.Run) and the bot flow (RunBot). Empty fields skip the
+// corresponding --bind / --setenv arg — there is no enum or kind flag (#77).
+type WorkSandboxConfig struct {
 	WorktreePath string
 	ProxyEnvVars []string // from proxy.Manager.EnvVars()
 	// SandboxGHToken is set as GH_TOKEN inside the sandbox so `gh` /
@@ -32,15 +37,14 @@ type sandboxConfig struct {
 	// check-action-recorded.sh (Stop) inspects that log and writes "1\n" to
 	// NoActionFlagPath when no action was recorded. Both files are rw-bound
 	// at the host path so the dispatcher can read the post-run state after
-	// claude exits without an extra extract step. Only honoured by the bot
-	// path — the coding flow leaves both fields empty (it has its own
-	// success signal via PR push + comment).
+	// claude exits without an extra extract step. Coding flow leaves both
+	// empty (no salvage detection); bot flow sets both.
 	ActionLogPath    string
 	NoActionFlagPath string
 
 	// ClaudeProjectsDir is the host-side directory that holds Claude's
 	// per-cwd session JSONL files (~/.claude/projects/<cwd-hash>/). When
-	// non-empty the bot rw-binds it into the sandbox so `claude -p
+	// non-empty it is rw-bound into the sandbox so `claude -p
 	// --session-id <uuid>` / `--resume <uuid>` can read & append the
 	// thread's transcript across runs (DL #7, DL13: only this specific
 	// path, never the parent ~/.claude/projects/ as a whole).
@@ -67,26 +71,18 @@ type sandboxConfig struct {
 	// GIT_AUTHOR_EMAIL (and the matching GIT_COMMITTER_* pair) so commits
 	// made inside the sandbox carry the configured identity regardless of
 	// whatever git config the worktree inherits. The bot path (#59) sets
-	// both to the GitHub App's bot identity so Issue Ops / PR Ops commits
-	// align with the App's [bot] user. Both empty → no env vars emitted
-	// (coding flow keeps its existing git-config-based identity).
+	// both to the GitHub App's bot identity so commits align with the
+	// App's [bot] user. Both empty → no env vars emitted (coding flow
+	// keeps its existing git-config-based identity).
 	GitAuthorName  string
 	GitAuthorEmail string
 
 	// ClaudeMdPath is the host path of the CLAUDE.md to ro-bind onto
-	// ~/.claude/CLAUDE.md. The coding flow points it at
-	// `<repoSandboxDir>/CLAUDE.md`; the bot dispatcher swaps it per Mode
-	// (`CLAUDE-issue-ops.md` / `CLAUDE-pr-ops.md` / `CLAUDE-qa.md`) so
-	// each mode's role guidance arrives via a single file bind.
-	//
-	// Required (non-empty): buildBwrapArgs always emits this bind, and a
-	// missing file makes bwrap abort with a clear "no such file" error
-	// rather than silently running with no instructions.
-	//
-	// Why a file swap and not a `~/.claude/rules/role.md` overlay: bwrap
-	// cannot create a new file inside an already-ro-bound parent (which
-	// `RulesDir` is), so a per-mode role file under `~/.claude/rules/`
-	// would crash the sandbox with "Read-only file system" (#52).
+	// ~/.claude/CLAUDE.md. Both the coding flow and the bot flow point
+	// this at `<repoSandboxDir>/CLAUDE.md` — the unified instruction
+	// file. Required (non-empty): buildBwrapArgs always emits this bind,
+	// and a missing file makes bwrap abort with a clear "no such file"
+	// error rather than silently running with no instructions.
 	ClaudeMdPath string
 }
 
@@ -98,7 +94,7 @@ type sandboxConfig struct {
 //   - SSL certs and resolv.conf for HTTPS/DNS
 //   - ~/.local ro-bind so the `claude` binary and mise shims/runtimes are accessible
 //   - ~/.claude/.credentials.json ro-bind for Claude Code OAuth (DL13: only credentials, not bulk-bind)
-//   - cfg.ClaudeMdPath ro-bind → ~/.claude/CLAUDE.md (mode-specific instructions; coding flow uses <sandbox>/CLAUDE.md, bot uses <sandbox>/CLAUDE-<mode>.md)
+//   - cfg.ClaudeMdPath ro-bind → ~/.claude/CLAUDE.md (unified instructions; both flows use <sandbox>/CLAUDE.md)
 //   - ~/.config/symphony/sandbox/settings.json ro-bind → ~/.claude/settings.json (hooks definitions)
 //   - ~/.config/symphony/sandbox/hooks ro-bind → ~/.claude/hooks (hook scripts referenced by settings.json)
 //   - EventsLogPath rw-bind (pre-created empty file; hook writes land directly in logs/)
@@ -110,7 +106,7 @@ type sandboxConfig struct {
 //
 // Mount order matters: `--tmpfs /tmp` must precede the `--ro-bind ContextFile ContextFile`
 // that overlays the host context file path on top, otherwise the tmpfs would shadow the bind.
-func buildBwrapArgs(cfg sandboxConfig) []string {
+func buildBwrapArgs(cfg WorkSandboxConfig) []string {
 	args := []string{
 		"--unshare-all",
 		"--share-net", // network allowed; tinyproxy allow-list enforces FQDN restriction (DL12)
@@ -170,8 +166,7 @@ func buildBwrapArgs(cfg sandboxConfig) []string {
 		// sandbox 専用 CLAUDE.md / settings.json を ~/.claude/ にバインド (DL13: specific files only)
 		// ~/.config/symphony/sandbox/ はホスト側の固定パスで、インストール時にコピーされる
 		// --ro-bind（-try でない）: ファイルが存在しない場合は bwrap がエラー終了する（意図的）
-		// ClaudeMdPath は呼び出し側が必ず指定する: coding flow は <sandbox>/CLAUDE.md、
-		// bot は Mode に応じた <sandbox>/CLAUDE-<mode>.md を渡す。
+		// ClaudeMdPath は呼び出し側が必ず指定する: 統合された <sandbox>/CLAUDE.md を指す。
 		"--ro-bind",
 		cfg.ClaudeMdPath,
 		filepath.Join(cfg.Home, ".claude", "CLAUDE.md"),
@@ -439,6 +434,74 @@ func isWithinDir(path, dir string) bool {
 		return true
 	}
 	return strings.HasPrefix(path, dir+string(filepath.Separator))
+}
+
+// claudeProjectsDirFor returns the absolute host path of Claude's per-cwd
+// session directory for the given worktree, following Claude Code's
+// convention of replacing each '/' in the cwd with '-' under
+// ~/.claude/projects/. This is the path the sandbox rw-binds so
+// `claude -p --resume <uuid>` can read the JSONL transcript across runs.
+// Kept in lower-case (unexported) so the bot package's same-shape
+// ClaudeProjectsDir helper remains the single public API.
+func claudeProjectsDirFor(home, worktreePath string) string {
+	encoded := strings.ReplaceAll(worktreePath, "/", "-")
+	return filepath.Join(home, ".claude", "projects", encoded)
+}
+
+// WorkSandboxInputs is the caller-side argument bundle for BuildWorkSandboxConfig.
+// Empty fields propagate as empty WorkSandboxConfig fields → no --bind / --setenv
+// emitted by buildBwrapArgs. #77: a single shared builder removes the prior
+// runner.Run / RunBot duplication of sbCfg construction.
+type WorkSandboxInputs struct {
+	Cfg               *config.Config
+	Home              string
+	WorktreePath      string
+	SandboxGHToken    string
+	ProxyEnvVars      []string
+	ContextFile       string
+	ClaudeProjectsDir string
+	EventsLogPath     string
+	StopAttemptsPath  string
+	ActionLogPath     string
+	NoActionFlagPath  string
+	GitAuthorName     string
+	GitAuthorEmail    string
+}
+
+// BuildWorkSandboxConfig assembles a WorkSandboxConfig from caller-side
+// state plus the deployment-wide sandbox layout under
+// <Home>/.config/symphony/sandbox{,-cache}. Both runner.Run (coding) and
+// RunBot (bot) call this so the two flows can never drift on mount layout.
+//
+// Cfg may be nil only in unit tests that exercise the helper itself;
+// production callers always pass a real config.Config so CacheDirs /
+// RoBinds / MiseTrustedConfigPaths land in the resulting struct.
+func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
+	sandboxBaseDir := filepath.Join(in.Home, ".config", "symphony", "sandbox")
+	cfg := WorkSandboxConfig{
+		WorktreePath:      in.WorktreePath,
+		ProxyEnvVars:      in.ProxyEnvVars,
+		SandboxGHToken:    in.SandboxGHToken,
+		Home:              in.Home,
+		ContextFile:       in.ContextFile,
+		EventsLogPath:     in.EventsLogPath,
+		StopAttemptsPath:  in.StopAttemptsPath,
+		ActionLogPath:     in.ActionLogPath,
+		NoActionFlagPath:  in.NoActionFlagPath,
+		ClaudeProjectsDir: in.ClaudeProjectsDir,
+		RulesDir:          filepath.Join(sandboxBaseDir, "rules"),
+		SkillCacheDir:     filepath.Join(in.Home, ".config", "symphony", "sandbox-cache", "skills"),
+		ClaudeMdPath:      filepath.Join(sandboxBaseDir, "CLAUDE.md"),
+		GitAuthorName:     in.GitAuthorName,
+		GitAuthorEmail:    in.GitAuthorEmail,
+	}
+	if in.Cfg != nil {
+		cfg.CacheDirs = in.Cfg.Sandbox.CacheDirs
+		cfg.RoBinds = in.Cfg.Sandbox.RoBinds
+		cfg.MiseTrustedConfigPaths = in.Cfg.Sandbox.MiseTrustedConfigPaths
+		cfg.StopMaxAttempts = in.Cfg.Runner.StopMaxAttempts
+	}
+	return cfg
 }
 
 // expandTildePaths replaces a leading "~/" or bare "~" with home in each path.

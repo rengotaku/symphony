@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"symphony/internal/config"
 )
 
 // QuotaMode is the bucket key under which a thread's cap counters live.
-// It is a superset of the dispatcher's resolved Mode: bot.Mode only has
-// IssueOps / PROps because Q&A is implicit in both, but the cap counters
-// need a "qa" bucket too so synthesized events (legacy tests, dispatch
+// The dispatcher derives it directly from the event's Project v2 Status
+// (#77 removed the bot.Mode enum layer). Q&A remains as the bucket used
+// when no Status is present so synthesized events (legacy tests, dispatch
 // paths that don't carry a Project v2 Status) still increment something
 // instead of silently sharing a counter with PR Ops.
 //
@@ -19,31 +21,33 @@ import (
 type QuotaMode string
 
 const (
-	// QuotaModeQA is the fallback bucket used when the dispatcher cannot
-	// resolve a Mode from the event's Project Status (synthesized events
-	// in tests, or events that arrive before Status is set). It mirrors
-	// the pre-#60 "single mode-agnostic counter" semantics for callers
-	// that did not pass a mode.
+	// QuotaModeQA is the fallback bucket used for events without a
+	// resolved Project v2 Status (synthesized events in tests, or events
+	// that arrive before Status is set). It mirrors the pre-#60 "single
+	// mode-agnostic counter" semantics for callers that did not pass a
+	// status.
 	QuotaModeQA QuotaMode = "qa"
-	// QuotaModeIssueOps is the bucket for Backlog → Issue Ops runs.
+	// QuotaModeIssueOps is the bucket for Backlog runs.
 	QuotaModeIssueOps QuotaMode = "issue_ops"
-	// QuotaModePROps is the bucket for In Review → PR Ops runs.
+	// QuotaModePROps is the bucket for In Review runs.
 	QuotaModePROps QuotaMode = "pr_ops"
 )
 
-// quotaModeFromMode maps the dispatcher's bot.Mode to its quota bucket.
-// An empty Mode (legacy / synthesized event) falls into QuotaModeQA so
-// every recorded turn lands in a real row instead of being dropped on
-// the floor.
-func quotaModeFromMode(m Mode) QuotaMode {
-	switch m {
-	case ModeIssueOps:
-		return QuotaModeIssueOps
-	case ModePROps:
-		return QuotaModePROps
-	default:
-		return QuotaModeQA
+// quotaModeFromStatus maps a Project v2 Status option ID to its quota
+// bucket. An empty status falls through to QuotaModeQA (synthesized
+// events / pre-#30 callers); any other unmapped status is a hard error so
+// the caller can early-abort the run instead of defaulting to a more
+// permissive bucket.
+func quotaModeFromStatus(statusOptionID string) (QuotaMode, error) {
+	switch statusOptionID {
+	case "":
+		return QuotaModeQA, nil
+	case config.StatusBacklog:
+		return QuotaModeIssueOps, nil
+	case config.StatusInReview:
+		return QuotaModePROps, nil
 	}
+	return "", fmt.Errorf("quota mode resolve: unsupported status option id %q", statusOptionID)
 }
 
 // QuotaKey identifies one (thread, mode) cap bucket.

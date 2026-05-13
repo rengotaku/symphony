@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -87,14 +88,15 @@ func TestParseBotJSONResponse_HandlesEmptyInput(t *testing.T) {
 	assert.Zero(t, out)
 }
 
-// TestRunBot_AllModesRequireInstallationToken locks in the #76 invariant:
-// every Mode (Q&A included) needs the GitHub App installation token in the
-// sandbox's GH_TOKEN. Missing token is a hard error in all modes — the
-// pre-#76 read-only Q&A PAT fallback was removed (read-only defense moved
-// to the author allowlist #75).
-func TestRunBot_AllModesRequireInstallationToken(t *testing.T) {
-	for _, mode := range []string{"", "qa", "issue_ops", "pr_ops"} {
-		t.Run("mode="+mode, func(t *testing.T) {
+// TestRunBot_RequiresInstallationToken locks in the #76 invariant: every
+// bot run needs the GitHub App installation token in the sandbox's
+// GH_TOKEN. Missing token is a hard error regardless of Streaming — the
+// pre-#76 read-only Q&A PAT fallback was removed (read-only defense
+// moved to the author allowlist #75).
+func TestRunBot_RequiresInstallationToken(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		streaming := streaming
+		t.Run(fmt.Sprintf("streaming=%t", streaming), func(t *testing.T) {
 			opts := BotRunOptions{
 				Cfg:               &config.Config{},
 				Home:              "/home/test",
@@ -104,7 +106,7 @@ func TestRunBot_AllModesRequireInstallationToken(t *testing.T) {
 				Prompt:            "hi",
 				LogPath:           "/tmp/log",
 				Timeout:           time.Minute,
-				Mode:              mode,
+				Streaming:         streaming,
 				// InstallationToken intentionally empty
 			}
 			_, err := RunBot(context.Background(), opts)
@@ -115,7 +117,7 @@ func TestRunBot_AllModesRequireInstallationToken(t *testing.T) {
 }
 
 func TestBuildBwrapArgs_GitIdentityEnv(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath:   "/home/user/repos/proj--issue1",
 		Home:           "/home/user",
 		ContextFile:    "/tmp/symphony-context-test.md",
@@ -138,7 +140,7 @@ func TestBuildBwrapArgs_GitIdentityEnv(t *testing.T) {
 }
 
 func TestBuildBwrapArgs_GitIdentityEnvOmittedWhenEmpty(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         "/home/user",
 		ContextFile:  "/tmp/symphony-context-test.md",

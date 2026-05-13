@@ -8,7 +8,7 @@ import (
 )
 
 func TestBuildBwrapArgs_CoreBindings(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath:   "/home/user/repos/proj--issue1",
 		ProxyEnvVars:   []string{"HTTPS_PROXY=http://127.0.0.1:9000", "HTTP_PROXY=http://127.0.0.1:9000", "NO_PROXY=localhost,127.0.0.1"},
 		SandboxGHToken: "ghs_install_token",
@@ -61,7 +61,7 @@ func TestBuildBwrapArgs_CoreBindings(t *testing.T) {
 
 func TestBuildBwrapArgs_BlockedPaths(t *testing.T) {
 	home := "/home/user"
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         home,
 		ContextFile:  "/tmp/symphony-context-rengotaku-dotfiles-ubuntu-1-1234567890.md",
@@ -94,7 +94,7 @@ func TestBuildBwrapArgs_SandboxConfigFiles(t *testing.T) {
 	home := "/home/user"
 	sandboxDir := filepath.Join(home, ".config", "symphony", "sandbox")
 	claudeMd := filepath.Join(sandboxDir, "CLAUDE.md")
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         home,
 		ContextFile:  "/tmp/symphony-context-rengotaku-dotfiles-ubuntu-1-1234567890.md",
@@ -122,54 +122,42 @@ func TestBuildBwrapArgs_SandboxConfigFiles(t *testing.T) {
 	}
 }
 
-func TestBuildBwrapArgs_ClaudeMdPath_PerModeBind(t *testing.T) {
-	// Each Mode the bot dispatches in must bind its own CLAUDE-<mode>.md
-	// onto ~/.claude/CLAUDE.md so the role guidance arrives via a single
-	// file bind (not an overlay onto the ro-bound rules dir).
+func TestBuildBwrapArgs_ClaudeMdPath_UnifiedBind(t *testing.T) {
+	// #77: coding flow and bot flow both bind the single
+	// <sandbox>/CLAUDE.md onto ~/.claude/CLAUDE.md. There are no
+	// per-mode CLAUDE-<mode>.md files anymore.
 	home := "/home/user"
 	guest := filepath.Join(home, ".claude", "CLAUDE.md")
 	sandboxDir := filepath.Join(home, ".config", "symphony", "sandbox")
+	path := filepath.Join(sandboxDir, "CLAUDE.md")
 
-	cases := []struct {
-		name string
-		path string
-	}{
-		{"coding flow", filepath.Join(sandboxDir, "CLAUDE.md")},
-		{"issue ops", filepath.Join(sandboxDir, "CLAUDE-issue-ops.md")},
-		{"pr ops", filepath.Join(sandboxDir, "CLAUDE-pr-ops.md")},
-		{"qa", filepath.Join(sandboxDir, "CLAUDE-qa.md")},
+	cfg := WorkSandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         home,
+		ContextFile:  "/tmp/symphony-context-test.md",
+		ClaudeMdPath: path,
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := sandboxConfig{
-				WorktreePath: "/home/user/repos/proj--issue1",
-				Home:         home,
-				ContextFile:  "/tmp/symphony-context-test.md",
-				ClaudeMdPath: tc.path,
-			}
-			args := buildBwrapArgs(cfg)
-			argStr := strings.Join(args, " ")
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
 
-			want := "--ro-bind " + tc.path + " " + guest
-			if !strings.Contains(argStr, want) {
-				t.Errorf("CLAUDE.md bind missing, want %q in args:\n%s", want, argStr)
-			}
-		})
+	want := "--ro-bind " + path + " " + guest
+	if !strings.Contains(argStr, want) {
+		t.Errorf("CLAUDE.md bind missing, want %q in args:\n%s", want, argStr)
 	}
 }
 
 func TestBuildBwrapArgs_NeverBindsRoleMdInsideRulesDir(t *testing.T) {
 	// Defense for #52: bwrap cannot create new files under an already
 	// ro-bound parent (RulesDir). buildBwrapArgs must therefore never
-	// attempt to bind anything onto ~/.claude/rules/role.md, regardless of
-	// the bot Mode wiring.
+	// attempt to bind anything onto ~/.claude/rules/role.md. #77 removed
+	// the per-mode CLAUDE files but the underlying constraint still holds.
 	home := "/home/user"
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         home,
 		ContextFile:  "/tmp/symphony-context-test.md",
 		RulesDir:     "/home/user/.config/symphony/sandbox/rules",
-		ClaudeMdPath: "/home/user/.config/symphony/sandbox/CLAUDE-issue-ops.md",
+		ClaudeMdPath: "/home/user/.config/symphony/sandbox/CLAUDE.md",
 	}
 	args := buildBwrapArgs(cfg)
 	argStr := strings.Join(args, " ")
@@ -183,7 +171,7 @@ func TestBuildBwrapArgs_NeverBindsRoleMdInsideRulesDir(t *testing.T) {
 func TestBuildBwrapArgs_SymphonyEventLog(t *testing.T) {
 	home := "/home/user"
 	eventsLog := "/home/user/.config/symphony/logs/PVTI_abc-1234567890-events.jsonl"
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath:  "/home/user/repos/proj--issue1",
 		Home:          home,
 		ContextFile:   "/tmp/symphony-context-test.md",
@@ -208,7 +196,7 @@ func TestBuildBwrapArgs_SymphonyEventLog(t *testing.T) {
 func TestBuildBwrapArgs_ClaudeProjectsDir(t *testing.T) {
 	home := "/home/user"
 	cwdHash := filepath.Join(home, ".claude", "projects", "-home-user-repos-proj--bot-issue-1-deadbeef")
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath:      "/home/user/repos/proj--bot-issue-1-deadbeef",
 		Home:              home,
 		ContextFile:       "/tmp/symphony-context-test.md",
@@ -231,8 +219,52 @@ func TestBuildBwrapArgs_ClaudeProjectsDir(t *testing.T) {
 	}
 }
 
+// TestBuildBwrapArgs_EmptyOptionalFields_NoOptBinds verifies the #77 contract
+// that empty WorkSandboxConfig fields never emit a --bind or --setenv. Both
+// the coding flow and the bot flow build the config via
+// BuildWorkSandboxConfig; absent inputs must round-trip into absent mounts so
+// the two flows can share the same data-driven sandbox spec without a
+// kind/mode discriminator.
+func TestBuildBwrapArgs_EmptyOptionalFields_NoOptBinds(t *testing.T) {
+	home := "/home/user"
+	cfg := WorkSandboxConfig{
+		WorktreePath: "/home/user/repos/proj--issue1",
+		Home:         home,
+		ContextFile:  "/tmp/symphony-context-test.md",
+		ClaudeMdPath: "/home/user/.config/symphony/sandbox/CLAUDE.md",
+		// All optional fields deliberately left empty.
+	}
+	args := buildBwrapArgs(cfg)
+	argStr := strings.Join(args, " ")
+
+	cases := []struct {
+		field   string
+		probe   string
+		message string
+	}{
+		{"ClaudeProjectsDir", ".claude/projects/", "claude projects bind"},
+		{"RulesDir", "--ro-bind /home/user/.claude/rules", "rules dir bind"},
+		{"SkillCacheDir", "--ro-bind /home/user/.claude/skills", "skill cache bind"},
+		{"EventsLogPath", "SYMPHONY_EVENT_LOG", "events log env"},
+		{"StopAttemptsPath", "SYMPHONY_STOP_ATTEMPTS_FILE", "stop attempts env"},
+		{"StopMaxAttempts", "SYMPHONY_STOP_MAX_ATTEMPTS", "stop max attempts env"},
+		{"ActionLogPath", "SYMPHONY_ACTION_LOG", "action log env"},
+		{"NoActionFlagPath", "SYMPHONY_NO_ACTION_FLAG", "no-action flag env"},
+		{"GitAuthorName", "GIT_AUTHOR_NAME", "git author name env"},
+		{"GitAuthorEmail", "GIT_AUTHOR_EMAIL", "git author email env"},
+		{"MiseTrustedConfigPaths", "MISE_TRUSTED_CONFIG_PATHS", "mise trusted env"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.field, func(t *testing.T) {
+			if strings.Contains(argStr, tc.probe) {
+				t.Errorf("%s present when %s is empty:\n%s", tc.message, tc.field, argStr)
+			}
+		})
+	}
+}
+
 func TestBuildBwrapArgs_ClaudeProjectsDir_Empty(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         "/home/user",
 		ContextFile:  "/tmp/symphony-context-test.md",
@@ -248,7 +280,7 @@ func TestBuildBwrapArgs_ClaudeProjectsDir_Empty(t *testing.T) {
 
 func TestBuildBwrapArgs_SymphonyEventLog_Empty(t *testing.T) {
 	// EventsLogPath が空のときは SYMPHONY_EVENT_LOG setenv も bind も出ない
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         "/home/user",
 		ContextFile:  "/tmp/symphony-context-test.md",
@@ -265,7 +297,7 @@ func TestBuildBwrapArgs_ContextFile(t *testing.T) {
 	home := "/home/user"
 	contextFile := "/tmp/symphony-context-rengotaku-dotfiles-ubuntu-42-1234567890.md"
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         home,
 		ContextFile:  contextFile,
@@ -281,7 +313,7 @@ func TestBuildBwrapArgs_ContextFile(t *testing.T) {
 }
 
 func TestBuildBwrapArgs_PATH(t *testing.T) {
-	cfg := sandboxConfig{Home: "/home/user", ContextFile: "/tmp/symphony-context-test.md"}
+	cfg := WorkSandboxConfig{Home: "/home/user", ContextFile: "/tmp/symphony-context-test.md"}
 	args := buildBwrapArgs(cfg)
 	argStr := strings.Join(args, " ")
 
@@ -300,7 +332,7 @@ func TestBuildBwrapArgs_CacheDirs_ExistingDirBound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		Home:        tmp,
 		CacheDirs:   []string{"go/pkg/mod", ".cache/go-build"},
 		ContextFile: "/tmp/symphony-context-test.md",
@@ -321,7 +353,7 @@ func TestBuildBwrapArgs_CacheDirs_ExistingDirBound(t *testing.T) {
 
 func TestBuildBwrapArgs_CacheDirs_EmptySkipsAllCaches(t *testing.T) {
 	tmp := t.TempDir()
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		Home:        tmp,
 		CacheDirs:   []string{},
 		ContextFile: "/tmp/symphony-context-test.md",
@@ -345,7 +377,7 @@ func TestBuildBwrapArgs_RoBinds_PlainDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		Home:        tmp,
 		RoBinds:     []string{".config/mise"},
 		ContextFile: "/tmp/symphony-context-test.md",
@@ -378,7 +410,7 @@ func TestBuildBwrapArgs_RoBinds_SymlinkResolved(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		Home:        tmp,
 		RoBinds:     []string{".claude/rules"},
 		ContextFile: "/tmp/symphony-context-test.md",
@@ -399,7 +431,7 @@ func TestBuildBwrapArgs_RoBinds_SymlinkResolved(t *testing.T) {
 func TestBuildBwrapArgs_RoBinds_MissingPathSkipped(t *testing.T) {
 	tmp := t.TempDir()
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		Home:        tmp,
 		RoBinds:     []string{".config/mise", ".claude/rules"},
 		ContextFile: "/tmp/symphony-context-test.md",
@@ -603,7 +635,7 @@ func TestBuildBwrapArgs_bindsGitdirWhenPresent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: worktree,
 		Home:         t.TempDir(),
 		ContextFile:  "/tmp/ctx",
@@ -634,7 +666,7 @@ func TestBuildBwrapArgs_skipsGitdirOutsideContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: worktree,
 		Home:         t.TempDir(),
 		ContextFile:  "/tmp/ctx",
@@ -650,7 +682,7 @@ func TestBuildBwrapArgs_skipsGitdirOutsideContainer(t *testing.T) {
 func TestBuildBwrapArgs_RulesDir_BoundOntoClaudeRules(t *testing.T) {
 	home := "/home/user"
 	rulesDir := "/home/user/.config/symphony/sandbox/rules"
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         home,
 		ContextFile:  "/tmp/symphony-context-test.md",
@@ -668,7 +700,7 @@ func TestBuildBwrapArgs_RulesDir_BoundOntoClaudeRules(t *testing.T) {
 }
 
 func TestBuildBwrapArgs_RulesDir_EmptySkipsBind(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         "/home/user",
 		ContextFile:  "/tmp/symphony-context-test.md",
@@ -684,7 +716,7 @@ func TestBuildBwrapArgs_RulesDir_EmptySkipsBind(t *testing.T) {
 func TestBuildBwrapArgs_SkillCacheDir_BoundOntoClaudeSkills(t *testing.T) {
 	home := "/home/user"
 	cacheDir := "/home/user/.config/symphony/sandbox-cache/skills"
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath:  "/home/user/repos/proj--issue1",
 		Home:          home,
 		ContextFile:   "/tmp/symphony-context-test.md",
@@ -708,7 +740,7 @@ func TestBuildBwrapArgs_SkillCacheDir_BoundOntoClaudeSkills(t *testing.T) {
 }
 
 func TestBuildBwrapArgs_SkillCacheDir_EmptySkipsBind(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         "/home/user",
 		ContextFile:  "/tmp/symphony-context-test.md",
@@ -722,7 +754,7 @@ func TestBuildBwrapArgs_SkillCacheDir_EmptySkipsBind(t *testing.T) {
 }
 
 func TestBuildBwrapArgs_MiseTrustedConfigPaths(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath:           "/home/user/repos/proj--issue1",
 		Home:                   "/home/user",
 		ContextFile:            "/tmp/symphony-context-test.md",
@@ -738,7 +770,7 @@ func TestBuildBwrapArgs_MiseTrustedConfigPaths(t *testing.T) {
 }
 
 func TestBuildBwrapArgs_MiseTrustedConfigPaths_Empty(t *testing.T) {
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",
 		Home:         "/home/user",
 		ContextFile:  "/tmp/symphony-context-test.md",
@@ -794,7 +826,7 @@ func TestBuildBwrapArgs_SymlinkCandidatesBound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := sandboxConfig{
+	cfg := WorkSandboxConfig{
 		WorktreePath: featWT,
 		Home:         tmp,
 		ContextFile:  "/tmp/symphony-context-test.md",
