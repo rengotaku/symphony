@@ -193,23 +193,26 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		return fmt.Errorf("mint sandbox installation token: %w", err)
 	}
 
-	sbCfg := sandboxConfig{
-		WorktreePath:           worktreePath,
-		ProxyEnvVars:           pm.EnvVars(),
-		SandboxGHToken:         sandboxGHToken,
-		Home:                   r.home,
-		CacheDirs:              r.cfg.Sandbox.CacheDirs,
-		RoBinds:                r.cfg.Sandbox.RoBinds,
-		MiseTrustedConfigPaths: r.cfg.Sandbox.MiseTrustedConfigPaths,
-		ContextFile:            contextFile,
-		EventsLogPath:          eventsLogPath,
-		StopAttemptsPath:       stopAttemptsPath,
-		StopMaxAttempts:        r.cfg.Runner.StopMaxAttempts,
-		// Coding flow uses the base sandbox CLAUDE.md (the bot path swaps
-		// it for CLAUDE-<mode>.md). buildBwrapArgs requires this field,
-		// so set it explicitly even though the path is fixed.
-		ClaudeMdPath: filepath.Join(r.home, ".config", "symphony", "sandbox", "CLAUDE.md"),
+	// #77: coding and bot flows both call BuildWorkSandboxConfig so they
+	// can never drift on bind layout. ClaudeProjectsDir is bound for
+	// coding too — claude resume across runs is harmless in the coding
+	// path and keeps the layout symmetric with the bot flow.
+	claudeProjectsDir := claudeProjectsDirFor(r.home, worktreePath)
+	if err := os.MkdirAll(claudeProjectsDir, 0o700); err != nil {
+		r.postPreClaudeFailureComment(ctx, item, "setup_log_dir", err)
+		return fmt.Errorf("mkdir claude projects dir: %w", err)
 	}
+	sbCfg := BuildWorkSandboxConfig(WorkSandboxInputs{
+		Cfg:               r.cfg,
+		Home:              r.home,
+		WorktreePath:      worktreePath,
+		SandboxGHToken:    sandboxGHToken,
+		ProxyEnvVars:      pm.EnvVars(),
+		ContextFile:       contextFile,
+		ClaudeProjectsDir: claudeProjectsDir,
+		EventsLogPath:     eventsLogPath,
+		StopAttemptsPath:  stopAttemptsPath,
+	})
 
 	// 5b. Refresh Claude Code OAuth token on the host so the credentials
 	// mounted read-only into the sandbox will outlive the run. Without this,

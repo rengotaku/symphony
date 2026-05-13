@@ -527,19 +527,17 @@ func TestDispatcher_UnsupportedStatusAbortsAndPostsFallback(t *testing.T) {
 	d := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run, Poster: poster})
 	err := d.Handle(context.Background(), ev)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "mode resolve")
+	assert.Contains(t, err.Error(), "status resolve")
 	require.Empty(t, run.inputs, "claude must not run for unsupported status")
 	require.Len(t, poster.posts, 1, "user must see a fallback")
 	assert.Contains(t, poster.posts[0], "応答生成に失敗")
 }
 
-// TestDispatcher_BacklogForwardsIssueOpsMode verifies that Backlog events
-// flow Mode=ModeIssueOps into the runner. Role text is no longer rendered
-// into the prompt — the sandbox ro-binds the mode-specific role file at
-// ~/.claude/rules/role.md and claude reads it on its own. So this test
-// asserts the dispatcher's mode resolution reaches BotRunInput.Mode, which
-// is the only signal the sandbox binder uses.
-func TestDispatcher_BacklogForwardsIssueOpsMode(t *testing.T) {
+// TestDispatcher_BacklogUsesSimpleStreaming verifies that Backlog events
+// flow Streaming=false into the runner. #77 collapsed the prior Mode enum
+// (qa/issue_ops/pr_ops) into a single Streaming bool derived directly
+// from Project v2 Status — Backlog stays on the simple wall-clock path.
+func TestDispatcher_BacklogUsesSimpleStreaming(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
@@ -549,7 +547,7 @@ func TestDispatcher_BacklogForwardsIssueOpsMode(t *testing.T) {
 	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
 
 	require.Len(t, run.inputs, 1)
-	assert.Equal(t, ModeIssueOps, run.inputs[0].Mode, "Backlog event must forward ModeIssueOps")
+	assert.False(t, run.inputs[0].Streaming, "Backlog event must run on the simple path (Streaming=false)")
 }
 
 // TestDispatcher_ForwardsModelAlias verifies #55's unidirectional
@@ -602,8 +600,10 @@ func TestDispatcher_ForwardsModelAliasOnSalvageRetry(t *testing.T) {
 	assert.Equal(t, "opus", run.inputs[1].ModelAlias, "salvage retry must reuse the user-specified model")
 }
 
-// TestDispatcher_InReviewForwardsPROpsMode is the In Review counterpart.
-func TestDispatcher_InReviewForwardsPROpsMode(t *testing.T) {
+// TestDispatcher_InReviewUsesStreaming is the In Review counterpart.
+// Long Edit / Bash / `make ci` loops need Streaming=true so the watchdog
+// (not a 5-minute wall-clock) governs the run.
+func TestDispatcher_InReviewUsesStreaming(t *testing.T) {
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
 	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
@@ -616,7 +616,7 @@ func TestDispatcher_InReviewForwardsPROpsMode(t *testing.T) {
 	require.NoError(t, d.Handle(context.Background(), ev))
 
 	require.Len(t, run.inputs, 1)
-	assert.Equal(t, ModePROps, run.inputs[0].Mode, "In Review event must forward ModePROps")
+	assert.True(t, run.inputs[0].Streaming, "In Review event must run on the streaming path (Streaming=true)")
 }
 
 // TestDispatcher_Processing_SkippedWhenItemIDMissing: a synthesized event

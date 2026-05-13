@@ -23,17 +23,16 @@ type ClaudeRunner interface {
 // resolved per-thread state (worktree, session) plus the rendered prompt;
 // session-mode (new vs resume) is implicit in IsResume.
 //
-// Mode reaches the runner so it can ro-bind the mode-specific role file
-// (~/.claude/rules/role.md) into the sandbox. Empty Mode falls back to the
-// Q&A role — the safest choice when the dispatcher could not resolve a
-// Project v2 Status.
+// Streaming selects the long-running watchdog path inside runner.RunBot
+// (PR-Ops style) instead of the default short-read wall-clock path. #77:
+// orthogonal to role; the dispatcher derives it from Project v2 Status.
 type BotRunInput struct {
 	Thread       ThreadKey
 	WorktreePath string
 	SessionID    string
 	IsResume     bool
 	Prompt       string
-	Mode         Mode
+	Streaming    bool
 
 	// ModelAlias is the optional `:<suffix>` parsed from the mention. The
 	// runner resolves it against cfg.BotModels (e.g. "opus" →
@@ -83,12 +82,13 @@ type BotRunner struct {
 	runFn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
 }
 
-// DefaultBotTimeout is the per-Q&A-turn budget. Q&A / Issue Ops turns are
-// short reads, so this is well below the symphony flow's 30 minute claude
-// timeout. PR Ops bypasses this and uses cfg.Runner.ClaudeTimeout instead
-// (the same hard cap the coding runner uses), because PR Ops drives long
-// Edit / Bash / make ci loops that would otherwise be killed by 5 minutes
-// — see Run() below for the per-mode dispatch.
+// DefaultBotTimeout is the per-turn budget for the simple wall-clock
+// path. Short-read workloads (Q&A, Backlog) stay well below the symphony
+// flow's 30 minute claude timeout. Streaming runs bypass this and use
+// cfg.Runner.ClaudeTimeout instead (the same hard cap the coding runner
+// uses), because they drive long Edit / Bash / `make ci` loops that
+// would otherwise be killed by 5 minutes — see Run() below for the
+// dispatch.
 const DefaultBotTimeout = 5 * time.Minute
 
 // NewBotRunner wires a BotRunner against the host's home directory. cfg is
@@ -162,40 +162,37 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 
 	logPath := filepath.Join(r.logDir, botLogName(in))
 
-	// PR Ops uses the streaming watchdog inside runner.RunBot, which reads
+	// Streaming runs use the watchdog inside runner.RunBot, which reads
 	// idle/tool_idle/claude_timeout from cfg.Runner. opts.Timeout still has
 	// to satisfy validateBotOpts (> 0); pass ClaudeTimeout here so a future
-	// downgrade of pr_ops to the simple path (or a misrouted call) does not
+	// downgrade of streaming → simple (or a misrouted call) does not
 	// silently inherit a 5-minute wall-clock.
 	timeout := r.timeout
-	if in.Mode == ModePROps {
+	if in.Streaming {
 		timeout = r.cfg.Runner.ClaudeTimeout
 	}
 
 	// #76: every bot run drives the sandbox via the GitHub App's
 	// installation token (Q&A read-only defense moved to author allowlist
-	// #75). Mint with a 10m freshness floor so long-running PR Ops loops
-	// do not run into a token that ghinstallation refuses to refresh
-	// (refresh window = expiry - 1m). Issue Ops / PR Ops additionally set
-	// GIT_AUTHOR_*/GIT_COMMITTER_* so commits attribute to the App's
-	// [bot] identity; Q&A skips the git identity since it does not push.
+	// #75). Mint with a 10m freshness floor so long-running streaming
+	// loops do not run into a token that ghinstallation refuses to refresh
+	// (refresh window = expiry - 1m).
 	if r.tokenSource == nil {
-		return BotRunOutput{}, fmt.Errorf("bot run: mode=%s requires an installation token source; daemon must wire bot.NewInstallationTokenSource", in.Mode)
+		return BotRunOutput{}, fmt.Errorf("bot run: streaming=%t requires an installation token source; daemon must wire bot.NewInstallationTokenSource", in.Streaming)
 	}
 	installToken, mintErr := r.tokenSource.InstallationTokenWithMinTTL(ctx, botInstallTokenMinTTL)
 	if mintErr != nil {
 		return BotRunOutput{}, fmt.Errorf("mint installation token: %w", mintErr)
 	}
 	if installToken == "" {
-		return BotRunOutput{}, fmt.Errorf("bot run: mode=%s installation token mint returned empty string", in.Mode)
+		return BotRunOutput{}, fmt.Errorf("bot run: streaming=%t installation token mint returned empty string", in.Streaming)
 	}
-	var (
-		gitAuthorName  string
-		gitAuthorEmail string
-	)
-	if in.Mode == ModeIssueOps || in.Mode == ModePROps {
-		gitAuthorName, gitAuthorEmail = botGitIdentity(r.cfg.BotName)
-	}
+	// #77: under the unified work sandbox every bot run operates as the
+	// App's [bot] identity. botGitIdentity returns empty strings when
+	// BotName is unset so a misconfigured daemon falls back to the
+	// worktree's inherited identity rather than silently attributing to
+	// "[bot]" with no name.
+	gitAuthorName, gitAuthorEmail := botGitIdentity(r.cfg.BotName)
 
 	res, err := r.runFn(ctx, runner.BotRunOptions{
 		Cfg:               r.cfg,
@@ -207,7 +204,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		Prompt:            in.Prompt,
 		LogPath:           logPath,
 		Timeout:           timeout,
-		Mode:              string(in.Mode),
+		Streaming:         in.Streaming,
 		ModelAlias:        in.ModelAlias,
 		ActionLogPath:     actionLogPath,
 		NoActionFlagPath:  noActionFlagPath,

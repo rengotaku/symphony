@@ -75,14 +75,14 @@ func TestBotRunner_Run_FirstTurnUsesNewSession(t *testing.T) {
 	assert.False(t, resumeFlag, "first turn must use --session-id (Resume=false)")
 }
 
-// TestBotRunner_Run_PROpsUsesClaudeTimeout asserts that Mode == ModePROps
+// TestBotRunner_Run_StreamingUsesClaudeTimeout asserts that Streaming=true
 // causes the dispatcher to pass cfg.Runner.ClaudeTimeout (the streaming
-// watchdog's hard cap) instead of the Q&A 5-minute DefaultBotTimeout. The
-// streaming path inside runner.RunBot ignores opts.Timeout for actual
+// watchdog's hard cap) instead of the simple 5-minute DefaultBotTimeout.
+// The streaming path inside runner.RunBot ignores opts.Timeout for actual
 // kill decisions, but the cap is still surfaced here so a misrouted call
 // (or a future downgrade to the simple path) cannot silently inherit a
 // 5-minute wall-clock.
-func TestBotRunner_Run_PROpsUsesClaudeTimeout(t *testing.T) {
+func TestBotRunner_Run_StreamingUsesClaudeTimeout(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
@@ -92,7 +92,7 @@ func TestBotRunner_Run_PROpsUsesClaudeTimeout(t *testing.T) {
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
-		WithTimeout(5 * time.Minute). // Q&A budget — must NOT be used for pr_ops
+		WithTimeout(5 * time.Minute). // simple budget — must NOT be used for streaming
 		WithTokenSource(stubTokenSource("ghs_stub")).
 		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			captured <- opts
@@ -104,19 +104,19 @@ func TestBotRunner_Run_PROpsUsesClaudeTimeout(t *testing.T) {
 		WorktreePath: wt,
 		SessionID:    "uuid",
 		Prompt:       "make ci",
-		Mode:         ModePROps,
+		Streaming:    true,
 	})
 	require.NoError(t, err)
 
 	opts := <-captured
-	assert.Equal(t, 30*time.Minute, opts.Timeout, "pr_ops must use cfg.Runner.ClaudeTimeout")
-	assert.Equal(t, string(ModePROps), opts.Mode, "Mode must propagate through")
+	assert.Equal(t, 30*time.Minute, opts.Timeout, "streaming must use cfg.Runner.ClaudeTimeout")
+	assert.True(t, opts.Streaming, "Streaming must propagate through")
 }
 
-// TestBotRunner_Run_IssueOpsKeepsDefaultTimeout asserts the non-pr_ops
-// modes still use WithTimeout / DefaultBotTimeout. Guards against an
-// over-eager change that switches all modes to ClaudeTimeout.
-func TestBotRunner_Run_IssueOpsKeepsDefaultTimeout(t *testing.T) {
+// TestBotRunner_Run_NonStreamingKeepsDefaultTimeout asserts the non-streaming
+// path still uses WithTimeout / DefaultBotTimeout. Guards against an
+// over-eager change that switches everything to ClaudeTimeout.
+func TestBotRunner_Run_NonStreamingKeepsDefaultTimeout(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
@@ -138,12 +138,12 @@ func TestBotRunner_Run_IssueOpsKeepsDefaultTimeout(t *testing.T) {
 		WorktreePath: wt,
 		SessionID:    "uuid",
 		Prompt:       "rewrite the issue body",
-		Mode:         ModeIssueOps,
+		Streaming:    false,
 	})
 	require.NoError(t, err)
 
 	opts := <-captured
-	assert.Equal(t, 5*time.Minute, opts.Timeout, "issue_ops must keep the Q&A timeout")
+	assert.Equal(t, 5*time.Minute, opts.Timeout, "non-streaming must keep the simple timeout")
 }
 
 func TestBotLogName_DistinctPerInvocation(t *testing.T) {
@@ -270,11 +270,12 @@ func stubTokenSource(tok string) InstallationTokenSource {
 	})
 }
 
-// TestBotRunner_Run_PROpsMintsInstallationToken guards the #59 wiring: PR
-// Ops must mint a token and forward it (plus the bot's git identity) to
-// runner.RunBot. Post-#76 every mode forwards the installation token; the
-// pre-#76 separate read-only PAT path is gone.
-func TestBotRunner_Run_PROpsMintsInstallationToken(t *testing.T) {
+// TestBotRunner_Run_StreamingMintsInstallationToken guards the #59 wiring
+// in the streaming path: every bot run must mint a token and forward it
+// (plus the bot's git identity) to runner.RunBot. Post-#76 every run
+// forwards the installation token; the pre-#76 separate read-only PAT
+// path is gone.
+func TestBotRunner_Run_StreamingMintsInstallationToken(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
@@ -295,21 +296,22 @@ func TestBotRunner_Run_PROpsMintsInstallationToken(t *testing.T) {
 		WorktreePath: wt,
 		SessionID:    "uuid",
 		Prompt:       "fix the failing CI",
-		Mode:         ModePROps,
+		Streaming:    true,
 	})
 	require.NoError(t, err)
 
 	opts := <-captured
 	assert.Equal(t, "ghs_install_abc", opts.InstallationToken,
-		"PR Ops must forward the minted install token to runner.RunBot")
+		"streaming run must forward the minted install token to runner.RunBot")
 	assert.Equal(t, "symphony-bot-acme[bot]", opts.GitAuthorName)
 	assert.Equal(t, "symphony-bot-acme[bot]@users.noreply.github.com", opts.GitAuthorEmail)
 }
 
-// TestBotRunner_Run_IssueOpsMintsInstallationToken mirrors the PR Ops case
-// for Issue Ops — `addSubIssue` mutations and `gh issue edit` need the
-// same write credential.
-func TestBotRunner_Run_IssueOpsMintsInstallationToken(t *testing.T) {
+// TestBotRunner_Run_SimplePathMintsInstallationToken mirrors the streaming
+// case for the simple (non-streaming) path — `addSubIssue` mutations and
+// `gh issue edit` need the same write credential as the long-running
+// streaming runs do.
+func TestBotRunner_Run_SimplePathMintsInstallationToken(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
@@ -329,7 +331,7 @@ func TestBotRunner_Run_IssueOpsMintsInstallationToken(t *testing.T) {
 		WorktreePath: wt,
 		SessionID:    "uuid",
 		Prompt:       "split this into sub-issues",
-		Mode:         ModeIssueOps,
+		Streaming:    false,
 	})
 	require.NoError(t, err)
 
@@ -338,13 +340,50 @@ func TestBotRunner_Run_IssueOpsMintsInstallationToken(t *testing.T) {
 	assert.Equal(t, "symphony-bot-acme[bot]", opts.GitAuthorName)
 }
 
-// TestBotRunner_Run_QAModeForwardsInstallationTokenWithoutGitIdentity locks
-// in the #76 wiring change: every mode (Q&A included) drives the sandbox
-// via the App's installation token now that the read-only Q&A PAT was
-// retired (read-only defense moved to the author allowlist #75). Q&A must
-// still NOT set GIT_AUTHOR_*/GIT_COMMITTER_* — it does not push, and
-// keeping the worktree's inherited identity matches non-bot runs.
-func TestBotRunner_Run_QAModeForwardsInstallationTokenWithoutGitIdentity(t *testing.T) {
+// TestBotRunner_Run_EmptyBotNameOmitsGitIdentity locks in the #77 unified
+// wiring: every bot run forwards the installation token (#76 retired the
+// read-only Q&A PAT) AND sets git identity when BotName is configured —
+// the prior Q&A-skips-identity branch is gone. A misconfigured daemon
+// with an empty BotName must therefore still produce empty identity env
+// vars so the worktree's inherited identity wins (better an obviously
+// human-attributed commit than a silent "[bot]" with no name).
+func TestBotRunner_Run_EmptyBotNameOmitsGitIdentity(t *testing.T) {
+	tmp := t.TempDir()
+	wt := tmp + "/worktree"
+	require.NoError(t, mkdirAll(wt))
+
+	cfg := &config.Config{} // BotName intentionally empty
+
+	captured := make(chan runner.BotRunOptions, 1)
+	br := NewBotRunner(cfg, tmp).
+		WithTokenSource(stubTokenSource("ghs_install_qa")).
+		WithRunFn(func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			captured <- opts
+			return runner.BotRunResult{Reply: "ok"}, nil
+		})
+
+	_, err := br.Run(context.Background(), BotRunInput{
+		Thread:       ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		WorktreePath: wt,
+		SessionID:    "uuid",
+		Prompt:       "what does this code do?",
+	})
+	require.NoError(t, err)
+
+	opts := <-captured
+	assert.Equal(t, "ghs_install_qa", opts.InstallationToken,
+		"every run must forward the installation token (#76 retired the read-only Q&A PAT)")
+	assert.Empty(t, opts.GitAuthorName,
+		"empty BotName must leave GIT_AUTHOR_NAME empty so the worktree's identity wins")
+	assert.Empty(t, opts.GitAuthorEmail,
+		"empty BotName must leave GIT_AUTHOR_EMAIL empty so the worktree's identity wins")
+}
+
+// TestBotRunner_Run_BotNameSetsGitIdentity covers the inverse: a configured
+// BotName always lands in GIT_AUTHOR_*/GIT_COMMITTER_* regardless of
+// Streaming. Under the unified work sandbox every bot run operates as the
+// App's [bot] identity (#77 removed the Q&A-skips-identity branch).
+func TestBotRunner_Run_BotNameSetsGitIdentity(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
@@ -364,23 +403,20 @@ func TestBotRunner_Run_QAModeForwardsInstallationTokenWithoutGitIdentity(t *test
 		WorktreePath: wt,
 		SessionID:    "uuid",
 		Prompt:       "what does this code do?",
-		// Mode intentionally empty (Q&A fallback).
+		Streaming:    false,
 	})
 	require.NoError(t, err)
 
 	opts := <-captured
-	assert.Equal(t, "ghs_install_qa", opts.InstallationToken,
-		"Q&A must forward the installation token (#76 retired the read-only Q&A PAT)")
-	assert.Empty(t, opts.GitAuthorName,
-		"Q&A must not override git identity (no commits expected)")
-	assert.Empty(t, opts.GitAuthorEmail,
-		"Q&A must not override git committer (no commits expected)")
+	assert.Equal(t, "symphony-bot-acme[bot]", opts.GitAuthorName,
+		"non-streaming runs must still set git identity under the unified model")
+	assert.Equal(t, "symphony-bot-acme[bot]@users.noreply.github.com", opts.GitAuthorEmail)
 }
 
-// TestBotRunner_Run_PROpsRequiresTokenSource locks in the production-config
-// hard-error: spinning up a daemon that wired PR Ops/Issue Ops but forgot
-// to call WithTokenSource must fail fast, not silently degrade.
-func TestBotRunner_Run_PROpsRequiresTokenSource(t *testing.T) {
+// TestBotRunner_Run_RequiresTokenSource locks in the production-config
+// hard-error: spinning up a daemon that forgot to call WithTokenSource
+// must fail fast, not silently degrade.
+func TestBotRunner_Run_RequiresTokenSource(t *testing.T) {
 	tmp := t.TempDir()
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
@@ -396,7 +432,7 @@ func TestBotRunner_Run_PROpsRequiresTokenSource(t *testing.T) {
 		WorktreePath: wt,
 		SessionID:    "uuid",
 		Prompt:       "fix CI",
-		Mode:         ModePROps,
+		Streaming:    true,
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "installation token source")
@@ -428,7 +464,7 @@ func TestBotRunner_Run_TokenMintFailureIsHardError(t *testing.T) {
 		WorktreePath: wt,
 		SessionID:    "uuid",
 		Prompt:       "edit issue",
-		Mode:         ModeIssueOps,
+		Streaming:    false,
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "mint installation token")

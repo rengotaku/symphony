@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"symphony/internal/config"
 	"symphony/internal/runner"
 )
 
@@ -256,22 +257,17 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return nil
 	}
 
-	mode, modeErr := ResolveModeFromConfig(ev.ItemStatusOptionID)
-	if modeErr != nil {
-		// Synthesized events from unit tests / non-poller sources may lack
-		// ItemStatusOptionID. Production wiring (poller.go) always populates
-		// it from Project v2; missing in production is a real upstream bug.
-		// We DO fall back to the legacy Q&A role for empty-status events so
-		// pre-#30 dispatcher tests keep passing, but a non-empty unsupported
-		// status is a hard abort.
-		if ev.ItemStatusOptionID != "" {
-			d.postFallback(ctx, ev, "mode resolve", modeErr)
-			return fmt.Errorf("mode resolve %s: %w", ev.Thread.String(), modeErr)
-		}
-		mode = ""
+	// #77: mode/role dispatch is gone — Streaming (vs simple wall-clock)
+	// is the only operational distinction we still need from Project v2
+	// Status. In Review (PR Ops) workloads run long Edit / Bash / `make
+	// ci` loops, so they need the streaming watchdog; Backlog (Issue Ops)
+	// and Q&A are short reads, so the simple path is enough.
+	quotaMode, quotaErr := quotaModeFromStatus(ev.ItemStatusOptionID)
+	if quotaErr != nil {
+		d.postFallback(ctx, ev, "status resolve", quotaErr)
+		return fmt.Errorf("status resolve %s: %w", ev.Thread.String(), quotaErr)
 	}
-
-	quotaMode := quotaModeFromMode(mode)
+	streaming := ev.ItemStatusOptionID == config.StatusInReview
 	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev, quotaMode)
 	if err != nil {
 		return err
@@ -330,7 +326,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		SessionID:    sessionID,
 		IsResume:     isResume,
 		Prompt:       prompt,
-		Mode:         mode,
+		Streaming:    streaming,
 		ModelAlias:   ev.ModelAlias,
 	})
 	if err != nil {
@@ -345,7 +341,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			d.postFallback(ctx, ev, "claude run", err)
 			return fmt.Errorf("claude run %s: %w", ev.Thread.String(), err)
 		}
-		out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, mode, ev.ModelAlias)
+		out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, streaming, ev.ModelAlias)
 		if err != nil {
 			d.postFallback(ctx, ev, "claude salvage retry", err)
 			return fmt.Errorf("claude salvage retry %s: %w", ev.Thread.String(), err)
@@ -361,7 +357,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		d.recordTurn(ctx, ev, quotaMode, state, throttleDecision, out)
 		slog.InfoContext(ctx, "bot dispatch: claude self-acted (no reply to post)",
 			"thread", ev.Thread.String(),
-			"mode", string(mode),
+			"quota_mode", string(quotaMode),
+			"streaming", streaming,
 			"model_alias", ev.ModelAlias,
 			"comment_id", ev.CommentID,
 			"session", sessionID,
@@ -384,7 +381,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 
 	slog.InfoContext(ctx, "bot dispatch: replied",
 		"thread", ev.Thread.String(),
-		"mode", string(mode),
+		"quota_mode", string(quotaMode),
+		"streaming", streaming,
 		"model_alias", ev.ModelAlias,
 		"comment_id", ev.CommentID,
 		"session", sessionID,
@@ -408,7 +406,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 // no-op turn surfaces as another ErrBotRunNoAction. The dispatcher
 // treats that as terminal: one retry is the budget, and the caller
 // will post the generic fallback.
-func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktreePath, sessionID string, mode Mode, modelAlias string) (BotRunOutput, error) {
+func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktreePath, sessionID string, streaming bool, modelAlias string) (BotRunOutput, error) {
 	slog.WarnContext(ctx, "bot dispatch: no action recorded on first turn, attempting salvage retry",
 		"thread", ev.Thread.String(),
 		"session", sessionID,
@@ -420,7 +418,7 @@ func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktree
 		SessionID:    sessionID,
 		IsResume:     true,
 		Prompt:       BuildSalvageRetryPrompt(ev),
-		Mode:         mode,
+		Streaming:    streaming,
 		ModelAlias:   modelAlias,
 	})
 }
