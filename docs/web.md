@@ -119,6 +119,24 @@ All token fields are SUM across the group. Ordered by `key` ASC.
 
 `meta = {groupBy, from, to}`.
 
+## Frontend pages
+
+The embedded SPA exposes the following routes:
+
+| Path             | Description                                                                                |
+|------------------|--------------------------------------------------------------------------------------------|
+| `/`              | Run history list. Tabular view backed by `GET /api/metrics`. Filters sync to URL query.    |
+| `/runs/:itemId`  | Run detail. Backed by `GET /api/metrics/{item_id}`.                                        |
+| `/charts`        | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
+
+### `/charts` controls
+
+- **Group by**: `day` / `model` / `repo`. Switches the X-axis. Persisted to `?groupBy=`.
+- **Period**: `7d` / `30d` / `90d` / `custom`. Defaults to `7d`. `custom` reveals date pickers; presets compute `from`/`to` client-side. Persisted to `?preset=`, `?from=`, `?to=`.
+- **Chart type**: `Bar` (stacked) / `Line`. Only active for `groupBy=day` (category groupings always use bar). Persisted to `?type=`.
+
+Aggregations on `model` / `repo` are sorted by `input + output + cache` total descending and capped at the top 10 entries; the remainder collapses into a single `Other (N)` bar. `cache` is the sum of `cache_read + cache_write` returned by the API (client-side addition only — no re-aggregation).
+
 ## Localhost-only enforcement
 
 The server refuses to start when bound to anything other than a loopback

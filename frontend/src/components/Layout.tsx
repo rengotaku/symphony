@@ -19,6 +19,9 @@ export function Layout() {
             <NavLink to="/" end className={navLinkClass}>
               Runs
             </NavLink>
+            <NavLink to="/charts" className={navLinkClass}>
+              Charts
+            </NavLink>
           </nav>
         </div>
       </header>

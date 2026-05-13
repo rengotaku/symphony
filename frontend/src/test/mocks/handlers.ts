@@ -54,6 +54,76 @@ export const mockMetrics: MockMetric[] = [
   },
 ];
 
+interface MockAggRow {
+  key: string;
+  runs: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read: number;
+  cache_write: number;
+}
+
+export const mockAggregates: Record<"day" | "model" | "repo", MockAggRow[]> = {
+  day: [
+    {
+      key: "2026-05-10",
+      runs: 1,
+      input_tokens: 1000,
+      output_tokens: 200,
+      cache_read: 100,
+      cache_write: 50,
+    },
+    {
+      key: "2026-05-11",
+      runs: 2,
+      input_tokens: 2500,
+      output_tokens: 450,
+      cache_read: 300,
+      cache_write: 80,
+    },
+    {
+      key: "2026-05-12",
+      runs: 3,
+      input_tokens: 4000,
+      output_tokens: 900,
+      cache_read: 1100,
+      cache_write: 220,
+    },
+  ],
+  model: [
+    {
+      key: "claude-sonnet-4-6",
+      runs: 4,
+      input_tokens: 6000,
+      output_tokens: 1200,
+      cache_read: 1400,
+      cache_write: 300,
+    },
+    {
+      key: "claude-opus-4-7",
+      runs: 2,
+      input_tokens: 1500,
+      output_tokens: 350,
+      cache_read: 100,
+      cache_write: 50,
+    },
+  ],
+  repo: [
+    {
+      key: "rengotaku/symphony",
+      runs: 6,
+      input_tokens: 7500,
+      output_tokens: 1550,
+      cache_read: 1500,
+      cache_write: 350,
+    },
+  ],
+};
+
+function aggregateRows(groupBy: "day" | "model" | "repo"): MockAggRow[] {
+  return mockAggregates[groupBy];
+}
+
 function applyFilters(
   rows: MockMetric[],
   url: URL
@@ -80,6 +150,29 @@ export const handlers = [
     return HttpResponse.json({
       data: filtered,
       meta: { total, limit, offset },
+    });
+  }),
+
+  http.get(`${API_BASE}/api/metrics/aggregate`, ({ request }) => {
+    const url = new URL(request.url);
+    const groupBy = url.searchParams.get("groupBy") ?? "day";
+    if (groupBy !== "day" && groupBy !== "model" && groupBy !== "repo") {
+      return HttpResponse.json(
+        {
+          error: {
+            code: "INVALID_PARAM",
+            message: "groupBy must be one of: day, model, repo",
+          },
+        },
+        { status: 400 }
+      );
+    }
+    const from = url.searchParams.get("from") ?? "";
+    const to = url.searchParams.get("to") ?? "";
+    const rows = aggregateRows(groupBy as "day" | "model" | "repo");
+    return HttpResponse.json({
+      data: rows,
+      meta: { groupBy, from, to },
     });
   }),
 
