@@ -257,6 +257,15 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return nil
 	}
 
+	// #78: slash-command early-route. `/codereset` is a host-side worktree
+	// reset — it does NOT spawn a sandbox or call claude (やってはいけ
+	// ないこと #1) and it does NOT participate in guard / cost-cap /
+	// session machinery (DoD: 回数制限なし). Route before the Q&A
+	// pipeline so codereset stays a pure side effect.
+	if ev.Command == "codereset" {
+		return d.handleCodereset(ctx, ev)
+	}
+
 	// #77: mode/role dispatch is gone — Streaming (vs simple wall-clock)
 	// is the only operational distinction we still need from Project v2
 	// Status. In Review (PR Ops) workloads run long Edit / Bash / `make
