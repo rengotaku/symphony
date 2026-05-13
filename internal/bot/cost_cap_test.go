@@ -119,9 +119,9 @@ func TestCostCapsByMode_FallsBackToModeAgnostic(t *testing.T) {
 // the single mode that supplied it.
 func TestCostCapsByMode_PerModeOverridesOnly(t *testing.T) {
 	cfg := &config.Config{
-		BotTokenCapInput:         500_000,
-		BotTokenCapOutput:        100_000,
-		BotPROpsTokenCapInput:    50_000,
+		BotTokenCapInput:          500_000,
+		BotTokenCapOutput:         100_000,
+		BotPROpsTokenCapInput:     50_000,
 		BotIssueOpsTokenCapOutput: 25_000,
 	}
 	m := CostCapsByMode(cfg)

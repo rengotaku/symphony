@@ -190,28 +190,28 @@ type tomlFile struct {
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
 	Bot struct {
-		Enabled                 *bool             `toml:"enabled"`
-		Interval                string            `toml:"interval"`
-		Cooldown                string            `toml:"cooldown"`
-		MaxTurnsPerWindow       int               `toml:"max_turns_per_window"`
-		TurnWindow              string            `toml:"turn_window"`
-		TokenCapInput           int64             `toml:"token_cap_input"`
-		TokenCapOutput          int64             `toml:"token_cap_output"`
+		Enabled           *bool  `toml:"enabled"`
+		Interval          string `toml:"interval"`
+		Cooldown          string `toml:"cooldown"`
+		MaxTurnsPerWindow int    `toml:"max_turns_per_window"`
+		TurnWindow        string `toml:"turn_window"`
+		TokenCapInput     int64  `toml:"token_cap_input"`
+		TokenCapOutput    int64  `toml:"token_cap_output"`
 		// Per-mode caps (#60). Zero / negative means "use the mode-agnostic
 		// value above"; positive values override on that mode only.
-		QAMaxTurnsPerWindow       int   `toml:"qa_max_turns_per_window"`
-		QATokenCapInput           int64 `toml:"qa_token_cap_input"`
-		QATokenCapOutput          int64 `toml:"qa_token_cap_output"`
-		IssueOpsMaxTurnsPerWindow int   `toml:"issue_ops_max_turns_per_window"`
-		IssueOpsTokenCapInput     int64 `toml:"issue_ops_token_cap_input"`
-		IssueOpsTokenCapOutput    int64 `toml:"issue_ops_token_cap_output"`
-		PROpsMaxTurnsPerWindow    int   `toml:"pr_ops_max_turns_per_window"`
-		PROpsTokenCapInput        int64 `toml:"pr_ops_token_cap_input"`
-		PROpsTokenCapOutput       int64 `toml:"pr_ops_token_cap_output"`
-		MentionAliases          []string          `toml:"mention_aliases"`
-		Models                  map[string]string `toml:"models"`
-		Name                    string            `toml:"bot_name"`
-		ProjectStatusProcessing string            `toml:"project_status_processing"`
+		QAMaxTurnsPerWindow       int               `toml:"qa_max_turns_per_window"`
+		QATokenCapInput           int64             `toml:"qa_token_cap_input"`
+		QATokenCapOutput          int64             `toml:"qa_token_cap_output"`
+		IssueOpsMaxTurnsPerWindow int               `toml:"issue_ops_max_turns_per_window"`
+		IssueOpsTokenCapInput     int64             `toml:"issue_ops_token_cap_input"`
+		IssueOpsTokenCapOutput    int64             `toml:"issue_ops_token_cap_output"`
+		PROpsMaxTurnsPerWindow    int               `toml:"pr_ops_max_turns_per_window"`
+		PROpsTokenCapInput        int64             `toml:"pr_ops_token_cap_input"`
+		PROpsTokenCapOutput       int64             `toml:"pr_ops_token_cap_output"`
+		MentionAliases            []string          `toml:"mention_aliases"`
+		Models                    map[string]string `toml:"models"`
+		Name                      string            `toml:"bot_name"`
+		ProjectStatusProcessing   string            `toml:"project_status_processing"`
 	} `toml:"bot"`
 	Web struct {
 		Addr            string `toml:"addr"`
