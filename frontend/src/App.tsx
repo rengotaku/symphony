@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { Layout } from "@/components";
-import { MetricsListPage, MetricsDetailPage, NotFoundPage } from "@/pages";
+import { ChartsPage, MetricsListPage, MetricsDetailPage, NotFoundPage } from "@/pages";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -20,6 +20,7 @@ function App() {
           <Route path="/" element={<Layout />}>
             <Route index element={<MetricsListPage />} />
             <Route path="runs/:itemId" element={<MetricsDetailPage />} />
+            <Route path="charts" element={<ChartsPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

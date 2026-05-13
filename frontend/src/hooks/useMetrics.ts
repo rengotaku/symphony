@@ -1,5 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { listMetrics, getMetric, type MetricsListParams } from "@/api";
+import {
+  listMetrics,
+  getMetric,
+  aggregateMetrics,
+  type MetricsListParams,
+  type MetricsAggregateParams,
+} from "@/api";
 
 export function useMetricsList(params: MetricsListParams) {
   return useQuery({
@@ -14,6 +20,14 @@ export function useMetric(itemId: string | undefined) {
     queryKey: ["metrics", "detail", itemId],
     queryFn: () => getMetric(itemId as string),
     enabled: Boolean(itemId),
+  });
+}
+
+export function useMetricsAggregate(params: MetricsAggregateParams) {
+  return useQuery({
+    queryKey: ["metrics", "aggregate", params],
+    queryFn: () => aggregateMetrics(params),
+    placeholderData: (previous) => previous,
   });
 }
 

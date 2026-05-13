@@ -41,3 +41,28 @@ export const metricDetailResponseSchema = z.object({
 });
 
 export type MetricDetailResponse = z.infer<typeof metricDetailResponseSchema>;
+
+export const aggRowSchema = z.object({
+  key: z.string(),
+  runs: z.number(),
+  input_tokens: z.number(),
+  output_tokens: z.number(),
+  cache_read: z.number(),
+  cache_write: z.number(),
+});
+
+export type AggRow = z.infer<typeof aggRowSchema>;
+
+export const aggregateGroupBySchema = z.enum(["day", "model", "repo"]);
+export type AggregateGroupBy = z.infer<typeof aggregateGroupBySchema>;
+
+export const aggregateResponseSchema = z.object({
+  data: z.array(aggRowSchema),
+  meta: z.object({
+    groupBy: aggregateGroupBySchema,
+    from: z.string(),
+    to: z.string(),
+  }),
+});
+
+export type AggregateResponse = z.infer<typeof aggregateResponseSchema>;
