@@ -100,6 +100,72 @@ func NewInstallationTokenSource(hc *http.Client) (InstallationTokenSource, error
 	}), nil
 }
 
+// resolveAllowedAuthors returns the case-insensitive set of GitHub logins
+// whose `@<bot>` mentions are honored on the given repository (#75).
+//
+// Behaviour:
+//   - configured is non-empty: returned as a lowercased copy. Repo owner
+//     is NOT auto-added; if the operator wants the owner to mention the
+//     bot they must list themselves explicitly. (Most installations do.)
+//   - configured is empty: defaults to "{repo owner} only" for the given
+//     repo. This is the fail-secure default — empty is intentionally NOT
+//     "wide open" because the entire purpose of the allowlist is to shut
+//     the door on third-party prompt-injection attempts.
+//   - configured is empty AND repoOwner is empty: returns nil (no one
+//     can pass the filter). This only happens when the repo string is
+//     malformed, in which case dropping every mention on that repo is
+//     the safer outcome.
+//
+// Whitespace and the optional "@" prefix are stripped from each entry so
+// operators who write `["@alice", " bob "]` get the same effect as
+// `["alice", "bob"]`.
+func resolveAllowedAuthors(configured []string, repoOwner string) []string {
+	if len(configured) > 0 {
+		out := make([]string, 0, len(configured))
+		for _, a := range configured {
+			a = strings.TrimSpace(a)
+			a = strings.TrimPrefix(a, "@")
+			if a == "" {
+				continue
+			}
+			out = append(out, strings.ToLower(a))
+		}
+		return out
+	}
+	owner := strings.TrimSpace(repoOwner)
+	if owner == "" {
+		return nil
+	}
+	return []string{strings.ToLower(owner)}
+}
+
+// repoOwnerOf returns the "owner" half of a "owner/repo" pair. Returns
+// "" when the input has no slash or the slash sits at an edge.
+func repoOwnerOf(nameWithOwner string) string {
+	owner, _, ok := splitNameWithOwner(nameWithOwner)
+	if !ok {
+		return ""
+	}
+	return owner
+}
+
+// authorAllowed reports whether login is in the resolved allowlist. The
+// allowlist is expected to be already lowercased by resolveAllowedAuthors;
+// the input login is lowercased here so case differences between GitHub
+// payloads (`Rengotaku` vs `rengotaku`) do not slip past the filter.
+func authorAllowed(login string, allowedAuthors []string) bool {
+	if login == "" {
+		return false
+	}
+	want := strings.ToLower(login)
+	for _, a := range allowedAuthors {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
 // expandHome replaces a leading "~/" with the user's home directory so callers
 // can write paths like "~/.config/symphony/github-app.pem" in env vars or toml.
 func expandHome(p string) (string, error) {

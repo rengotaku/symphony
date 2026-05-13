@@ -283,18 +283,27 @@ func (e MentionEvent) ResolvedSource() ThreadKey {
 }
 
 // ExtractMentions filters comments to only those that (a) were not authored
-// by a bot and (b) match one of `aliases` per the #29 first-line-only rule,
-// including the optional `:<model-alias>` suffix from #55 when the suffix
-// is in validModelAliases. Comments whose ID is not strictly greater than
-// minCommentID are dropped, which guards against re-emission when `since`
-// is rounded down to the second by the GitHub API and a previously-seen
-// comment slips back into the response.
+// by a bot, (b) match one of `aliases` per the #29 first-line-only rule
+// (including the optional `:<model-alias>` suffix from #55 when the suffix
+// is in validModelAliases), and (c) were authored by a login in
+// allowedAuthors (#75 — silent-drop everyone else so third-party
+// prompt-injection attempts see no signal). Comments whose ID is not
+// strictly greater than minCommentID are dropped, which guards against
+// re-emission when `since` is rounded down to the second by the GitHub
+// API and a previously-seen comment slips back into the response.
+//
+// allowedAuthors must already be resolved (lowercased, repo-owner default
+// applied) by the caller via resolveAllowedAuthors. Passing nil drops
+// every mention, which is the safer default — callers that have not
+// wired the allowlist yet will see silence rather than fall back to "wide
+// open". Comparison is case-insensitive (GitHub logins are
+// case-insensitive).
 //
 // Callers that don't need model-alias support (legacy tests) may pass nil
 // for validModelAliases; this preserves the pre-#55 behavior because
 // `@<alias>` with no suffix still matches and unknown suffixes were
 // already rejected.
-func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, aliases, validModelAliases []string) []MentionEvent {
+func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, aliases, validModelAliases, allowedAuthors []string) []MentionEvent {
 	out := make([]MentionEvent, 0, len(comments))
 	for _, c := range comments {
 		if c.ID <= minCommentID {
@@ -310,6 +319,9 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 		var login string
 		if c.User != nil {
 			login = c.User.Login
+		}
+		if !authorAllowed(login, allowedAuthors) {
+			continue
 		}
 		out = append(out, MentionEvent{
 			Thread:      thread,

@@ -495,6 +495,78 @@ project_status_processing = "from-toml-proc"
 	assert.Equal(t, "from-env-proc", cfg.BotProjectStatusProcessing, "env should override toml")
 }
 
+// TestLoad_BotAllowedAuthors_Default asserts there is no built-in
+// allowlist value — the resolution-time fallback to repo owner is the
+// fail-secure default (#75) and lives in internal/bot, not in config.
+func TestLoad_BotAllowedAuthors_Default(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ALLOWED_AUTHORS"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Empty(t, cfg.BotAllowedAuthors, "no default — internal/bot resolves to repo owner at filter time")
+}
+
+// TestLoad_BotAllowedAuthors_FromEnvCSV verifies the env override path
+// (CSV-parsed, used by operators who already manage other bot env vars).
+func TestLoad_BotAllowedAuthors_FromEnvCSV(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_BOT_ALLOWED_AUTHORS", "alice,bob")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice", "bob"}, cfg.BotAllowedAuthors)
+}
+
+// TestLoad_BotAllowedAuthors_FromTomlFile verifies the [bot]
+// allowed_authors TOML key is honored.
+func TestLoad_BotAllowedAuthors_FromTomlFile(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot]
+allowed_authors = ["alice", "bob"]
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ALLOWED_AUTHORS"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice", "bob"}, cfg.BotAllowedAuthors)
+}
+
+// TestLoad_BotAllowedAuthors_EnvOverridesToml confirms env wins over toml,
+// matching the precedence rule the rest of [bot] config follows. The
+// issue's DoD calls this out explicitly.
+func TestLoad_BotAllowedAuthors_EnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[bot]
+allowed_authors = ["from-toml"]
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
+	t.Setenv("SYMPHONY_BOT_ALLOWED_AUTHORS", "alice,bob")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice", "bob"}, cfg.BotAllowedAuthors, "env should override toml")
+}
+
 // TestLoad_BotModels_Defaults asserts the built-in opus/sonnet aliases
 // are present even without any TOML override, so the bot trigger
 // `@symphony:opus` works on a vanilla install.
