@@ -78,12 +78,13 @@ type BotRunOptions struct {
 	ModelAlias string
 
 	// InstallationToken is the GitHub App installation token minted by the
-	// dispatcher just before the run starts (#59). When non-empty it
-	// replaces the read-only SandboxBotPAT as the sandbox's GH_TOKEN so
-	// `gh issue edit` / `gh pr edit` / `git push` inside the sandbox run
-	// as the App's [bot] user. Required for Issue Ops / PR Ops modes,
-	// MUST be empty for Q&A — RunBot enforces both directions so a
-	// silent fallback can never give Q&A write credentials.
+	// dispatcher just before the run starts via
+	// InstallationTokenWithMinTTL(10m) (#76). It becomes the sandbox's
+	// GH_TOKEN for every Mode — Q&A no longer takes a separate read-only
+	// PAT (read-only defense is provided by the author allowlist #75). All
+	// modes are hard-rejected when the token is empty so a misconfigured
+	// dispatcher can never silently leave the sandbox without GitHub
+	// credentials.
 	InstallationToken string
 
 	// GitAuthorName / GitAuthorEmail set GIT_AUTHOR_* / GIT_COMMITTER_*
@@ -150,24 +151,14 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	if err := validateBotOpts(opts); err != nil {
 		return BotRunResult{}, err
 	}
-	if opts.Cfg.SandboxBotPAT == "" {
-		return BotRunResult{}, errors.New("bot run: SandboxBotPAT is empty (set SYMPHONY_SANDBOX_BOT_PAT to a read-only PAT)")
-	}
-	// #59: Issue Ops / PR Ops require a write-capable installation token so
-	// `gh issue edit` / `gh pr edit` / `git push` work without a long-lived
-	// PAT. Q&A MUST NOT carry the install token (defense-in-depth: a
-	// runaway Q&A claude with the App's write rights would defeat the
-	// read-only PAT split). Both directions are hard errors so neither
-	// shape can silently degrade.
-	switch opts.Mode {
-	case "issue_ops", "pr_ops":
-		if opts.InstallationToken == "" {
-			return BotRunResult{}, fmt.Errorf("bot run: mode=%s requires an installation token (write credential); did the dispatcher fail to mint?", opts.Mode)
-		}
-	default:
-		if opts.InstallationToken != "" {
-			return BotRunResult{}, fmt.Errorf("bot run: mode=%q must not carry an installation token (Q&A is read-only)", opts.Mode)
-		}
+	// #76: every Mode (including Q&A) drives the sandbox via the GitHub
+	// App's installation token; Q&A's defense against runaway writes is
+	// the author allowlist (#75), not a separate read-only PAT. An empty
+	// token here means the dispatcher misfired — refuse the run so the
+	// operator notices instead of silently shipping a sandbox with no
+	// GitHub credentials.
+	if opts.InstallationToken == "" {
+		return BotRunResult{}, fmt.Errorf("bot run: mode=%q requires an installation token; did the dispatcher fail to mint via InstallationTokenWithMinTTL?", opts.Mode)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(opts.LogPath), 0o700); err != nil {
@@ -196,21 +187,9 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	skillCacheDir := filepath.Join(opts.Home, ".config", "symphony", "sandbox-cache", "skills")
 	claudeMdPath := filepath.Join(sandboxBaseDir, botClaudeMdFile(opts.Mode))
 
-	// #59: For Issue Ops / PR Ops the sandbox's GH_TOKEN is the GitHub App
-	// installation token (write-capable, attributed to the App's [bot]
-	// identity). For Q&A it is the read-only SandboxBotPAT — the defense-
-	// in-depth split that prevents a hallucinating Q&A claude from
-	// pushing commits or editing issues even if the prompt is ignored.
-	// The selection happens once here so neither path can leak through to
-	// the other (the validation block above also guards each direction).
-	sandboxGHToken := opts.Cfg.SandboxBotPAT
-	if opts.InstallationToken != "" {
-		sandboxGHToken = opts.InstallationToken
-	}
-
 	sbCfg := sandboxConfig{
 		WorktreePath:           opts.WorktreePath,
-		SandboxPAT:             sandboxGHToken,
+		SandboxGHToken:         opts.InstallationToken,
 		Home:                   opts.Home,
 		CacheDirs:              opts.Cfg.Sandbox.CacheDirs,
 		RoBinds:                opts.Cfg.Sandbox.RoBinds,

@@ -1,12 +1,14 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
 
+	"symphony/internal/bot"
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
 	"symphony/internal/runner"
@@ -34,8 +36,22 @@ func onceCmd() *cobra.Command {
 			defer func() { _ = store.Close() }()
 			rec := metrics.NewRecorder(metricsDir, store)
 
+			// #76: build the GitHub App installation token source so the
+			// sandbox GH_TOKEN comes from the App, same as the daemon path.
+			hc, err := bot.NewClient(cfg.GithubApp)
+			if err != nil {
+				if errors.Is(err, bot.ErrIncomplete) {
+					return fmt.Errorf("GitHub App config is incomplete (#76 made it mandatory for the coding sandbox GH_TOKEN): %w", err)
+				}
+				return fmt.Errorf("build github app client: %w", err)
+			}
+			tokenSource, err := bot.NewInstallationTokenSource(hc, cfg.GithubApp)
+			if err != nil {
+				return fmt.Errorf("build installation token source: %w", err)
+			}
+
 			client := projects.NewClient(cfg.GHClassicToken)
-			r, err := runner.NewRunner(cfg, rec)
+			r, err := runner.NewRunner(cfg, rec, tokenSource)
 			if err != nil {
 				return fmt.Errorf("create runner: %w", err)
 			}

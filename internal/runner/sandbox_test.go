@@ -9,11 +9,11 @@ import (
 
 func TestBuildBwrapArgs_CoreBindings(t *testing.T) {
 	cfg := sandboxConfig{
-		WorktreePath: "/home/user/repos/proj--issue1",
-		ProxyEnvVars: []string{"HTTPS_PROXY=http://127.0.0.1:9000", "HTTP_PROXY=http://127.0.0.1:9000", "NO_PROXY=localhost,127.0.0.1"},
-		SandboxPAT:   "ghp_sandbox",
-		Home:         "/home/user",
-		ContextFile:  "/tmp/symphony-context-rengotaku-dotfiles-ubuntu-1-1234567890.md",
+		WorktreePath:   "/home/user/repos/proj--issue1",
+		ProxyEnvVars:   []string{"HTTPS_PROXY=http://127.0.0.1:9000", "HTTP_PROXY=http://127.0.0.1:9000", "NO_PROXY=localhost,127.0.0.1"},
+		SandboxGHToken: "ghs_install_token",
+		Home:           "/home/user",
+		ContextFile:    "/tmp/symphony-context-rengotaku-dotfiles-ubuntu-1-1234567890.md",
 	}
 	args := buildBwrapArgs(cfg)
 
@@ -42,7 +42,7 @@ func TestBuildBwrapArgs_CoreBindings(t *testing.T) {
 		{"chdir", "--chdir /home/user/repos/proj--issue1", true},
 		{"clearenv", "--clearenv", true},
 		{"HOME env", "--setenv HOME /home/user", true},
-		{"GH_TOKEN", "--setenv GH_TOKEN ghp_sandbox", true},
+		{"GH_TOKEN", "--setenv GH_TOKEN ghs_install_token", true},
 		{"no ANTHROPIC_API_KEY", "--setenv ANTHROPIC_API_KEY", false},
 		{"HTTPS_PROXY", "--setenv HTTPS_PROXY http://127.0.0.1:9000", true},
 		{"HTTP_PROXY", "--setenv HTTP_PROXY http://127.0.0.1:9000", true},

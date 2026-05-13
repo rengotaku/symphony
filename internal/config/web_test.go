@@ -101,11 +101,10 @@ addr = "127.0.0.1:8080"
 
 func TestLoadWeb_DoesNotRequireGitHubCredentials(t *testing.T) {
 	// The whole point of LoadWeb being separate from Load: web subcommand
-	// must boot without GH_CLASSIC_TOKEN / SYMPHONY_SANDBOX_PAT.
+	// must boot without GH_CLASSIC_TOKEN.
 	t.Setenv("HOME", t.TempDir())
 	clearWebEnv(t)
 	require.NoError(t, os.Unsetenv("GH_CLASSIC_TOKEN"))
-	require.NoError(t, os.Unsetenv("SYMPHONY_SANDBOX_PAT"))
 
 	_, err := LoadWeb(context.Background())
 

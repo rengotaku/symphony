@@ -197,30 +197,45 @@ properties of the thread, not of the operational mode.
 
 ## Credential model
 
-The bot's sandbox `GH_TOKEN` depends on the mode (#59):
+The bot's sandbox `GH_TOKEN` is a freshly-minted GitHub App installation
+token (~1h TTL) for **every mode** (#76). The pre-#76 split where Q&A
+used a separate read-only Fine-grained PAT (`SYMPHONY_SANDBOX_BOT_PAT`)
+is gone — that env var is no longer read by anything, and the matching
+`SandboxBotPAT` config field has been removed.
 
-- **Q&A** — `SYMPHONY_SANDBOX_BOT_PAT`, a Fine-grained PAT scoped to
-  read-only. A hallucinating or jail-broken Q&A claude has no credential
-  to push commits or open PRs even if the prompt is ignored.
-- **Issue Ops / PR Ops** — a freshly-minted GitHub App installation token
-  (~1h TTL). `gh issue edit` / `addSubIssue` / `gh pr edit` / `git push`
-  run as the App's `[bot]` identity so the resulting writes are
-  attributed correctly without a second long-lived write-capable PAT.
-  `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are also pre-populated from
-  `SYMPHONY_BOT_NAME` so commits do not inherit the worktree's git
-  config identity.
+- **All modes** (`qa` / `issue_ops` / `pr_ops`) — the same App
+  installation token is forwarded into the sandbox's `GH_TOKEN`. `gh`,
+  `git push`, and the GraphQL clients all run as the App's `[bot]`
+  identity.
+- **Issue Ops / PR Ops only** — `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are
+  also pre-populated from `SYMPHONY_BOT_NAME` so commits do not inherit
+  the worktree's git config identity. Q&A keeps these unset because it
+  is not expected to commit.
 
-The mint hook is `bot.NewInstallationTokenSource(*http.Client)`. The
-daemon wires it onto `BotRunner` at startup; if the GitHub App
-credentials are misconfigured, the daemon refuses to start rather than
-silently falling back to no write credential. Q&A is locked out of the
-write token by a two-way validation gate in `runner.RunBot`: write modes
-must carry a token and Q&A must not.
+Read-only defense for Q&A no longer leans on a second PAT. The author
+allowlist (#75) is the gate: only mentions from configured maintainers
+are dispatched at all, so a third-party prompt-injection attempt cannot
+even reach the sandbox. `runner.RunBot` enforces a single rule across
+all modes: the installation token must be present.
+
+The mint hook is `bot.NewInstallationTokenSource(*http.Client,
+config.GithubAppConfig)`. The daemon builds it once at startup and
+shares it between the coding flow (`runner.NewRunner`) and the bot
+flow (`BotRunner.WithTokenSource`); a misconfigured GitHub App is a
+hard startup error.
+
+To stop a near-expiry token from racing a long sandbox command, both
+flows mint via `InstallationTokenWithMinTTL(ctx, 10*time.Minute)`. When
+the cached transport's token has under 10 minutes of TTL the wrapper
+spins up a NEW transport (cache held by other callers is not perturbed)
+and force-mints a fresh ~1h token. The 10-minute floor is a #76 spec
+constant — keep `botInstallTokenMinTTL` (`internal/bot/runner.go`) and
+`codingInstallTokenMinTTL` (`internal/runner/runner.go`) in sync.
 
 The installation token is **never persisted** (no SQLite row, no on-disk
-cache). Long PR Ops runs that outlive the 1h TTL rely on the snapshot
-at sandbox launch — the spec accepts this trade-off rather than
-refreshing mid-run.
+cache). Runs that outlive the freshly-minted token's TTL rely on the
+snapshot at sandbox launch — the 10-minute floor is the only freshness
+guarantee, no mid-run refresh.
 
 > **#30 follow-up:** PR Ops also needs the streaming watchdog from the
 > coding runner (`internal/runner/claude.go`) to tolerate long Edit/Bash

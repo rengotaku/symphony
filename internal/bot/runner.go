@@ -73,10 +73,10 @@ type BotRunner struct {
 	timeout time.Duration
 
 	// tokenSource mints a fresh GitHub App installation token just before
-	// each Issue Ops / PR Ops run (#59). nil → no install token injected,
-	// only the read-only SandboxBotPAT reaches the sandbox; that matches
-	// historical Q&A-only deployments and is enforced in Run() to forbid
-	// write-mode dispatch without a token source.
+	// every bot run via InstallationTokenWithMinTTL(10m) (#76). Required
+	// for all modes — the Q&A read-only PAT was retired with #76, so a
+	// nil source means the dispatcher has nothing to put in the sandbox's
+	// GH_TOKEN and the run aborts.
 	tokenSource InstallationTokenSource
 
 	// runFn is overridable for tests; production sets it to runner.RunBot.
@@ -92,7 +92,8 @@ type BotRunner struct {
 const DefaultBotTimeout = 5 * time.Minute
 
 // NewBotRunner wires a BotRunner against the host's home directory. cfg is
-// retained because runner.RunBot needs Sandbox / SandboxPAT settings.
+// retained because runner.RunBot reads Sandbox bind paths and timeouts off
+// it.
 func NewBotRunner(cfg *config.Config, home string) *BotRunner {
 	return &BotRunner{
 		cfg:     cfg,
@@ -117,14 +118,23 @@ func (r *BotRunner) WithTimeout(d time.Duration) *BotRunner {
 }
 
 // WithTokenSource wires the GitHub App installation token mint hook used by
-// Issue Ops / PR Ops (#59). Production passes the source built from
+// every bot run (#76). Production passes the source built from
 // bot.NewClient's http.Client; tests can pass a closure that returns a
-// canned token. Nil disables write-mode dispatch (Run errors before bwrap
-// starts) so a misconfigured daemon never silently skips the credential.
+// canned token. Required: Run() errors before bwrap when the source is nil
+// so a misconfigured daemon never silently leaves the sandbox without
+// GitHub credentials.
 func (r *BotRunner) WithTokenSource(ts InstallationTokenSource) *BotRunner {
 	r.tokenSource = ts
 	return r
 }
+
+// botInstallTokenMinTTL is the minimum lifetime the bot's sandbox GH_TOKEN
+// must have left at launch. Long PR Ops loops (Edit / Bash / `make ci`)
+// would otherwise see a token that ghinstallation refuses to refresh
+// (refresh window = expiry - 1m) once the run blows past that boundary.
+// 10 minutes was agreed in #73 as the safety margin and #76 forbids
+// changing it without parent-issue agreement.
+const botInstallTokenMinTTL = 10 * time.Minute
 
 // Run executes one Q&A turn. It ensures the host-side claude session
 // directory exists (chmod 700), pre-creates the #50 salvage state files
@@ -162,28 +172,28 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		timeout = r.cfg.Runner.ClaudeTimeout
 	}
 
-	// #59: mint an installation token for Issue Ops / PR Ops so the sandbox
-	// drives GitHub writes as the App's [bot] identity instead of a long-
-	// lived write PAT. Q&A intentionally skips the mint — the runner-side
-	// validation gate ensures Q&A cannot carry a write token even if a
-	// future caller wires it.
+	// #76: every bot run drives the sandbox via the GitHub App's
+	// installation token (Q&A read-only defense moved to author allowlist
+	// #75). Mint with a 10m freshness floor so long-running PR Ops loops
+	// do not run into a token that ghinstallation refuses to refresh
+	// (refresh window = expiry - 1m). Issue Ops / PR Ops additionally set
+	// GIT_AUTHOR_*/GIT_COMMITTER_* so commits attribute to the App's
+	// [bot] identity; Q&A skips the git identity since it does not push.
+	if r.tokenSource == nil {
+		return BotRunOutput{}, fmt.Errorf("bot run: mode=%s requires an installation token source; daemon must wire bot.NewInstallationTokenSource", in.Mode)
+	}
+	installToken, mintErr := r.tokenSource.InstallationTokenWithMinTTL(ctx, botInstallTokenMinTTL)
+	if mintErr != nil {
+		return BotRunOutput{}, fmt.Errorf("mint installation token: %w", mintErr)
+	}
+	if installToken == "" {
+		return BotRunOutput{}, fmt.Errorf("bot run: mode=%s installation token mint returned empty string", in.Mode)
+	}
 	var (
-		installToken   string
 		gitAuthorName  string
 		gitAuthorEmail string
 	)
 	if in.Mode == ModeIssueOps || in.Mode == ModePROps {
-		if r.tokenSource == nil {
-			return BotRunOutput{}, fmt.Errorf("bot run: mode=%s requires an installation token source; daemon must wire bot.NewInstallationTokenSource", in.Mode)
-		}
-		tok, mintErr := r.tokenSource.InstallationToken(ctx)
-		if mintErr != nil {
-			return BotRunOutput{}, fmt.Errorf("mint installation token: %w", mintErr)
-		}
-		if tok == "" {
-			return BotRunOutput{}, fmt.Errorf("bot run: mode=%s installation token mint returned empty string", in.Mode)
-		}
-		installToken = tok
 		gitAuthorName, gitAuthorEmail = botGitIdentity(r.cfg.BotName)
 	}
 

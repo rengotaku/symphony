@@ -50,27 +50,6 @@ func TestRunBot_RejectsIncompleteOptions(t *testing.T) {
 	}
 }
 
-// TestRunBot_RejectsMissingSandboxBotPAT guards the defense-in-depth check
-// added in #26 review: even with all BotRunOptions fields set, RunBot must
-// refuse to run claude when the bot-scoped read-only PAT is missing. The
-// alternative (silently falling back to SandboxPAT) would re-introduce the
-// push/PR-write rights the split was designed to remove.
-func TestRunBot_RejectsMissingSandboxBotPAT(t *testing.T) {
-	opts := BotRunOptions{
-		Cfg:               &config.Config{SandboxPAT: "ghp_coding"}, // SandboxBotPAT intentionally empty
-		Home:              "/home/test",
-		WorktreePath:      "/tmp/wt",
-		ClaudeProjectsDir: "/tmp/claude",
-		SessionID:         "uuid",
-		Prompt:            "hi",
-		LogPath:           "/tmp/log",
-		Timeout:           time.Minute,
-	}
-	_, err := RunBot(context.Background(), opts)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "SandboxBotPAT")
-}
-
 // TestParseBotJSONResponse_ExtractsReplyAndUsage covers the
 // `claude -p --output-format json` envelope: the bot's cost-cap guard
 // (#21) needs `usage.input_tokens` / `usage.output_tokens`, and the
@@ -108,45 +87,31 @@ func TestParseBotJSONResponse_HandlesEmptyInput(t *testing.T) {
 	assert.Zero(t, out)
 }
 
-// TestRunBot_QAModeRejectsInstallationToken locks in the #59 defense-in-depth
-// gate: even with all required fields set, RunBot must refuse to start when
-// the Q&A path is asked to carry a write credential.
-func TestRunBot_QAModeRejectsInstallationToken(t *testing.T) {
-	opts := BotRunOptions{
-		Cfg:               &config.Config{SandboxBotPAT: "ghp_ro"},
-		Home:              "/home/test",
-		WorktreePath:      "/tmp/wt",
-		ClaudeProjectsDir: "/tmp/claude",
-		SessionID:         "uuid",
-		Prompt:            "hi",
-		LogPath:           "/tmp/log",
-		Timeout:           time.Minute,
-		InstallationToken: "ghs_must_not_appear",
-		Mode:              "", // Q&A
+// TestRunBot_AllModesRequireInstallationToken locks in the #76 invariant:
+// every Mode (Q&A included) needs the GitHub App installation token in the
+// sandbox's GH_TOKEN. Missing token is a hard error in all modes — the
+// pre-#76 read-only Q&A PAT fallback was removed (read-only defense moved
+// to the author allowlist #75).
+func TestRunBot_AllModesRequireInstallationToken(t *testing.T) {
+	for _, mode := range []string{"", "qa", "issue_ops", "pr_ops"} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			opts := BotRunOptions{
+				Cfg:               &config.Config{},
+				Home:              "/home/test",
+				WorktreePath:      "/tmp/wt",
+				ClaudeProjectsDir: "/tmp/claude",
+				SessionID:         "uuid",
+				Prompt:            "hi",
+				LogPath:           "/tmp/log",
+				Timeout:           time.Minute,
+				Mode:              mode,
+				// InstallationToken intentionally empty
+			}
+			_, err := RunBot(context.Background(), opts)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "requires an installation token")
+		})
 	}
-	_, err := RunBot(context.Background(), opts)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "must not carry an installation token")
-}
-
-// TestRunBot_PROpsRequiresInstallationToken locks in the same gate from the
-// other direction: PR Ops dispatch with a missing install token must abort
-// before bwrap runs.
-func TestRunBot_PROpsRequiresInstallationToken(t *testing.T) {
-	opts := BotRunOptions{
-		Cfg:               &config.Config{SandboxBotPAT: "ghp_ro"},
-		Home:              "/home/test",
-		WorktreePath:      "/tmp/wt",
-		ClaudeProjectsDir: "/tmp/claude",
-		SessionID:         "uuid",
-		Prompt:            "hi",
-		LogPath:           "/tmp/log",
-		Timeout:           time.Minute,
-		Mode:              "pr_ops",
-	}
-	_, err := RunBot(context.Background(), opts)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "requires an installation token")
 }
 
 func TestBuildBwrapArgs_GitIdentityEnv(t *testing.T) {

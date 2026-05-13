@@ -134,3 +134,135 @@ func TestNewClient_TokenAutoRefresh(t *testing.T) {
 
 	assert.Equal(t, int64(2), tokenFetches.Load(), "near-expired token should be refreshed each round trip")
 }
+
+// newTestTokenSource is the rig the InstallationTokenWithMinTTL tests share:
+// it stands up a fake /app/installations/{id}/access_tokens that returns a
+// token whose `expires_at` field is `now + tokenTTL` (driven by tokenTTL so
+// each test can pick "stale" or "fresh"). It returns the source plus a
+// pointer to the fetch counter so tests can assert mint behavior.
+func newTestTokenSource(t *testing.T, tokenTTL time.Duration) (InstallationTokenSource, *atomic.Int64, *httptest.Server) {
+	t.Helper()
+	var fetches atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/installations/130772748/access_tokens", func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		expires := time.Now().UTC().Add(tokenTTL).Format(time.RFC3339)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"token":"v1.token-%d","expires_at":%q}`, fetches.Load(), expires)
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	cfg := config.GithubAppConfig{
+		AppID:          3652608,
+		InstallationID: 130772748,
+		PrivateKeyPath: writeTestPEM(t),
+	}
+	hc, err := NewClient(cfg)
+	require.NoError(t, err)
+	tr := hc.Transport.(*ghinstallation.Transport)
+	tr.BaseURL = ts.URL
+
+	src, err := NewInstallationTokenSource(hc, cfg)
+	require.NoError(t, err)
+	return src, &fetches, ts
+}
+
+// TestInstallationTokenWithMinTTL_FreshCacheReused: when the cached token has
+// well over the requested minRemaining (here: TTL=1h, ask 10m), the source
+// must return the cached value and NOT fetch a new one — the whole point of
+// the wrapper is to reuse the cached token when it is still safe to do so.
+func TestInstallationTokenWithMinTTL_FreshCacheReused(t *testing.T) {
+	src, fetches, _ := newTestTokenSource(t, time.Hour)
+
+	tok, err := src.InstallationTokenWithMinTTL(t.Context(), 10*time.Minute)
+	require.NoError(t, err)
+	assert.NotEmpty(t, tok)
+	// First call primes the cache → exactly one fetch. No force-mint.
+	assert.Equal(t, int64(1), fetches.Load(), "fresh cache should not trigger a force-mint")
+}
+
+// TestInstallationTokenWithMinTTL_StaleCacheForcesMint: when the cached token
+// has less than minRemaining (TTL=2m, ask 10m), the source must mint a fresh
+// token via a NEW transport — fetch count = 2 (1 for the cache prime + 1 for
+// the fresh mint).
+func TestInstallationTokenWithMinTTL_StaleCacheForcesMint(t *testing.T) {
+	src, fetches, _ := newTestTokenSource(t, 2*time.Minute)
+
+	tok, err := src.InstallationTokenWithMinTTL(t.Context(), 10*time.Minute)
+	require.NoError(t, err)
+	assert.NotEmpty(t, tok)
+	assert.Equal(t, int64(2), fetches.Load(), "stale cache must trigger a fresh mint via a new transport")
+}
+
+// TestInstallationTokenWithMinTTL_BoundaryAboveThreshold: 10m+1s of TTL is
+// "fresh enough" — the cached token must be returned without a force-mint.
+// This locks down the >= side of the comparison, which is what the spec
+// (#76) calls out as the safety floor.
+func TestInstallationTokenWithMinTTL_BoundaryAboveThreshold(t *testing.T) {
+	src, fetches, _ := newTestTokenSource(t, 10*time.Minute+time.Second)
+
+	_, err := src.InstallationTokenWithMinTTL(t.Context(), 10*time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), fetches.Load(), "TTL just above threshold should NOT trigger a fresh mint")
+}
+
+// TestInstallationTokenWithMinTTL_BoundaryBelowThreshold: 10m-1s of TTL is
+// "too stale" — the source must force-mint. Pairs with the
+// AboveThreshold case to assert the exact `>=` boundary semantics.
+func TestInstallationTokenWithMinTTL_BoundaryBelowThreshold(t *testing.T) {
+	src, fetches, _ := newTestTokenSource(t, 10*time.Minute-time.Second)
+
+	_, err := src.InstallationTokenWithMinTTL(t.Context(), 10*time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), fetches.Load(), "TTL just below threshold MUST trigger a fresh mint")
+}
+
+// TestInstallationTokenWithMinTTL_PlainTokenStillCached confirms that a
+// force-mint does NOT poison the original transport's cache — calling the
+// plain InstallationToken() right after a force-mint must NOT trigger an
+// additional fetch on the cached transport. The whole reason we mint via a
+// fresh transport is to leave the host-side http.Client's cache intact.
+func TestInstallationTokenWithMinTTL_PlainTokenStillCached(t *testing.T) {
+	src, fetches, _ := newTestTokenSource(t, time.Hour)
+
+	_, err := src.InstallationTokenWithMinTTL(t.Context(), 10*time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), fetches.Load())
+
+	_, err = src.InstallationToken(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), fetches.Load(), "plain InstallationToken should reuse the cache, not refetch")
+}
+
+// TestNewInstallationTokenSource_RejectsMissingConfig guards the
+// developer-side invariant: a daemon that builds the source with empty App
+// coords cannot force-mint, so we fail at construction rather than at the
+// next refresh-deadline.
+func TestNewInstallationTokenSource_RejectsMissingConfig(t *testing.T) {
+	cfg := config.GithubAppConfig{
+		AppID:          3652608,
+		InstallationID: 130772748,
+		PrivateKeyPath: writeTestPEM(t),
+	}
+	hc, err := NewClient(cfg)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name string
+		cfg  config.GithubAppConfig
+	}{
+		{"missing app id", config.GithubAppConfig{InstallationID: 1, PrivateKeyPath: cfg.PrivateKeyPath}},
+		{"missing installation id", config.GithubAppConfig{AppID: 1, PrivateKeyPath: cfg.PrivateKeyPath}},
+		{"missing key path", config.GithubAppConfig{AppID: 1, InstallationID: 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := NewInstallationTokenSource(hc, tc.cfg)
+			assert.Nil(t, src)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, ErrIncomplete), "expected ErrIncomplete, got %v", err)
+		})
+	}
+}

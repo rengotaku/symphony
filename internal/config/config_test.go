@@ -14,7 +14,6 @@ func TestLoad_Defaults(t *testing.T) {
 	// Use an empty temp HOME so no config.toml is loaded and env defaults apply.
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "test-token")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("APP_ENV"))
 	require.NoError(t, os.Unsetenv("LOG_LEVEL"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT"))
@@ -51,7 +50,6 @@ func TestLoad_Defaults(t *testing.T) {
 
 func TestLoad_FromEnv(t *testing.T) {
 	t.Setenv("GH_CLASSIC_TOKEN", "my-token")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("LOG_LEVEL", "debug")
 	t.Setenv("SYMPHONY_POLL_INTERVAL", "1m")
@@ -79,7 +77,6 @@ func TestLoad_FromTomlFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte("[poller]\ninterval = \"2m\"\n"), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_POLL_INTERVAL"))
 
 	cfg, err := Load(context.Background())
@@ -94,7 +91,6 @@ func TestLoad_EnvOverridesToml(t *testing.T) {
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte("[poller]\ninterval = \"5m\"\n"), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_POLL_INTERVAL", "10s")
 
 	cfg, err := Load(context.Background())
@@ -105,7 +101,6 @@ func TestLoad_EnvOverridesToml(t *testing.T) {
 
 func TestLoad_RunnerFromEnv(t *testing.T) {
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT", "45m")
 	t.Setenv("SYMPHONY_RUNNER_IDLE_TIMEOUT", "10m")
 	t.Setenv("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT", "20m")
@@ -136,7 +131,6 @@ rate_limit_max_wait = "15m"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_IDLE_TIMEOUT"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT"))
@@ -163,7 +157,6 @@ idle_timeout = "1h"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_RUNNER_IDLE_TIMEOUT", "7m")
 
 	cfg, err := Load(context.Background())
@@ -182,7 +175,6 @@ cache_dirs = ["go/pkg/mod", ".cache/go-build", "custom/cache"]
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -200,7 +192,6 @@ ro_binds = [".claude/CLAUDE.md", ".claude/rules", ".config/mise"]
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -211,7 +202,6 @@ ro_binds = [".claude/CLAUDE.md", ".claude/rules", ".config/mise"]
 func TestLoad_SandboxRoBinds_DefaultWhenAbsent(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -222,7 +212,6 @@ func TestLoad_SandboxRoBinds_DefaultWhenAbsent(t *testing.T) {
 func TestLoad_SandboxCacheDirs_DefaultWhenAbsent(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -240,7 +229,6 @@ mise_trusted_config_paths = ["~/Workspace", "~/projects"]
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -251,7 +239,6 @@ mise_trusted_config_paths = ["~/Workspace", "~/projects"]
 func TestLoad_SandboxMiseTrustedConfigPaths_DefaultWhenAbsent(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -262,7 +249,6 @@ func TestLoad_SandboxMiseTrustedConfigPaths_DefaultWhenAbsent(t *testing.T) {
 func TestLoad_GithubAppFromEnv(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_GITHUB_APP_ID", "3652608")
 	t.Setenv("SYMPHONY_GITHUB_INSTALLATION_ID", "130772748")
 	t.Setenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH", "/etc/symphony/github-app.pem")
@@ -287,7 +273,6 @@ private_key_path = "~/.config/symphony/github-app.pem"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_ID"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_INSTALLATION_ID"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH"))
@@ -312,7 +297,6 @@ private_key_path = "/from/toml.pem"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_GITHUB_APP_ID", "999")
 	t.Setenv("SYMPHONY_GITHUB_INSTALLATION_ID", "888")
 	t.Setenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH", "/from/env.pem")
@@ -328,7 +312,6 @@ private_key_path = "/from/toml.pem"
 func TestLoad_GithubAppOptional(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_ID"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_INSTALLATION_ID"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH"))
@@ -344,7 +327,6 @@ func TestLoad_GithubAppOptional(t *testing.T) {
 func TestLoad_BotDefaults(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENABLED"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_POLL_INTERVAL"))
 
@@ -358,7 +340,6 @@ func TestLoad_BotDefaults(t *testing.T) {
 func TestLoad_BotFromEnv(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_BOT_ENABLED", "true")
 	t.Setenv("SYMPHONY_BOT_POLL_INTERVAL", "2m")
 
@@ -380,7 +361,6 @@ interval = "90s"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENABLED"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_POLL_INTERVAL"))
 
@@ -402,7 +382,6 @@ interval = "5m"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_BOT_ENABLED", "false")
 	t.Setenv("SYMPHONY_BOT_POLL_INTERVAL", "15s")
 
@@ -416,7 +395,6 @@ interval = "5m"
 func TestLoad_BotMentionAliases_Defaults(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_NAME"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING"))
@@ -432,7 +410,6 @@ func TestLoad_BotMentionAliases_Defaults(t *testing.T) {
 func TestLoad_BotMentionAliases_FromEnvCSV(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_BOT_MENTION_ALIASES", "symphony,s")
 	t.Setenv("SYMPHONY_BOT_NAME", "symphony-bot-rengotaku")
 	t.Setenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING", "ad82d645")
@@ -457,7 +434,6 @@ project_status_processing = "ad82d645"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_NAME"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING"))
@@ -482,7 +458,6 @@ project_status_processing = "from-toml-proc"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_BOT_MENTION_ALIASES", "from-env-1,from-env-2")
 	t.Setenv("SYMPHONY_BOT_NAME", "from-env-bot")
 	t.Setenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING", "from-env-proc")
@@ -501,7 +476,6 @@ project_status_processing = "from-toml-proc"
 func TestLoad_BotAllowedAuthors_Default(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ALLOWED_AUTHORS"))
 
 	cfg, err := Load(context.Background())
@@ -515,7 +489,6 @@ func TestLoad_BotAllowedAuthors_Default(t *testing.T) {
 func TestLoad_BotAllowedAuthors_FromEnvCSV(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_BOT_ALLOWED_AUTHORS", "alice,bob")
 
 	cfg, err := Load(context.Background())
@@ -536,7 +509,6 @@ allowed_authors = ["alice", "bob"]
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ALLOWED_AUTHORS"))
 
 	cfg, err := Load(context.Background())
@@ -558,7 +530,6 @@ allowed_authors = ["from-toml"]
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_BOT_ALLOWED_AUTHORS", "alice,bob")
 
 	cfg, err := Load(context.Background())
@@ -573,7 +544,6 @@ allowed_authors = ["from-toml"]
 func TestLoad_BotModels_Defaults(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -596,7 +566,6 @@ opus = "claude-opus-future"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -619,7 +588,6 @@ opus = ""
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 
 	cfg, err := Load(context.Background())
 
@@ -637,7 +605,6 @@ opus = ""
 func TestLoad_BotPerModeCaps_Defaults(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	for _, k := range []string{
 		"SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_QA_TOKEN_CAP_INPUT", "SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT",
 		"SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT",
@@ -666,7 +633,6 @@ func TestLoad_BotPerModeCaps_Defaults(t *testing.T) {
 func TestLoad_BotPerModeCaps_FromEnv(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	t.Setenv("SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW", "7")
 	t.Setenv("SYMPHONY_BOT_QA_TOKEN_CAP_INPUT", "111")
 	t.Setenv("SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT", "222")
@@ -712,7 +678,6 @@ pr_ops_token_cap_output = 666
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	for _, k := range []string{
 		"SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_QA_TOKEN_CAP_INPUT", "SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT",
 		"SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT", "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT",
@@ -749,7 +714,6 @@ tool_idle_timeout = "-5m"
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_SANDBOX_PAT", "sandbox-pat")
 	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_CLAUDE_TIMEOUT"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_IDLE_TIMEOUT"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT"))
