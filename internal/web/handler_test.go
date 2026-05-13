@@ -69,3 +69,30 @@ func TestRoutes_RootFallsBackToStatic(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "STATIC_STUB", rec.Body.String())
 }
+
+// issue #71 回帰防止: フロントエンドが SPA のネストルート (`/runs/<itemId>`)
+// から相対 URL `api/metrics/<itemId>` を ky に渡してしまうと、ブラウザは
+// `/runs/api/metrics/<itemId>` として解決する。このサーバ側パスは
+// `/api/*` ルートにマッチせず NoRoute に落ちて SPA フォールバック (HTML) を
+// 返すため、フロントは JSON parse で `Unexpected token '<'` を吐いて爆発する。
+//
+// 真の修正は frontend 側で `prefixUrl` を絶対 URL に揃えることだが、サーバ
+// 側でも誤 URL が API として動かないことを明示的にアサートしておき、後から
+// 「`/runs/api/metrics/<id>` がなぜ HTML を返すのか」を検索で辿れるよう
+// 痕跡を残す。
+func TestRoutes_NestedAPILookalikeFallsBackToStatic(t *testing.T) {
+	h := Routes(staticStub(), nil, nil)
+
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/runs/api/metrics/PVTI_lAHOADGAFs4BWfYuzgrtL6k",
+		http.NoBody,
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "STATIC_STUB", rec.Body.String())
+	assert.NotContains(t, rec.Header().Get("Content-Type"), "application/json",
+		"`/runs/api/metrics/<id>` must NOT match the /api/* tree — it has to fall through to the SPA static handler")
+}
