@@ -12,3 +12,6 @@ export { presetRange } from "./PeriodPicker.helpers";
 export type { PeriodPreset, PeriodValue } from "./PeriodPicker.helpers";
 export { TokenChart } from "./TokenChart";
 export { buildChartData } from "./TokenChart.helpers";
+export { ConnectionStatusBadge } from "./ConnectionStatusBadge";
+export { HeartbeatPanel } from "./HeartbeatPanel";
+export { EventTimeline } from "./EventTimeline";

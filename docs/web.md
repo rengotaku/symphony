@@ -123,11 +123,34 @@ All token fields are SUM across the group. Ordered by `key` ASC.
 
 The embedded SPA exposes the following routes:
 
-| Path             | Description                                                                                |
-|------------------|--------------------------------------------------------------------------------------------|
-| `/`              | Run history list. Tabular view backed by `GET /api/metrics`. Filters sync to URL query.    |
-| `/runs/:itemId`  | Run detail. Backed by `GET /api/metrics/{item_id}`.                                        |
-| `/charts`        | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
+| Path                  | Description                                                                                |
+|-----------------------|--------------------------------------------------------------------------------------------|
+| `/`                   | Run history list. Tabular view backed by `GET /api/metrics`. Filters sync to URL query.    |
+| `/runs/:itemId`       | Run detail. Backed by `GET /api/metrics/{item_id}`.                                        |
+| `/runs/live`          | Active run list (#11). Backed by `GET /api/runs`. Polls every 5s.                          |
+| `/runs/live/:runId`   | Live log viewer (#11). One SSE connection on `/api/runs/{run_id}/log` + `/heartbeat` poll. |
+| `/charts`             | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
+
+### `/runs/live` & `/runs/live/:runId` behavior (#11)
+
+- **Active list polling**: `/api/runs` is polled every 5 s via React Query
+  `refetchInterval`. Per #11 DoD the list page never opens an SSE
+  connection — that is reserved for the detail page.
+- **Single SSE per detail page**: `/runs/live/:runId` opens exactly one
+  `EventSource` against `/api/runs/{run_id}/log`. The hook closes it on
+  unmount or `runId` change, which also stops the server-side
+  `FollowLines` goroutine via `c.Request.Context()` cancellation.
+- **Backfill**: initial connect requests `?since=50` to backfill the last
+  50 lines. Reconnects request `?since=0` so we don't replay already-seen
+  lines.
+- **Event buffer**: client keeps the most recent 50 events. Older events
+  are dropped to bound memory.
+- **Reconnect strategy**: exponential backoff `1s → 2s → 4s → 8s → 16s`
+  (capped at 16 s) for up to 5 attempts. After exhaustion, the badge
+  shows `切断` and a `再接続` button is offered.
+- **Heartbeat panel**: `/api/runs/{run_id}/heartbeat` is polled every 5 s
+  to surface `phase`, `tools`, `api`, and `last_tool` separately from
+  the streaming event log.
 
 ### `/charts` controls
 
