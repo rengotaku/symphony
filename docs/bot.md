@@ -72,6 +72,37 @@ in `~/.config/symphony/config.toml`. Setting an alias to the empty string
 removes it (the corresponding `@symphony:<alias>` mention will then be
 rejected like any unknown suffix).
 
+### Slash commands (#78)
+
+The optional ` /<command>` suffix routes the mention to a dedicated
+host-side handler instead of the Q&A pipeline. The trigger shape is
+mutually exclusive with `:<model>` — pick one or the other:
+
+| Mention | Effect |
+|---------|--------|
+| `@symphony /codereset` | Reset the thread's worktree to `origin/<base>` and `git clean -fdx`. |
+| `@symphony /unknown` | not matched — bot stays silent |
+| `@symphony /codereset please` | not matched — trailing text rejected |
+| `@symphony/codereset` | not matched — separator must be a single space |
+
+Unknown commands are **silently rejected** rather than falling back to
+Q&A — the same rationale as the `:<model>` rule: a typo'd command
+surfaces as silence so the author notices, instead of being misrouted
+to a regular run.
+
+The currently supported commands are:
+
+| Command | What it does |
+|---------|--------------|
+| `/codereset` | Runs `git fetch origin <base>` + `git reset --hard origin/<base>` + `git clean -fdx` in the thread's worktree, then posts a success / failure comment. `<base>` is resolved dynamically from `origin/HEAD` so `master`-default repos work without configuration. Host-side `exec` only — no sandbox, no claude. No rate limit (誤爆しても再実行で復旧できるため). The author allowlist still applies (off-list invocations are silent-dropped). |
+
+`/codereset` is best understood as "drop everything I told the bot to
+do in this worktree": uncommitted edits the bot or the user staged
+during a Q&A run vanish, and the worktree returns to the tip of its
+upstream branch. Remote refs are untouched — no `git push`, no
+`--force` (やってはいけないこと #2). If you need to recover the
+discarded state, retrieve it from `git reflog` on the host.
+
 ### Surfaces (#37)
 
 The bot listens on three GitHub comment surfaces. All three resolve back

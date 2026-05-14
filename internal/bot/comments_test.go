@@ -199,9 +199,10 @@ func TestParseMention_ModelAliasSuffix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMatch, gotSuffix := ParseMention(tc.body, aliases, validModels)
+			gotMatch, gotSuffix, gotCmd := ParseMention(tc.body, aliases, validModels)
 			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
 			assert.Equal(t, tc.wantSuffix, gotSuffix, "suffix mismatch for %q", tc.body)
+			assert.Equal(t, "", gotCmd, "model-alias suffix form must not populate command")
 		})
 	}
 }
@@ -212,13 +213,49 @@ func TestParseMention_ModelAliasSuffix(t *testing.T) {
 // ContainsMention sees today.
 func TestParseMention_NoValidModels(t *testing.T) {
 	aliases := []string{"symphony"}
-	gotMatch, gotSuffix := ParseMention("@symphony", aliases, nil)
+	gotMatch, gotSuffix, gotCmd := ParseMention("@symphony", aliases, nil)
 	assert.True(t, gotMatch)
 	assert.Equal(t, "", gotSuffix)
+	assert.Equal(t, "", gotCmd)
 
-	gotMatch, gotSuffix = ParseMention("@symphony:opus", aliases, nil)
+	gotMatch, gotSuffix, gotCmd = ParseMention("@symphony:opus", aliases, nil)
 	assert.False(t, gotMatch, "no validModels → :<suffix> form rejected")
 	assert.Equal(t, "", gotSuffix)
+	assert.Equal(t, "", gotCmd)
+}
+
+// TestParseMention_SlashCommand covers #78's `@<alias> /<command>` form.
+// The known `/codereset` command is accepted with a single-space
+// separator. Unknown commands, empty `/`, extra trailing text, and
+// invalid separators all reject so a typo'd command surfaces as silence
+// instead of being misrouted to Q&A.
+func TestParseMention_SlashCommand(t *testing.T) {
+	aliases := []string{"symphony"}
+	cases := []struct {
+		name      string
+		body      string
+		wantMatch bool
+		wantCmd   string
+	}{
+		{"codereset", "@symphony /codereset", true, "codereset"},
+		{"codereset with body lines", "@symphony /codereset\nplease reset", true, "codereset"},
+		{"codereset crlf", "@symphony /codereset\r\nbody", true, "codereset"},
+		{"unknown command rejected", "@symphony /unknown", false, ""},
+		{"typo close to codereset rejected", "@symphony /codresete", false, ""},
+		{"empty command rejected", "@symphony /", false, ""},
+		{"trailing text rejected", "@symphony /codereset please", false, ""},
+		{"no space rejected", "@symphony/codereset", false, ""},
+		{"tab separator rejected", "@symphony\t/codereset", false, ""},
+		{"missing slash rejected", "@symphony codereset", false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMatch, gotSuffix, gotCmd := ParseMention(tc.body, aliases, nil)
+			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
+			assert.Equal(t, "", gotSuffix, "slash-command form must not populate model alias")
+			assert.Equal(t, tc.wantCmd, gotCmd, "command mismatch for %q", tc.body)
+		})
+	}
 }
 
 // TestExtractMentions_ModelAlias verifies the per-event ModelAlias is
@@ -242,6 +279,45 @@ func TestExtractMentions_ModelAlias(t *testing.T) {
 	assert.Equal(t, "", events[0].ModelAlias)
 	assert.Equal(t, "opus", events[1].ModelAlias)
 	assert.Equal(t, "sonnet", events[2].ModelAlias)
+}
+
+// TestExtractMentions_Command verifies #78: the parsed slash command
+// is propagated to MentionEvent.Command so the dispatcher can route
+// `/codereset` to its dedicated handler. Bare `@symphony` keeps Command
+// empty (= Q&A). Unknown commands are silent-dropped by ParseMention
+// upstream, so they never reach MentionEvent.
+func TestExtractMentions_Command(t *testing.T) {
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	aliases := []string{"symphony"}
+	comments := []Comment{
+		{ID: 20, Body: "@symphony\nplease check", User: &CommentUser{Login: "alice"}},
+		{ID: 21, Body: "@symphony /codereset", User: &CommentUser{Login: "alice"}},
+		{ID: 22, Body: "@symphony /unknown", User: &CommentUser{Login: "alice"}}, // dropped
+	}
+
+	allowed := []string{"alice"}
+	events := ExtractMentions(thread, comments, 0, aliases, nil, allowed)
+
+	require.Len(t, events, 2)
+	assert.Equal(t, int64(20), events[0].CommentID)
+	assert.Equal(t, "", events[0].Command, "bare mention is Q&A (empty command)")
+	assert.Equal(t, int64(21), events[1].CommentID)
+	assert.Equal(t, "codereset", events[1].Command)
+}
+
+// TestExtractMentions_CommandAllowlistDropped verifies that the
+// author allowlist runs even for slash commands — an off-list user
+// cannot trigger `/codereset` (#78 やってはいけないこと #3).
+func TestExtractMentions_CommandAllowlistDropped(t *testing.T) {
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	aliases := []string{"symphony"}
+	comments := []Comment{
+		{ID: 30, Body: "@symphony /codereset", User: &CommentUser{Login: "mallory"}},
+	}
+
+	events := ExtractMentions(thread, comments, 0, aliases, nil, []string{"alice"})
+
+	assert.Empty(t, events, "off-allowlist /codereset must be silent-dropped")
 }
 
 // TestCommentClient_FetchRepoStream_200Decodes verifies a happy-path repo-

@@ -320,7 +320,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		if !ok {
 			continue
 		}
-		matched, modelAlias := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, command := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
 			continue
 		}
@@ -357,6 +357,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			ItemStatusOptionID: item.StatusOptionID,
 			ProjectItemID:      item.ProjectItemID,
 			ModelAlias:         modelAlias,
+			Command:            command,
 		}
 		if err := p.sink.Handle(ctx, ev); err != nil {
 			slog.WarnContext(ctx, "bot mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)
@@ -438,7 +439,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		if !ok {
 			continue
 		}
-		matched, modelAlias := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, command := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
 			continue
 		}
@@ -480,6 +481,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			ItemStatusOptionID: item.StatusOptionID,
 			ProjectItemID:      item.ProjectItemID,
 			ModelAlias:         modelAlias,
+			Command:            command,
 		}
 		if err := p.sink.Handle(ctx, ev); err != nil {
 			slog.WarnContext(ctx, "bot review mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)
