@@ -2,7 +2,11 @@ Port {{.Port}}
 Listen 127.0.0.1
 Timeout 600
 LogFile "{{.LogFile}}"
+{{- if .AllowAll}}
+FilterDefaultDeny No
+{{- else}}
 Filter "{{.FilterFile}}"
 FilterType ere
 FilterDefaultDeny Yes
+{{- end}}
 ConnectPort 443

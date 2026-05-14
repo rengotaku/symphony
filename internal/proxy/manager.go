@@ -23,6 +23,11 @@ type confData struct {
 	Port       string
 	LogFile    string
 	FilterFile string
+	// AllowAll renders tinyproxy.conf without the Filter directive and
+	// with FilterDefaultDeny No, so every CONNECT request is forwarded.
+	// Mirrors Options.AllowAll; the bot path (#79) flips this on to log
+	// accessed FQDNs without enforcing an allow-list yet.
+	AllowAll bool
 }
 
 // Options configures a Manager instance.
@@ -32,6 +37,12 @@ type Options struct {
 	// LogPath is the absolute path for tinyproxy's LogFile.
 	// Empty → defaults to <logDir>/proxy.log (legacy behavior).
 	LogPath string
+	// AllowAll disables the allow-list and lets every CONNECT through.
+	// Callers should still pass a unique LogPath so the resulting tinyproxy
+	// access log can be mined later via ParseAllowedDomains. The bot path
+	// (#79) sets this true while the operator builds an allow-list from
+	// real traffic; the coding path (runner.Run) leaves it false.
+	AllowAll bool
 }
 
 // Manager manages the tinyproxy process lifecycle.
@@ -42,6 +53,7 @@ type Manager struct {
 	logPath    string
 	confFile   string
 	filterFile string
+	allowAll   bool
 	cmd        *exec.Cmd
 	exitCh     chan error // receives cmd.Wait() result; set in Start
 }
@@ -56,9 +68,10 @@ func New(opts Options) (*Manager, error) {
 	}
 	base := filepath.Join(home, ".config", "symphony")
 	m := &Manager{
-		port:   opts.Port,
-		runDir: filepath.Join(base, "run"),
-		logDir: filepath.Join(base, "logs"),
+		port:     opts.Port,
+		runDir:   filepath.Join(base, "run"),
+		logDir:   filepath.Join(base, "logs"),
+		allowAll: opts.AllowAll,
 	}
 	if opts.LogPath != "" {
 		m.logPath = opts.LogPath
@@ -101,9 +114,17 @@ func (m *Manager) Start(ctx context.Context, hosts []string) error {
 			return fmt.Errorf("mkdir %s: %w", d, err)
 		}
 	}
+	if err := os.MkdirAll(filepath.Dir(m.logPath), 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(m.logPath), err)
+	}
 
-	if err := writeFilter(m.filterFile, hosts); err != nil {
-		return err
+	// AllowAll renders a config without a Filter directive, so the filter
+	// file is never read by tinyproxy; skip writing it to avoid leaving
+	// confusing empty filter files next to the bot proxy log.
+	if !m.allowAll {
+		if err := writeFilter(m.filterFile, hosts); err != nil {
+			return err
+		}
 	}
 
 	if m.port == "" || m.port == "0" {
@@ -116,7 +137,7 @@ func (m *Manager) Start(ctx context.Context, hosts []string) error {
 		return err
 	}
 
-	if err := writeConf(m.confFile, confData{Port: m.port, LogFile: m.logPath, FilterFile: m.filterFile}); err != nil {
+	if err := writeConf(m.confFile, confData{Port: m.port, LogFile: m.logPath, FilterFile: m.filterFile, AllowAll: m.allowAll}); err != nil {
 		return err
 	}
 
