@@ -3,6 +3,12 @@ import { z } from "zod";
 export const activeRunSchema = z.object({
   run_id: z.string(),
   item_id: z.string(),
+  // Older daemons (pre-#74) do not emit "kind"; treat absent or empty
+  // values as "flow" so the legacy coding-run rows keep rendering.
+  kind: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : "flow")),
   started_at: z.string(),
   log_file: z.string(),
   log_modified_at: z.string(),

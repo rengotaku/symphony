@@ -183,7 +183,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	// for now every CONNECT is forwarded so claude / curl / git keep
 	// working while the operator builds a real allow-list from data.
 	proxyLogPath := botProxyLogPath(opts.LogPath)
-	pm, err := proxy.New(proxy.Options{LogPath: proxyLogPath, AllowAll: true})
+	pm, err := proxy.New(proxy.Options{LogPath: proxyLogPath, AllowAll: true, Kind: "bot", RunLogPath: opts.LogPath})
 	if err != nil {
 		return BotRunResult{}, fmt.Errorf("bot proxy: new: %w", err)
 	}

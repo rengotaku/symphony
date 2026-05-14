@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -43,19 +44,34 @@ type Options struct {
 	// (#79) sets this true while the operator builds an allow-list from
 	// real traffic; the coding path (runner.Run) leaves it false.
 	AllowAll bool
+	// Kind labels the run that owns this proxy ("flow" for the coding
+	// daemon, "bot" for @symphony Q&A). It is recorded in the sidecar
+	// <stem>.run.json so /api/runs can surface bot runs in the same
+	// Active Runs list as flow runs (#74). Empty → sidecar treats the
+	// run as "flow" for backward compatibility.
+	Kind string
+	// RunLogPath is the symphony run log path (not the tinyproxy access
+	// log). Stored in the sidecar so /api/runs can locate the run's log
+	// even when it lives outside <LogsDir>/<run_id>.log (the bot path
+	// puts logs under <LogsDir>/bot/<run_id>.log). Empty → sidecar
+	// omits the field and /api/runs falls back to the legacy convention.
+	RunLogPath string
 }
 
 // Manager manages the tinyproxy process lifecycle.
 type Manager struct {
-	port       string
-	runDir     string
-	logDir     string
-	logPath    string
-	confFile   string
-	filterFile string
-	allowAll   bool
-	cmd        *exec.Cmd
-	exitCh     chan error // receives cmd.Wait() result; set in Start
+	port        string
+	runDir      string
+	logDir      string
+	logPath     string
+	confFile    string
+	filterFile  string
+	sidecarFile string
+	kind        string
+	runLogPath  string
+	allowAll    bool
+	cmd         *exec.Cmd
+	exitCh      chan error // receives cmd.Wait() result; set in Start
 }
 
 // New creates a Manager rooted at ~/.config/symphony/.
@@ -68,10 +84,12 @@ func New(opts Options) (*Manager, error) {
 	}
 	base := filepath.Join(home, ".config", "symphony")
 	m := &Manager{
-		port:     opts.Port,
-		runDir:   filepath.Join(base, "run"),
-		logDir:   filepath.Join(base, "logs"),
-		allowAll: opts.AllowAll,
+		port:       opts.Port,
+		runDir:     filepath.Join(base, "run"),
+		logDir:     filepath.Join(base, "logs"),
+		allowAll:   opts.AllowAll,
+		kind:       opts.Kind,
+		runLogPath: opts.RunLogPath,
 	}
 	if opts.LogPath != "" {
 		m.logPath = opts.LogPath
@@ -81,6 +99,7 @@ func New(opts Options) (*Manager, error) {
 	stem := stemForLog(m.logPath)
 	m.confFile = filepath.Join(m.runDir, stem+".conf")
 	m.filterFile = filepath.Join(m.runDir, stem+".filter")
+	m.sidecarFile = filepath.Join(m.runDir, stem+".run.json")
 	return m, nil
 }
 
@@ -141,6 +160,15 @@ func (m *Manager) Start(ctx context.Context, hosts []string) error {
 		return err
 	}
 
+	// /api/runs reads <stem>.run.json to surface bot runs in Active Runs
+	// (#74). It is written even when kind/runLogPath are empty so that
+	// scanActiveRuns can rely on a single discovery path; the legacy
+	// fallback in /api/runs only kicks in for .conf files left behind by
+	// previous symphony versions that did not write a sidecar.
+	if err := writeRunSidecar(m.sidecarFile, runSidecar{Kind: m.kind, LogPath: m.runLogPath}); err != nil {
+		return err
+	}
+
 	var stderrBuf bytes.Buffer
 	// -d: run in foreground (don't daemonize); avoids the "Daemonize" config directive
 	// which is not supported by all tinyproxy versions.
@@ -189,6 +217,27 @@ func writeFilter(path string, hosts []string) error {
 	}
 	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
 		return fmt.Errorf("write filter: %w", err)
+	}
+	return nil
+}
+
+// runSidecar is the per-run JSON written next to <stem>.conf so the web
+// API can join a proxy's tinyproxy conf back to the symphony run it
+// belongs to without scanning every log directory. Fields are omitted
+// when empty so an old .run.json without a Kind still round-trips
+// through json.Unmarshal as kind="" (which /api/runs reads as "flow").
+type runSidecar struct {
+	Kind    string `json:"kind,omitempty"`
+	LogPath string `json:"log_path,omitempty"`
+}
+
+func writeRunSidecar(path string, data runSidecar) error {
+	body, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("marshal run sidecar: %w", err)
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		return fmt.Errorf("write run sidecar: %w", err)
 	}
 	return nil
 }

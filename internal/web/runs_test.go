@@ -95,7 +95,76 @@ func TestRuns_List_FreshLog_IncludedStaleLog_Excluded(t *testing.T) {
 	first := data[0].(map[string]any)
 	assert.Equal(t, "PVTI_abc-1778444770", first["run_id"])
 	assert.Equal(t, "PVTI_abc", first["item_id"])
+	// Without a sidecar, the run defaults to kind="flow" so legacy runs
+	// keep displaying as before — backward compatibility guarantee for
+	// the #74 sidecar rollout.
+	assert.Equal(t, "flow", first["kind"])
 	assert.Equal(t, time.Unix(1778444770, 0).UTC().Format(time.RFC3339), first["started_at"])
+}
+
+// writeBotRunFiles materialises a bot-style run: a .conf in runDir, a
+// sidecar JSON pointing at a log file under <logsDir>/bot/, and that
+// log file with the requested mtime. Mirrors the bot path's actual
+// layout so /api/runs gets exercised through the sidecar resolver
+// rather than the legacy LogsDir/<run_id>.log fallback.
+func writeBotRunFiles(t *testing.T, runDir, logsDir, runID string, logMTime time.Time, logBody string) string {
+	t.Helper()
+	confPath := filepath.Join(runDir, runID+".conf")
+	require.NoError(t, os.WriteFile(confPath, []byte("Port 0\n"), 0o600))
+
+	botDir := filepath.Join(logsDir, "bot")
+	require.NoError(t, os.MkdirAll(botDir, 0o700))
+	logPath := filepath.Join(botDir, runID+".log")
+	require.NoError(t, os.WriteFile(logPath, []byte(logBody), 0o600))
+	require.NoError(t, os.Chtimes(logPath, logMTime, logMTime))
+
+	sidecar := []byte(`{"kind":"bot","log_path":"` + logPath + `"}`)
+	sidecarPath := filepath.Join(runDir, runID+".run.json")
+	require.NoError(t, os.WriteFile(sidecarPath, sidecar, 0o600))
+	return logPath
+}
+
+func TestRuns_List_BotRun_PickedUpViaSidecar(t *testing.T) {
+	// #74: bot Q&A runs put logs under <logsDir>/bot/ rather than
+	// <logsDir> directly, so the legacy "LogsDir/<run_id>.log" resolver
+	// silently skipped them. The sidecar (.run.json) now carries the
+	// real log path so /api/runs surfaces bot runs in the same list.
+	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+
+	logPath := writeBotRunFiles(t, runDir, logsDir, "rengotaku_symphony_42-1778444770", now.Add(-30*time.Second), "")
+
+	h := Routes(staticStub(), nil, api)
+	rec := mustGET(t, h, "/api/runs")
+	require.Equal(t, http.StatusOK, rec.Code)
+	data := decode(t, rec)["data"].([]any)
+	require.Len(t, data, 1)
+	got := data[0].(map[string]any)
+	assert.Equal(t, "rengotaku_symphony_42-1778444770", got["run_id"])
+	assert.Equal(t, "bot", got["kind"])
+	assert.Equal(t, logPath, got["log_file"], "log_file must reflect the bot subdirectory from the sidecar")
+}
+
+func TestRuns_List_MixedKinds_BothListed(t *testing.T) {
+	// #74 DoD: bot run と flow run を **同一リスト** に時系列降順で並べる。
+	// Mixed test guards the regression risk that the sidecar lookup
+	// accidentally shadowed the legacy resolver.
+	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+
+	writeRunFiles(t, runDir, logsDir, "PVTI_flow-1778444600", now.Add(-90*time.Second), "")
+	writeBotRunFiles(t, runDir, logsDir, "rengotaku_symphony_42-1778444700", now.Add(-15*time.Second), "")
+
+	h := Routes(staticStub(), nil, api)
+	rec := mustGET(t, h, "/api/runs")
+	require.Equal(t, http.StatusOK, rec.Code)
+	data := decode(t, rec)["data"].([]any)
+	require.Len(t, data, 2)
+	// More recent log first (bot is at -15s, flow is at -90s).
+	assert.Equal(t, "rengotaku_symphony_42-1778444700", data[0].(map[string]any)["run_id"])
+	assert.Equal(t, "bot", data[0].(map[string]any)["kind"])
+	assert.Equal(t, "PVTI_flow-1778444600", data[1].(map[string]any)["run_id"])
+	assert.Equal(t, "flow", data[1].(map[string]any)["kind"])
 }
 
 func TestRuns_List_OrphanConf_NoLog_Skipped(t *testing.T) {
@@ -222,6 +291,52 @@ func TestRuns_Log_SSE_StreamsAppendedLines(t *testing.T) {
 	require.GreaterOrEqual(t, frames, 2, "expected ≥2 SSE data frames, got body: %s", body)
 	assert.Contains(t, body, `"phase":"idle"`)
 	assert.Contains(t, body, `"phase":"reading"`)
+}
+
+func TestRuns_Log_SSE_BotRun_ResolvesViaSidecar(t *testing.T) {
+	// #74: /api/runs/<run_id>/log must follow the sidecar's log_path so
+	// bot runs (logs under <LogsDir>/bot/) are tailable from /runs/live
+	// detail. Without sidecar resolution the handler 404s on bot runs
+	// even though they show up in /api/runs.
+	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+	runID := "rengotaku_symphony_42-1778444770"
+	logPath := writeBotRunFiles(t, runDir, logsDir, runID, now, "")
+
+	h := Routes(staticStub(), nil, api)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/log", http.NoBody).WithContext(ctx)
+	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		defer func() { _ = f.Close() }()
+		_, _ = f.WriteString(`{"ts":"2026-05-13T07:30:01Z","kind":"heartbeat","elapsed_min":0,"phase":"reading"}` + "\n")
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rec.Body.String(), `"phase":"reading"`) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
+	assert.Contains(t, rec.Body.String(), `"phase":"reading"`)
 }
 
 func TestRuns_Log_SSE_ClientCancelStopsFollow(t *testing.T) {

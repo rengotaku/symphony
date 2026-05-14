@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -191,6 +192,53 @@ func TestNew_perItemInstancesDoNotShareFiles(t *testing.T) {
 	assert.NotEqual(t, a.LogPath(), b.LogPath())
 	assert.NotEqual(t, a.confFile, b.confFile)
 	assert.NotEqual(t, a.filterFile, b.filterFile)
+}
+
+func TestNew_sidecarPath(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	logPath := filepath.Join(t.TempDir(), "thread_42-1730000000-proxy.log")
+
+	m, err := New(Options{LogPath: logPath, Kind: "bot", RunLogPath: "/some/run.log"})
+	require.NoError(t, err)
+	// The sidecar must live next to the .conf so /api/runs's
+	// scanActiveRuns can read it via the run_id derived from the .conf
+	// filename. Keying it off any other stem would silently disconnect
+	// bot runs from /runs/live (the #74 bug we are fixing).
+	assert.Contains(t, m.sidecarFile, "thread_42-1730000000.run.json")
+	assert.Equal(t, filepath.Dir(m.confFile), filepath.Dir(m.sidecarFile))
+	assert.Equal(t, "bot", m.kind)
+	assert.Equal(t, "/some/run.log", m.runLogPath)
+}
+
+func TestWriteRunSidecar_roundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "thread_42-1730000000.run.json")
+
+	require.NoError(t, writeRunSidecar(path, runSidecar{Kind: "bot", LogPath: "/logs/bot/x.log"}))
+
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var got runSidecar
+	require.NoError(t, json.Unmarshal(body, &got))
+	// Sidecar is the on-disk contract between proxy.Manager (writer) and
+	// internal/web/runs.go (reader); breaking either side silently hides
+	// bot runs from Active Runs. Pin the JSON shape so a casual rename
+	// shows up in CI.
+	assert.Equal(t, "bot", got.Kind)
+	assert.Equal(t, "/logs/bot/x.log", got.LogPath)
+}
+
+func TestWriteRunSidecar_omitsEmptyFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.run.json")
+
+	require.NoError(t, writeRunSidecar(path, runSidecar{}))
+
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	// Empty Kind/LogPath should not emit explicit "" values; an empty
+	// JSON object is the contract for "legacy run, treat as flow".
+	assert.Equal(t, "{}", strings.TrimSpace(string(body)))
 }
 
 func TestAllocatePort(t *testing.T) {

@@ -31,6 +31,57 @@ describe("RunsLivePage", () => {
     expect(link).toHaveAttribute("href", "/runs/live/PVTI_abc-1778444770");
   });
 
+  it("renders a kind badge so bot Q&A runs and coding flow runs are visually distinct (#74)", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              run_id: "rengotaku_symphony_42-1778444770",
+              item_id: "rengotaku_symphony_42",
+              kind: "bot",
+              started_at: "2026-05-13T07:26:10Z",
+              log_file: "/home/u/.config/symphony/logs/bot/rengotaku_symphony_42-1778444770.log",
+              log_modified_at: "2026-05-13T07:29:40Z",
+            },
+            {
+              run_id: "PVTI_abc-1778444770",
+              item_id: "PVTI_abc",
+              kind: "flow",
+              started_at: "2026-05-13T07:26:10Z",
+              log_file: "/home/u/.config/symphony/logs/PVTI_abc-1778444770.log",
+              log_modified_at: "2026-05-13T07:29:00Z",
+            },
+          ],
+        })
+      )
+    );
+    renderPage();
+    expect(await screen.findByText("bot")).toBeInTheDocument();
+    expect(await screen.findByText("flow")).toBeInTheDocument();
+  });
+
+  it("defaults missing kind to flow so legacy daemons keep rendering (#74 backcompat)", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              run_id: "PVTI_legacy-1778444770",
+              item_id: "PVTI_legacy",
+              started_at: "2026-05-13T07:26:10Z",
+              log_file: "/home/u/.config/symphony/logs/PVTI_legacy-1778444770.log",
+              log_modified_at: "2026-05-13T07:29:00Z",
+            },
+          ],
+        })
+      )
+    );
+    renderPage();
+    expect(await screen.findByText("PVTI_legacy-1778444770")).toBeInTheDocument();
+    expect(await screen.findByText("flow")).toBeInTheDocument();
+  });
+
   it("renders the empty state when /api/runs returns no data", async () => {
     server.use(http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: [] })));
     renderPage();

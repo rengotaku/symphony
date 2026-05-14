@@ -332,6 +332,18 @@ Each turn appends one structured log line at level INFO with `mode`,
 written to `~/.config/symphony/logs/bot/<thread>-<unix-ts>.log` so a single
 thread is easy to grep across mentions.
 
+### Active Runs in the web UI (#74)
+
+A live bot turn appears in `/runs/live` next to coding flow runs, tagged
+with a `bot` kind badge so the two are visually distinct. When
+`runner.RunBot` boots the per-run `tinyproxy`, `internal/proxy.Manager`
+also writes a sidecar `~/.config/symphony/run/<stem>.run.json` carrying
+`{kind: "bot", log_path: ".../logs/bot/<stem>.log"}`. `scanActiveRuns`
+reads the sidecar and joins it back to the actual log path, which is
+why the bot subdirectory does not break Active Runs the way it would
+under the legacy `<LogsDir>/<run_id>.log` convention. Clicking a bot row
+opens `/runs/live/<run_id>` and streams the same transcript via SSE.
+
 ## Egress proxy (#79)
 
 Every bot run starts a per-run `tinyproxy` on a 127.0.0.1 ephemeral port

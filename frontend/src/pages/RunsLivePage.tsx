@@ -57,6 +57,7 @@ export function RunsLivePage() {
           <Table>
             <TableHeader>
               <TableRow>
+                <TableHead className="w-16">Kind</TableHead>
                 <TableHead>Run ID</TableHead>
                 <TableHead>Item</TableHead>
                 <TableHead>Started</TableHead>
@@ -67,6 +68,18 @@ export function RunsLivePage() {
             <TableBody>
               {query.data.map((run) => (
                 <TableRow key={run.run_id}>
+                  <TableCell>
+                    <span
+                      className={
+                        run.kind === "bot"
+                          ? "inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
+                          : "inline-flex rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300"
+                      }
+                      title={run.kind === "bot" ? "@symphony Q&A run" : "coding daemon run"}
+                    >
+                      {run.kind}
+                    </span>
+                  </TableCell>
                   <TableCell className="font-mono text-xs">{run.run_id}</TableCell>
                   <TableCell className="whitespace-nowrap">{run.item_id}</TableCell>
                   <TableCell
