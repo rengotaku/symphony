@@ -28,6 +28,15 @@ var DefaultAllowList = []string{
 	"files.pythonhosted.org",
 }
 
+// AllowAllList returns the conceptual "allow every FQDN" list — a single
+// "*" entry — for callers that want a symmetrical companion to
+// LoadAllowList(). The tinyproxy config generation itself does not consume
+// this slice (it branches on Options.AllowAll), but callers logging "what
+// allow-list will the bot proxy use" can render this for clarity.
+func AllowAllList() []string {
+	return []string{"*"}
+}
+
 // AllowListPath returns the path to ~/.config/symphony/allowlist.txt.
 func AllowListPath() (string, error) {
 	home, err := os.UserHomeDir()

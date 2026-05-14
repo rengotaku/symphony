@@ -29,7 +29,7 @@ var rootCmd = &cobra.Command{
 		// version does not need config; logs reads its own state; web runs
 		// without GitHub credentials and loads its own [web] config inside
 		// the subcommand (see internal/config.LoadWeb).
-		if cmd.Name() == "version" || cmd.Name() == "logs" || cmd.Name() == "web" {
+		if cmd.Name() == "version" || cmd.Name() == "logs" || cmd.Name() == "web" || cmd.Name() == "proxy-stats" {
 			return nil
 		}
 		c, err := config.Load(cmd.Context())
@@ -62,6 +62,7 @@ func init() {
 	rootCmd.AddCommand(statsCmd())
 	rootCmd.AddCommand(logsCmd())
 	rootCmd.AddCommand(webCmd())
+	rootCmd.AddCommand(proxyStatsCmd())
 }
 
 // Execute runs the root command with a background context.

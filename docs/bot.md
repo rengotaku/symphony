@@ -332,6 +332,40 @@ Each turn appends one structured log line at level INFO with `mode`,
 written to `~/.config/symphony/logs/bot/<thread>-<unix-ts>.log` so a single
 thread is easy to grep across mentions.
 
+## Egress proxy (#79)
+
+Every bot run starts a per-run `tinyproxy` on a 127.0.0.1 ephemeral port
+and injects `HTTP_PROXY` / `HTTPS_PROXY` into the sandbox. Unlike the
+coding flow's allow-list mode, the bot path runs with `AllowAll=true`:
+the proxy forwards every `CONNECT` and writes an access log to
+`~/.config/symphony/logs/bot/<thread>-<ts>-proxy.log`. The intent is to
+collect real traffic from claude / curl / git before tightening the
+allow-list — claude already breaks on a too-strict list (parent #73 DL),
+so #79 ships logging first and the allow-list decision is deferred to a
+follow-up.
+
+Operationally:
+
+- The proxy starts inside `runner.RunBot` and is stopped via `defer
+  pm.Stop()` so a crashed turn cannot leak the child process.
+- The log path is derived from the bot run log (`<thread>-<ts>.log` →
+  `<thread>-<ts>-proxy.log`) so a single `ls` of the run state surfaces
+  both files side-by-side.
+- bot and coding paths now share the same `proxy.Manager` shape — the
+  only difference is `Options.AllowAll` (bot=true, coding=false).
+
+To inspect a captured log:
+
+```
+symphony proxy-stats ~/.config/symphony/logs/bot/<thread>-<ts>-proxy.log
+```
+
+The command prints the top N FQDNs by hit count plus the most recent
+timestamp each domain was seen on. Only FQDNs are surfaced; paths and
+query strings are dropped before any output to keep URL-embedded tokens
+out of stdout. The `--format json` flag emits the same data as a JSON
+array for piping into a longer-term aggregator.
+
 ## Out of scope (#30)
 
 - A `@<bot> revert` command to roll back a misfired bot push. Tracked as a

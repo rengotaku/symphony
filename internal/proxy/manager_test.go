@@ -64,6 +64,47 @@ func TestWriteConf(t *testing.T) {
 	assert.Contains(t, s, "ConnectPort 443")
 }
 
+func TestWriteConf_AllowAll(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tinyproxy.conf")
+	data := confData{
+		Port:       "19001",
+		LogFile:    "/tmp/allow-all-proxy.log",
+		FilterFile: "/tmp/should-be-ignored.filter",
+		AllowAll:   true,
+	}
+
+	require.NoError(t, writeConf(path, data))
+
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	s := string(content)
+	assert.Contains(t, s, "Port 19001")
+	assert.Contains(t, s, `LogFile "/tmp/allow-all-proxy.log"`)
+	assert.Contains(t, s, "FilterDefaultDeny No")
+	// The Filter / FilterType directives must be omitted in AllowAll mode so
+	// tinyproxy forwards every CONNECT and the log captures the FQDNs for
+	// later allow-list mining (#79).
+	assert.NotContains(t, s, "Filter ")
+	assert.NotContains(t, s, "FilterType")
+	assert.NotContains(t, s, "FilterDefaultDeny Yes")
+	assert.Contains(t, s, "ConnectPort 443")
+}
+
+func TestNew_AllowAllFlagPropagates(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	logPath := filepath.Join(t.TempDir(), "bot-thread-1-proxy.log")
+
+	m, err := New(Options{LogPath: logPath, AllowAll: true})
+	require.NoError(t, err)
+	assert.True(t, m.allowAll)
+}
+
+func TestAllowAllList_ReturnsWildcard(t *testing.T) {
+	list := AllowAllList()
+	assert.Equal(t, []string{"*"}, list)
+}
+
 func TestCheckPortFree_freePort(t *testing.T) {
 	// Find a free port by binding, then release and verify checkPortFree passes.
 	l, err := net.Listen("tcp", "127.0.0.1:0")

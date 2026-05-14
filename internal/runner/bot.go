@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/proxy"
 )
 
 // BotRunOptions configures a single invocation of `claude -p` from the bot
@@ -175,11 +177,28 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	}
 	defer cleanup()
 
+	// #79: start a per-run tinyproxy with AllowAll=true so HTTPS traffic
+	// from the bot sandbox flows through a logged HTTP proxy. The access
+	// log is mined later via ParseAllowedDomains to tighten the allow-list;
+	// for now every CONNECT is forwarded so claude / curl / git keep
+	// working while the operator builds a real allow-list from data.
+	proxyLogPath := botProxyLogPath(opts.LogPath)
+	pm, err := proxy.New(proxy.Options{LogPath: proxyLogPath, AllowAll: true})
+	if err != nil {
+		return BotRunResult{}, fmt.Errorf("bot proxy: new: %w", err)
+	}
+	if err := pm.Start(ctx, proxy.AllowAllList()); err != nil {
+		return BotRunResult{}, fmt.Errorf("bot proxy: start: %w", err)
+	}
+	defer pm.Stop()
+	slog.InfoContext(ctx, "bot proxy started", "port", pm.Port(), "log", pm.LogPath())
+
 	sbCfg := BuildWorkSandboxConfig(WorkSandboxInputs{
 		Cfg:               opts.Cfg,
 		Home:              opts.Home,
 		WorktreePath:      opts.WorktreePath,
 		SandboxGHToken:    opts.InstallationToken,
+		ProxyEnvVars:      pm.EnvVars(),
 		ContextFile:       ctxFile,
 		ClaudeProjectsDir: opts.ClaudeProjectsDir,
 		ActionLogPath:     opts.ActionLogPath,
@@ -449,6 +468,21 @@ func validateBotOpts(opts BotRunOptions) error {
 		return errors.New("bot run: timeout must be positive")
 	}
 	return nil
+}
+
+// botProxyLogPath derives the bot proxy access-log path from the bot run
+// log path. The bot dispatcher already places its log under
+// ~/.config/symphony/logs/bot/<thread>-<ts>.log, so the proxy log lands
+// next to it as <thread>-<ts>-proxy.log. Keeping the proxy log adjacent
+// (rather than in a separate "proxy" subtree) means a single `ls` of the
+// run's state surfaces both files together when post-mortem-ing a turn.
+func botProxyLogPath(botLogPath string) string {
+	ext := filepath.Ext(botLogPath)
+	base := strings.TrimSuffix(botLogPath, ext)
+	if ext == "" {
+		ext = ".log"
+	}
+	return base + "-proxy" + ext
 }
 
 // writeBotContextFile materialises the prompt as a temp file so it can be
