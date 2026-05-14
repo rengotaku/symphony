@@ -64,11 +64,60 @@ func (a *RunsAPI) register(r *gin.Engine) {
 
 // ActiveRun is the JSON shape returned by GET /api/runs.
 type ActiveRun struct {
-	RunID         string `json:"run_id"`
-	ItemID        string `json:"item_id"`
+	RunID  string `json:"run_id"`
+	ItemID string `json:"item_id"`
+	// Kind is "flow" (coding daemon) or "bot" (@symphony Q&A). Defaults
+	// to "flow" when the sidecar is missing or has no kind, so legacy
+	// runs from pre-#74 deployments stay correctly labelled.
+	Kind          string `json:"kind"`
 	StartedAt     string `json:"started_at"`
 	LogFile       string `json:"log_file"`
 	LogModifiedAt string `json:"log_modified_at"`
+}
+
+// runSidecar mirrors internal/proxy/manager.go's runSidecar. Duplicated
+// (rather than imported) to keep the web package free of a runtime
+// dependency on the proxy package and to let the schemas evolve
+// independently — sidecars are a stable on-disk contract.
+type runSidecar struct {
+	Kind    string `json:"kind,omitempty"`
+	LogPath string `json:"log_path,omitempty"`
+}
+
+// readRunSidecar returns the parsed <stem>.run.json next to a .conf and a
+// flag indicating whether the file existed. A missing sidecar is the
+// legacy case (pre-#74); callers fall back to LogsDir/<run_id>.log with
+// kind="flow". A malformed sidecar is treated the same as missing so a
+// corrupt file does not blank the Active Runs list.
+func readRunSidecar(runDir, runID string) (runSidecar, bool) {
+	body, err := os.ReadFile(filepath.Join(runDir, runID+".run.json"))
+	if err != nil {
+		return runSidecar{}, false
+	}
+	var sc runSidecar
+	if err := json.Unmarshal(body, &sc); err != nil {
+		return runSidecar{}, false
+	}
+	return sc, true
+}
+
+// resolveRunLog returns the run's log path and kind by reading the
+// sidecar; missing sidecar means "flow" + LogsDir/<run_id>.log (the
+// pre-#74 layout). Centralised here so scanActiveRuns, logStream, and
+// heartbeat agree on the lookup.
+func (a *RunsAPI) resolveRunLog(runID string) (logPath, kind string) {
+	if sc, ok := readRunSidecar(a.RunDir, runID); ok {
+		kind = sc.Kind
+		if kind == "" {
+			kind = "flow"
+		}
+		if sc.LogPath != "" {
+			return sc.LogPath, kind
+		}
+	} else {
+		kind = "flow"
+	}
+	return filepath.Join(a.LogsDir, runID+".log"), kind
 }
 
 func (a *RunsAPI) now() time.Time {
@@ -125,7 +174,7 @@ func (a *RunsAPI) scanActiveRuns() ([]ActiveRun, error) {
 		if !runIDRe.MatchString(runID) {
 			continue
 		}
-		logPath := filepath.Join(a.LogsDir, runID+".log")
+		logPath, kind := a.resolveRunLog(runID)
 		st, err := os.Stat(logPath)
 		if err != nil {
 			continue
@@ -137,6 +186,7 @@ func (a *RunsAPI) scanActiveRuns() ([]ActiveRun, error) {
 		runs = append(runs, ActiveRun{
 			RunID:         runID,
 			ItemID:        itemIDFromRunID(runID),
+			Kind:          kind,
 			StartedAt:     startedAtFromRunID(runID),
 			LogFile:       logPath,
 			LogModifiedAt: st.ModTime().UTC().Format(time.RFC3339),
@@ -199,7 +249,7 @@ func (a *RunsAPI) logStream(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "run_id must match [A-Za-z0-9_-]+")
 		return
 	}
-	logPath := filepath.Join(a.LogsDir, runID+".log")
+	logPath, _ := a.resolveRunLog(runID)
 	if _, err := os.Stat(logPath); err != nil {
 		writeError(c, http.StatusNotFound, "NOT_FOUND", "run log not found")
 		return
@@ -284,7 +334,7 @@ func (a *RunsAPI) heartbeat(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "run_id must match [A-Za-z0-9_-]+")
 		return
 	}
-	logPath := filepath.Join(a.LogsDir, runID+".log")
+	logPath, _ := a.resolveRunLog(runID)
 	hb, err := latestHeartbeat(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {

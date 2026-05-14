@@ -172,7 +172,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		r.postPreClaudeFailureComment(ctx, item, "proxy", err)
 		return fmt.Errorf("load allow list: %w", err)
 	}
-	pm, err := proxy.New(proxy.Options{LogPath: proxyLogPath})
+	pm, err := proxy.New(proxy.Options{LogPath: proxyLogPath, Kind: "flow", RunLogPath: logPath})
 	if err != nil {
 		r.postPreClaudeFailureComment(ctx, item, "proxy", err)
 		return fmt.Errorf("create proxy: %w", err)

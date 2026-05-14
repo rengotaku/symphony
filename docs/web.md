@@ -133,6 +133,15 @@ The embedded SPA exposes the following routes:
 
 ### `/runs/live` & `/runs/live/:runId` behavior (#11)
 
+- **What shows up**: the list mixes both the coding daemon's flow runs
+  and the `@symphony` bot Q&A runs (#74). Each row carries a `kind`
+  badge — `flow` (coding) vs `bot` (Q&A) — so a single screen answers
+  "is claude doing anything right now?" without a tab switch. The
+  sidecar `<run_id>.run.json` written by `internal/proxy.Manager` is
+  what lets `scanActiveRuns` find bot logs even though they live under
+  `~/.config/symphony/logs/bot/<run_id>.log` rather than `logs/`. A run
+  with no sidecar (pre-#74 daemons) is treated as `flow` for backward
+  compatibility.
 - **Active list polling**: `/api/runs` is polled every 5 s via React Query
   `refetchInterval`. Per #11 DoD the list page never opens an SSE
   connection — that is reserved for the detail page.
