@@ -66,6 +66,15 @@ type BotRunOptions struct {
 	ActionLogPath    string
 	NoActionFlagPath string
 
+	// EventsLogPath is the host path of the per-run claude hook events
+	// jsonl. Pre-created empty file; rw-bound into the sandbox and
+	// exported as SYMPHONY_EVENT_LOG so log-event.sh appends here instead
+	// of falling back to the worktree-local default (which previously
+	// littered every bot worktree with `.symphony-events.jsonl`). Empty
+	// means "do not wire events" — buildBwrapArgs skips the bind so
+	// existing tests that don't set this stay unaffected.
+	EventsLogPath string
+
 	// ModelAlias is the `:<suffix>` parsed from the bot mention (e.g.
 	// "opus", "sonnet"). RunBot resolves it via ResolveModel(Cfg,
 	// ModelAlias) and passes the result to `claude -p --model`. Empty
@@ -203,6 +212,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		ClaudeProjectsDir: opts.ClaudeProjectsDir,
 		ActionLogPath:     opts.ActionLogPath,
 		NoActionFlagPath:  opts.NoActionFlagPath,
+		EventsLogPath:     opts.EventsLogPath,
 		GitAuthorName:     opts.GitAuthorName,
 		GitAuthorEmail:    opts.GitAuthorEmail,
 	})

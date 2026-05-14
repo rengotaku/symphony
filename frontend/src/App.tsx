@@ -3,6 +3,8 @@ import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { Layout } from "@/components";
 import {
   ChartsPage,
+  HistoryRunDetailPage,
+  HistoryRunsPage,
   MetricsListPage,
   MetricsDetailPage,
   RunLivePage,
@@ -28,6 +30,8 @@ function App() {
             <Route index element={<MetricsListPage />} />
             <Route path="runs/live" element={<RunsLivePage />} />
             <Route path="runs/live/:runId" element={<RunLivePage />} />
+            <Route path="runs/history" element={<HistoryRunsPage />} />
+            <Route path="runs/history/:id" element={<HistoryRunDetailPage />} />
             <Route path="runs/:itemId" element={<MetricsDetailPage />} />
             <Route path="charts" element={<ChartsPage />} />
             <Route path="*" element={<NotFoundPage />} />

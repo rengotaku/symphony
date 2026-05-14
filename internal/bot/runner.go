@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"symphony/internal/config"
@@ -162,6 +163,19 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 
 	logPath := filepath.Join(r.logDir, botLogName(in))
 
+	// #86: bot 経路でも claude hook の events.jsonl をホスト側 logs/bot/ に
+	// 直接書き込む。SYMPHONY_EVENT_LOG が未設定だと log-event.sh が
+	// $PWD/.symphony-events.jsonl にフォールバックし、worktree 直下を汚す
+	// (rengotaku/symphony#86 で確認)。bot log と隣接させる:
+	// logs/bot/<id>.log → logs/bot/<id>-events.jsonl。
+	eventsLogPath := strings.TrimSuffix(logPath, filepath.Ext(logPath)) + "-events.jsonl"
+	if err := os.MkdirAll(filepath.Dir(eventsLogPath), 0o700); err != nil {
+		return BotRunOutput{}, fmt.Errorf("mkdir bot events log dir: %w", err)
+	}
+	if err := os.WriteFile(eventsLogPath, nil, 0o600); err != nil {
+		return BotRunOutput{}, fmt.Errorf("create bot events log: %w", err)
+	}
+
 	// Streaming runs use the watchdog inside runner.RunBot, which reads
 	// idle/tool_idle/claude_timeout from cfg.Runner. opts.Timeout still has
 	// to satisfy validateBotOpts (> 0); pass ClaudeTimeout here so a future
@@ -208,6 +222,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		ModelAlias:        in.ModelAlias,
 		ActionLogPath:     actionLogPath,
 		NoActionFlagPath:  noActionFlagPath,
+		EventsLogPath:     eventsLogPath,
 		InstallationToken: installToken,
 		GitAuthorName:     gitAuthorName,
 		GitAuthorEmail:    gitAuthorEmail,

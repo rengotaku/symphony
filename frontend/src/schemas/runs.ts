@@ -40,6 +40,34 @@ export const heartbeatResponseSchema = z.object({
 
 export type HeartbeatResponse = z.infer<typeof heartbeatResponseSchema>;
 
+// #86 history view: past run logs read from the host filesystem
+// without going through metrics.db. `kind` is the same flow/bot label
+// the live view uses, so the SPA can share the kind-badge styles.
+export const historyRunSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  source: z.string(),
+  started_at: z.string().default(""),
+  ended_at: z.string().default(""),
+  log_size_bytes: z.number(),
+  has_events: z.boolean().default(false),
+});
+
+export type HistoryRun = z.infer<typeof historyRunSchema>;
+
+export const historyRunsResponseSchema = z.object({
+  data: z.array(historyRunSchema),
+  meta: z
+    .object({
+      total: z.number(),
+      limit: z.number(),
+      offset: z.number(),
+    })
+    .optional(),
+});
+
+export type HistoryRunsResponse = z.infer<typeof historyRunsResponseSchema>;
+
 export type LogEventKind =
   | "heartbeat"
   | "assistant"

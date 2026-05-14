@@ -62,6 +62,9 @@ See `install/config.toml` for the full `[web]` example.
 | `/api/metrics`             | GET    | Paged list of `metrics` rows (see below).                           |
 | `/api/metrics/{item_id}`   | GET    | One row + latest log file path. `404` when not found.               |
 | `/api/metrics/aggregate`   | GET    | SUM aggregates grouped by `day` / `model` / `repo`.                 |
+| `/api/runs/history`        | GET    | List of past run log files under `~/.config/symphony/logs/**`. Filters: `kind`, `repo`, `q`, `from`, `to`, `limit`, `offset`. |
+| `/api/runs/history/{id}/log`    | GET | `text/plain` body of `<id>.log`. Supports `Range: bytes=-N` for tail-N. |
+| `/api/runs/history/{id}/events` | GET | `text/plain` body of `<id>-events.jsonl` with secrets masked.        |
 | `/*` (any)                 | GET    | Embedded SPA. Unknown paths fall back to `index.html` for client-side routing on hard refresh. |
 
 SSE live log endpoints attach to the same gin engine in #8.
@@ -119,6 +122,44 @@ All token fields are SUM across the group. Ordered by `key` ASC.
 
 `meta = {groupBy, from, to}`.
 
+### History API (#86)
+
+`/api/runs/history*` does not touch `metrics.db`. It enumerates files
+directly under `~/.config/symphony/logs/` (flow runs) and
+`~/.config/symphony/logs/bot/` (bot Q&A runs). Sidecar files
+(`-proxy.log`, `-events.jsonl`, `-debug.txt`) are filtered out.
+
+#### `GET /api/runs/history`
+
+| Param   | Type    | Notes                                                                          |
+|---------|---------|--------------------------------------------------------------------------------|
+| `kind`  | enum    | `flow` / `bot` / `all` (default `all`).                                        |
+| `repo`  | string  | Substring match on the derived `source` (`owner/name#num`) for bot runs.       |
+| `q`     | string  | Substring match on `id` or `source`.                                           |
+| `from`  | RFC3339 | Inclusive lower bound on the run's start time (parsed from the filename).      |
+| `to`    | RFC3339 | Exclusive upper bound.                                                         |
+| `limit` | int     | Default `200`.                                                                 |
+| `offset`| int     | Default `0`.                                                                   |
+
+Each row: `{id, kind, source, started_at, ended_at, log_size_bytes, has_events}`.
+`started_at` is derived from the `<...>-<unix>` suffix in the filename;
+`ended_at` is the file's mtime. Rows are sorted by `started_at` DESC.
+
+#### `GET /api/runs/history/{id}/log`
+
+Returns `text/plain` body of the matching `.log` file. The `id` is
+validated against `^[A-Za-z0-9_.-]+$` and resolved with
+`filepath.Clean` to prevent path traversal. Supports `Range:
+bytes=-N` (suffix form) so the SPA can tail huge logs.
+
+#### `GET /api/runs/history/{id}/events`
+
+Returns `text/plain` body of `<id>-events.jsonl`. Secrets are masked
+server-side before the body leaves the process: GitHub tokens
+(`ghs_…`, `ghp_…`, `github_pat_…`) and `Bearer …` Authorization values
+are replaced with `***REDACTED***`. Returns `404` when the file is
+missing — past runs without hook output simply have no sidecar.
+
 ## Frontend pages
 
 The embedded SPA exposes the following routes:
@@ -129,6 +170,8 @@ The embedded SPA exposes the following routes:
 | `/runs/:itemId`       | Run detail. Backed by `GET /api/metrics/{item_id}`.                                        |
 | `/runs/live`          | Active run list (#11). Backed by `GET /api/runs`. Polls every 5s.                          |
 | `/runs/live/:runId`   | Live log viewer (#11). One SSE connection on `/api/runs/{run_id}/log` + `/heartbeat` poll. |
+| `/runs/history`       | Past run list (#86). Backed by `GET /api/runs/history`. Filters sync to URL query, polls every 30s. |
+| `/runs/history/:id`   | Past run log viewer (#86). One-shot `GET /api/runs/history/:id/log` and `…/events`. No SSE. |
 | `/charts`             | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
 
 ### `/runs/live` & `/runs/live/:runId` behavior (#11)

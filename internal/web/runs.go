@@ -60,6 +60,10 @@ func (a *RunsAPI) register(r *gin.Engine) {
 	g.GET("", a.list)
 	g.GET("/:run_id/log", a.logStream)
 	g.GET("/:run_id/heartbeat", a.heartbeat)
+
+	// /api/runs/history* lives under the same RunsAPI so it shares the
+	// LogsDir resolution and clock. Defined in runs_history.go (#86).
+	a.registerHistory(r)
 }
 
 // ActiveRun is the JSON shape returned by GET /api/runs.
