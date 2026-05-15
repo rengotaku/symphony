@@ -75,6 +75,15 @@ func ThrottlesByMode(cfg *config.Config) map[QuotaMode]Throttle {
 // Defaults match the issue #21 spec: 60s cooldown, 20 turns / 24h. Both
 // override via config so operators can ramp limits up or down without a
 // code change.
+//
+// #89 scope note: Throttle.Check is invoked ONLY from the bot dispatcher
+// (bot/dispatch.go::checkGuards). The flow runner
+// (internal/runner/runner.go) never consults this throttle — the cooldown
+// is a "shut the bot up for 60s after the last reply" knob, which is
+// meaningless for project-driven flow dispatch. Concretely: a 🛑 reaction
+// that triggers a cooldown on a Q&A turn does NOT block the flow runner
+// from picking up the same issue when its Project status transitions to
+// In Progress.
 type Throttle struct {
 	Cooldown    time.Duration
 	MaxTurns    int

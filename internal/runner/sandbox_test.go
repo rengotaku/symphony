@@ -195,9 +195,9 @@ func TestBuildBwrapArgs_SymphonyEventLog(t *testing.T) {
 
 func TestBuildBwrapArgs_ClaudeProjectsDir(t *testing.T) {
 	home := "/home/user"
-	cwdHash := filepath.Join(home, ".claude", "projects", "-home-user-repos-proj--bot-issue-1-deadbeef")
+	cwdHash := filepath.Join(home, ".claude", "projects", "-home-user-repos-proj--feat-issue-1-deadbeef")
 	cfg := WorkSandboxConfig{
-		WorktreePath:      "/home/user/repos/proj--bot-issue-1-deadbeef",
+		WorktreePath:      "/home/user/repos/proj--feat-issue-1-deadbeef",
 		Home:              home,
 		ContextFile:       "/tmp/symphony-context-test.md",
 		ClaudeProjectsDir: cwdHash,

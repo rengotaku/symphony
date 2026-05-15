@@ -57,8 +57,8 @@ describe("RunsLivePage", () => {
       )
     );
     renderPage();
-    expect(await screen.findByText("bot")).toBeInTheDocument();
-    expect(await screen.findByText("flow")).toBeInTheDocument();
+    expect(await screen.findByText("QA")).toBeInTheDocument();
+    expect(await screen.findByText("impl")).toBeInTheDocument();
   });
 
   it("defaults missing kind to flow so legacy daemons keep rendering (#74 backcompat)", async () => {
@@ -79,7 +79,7 @@ describe("RunsLivePage", () => {
     );
     renderPage();
     expect(await screen.findByText("PVTI_legacy-1778444770")).toBeInTheDocument();
-    expect(await screen.findByText("flow")).toBeInTheDocument();
+    expect(await screen.findByText("impl")).toBeInTheDocument();
   });
 
   it("renders the empty state when /api/runs returns no data", async () => {

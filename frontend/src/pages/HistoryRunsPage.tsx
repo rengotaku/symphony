@@ -106,8 +106,8 @@ export function HistoryRunsPage() {
             onChange={(event) => updateParam({ kind: event.target.value === "all" ? "" : event.target.value })}
           >
             <option value="all">All</option>
-            <option value="flow">flow</option>
-            <option value="bot">bot</option>
+            <option value="flow">impl (flow)</option>
+            <option value="bot">QA (bot)</option>
           </select>
         </Field>
         <Field label="Repo (bot)">
@@ -208,9 +208,9 @@ export function HistoryRunsPage() {
                           ? "inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
                           : "inline-flex rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300"
                       }
-                      title={run.kind === "bot" ? "@symphony Q&A" : "coding daemon"}
+                      title={run.kind === "bot" ? "@symphony Q&A (bot mention)" : "implementation run (Project v2 dispatch)"}
                     >
-                      {run.kind}
+                      {run.kind === "bot" ? "QA" : "impl"}
                     </span>
                   </TableCell>
                   <TableCell className="font-mono text-xs">{run.id}</TableCell>

@@ -65,6 +65,15 @@ func daemonCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("create runner: %w", err)
 			}
+			// #89: 1 issue = 1 worktree. When a bot mention has already
+			// opened a Claude session in this worktree, the flow runner
+			// resumes it (with a /compact preflight if the inherited
+			// context is over budget). The lookup is driven by the same
+			// SQLite the bot uses, so we always wire it — even when
+			// SYMPHONY_BOT_ENABLED=false, an operator may have toggled
+			// the bot temporarily and previous rows still describe
+			// real sessions on disk.
+			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.DB())))
 			poller := symphony.NewPoller(client, r, state, cfg)
 
 			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource)
@@ -80,6 +89,27 @@ func daemonCmd() *cobra.Command {
 			return runErr
 		},
 	}
+}
+
+// flowSessionLookup adapts *bot.ThreadStore onto runner.SessionLookup so
+// the flow runner can resume a Claude session that a bot mention may have
+// already opened against the same worktree (#89). Keeping the adapter in
+// cmd/daemon — outside both packages — avoids creating a runner → bot
+// import (bot already imports runner; the reverse would cycle).
+type flowSessionLookup struct {
+	store *bot.ThreadStore
+}
+
+func newFlowSessionLookup(store *bot.ThreadStore) *flowSessionLookup {
+	return &flowSessionLookup{store: store}
+}
+
+func (f *flowSessionLookup) LookupSession(ctx context.Context, nameWithOwner string, issueNumber int) (string, error) {
+	st, _, err := f.store.Get(ctx, bot.ThreadKey{NameWithOwner: nameWithOwner, Number: issueNumber})
+	if err != nil {
+		return "", err
+	}
+	return st.SessionID, nil
 }
 
 // startBotIfEnabled spins up the bot poller in parallel with the main poller.
