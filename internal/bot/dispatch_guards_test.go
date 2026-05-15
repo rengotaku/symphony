@@ -132,6 +132,22 @@ func newGuardedDispatcher(guard *fakeGuard, run *fakeRunner, poster *fakePoster,
 	return d.WithNow(fixedNow(now))
 }
 
+// newGuardedDispatcherWithReactor mirrors newGuardedDispatcher but wires
+// in a reactor so cooldown-reaction (#87) assertions can be made.
+func newGuardedDispatcherWithReactor(guard *fakeGuard, run *fakeRunner, poster *fakePoster, reactor MentionReactor, throttle Throttle, costCap CostCap, now time.Time) *Dispatcher {
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{id: "uuid"},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    run,
+		Poster:    poster,
+		Reactor:   reactor,
+		Guard:     guard,
+		Throttle:  throttle,
+		CostCap:   costCap,
+	})
+	return d.WithNow(fixedNow(now))
+}
+
 // thread7 is the canonical ThreadKey used by these tests; it lines up
 // with sampleEvent() in dispatch_test.go.
 var thread7 = ThreadKey{NameWithOwner: "owner/repo", Number: 7}
@@ -184,6 +200,54 @@ func TestDispatcher_Cooldown_SkipsAndDoesNotPost(t *testing.T) {
 	assert.Empty(t, run.inputs, "claude must not run while the cooldown is active")
 	assert.Empty(t, poster.posts, "no comment must be posted on cooldown skip")
 	assert.Equal(t, 0, guard.recordedTurns, "no turn is recorded when the run is skipped")
+}
+
+// TestDispatcher_Cooldown_AddsConfusedReaction asserts #87: on a cooldown
+// silent-drop the dispatcher invokes AddCooldownReaction so the user
+// sees feedback ("届いた but throttled") even though no reply is posted.
+// The reaction call must happen BEFORE the gate returns gateOK=false —
+// otherwise the user is left guessing.
+func TestDispatcher_Cooldown_AddsConfusedReaction(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt: now.Add(-30 * time.Second),
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
+	poster := &fakePoster{}
+	reactor := &fakeReactor{}
+
+	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, reactor.cooldownSnapshot(), 1, "cooldown skip must trigger AddCooldownReaction exactly once")
+	assert.Empty(t, reactor.snapshot(), "👀 mention reaction must NOT fire on a cooldown skip (Q&A pipeline did not start)")
+	assert.Empty(t, poster.posts, "regression: cooldown skip must remain silent (no reply / fallback comment)")
+	assert.Empty(t, run.inputs, "regression: cooldown skip must not invoke claude")
+}
+
+// TestDispatcher_Cooldown_ReactionFailureStillSilentDrops asserts the
+// best-effort contract: even when AddCooldownReaction returns an error
+// (5xx on the reaction endpoint, missing `reactions:write` scope, …) the
+// dispatcher must still silently drop the mention without posting a
+// fallback comment. A reaction failure is cosmetic and must not regress
+// the silent-drop guarantee.
+func TestDispatcher_Cooldown_ReactionFailureStillSilentDrops(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt: now.Add(-30 * time.Second),
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
+	poster := &fakePoster{}
+	reactor := &fakeReactor{cooldownErr: errors.New("HTTP 503")}
+
+	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, reactor.cooldownSnapshot(), 1)
+	assert.Empty(t, poster.posts, "reaction failure must NOT degrade into a fallback comment")
+	assert.Empty(t, run.inputs)
 }
 
 // TestDispatcher_TurnCap_PostsWarningOnceAndSkips asserts the per-window

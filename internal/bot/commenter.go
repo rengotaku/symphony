@@ -154,26 +154,81 @@ func (c *IssueResponseClient) PostReviewReply(ctx context.Context, pr ThreadKey,
 // GitHub returned 5xx on the reaction endpoint would be a regression on
 // the silent-mention problem this is solving.
 func (c *IssueResponseClient) AddMentionReaction(ctx context.Context, ev MentionEvent) error {
-	if ev.CommentID == 0 {
+	endpoint, source, ok := c.reactionEndpoint(ev, false)
+	if !ok {
 		return nil
+	}
+	return c.postReaction(ctx, endpoint, source, ev.CommentID, "eyes")
+}
+
+// AddCooldownReaction posts a 😕 (confused) reaction to a mention that the
+// dispatcher silently dropped because of the per-thread cooldown (#87). The
+// dispatcher does not post a reply comment on cooldown skip (the
+// silent-drop is intentional — bursty re-mentions should not pile up extra
+// noise), so without this reaction the user can't tell whether the bot saw
+// the mention at all.
+//
+// Unlike AddMentionReaction, this fires for every comment-bearing source
+// kind including Issue conversation: cooldown skips happen there too, and
+// the parent Issue's Project Status does NOT transition on a cooldown skip
+// (acquireProcessing runs after the gate), so without a reaction the user
+// sees no feedback on Issue threads either.
+//
+// GitHub's Reactions API is idempotent on (user, content, comment_id) so
+// repeated POSTs on the same comment (e.g. a 3-burst all inside the same
+// cooldown window) are safe — duplicates return 200 instead of 201 and
+// both are treated as success.
+//
+// Best-effort by design: caller logs warnings on failure but does NOT
+// abort dispatch — a missing reaction is cosmetic.
+func (c *IssueResponseClient) AddCooldownReaction(ctx context.Context, ev MentionEvent) error {
+	endpoint, source, ok := c.reactionEndpoint(ev, true)
+	if !ok {
+		return nil
+	}
+	return c.postReaction(ctx, endpoint, source, ev.CommentID, "confused")
+}
+
+// reactionEndpoint resolves the GitHub Reactions endpoint for a mention
+// event. allowIssueConversation toggles the #46-era PR-only restriction:
+// AddMentionReaction passes false (Issue threads have other feedback
+// already), AddCooldownReaction passes true (cooldown silently drops the
+// reply on all surfaces, so all surfaces need a reaction).
+//
+// Returns ok=false when the event lacks a comment id or resolved source —
+// in those cases the caller must no-op.
+func (c *IssueResponseClient) reactionEndpoint(ev MentionEvent, allowIssueConversation bool) (string, ThreadKey, bool) {
+	if ev.CommentID == 0 {
+		return "", ThreadKey{}, false
 	}
 	source := ev.ResolvedSource()
 	if source.NameWithOwner == "" {
-		return nil
+		return "", ThreadKey{}, false
 	}
-	var endpoint string
 	switch ev.SourceKind {
 	case SourceKindPRConversation:
-		endpoint = fmt.Sprintf("%s/repos/%s/issues/comments/%d/reactions",
-			c.baseURL, source.NameWithOwner, ev.CommentID)
+		return fmt.Sprintf("%s/repos/%s/issues/comments/%d/reactions",
+			c.baseURL, source.NameWithOwner, ev.CommentID), source, true
 	case SourceKindPRReviewLine:
-		endpoint = fmt.Sprintf("%s/repos/%s/pulls/comments/%d/reactions",
-			c.baseURL, source.NameWithOwner, ev.CommentID)
+		return fmt.Sprintf("%s/repos/%s/pulls/comments/%d/reactions",
+			c.baseURL, source.NameWithOwner, ev.CommentID), source, true
+	case SourceKindIssueConversation:
+		if !allowIssueConversation {
+			return "", ThreadKey{}, false
+		}
+		return fmt.Sprintf("%s/repos/%s/issues/comments/%d/reactions",
+			c.baseURL, source.NameWithOwner, ev.CommentID), source, true
 	default:
-		return nil
+		return "", ThreadKey{}, false
 	}
+}
 
-	payload, err := json.Marshal(map[string]string{"content": "eyes"})
+// postReaction is the shared HTTP path for AddMentionReaction /
+// AddCooldownReaction. 200 (already reacted) and 201 (newly created) are
+// both treated as success because the Reactions API is idempotent on
+// (user, content, comment_id).
+func (c *IssueResponseClient) postReaction(ctx context.Context, endpoint string, source ThreadKey, commentID int64, content string) error {
+	payload, err := json.Marshal(map[string]string{"content": content})
 	if err != nil {
 		return fmt.Errorf("marshal reaction: %w", err)
 	}
@@ -192,13 +247,10 @@ func (c *IssueResponseClient) AddMentionReaction(ctx context.Context, ev Mention
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// 200 (already reacted) and 201 (newly created) are both success — the
-	// reaction surface is idempotent on (user, content) so a duplicate
-	// dispatch run on the same comment must not bubble up as an error.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		return fmt.Errorf("post reaction %s comment_id=%d: HTTP %d body=%s",
-			source.String(), ev.CommentID, resp.StatusCode, string(respBody))
+		return fmt.Errorf("post reaction %s comment_id=%d content=%s: HTTP %d body=%s",
+			source.String(), commentID, content, resp.StatusCode, string(respBody))
 	}
 	return nil
 }

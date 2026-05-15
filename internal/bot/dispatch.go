@@ -49,11 +49,22 @@ type ReviewReplyPoster interface {
 	PostReviewReply(ctx context.Context, pr ThreadKey, inReplyToID int64, body string) error
 }
 
-// MentionReactor adds a 👀 reaction to the mention comment so PR pages
-// show "拾われた" feedback before the bot's reply arrives (#46). It is
-// best-effort: dispatcher logs failures and proceeds with the Q&A run.
+// MentionReactor adds reactions to the mention comment so the user gets
+// feedback before (and, on cooldown skip, instead of) the bot's reply.
+//
+//   - AddMentionReaction: 👀 on PR mentions — "拾われた / 処理中" before the
+//     Q&A reply lands (#46). Issue threads get Project Status feedback so
+//     the implementation skips them.
+//   - AddCooldownReaction: 😕 when a mention is silently dropped because
+//     of the per-thread cooldown (#87). Without this the user sees no
+//     feedback at all on rapid re-mentions ("did the bot even see me?").
+//     Fires on every comment surface; the silent-drop applies everywhere.
+//
+// Both are best-effort: the dispatcher logs warnings on failure and never
+// aborts a run because a reaction POST returned non-2xx.
 type MentionReactor interface {
 	AddMentionReaction(ctx context.Context, ev MentionEvent) error
+	AddCooldownReaction(ctx context.Context, ev MentionEvent) error
 }
 
 // GuardStore is the slice of ThreadStore the dispatcher needs to enforce
@@ -564,6 +575,13 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 	throttleDecision := throttle.Check(state, d.now())
 	switch throttleDecision.Action {
 	case ThrottleSkipCooldown:
+		// #87: silent-drop is intentional (the cooldown exists precisely
+		// to avoid piling up replies during a burst), but the user needs
+		// SOME signal that the mention reached the bot. A reply comment
+		// would defeat the purpose — a reaction is the lightest possible
+		// surface. We post it BEFORE returning gateOK=false so the
+		// existing skip path (no claude run, no comment) is preserved.
+		d.tryReactCooldown(ctx, ev)
 		slog.InfoContext(ctx, "bot dispatch: skipped (cooldown)",
 			"thread", ev.Thread.String(),
 			"mode", string(mode),
@@ -643,6 +661,25 @@ func (d *Dispatcher) tryReact(ctx context.Context, ev MentionEvent) {
 	}
 	if err := d.reactor.AddMentionReaction(ctx, ev); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: add mention reaction failed",
+			"thread", ev.Thread.String(),
+			"source_kind", string(ev.SourceKind),
+			"comment_id", ev.CommentID,
+			"error", err,
+		)
+	}
+}
+
+// tryReactCooldown fires the 😕 reaction on a cooldown-skipped mention so
+// the user sees that the mention was received but throttled (#87).
+// Reactor==nil (legacy tests / pre-#46 wiring) is a no-op. Failures are
+// swallowed into a warn log — the silent-drop must still take effect even
+// when GitHub returns 5xx on the reaction endpoint.
+func (d *Dispatcher) tryReactCooldown(ctx context.Context, ev MentionEvent) {
+	if d.reactor == nil {
+		return
+	}
+	if err := d.reactor.AddCooldownReaction(ctx, ev); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: add cooldown reaction failed",
 			"thread", ev.Thread.String(),
 			"source_kind", string(ev.SourceKind),
 			"comment_id", ev.CommentID,

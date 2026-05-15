@@ -204,6 +204,149 @@ func TestIssueResponseClient_AddMentionReaction_FailsWithBodyInError(t *testing.
 	assert.Contains(t, err.Error(), "not accessible")
 }
 
+// TestIssueResponseClient_AddCooldownReaction_PRConversation asserts the
+// PR-conversation cooldown surface posts content=confused to the
+// issues/comments reactions endpoint (#87).
+func TestIssueResponseClient_AddCooldownReaction_PRConversation(t *testing.T) {
+	var capturedPath, capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		buf, _ := io.ReadAll(r.Body)
+		capturedBody = string(buf)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":99,"content":"confused"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRConversation,
+		CommentID:  555,
+	}
+	require.NoError(t, c.AddCooldownReaction(context.Background(), ev))
+
+	assert.Equal(t, "/repos/owner/repo/issues/comments/555/reactions", capturedPath)
+	var got map[string]string
+	require.NoError(t, json.Unmarshal([]byte(capturedBody), &got))
+	assert.Equal(t, "confused", got["content"])
+}
+
+// TestIssueResponseClient_AddCooldownReaction_PRReviewLine asserts the
+// review-line cooldown surface uses the /pulls/comments endpoint so the
+// 😕 appears on the diff thread, not the conversation tab.
+func TestIssueResponseClient_AddCooldownReaction_PRReviewLine(t *testing.T) {
+	var capturedPath, capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		buf, _ := io.ReadAll(r.Body)
+		capturedBody = string(buf)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":99,"content":"confused"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRReviewLine,
+		CommentID:  777,
+	}
+	require.NoError(t, c.AddCooldownReaction(context.Background(), ev))
+	assert.Equal(t, "/repos/owner/repo/pulls/comments/777/reactions", capturedPath)
+	var got map[string]string
+	require.NoError(t, json.Unmarshal([]byte(capturedBody), &got))
+	assert.Equal(t, "confused", got["content"])
+}
+
+// TestIssueResponseClient_AddCooldownReaction_IssueConversation_Posts is
+// the inverse of the AddMentionReaction Issue-conversation NO-OP: cooldown
+// silent-drops happen on Issue threads too and Project Status does NOT
+// transition on a gated skip, so Issue conversation MUST get the 😕
+// reaction (otherwise the user sees no feedback at all).
+func TestIssueResponseClient_AddCooldownReaction_IssueConversation_Posts(t *testing.T) {
+	var capturedPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":99,"content":"confused"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Thread:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		SourceKind: SourceKindIssueConversation,
+		CommentID:  333,
+	}
+	require.NoError(t, c.AddCooldownReaction(context.Background(), ev))
+	assert.Equal(t, "/repos/owner/repo/issues/comments/333/reactions", capturedPath)
+}
+
+// TestIssueResponseClient_AddCooldownReaction_TreatsAlreadyReactedAsSuccess
+// covers GitHub returning 200 on a repeated POST. A 3-burst inside the
+// cooldown window will hit the same comment 3 times — the API is
+// idempotent on (user, content, comment_id) so the second and third must
+// not surface as errors that pollute the warn-log.
+func TestIssueResponseClient_AddCooldownReaction_TreatsAlreadyReactedAsSuccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":99,"content":"confused"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRConversation,
+		CommentID:  111,
+	}
+	require.NoError(t, c.AddCooldownReaction(context.Background(), ev))
+}
+
+// TestIssueResponseClient_AddCooldownReaction_FailsWithBodyInError surfaces
+// the GitHub error payload so a missing `reactions:write` scope is easy
+// to diagnose in the warn-log.
+func TestIssueResponseClient_AddCooldownReaction_FailsWithBodyInError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"message":"Resource not accessible by integration"}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		SourceKind: SourceKindPRConversation,
+		CommentID:  111,
+	}
+	err := c.AddCooldownReaction(context.Background(), ev)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+	assert.Contains(t, err.Error(), "not accessible")
+}
+
+// TestIssueResponseClient_AddCooldownReaction_NoOpWithoutCommentID keeps
+// synthesized events (no CommentID, e.g. flow-runner injected) from
+// hitting GitHub at all.
+func TestIssueResponseClient_AddCooldownReaction_NoOpWithoutCommentID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		t.Fatal("must not POST when CommentID is zero")
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	ev := MentionEvent{
+		Source:     ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		SourceKind: SourceKindPRConversation,
+		CommentID:  0,
+	}
+	require.NoError(t, c.AddCooldownReaction(context.Background(), ev))
+}
+
 func TestAssertNoLeak_TokenWithValue_Blocks(t *testing.T) {
 	cases := []string{
 		"GH_TOKEN=ghp_xxxxxxxxxxxx",
