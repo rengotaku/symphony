@@ -12,11 +12,10 @@ import (
 // PRParentResolver maps a PR to its parent Issue number (#37). Resolution
 // order is "branch name first, closingIssuesReferences fallback":
 //
-//  1. The symphony runner creates worktrees on a `feat/issue-<N>-<hash>`
-//     branch (see internal/runner/wt.go and the bot's own
-//     internal/bot/worktree.go::backlogBranchName). Matching this name is
-//     a static, zero-API-cost lookup; for any PR symphony itself raised
-//     the answer is here.
+//  1. The symphony runner and the bot both create worktrees on a unified
+//     `feat/issue-<N>-<hash>` branch via runner.AddWorktree (#89: 1 issue
+//     = 1 worktree). Matching this name is a static, zero-API-cost lookup;
+//     for any PR symphony itself raised the answer is here.
 //
 //  2. For PRs raised by a human or a tool that didn't follow the symphony
 //     convention (Dependabot, manual PRs that add `Closes #N`), we fall

@@ -56,8 +56,8 @@ describe("HistoryRunsPage", () => {
     renderPage();
     expect(await screen.findByText("PVTI_old-1778000000")).toBeInTheDocument();
     expect(screen.getByText("rengotaku_symphony_42-1778000100")).toBeInTheDocument();
-    expect(screen.getByTitle(/coding daemon/i)).toHaveTextContent("flow");
-    expect(screen.getByTitle(/@symphony Q&A/i)).toHaveTextContent("bot");
+    expect(screen.getByTitle(/implementation run/i)).toHaveTextContent("impl");
+    expect(screen.getByTitle(/@symphony Q&A/i)).toHaveTextContent("QA");
     const links = screen.getAllByRole("link", { name: /Open/i });
     expect(links[0]).toHaveAttribute(
       "href",

@@ -9,12 +9,17 @@ import (
 	"strings"
 )
 
-// addWorktree runs `~/.config/wt/wt tree add --issue <url>` and returns the
+// AddWorktree runs `~/.config/wt/wt tree add --issue <url>` and returns the
 // worktree path and branch name.
 // Both values are extracted from the `CD:<path>` and `BRANCH:<name>` lines
 // that wt prints on success.
 // home is the user's home directory (used to locate the wt binary at ~/.config/wt/wt).
-func addWorktree(ctx context.Context, issueURL, home string) (worktreePath, branchName string, err error) {
+//
+// Exported so the bot package can share a single worktree-creation entry point
+// (#89: 1 issue = 1 worktree). `wt tree add` is NOT idempotent — it creates a
+// new worktree on every call. Callers must glob the workspace for an existing
+// `<repo>--feat-issue-<N>-*` and only call AddWorktree when none is present.
+func AddWorktree(ctx context.Context, issueURL, home string) (worktreePath, branchName string, err error) {
 	wtBin := filepath.Join(home, ".config", "wt", "wt")
 	var buf bytes.Buffer
 	cmd := exec.CommandContext(ctx, wtBin, "tree", "add", "--issue", issueURL, "--symlink")

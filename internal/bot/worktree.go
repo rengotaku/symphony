@@ -1,18 +1,15 @@
 package bot
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"symphony/internal/config"
+	"symphony/internal/runner"
 )
 
 // WorktreeStore is the subset of *ThreadStore the WorktreeManager depends on.
@@ -23,22 +20,30 @@ type WorktreeStore interface {
 	UpsertSession(ctx context.Context, st ThreadState) error
 }
 
-// WtAdder creates a new worktree and returns its absolute path. The bot
-// always passes a custom branch name (`bot/issue-<N>-<hash>`) so the
-// resulting worktree lands at `<workspace>/<repo>/<repo>--bot-issue-<N>-<hash>`,
-// distinguishable from symphony runner's `feat/issue-<N>-*` worktrees.
+// WtAdder creates a new worktree for the given GitHub issue URL and returns
+// the worktree's absolute path and the branch name wt assigned.
 //
-// The default implementation shells out to `~/.config/wt/wt tree add`. Tests
-// inject a fake to avoid filesystem and `git` side-effects.
-type WtAdder func(ctx context.Context, repo, branch, home string) (worktreePath string, err error)
+// Unified after #89: bot and flow share a single naming convention
+// (`feat/issue-<N>-<hash>`) by invoking `wt tree add --issue <url>` — the
+// same entry point used by symphony's coding flow (internal/runner/wt.go).
+// The bot no longer creates `bot/issue-*` throwaway branches; instead, a
+// mention against a Backlog issue produces the very worktree symphony will
+// later reuse when the issue moves to In Progress.
+//
+// `wt tree add` is NOT idempotent — it creates a new worktree on every call.
+// WorktreeManager glob-checks the workspace BEFORE invoking this adder, so
+// the production wiring only fires for issues that have no worktree yet.
+//
+// Tests inject a fake to avoid filesystem and `git` side-effects.
+type WtAdder func(ctx context.Context, issueURL, home string) (worktreePath, branchName string, err error)
 
-// WorktreeManager owns the lifecycle of bot-side worktrees:
-//   - Backlog threads get a brand-new worktree on main HEAD, named with a
-//     `bot-issue-<N>-<hash>` suffix so it does not collide with symphony's
-//     feature worktrees.
-//   - In Review threads piggy-back on the worktree symphony already created
-//     for the PR (`<repo>--feat-issue-<N>-*`), so the bot can answer
-//     questions in the PR's own context without re-cloning.
+// WorktreeManager owns the lifecycle of bot-side worktrees under the
+// unified #89 convention (1 issue = 1 worktree):
+//   - Backlog mention: glob `<workspace>/<repo>/<repo>--feat-issue-<N>-*`;
+//     if absent, `wt tree add --issue <url>` creates one.
+//   - In Review mention: glob the same pattern; if absent (the flow runner
+//     hasn't created one yet — unusual), return an error rather than spawn
+//     a parallel tree.
 //
 // First successful resolution caches the path in bot_threads; subsequent
 // calls return the cached value (idempotent) without re-shelling to wt or
@@ -69,7 +74,7 @@ func (m *WorktreeManager) WithWtAdder(fn WtAdder) *WorktreeManager {
 	return m
 }
 
-// WithWorkspaceDir overrides the search root for In Review worktree
+// WithWorkspaceDir overrides the search root for existing-worktree
 // discovery. Used in tests pointing at a t.TempDir().
 func (m *WorktreeManager) WithWorkspaceDir(dir string) *WorktreeManager {
 	m.workspaceDir = dir
@@ -78,12 +83,11 @@ func (m *WorktreeManager) WithWorkspaceDir(dir string) *WorktreeManager {
 
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
-// For Backlog threads the manager creates a worktree on first call via the
-// configured WtAdder; the resulting path is persisted so a Claude run can
-// resume the same worktree across restarts. For In Review threads the
-// manager searches `<workspace>/<repo>/<repo>--feat-issue-<N>-*` for the
-// worktree symphony already created for the PR — the bot must NEVER spawn
-// a parallel worktree for an in-flight PR (#19 やってはいけないこと #1).
+// Under #89's unification, Backlog and In Review threads share the same
+// `<repo>--feat-issue-<N>-<hash>` worktree. The manager always globs first
+// and only calls `wt tree add --issue <url>` on a Backlog miss — In Review
+// without an existing worktree is an error (the flow runner should have
+// created it by the time the issue is on the review lane).
 //
 // status must be one of config.StatusBacklog / config.StatusInReview;
 // other values are rejected so the bot poller cannot accidentally create
@@ -95,20 +99,14 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		return "", fmt.Errorf("worktree get: %w", err)
 	}
 
-	// Cached path still on disk AND mode (status) matches → fast path.
-	//
-	// The status equality check is load-bearing for #30 mode dispatch:
-	// without it a thread that transitioned Backlog → In Review (or vice
-	// versa) would keep returning the cached `bot/issue-N-<hash>` worktree
-	// even though the new mode requires the symphony PR worktree. That
-	// mismatch silently routes Issue Ops writes onto a stale branch (or
-	// PR Ops writes onto a main-HEAD throwaway branch) and the bot's
-	// `git push` ends up on the wrong tree. By treating a status change
-	// as cache miss we force re-resolution against the new mode's policy:
-	// `findInReviewWorktree` for In Review, fresh `wt tree add` for Backlog.
-	if st.WorktreePath != "" && dirExists(st.WorktreePath) && st.Status == status {
-		// Backfill PR number lazily when only it has shifted.
-		if st.PRNumber != prNumber {
+	// Cached path still on disk → fast path. Status equality is no longer
+	// part of the cache key because Backlog and In Review now resolve to
+	// the same physical worktree (#89). PRNumber may shift on transitions;
+	// we backfill it lazily without invalidating the cache.
+	if st.WorktreePath != "" && dirExists(st.WorktreePath) {
+		needsUpdate := st.Status != status || st.PRNumber != prNumber
+		if needsUpdate {
+			st.Status = status
 			st.PRNumber = prNumber
 			if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
 				return "", fmt.Errorf("worktree upsert: %w", upErr)
@@ -125,14 +123,21 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 	var path string
 	switch status {
 	case config.StatusBacklog:
-		branch := backlogBranchName(key)
-		p, addErr := m.addWorktree(ctx, repo, branch, m.home)
+		// Try to reuse an existing worktree before shelling out to wt;
+		// `wt tree add` is non-idempotent and would otherwise create a
+		// duplicate `feat/issue-<N>-<another-hash>` directory.
+		if p, findErr := m.findExistingWorktree(repo, key.Number); findErr == nil {
+			path = p
+			break
+		}
+		issueURL := buildIssueURL(key)
+		p, _, addErr := m.addWorktree(ctx, issueURL, m.home)
 		if addErr != nil {
 			return "", fmt.Errorf("worktree create: %w", addErr)
 		}
 		path = p
 	case config.StatusInReview:
-		p, findErr := m.findInReviewWorktree(repo, key.Number)
+		p, findErr := m.findExistingWorktree(repo, key.Number)
 		if findErr != nil {
 			return "", fmt.Errorf("worktree find: %w", findErr)
 		}
@@ -141,13 +146,12 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / In Review)", status)
 	}
 
-	// When the worktree path is shifting (Backlog throwaway ↔ symphony PR
-	// worktree, see #40 re-open), invalidate the persisted session_id. The
-	// SessionManager keys its cache on WorktreePath, so leaving the old
-	// session_id alongside a new path would make the next session lookup
-	// return a UUID bound to the previous cwd → `claude --resume` fails
-	// with "No conversation found with session ID" because the JSONL lives
-	// at the old cwd's projects dir, not the new one.
+	// Invalidate session_id only on actual path rotation. With unified
+	// naming this almost never fires (the same worktree serves both
+	// modes), but keep the guard so a manual worktree migration cannot
+	// leak a stale UUID — `claude --resume <uuid>` at the new cwd would
+	// fail with "No conversation found with session ID" because Claude's
+	// JSONL lives at the old cwd's ~/.claude/projects entry.
 	st.ThreadKey = key
 	if st.WorktreePath != path {
 		st.SessionID = ""
@@ -161,12 +165,11 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 	return path, nil
 }
 
-// findInReviewWorktree locates the worktree symphony created for the PR by
-// globbing `<workspace>/<repo>/<repo>--feat-issue-<N>-*`. When multiple
-// matches exist (e.g. a stale worktree from a closed earlier PR) we return
-// the most-recently-modified one — symphony's latest run is the one whose
-// PR is currently In Review.
-func (m *WorktreeManager) findInReviewWorktree(repo string, issueNumber int) (string, error) {
+// findExistingWorktree locates an existing `<repo>--feat-issue-<N>-*`
+// directory under <workspace>/<repo>. When multiple matches exist (e.g. a
+// stale worktree from a closed earlier PR), the most-recently-modified one
+// wins — symphony's latest run is the one that should be reused.
+func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (string, error) {
 	dir := filepath.Join(m.workspaceDir, repo)
 	pattern := filepath.Join(dir, fmt.Sprintf("%s--feat-issue-%d-*", repo, issueNumber))
 	matches, err := filepath.Glob(pattern)
@@ -179,7 +182,6 @@ func (m *WorktreeManager) findInReviewWorktree(repo string, issueNumber int) (st
 	if len(matches) == 1 {
 		return matches[0], nil
 	}
-	// Tie-break on mtime so the most recent symphony run wins.
 	type entry struct {
 		path string
 		mod  int64
@@ -199,14 +201,11 @@ func (m *WorktreeManager) findInReviewWorktree(repo string, issueNumber int) (st
 	return entries[0].path, nil
 }
 
-// backlogBranchName returns a deterministic branch name for a thread.
-// `bot/issue-<N>-<hash>` matches the existing wt convention (`feat/issue-N-*`)
-// while differentiating bot-created branches from symphony's. The hash is
-// derived from the thread_key so re-running the bot for the same thread
-// after a DB wipe still finds the original worktree on disk.
-func backlogBranchName(key ThreadKey) string {
-	sum := sha256.Sum256([]byte(key.String()))
-	return fmt.Sprintf("bot/issue-%d-%s", key.Number, hex.EncodeToString(sum[:4]))
+// buildIssueURL reconstructs the canonical issue URL for a thread so the
+// bot can pass it to `wt tree add --issue`. The format mirrors
+// projects.Item.URL produced by the GraphQL fetch path.
+func buildIssueURL(key ThreadKey) string {
+	return fmt.Sprintf("https://github.com/%s/issues/%d", key.NameWithOwner, key.Number)
 }
 
 // repoFromNameWithOwner returns the repo name slice of "owner/repo".
@@ -218,29 +217,12 @@ func repoFromNameWithOwner(nwo string) string {
 	return repo
 }
 
-// defaultWtAdd shells out to `~/.config/wt/wt tree add --repo <repo>
-// --branch <branch> --symlink`, parsing the `CD:` line for the worktree
-// path. Mirrors internal/runner/wt.go's behavior, but with explicit repo
-// and branch flags so the bot can produce the `bot-issue-N-*` naming.
-func defaultWtAdd(ctx context.Context, repo, branch, home string) (string, error) {
-	wtBin := filepath.Join(home, ".config", "wt", "wt")
-	var buf bytes.Buffer
-	cmd := exec.CommandContext(ctx, wtBin, "tree", "add",
-		"--repo", repo,
-		"--branch", branch,
-		"--symlink",
-	)
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("wt tree add: %w\n%s", err, buf.String())
-	}
-	for _, line := range strings.Split(buf.String(), "\n") {
-		if strings.HasPrefix(line, "CD:") {
-			return strings.TrimPrefix(line, "CD:"), nil
-		}
-	}
-	return "", fmt.Errorf("wt tree add: worktree path not found in output:\n%s", buf.String())
+// defaultWtAdd delegates to runner.AddWorktree so bot and flow paths share
+// a single worktree-creation entry point (#89). Keeping a thin indirection
+// here lets WithWtAdder swap in a fake during unit tests without touching
+// the runner package.
+func defaultWtAdd(ctx context.Context, issueURL, home string) (worktreePath, branchName string, err error) {
+	return runner.AddWorktree(ctx, issueURL, home)
 }
 
 // dirExists is a small helper so the manager does not depend on runner's

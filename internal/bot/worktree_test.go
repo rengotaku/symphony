@@ -17,19 +17,26 @@ import (
 // WorktreeManager only needs Get / UpsertSession.
 func newFakeWorktreeStore() *fakeSessionStore { return newFakeSessionStore() }
 
+// TestWorktreeManager_BacklogCreatesNewWorktreeOnce verifies the #89
+// "1 issue = 1 worktree" contract: the first Backlog resolution shells out
+// to wt (under the feat/issue-N-<hash> convention shared with the flow
+// runner), and subsequent calls return the cached path without re-invoking
+// wt — `wt tree add` is not idempotent, so a second call would otherwise
+// produce a duplicate `feat/issue-N-<another-hash>` directory.
 func TestWorktreeManager_BacklogCreatesNewWorktreeOnce(t *testing.T) {
 	tmp := t.TempDir()
 	store := newFakeWorktreeStore()
 	addCalls := 0
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, repo, branch, home string) (string, error) {
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, issueURL, home string) (string, string, error) {
 		addCalls++
-		assert.Equal(t, "myrepo", repo)
-		assert.True(t, len(branch) > len("bot/issue-1-"), "branch %q should include hash suffix", branch)
+		assert.Equal(t, "https://github.com/owner/myrepo/issues/1", issueURL)
 		assert.Equal(t, tmp, home)
-		// Simulate wt's output by creating the worktree dir.
-		path := filepath.Join(tmp, "Workspace", repo, repo+"--"+sanitize(branch))
+		// Simulate wt's output by creating the worktree dir under the
+		// unified feat/issue-N-<hash> naming.
+		branch := "feat/issue-1-deadbeef"
+		path := filepath.Join(tmp, "Workspace", "myrepo", "myrepo--"+sanitize(branch))
 		require.NoError(t, os.MkdirAll(path, 0o700))
-		return path, nil
+		return path, branch, nil
 	})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 1}
@@ -41,19 +48,33 @@ func TestWorktreeManager_BacklogCreatesNewWorktreeOnce(t *testing.T) {
 
 	assert.Equal(t, got1, got2, "second call must return cached path")
 	assert.Equal(t, 1, addCalls, "wt must be invoked exactly once")
-	assert.Contains(t, got1, "myrepo--bot-issue-1-", "naming convention violated: %q", got1)
+	assert.Contains(t, got1, "myrepo--feat-issue-1-", "naming convention violated: %q", got1)
 
 	saved := store.state[key.String()]
 	assert.Equal(t, got1, saved.WorktreePath)
 	assert.Equal(t, config.StatusBacklog, saved.Status)
 }
 
-func TestWorktreeManager_BacklogBranchHashIsDeterministic(t *testing.T) {
-	key := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
-	a := backlogBranchName(key)
-	b := backlogBranchName(key)
-	assert.Equal(t, a, b, "branch name must be deterministic per thread_key")
-	assert.Contains(t, a, "bot/issue-42-")
+// TestWorktreeManager_BacklogReusesExistingWorktree verifies the glob-first
+// behavior under #89: if symphony's flow runner (or an earlier bot mention)
+// already created `<repo>--feat-issue-<N>-*`, a fresh Backlog mention must
+// reuse it instead of asking wt to create yet another worktree.
+func TestWorktreeManager_BacklogReusesExistingWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	existing := filepath.Join(repoDir, "myrepo--feat-issue-3-cafebabe")
+	require.NoError(t, os.MkdirAll(existing, 0o700))
+
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string) (string, string, error) {
+		t.Fatalf("must NOT shell out to wt when a feat/issue-<N>-* worktree already exists")
+		return "", "", nil
+	})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 3}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	require.NoError(t, err)
+	assert.Equal(t, existing, got)
 }
 
 func TestWorktreeManager_InReviewReusesSymphonyWorktree(t *testing.T) {
@@ -65,9 +86,9 @@ func TestWorktreeManager_InReviewReusesSymphonyWorktree(t *testing.T) {
 	wt := filepath.Join(repoDir, "myrepo--feat-issue-2-deadbeef")
 	require.NoError(t, os.MkdirAll(wt, 0o700))
 
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string, string) (string, error) {
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string) (string, string, error) {
 		t.Fatalf("In Review must NOT shell out to wt; would have created a duplicate worktree")
-		return "", nil
+		return "", "", nil
 	})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 2}
@@ -126,11 +147,11 @@ func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
 	}
 
 	addCalls := 0
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, repo, _, _ string) (string, error) {
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, _, _ string) (string, string, error) {
 		addCalls++
 		path := filepath.Join(tmp, "fresh-worktree")
 		require.NoError(t, os.MkdirAll(path, 0o700))
-		return path, nil
+		return path, "feat/issue-3-fa11ed00", nil
 	})
 
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
@@ -139,89 +160,80 @@ func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
 	assert.NotEqual(t, "/non/existent", got)
 }
 
-// TestWorktreeManager_StatusChangeBypassesCache verifies the #30 mode-aware
-// cache fix: when a thread transitions from Backlog (cached `bot/issue-N-*`
-// worktree) to In Review, GetOrCreate must re-resolve against the new mode
-// rather than return the stale path. Otherwise PR Ops writes would land on
-// the bot/issue-N-* throwaway branch instead of the symphony PR branch.
-func TestWorktreeManager_StatusChangeBypassesCache(t *testing.T) {
+// TestWorktreeManager_StatusTransitionReusesSameWorktree is #89's core
+// guarantee: Backlog mention and In Review mention point at the same
+// physical worktree. A status transition must NOT spawn a parallel tree;
+// the cache-hit fast path simply updates the row's Status / PRNumber.
+func TestWorktreeManager_StatusTransitionReusesSameWorktree(t *testing.T) {
 	tmp := t.TempDir()
 	store := newFakeWorktreeStore()
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 7}
 
-	// Pre-seed cache: thread previously got a Backlog worktree.
 	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
-	backlogWT := filepath.Join(repoDir, "myrepo--bot-issue-7-cafebabe")
-	require.NoError(t, os.MkdirAll(backlogWT, 0o700))
+	shared := filepath.Join(repoDir, "myrepo--feat-issue-7-cafebabe")
+	require.NoError(t, os.MkdirAll(shared, 0o700))
+
 	store.state[key.String()] = ThreadState{
 		ThreadKey:    key,
-		WorktreePath: backlogWT,
+		WorktreePath: shared,
 		Status:       config.StatusBacklog,
 	}
 
-	// Pre-create the symphony In Review worktree the manager should resolve to.
-	prWT := filepath.Join(repoDir, "myrepo--feat-issue-7-deadbeef")
-	require.NoError(t, os.MkdirAll(prWT, 0o700))
-
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string, string) (string, error) {
-		t.Fatalf("status-change resolution to In Review must NOT shell out to wt")
-		return "", nil
+	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string) (string, string, error) {
+		t.Fatalf("status transition must NOT shell out to wt (unified worktree)")
+		return "", "", nil
 	})
 
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42)
 	require.NoError(t, err)
-	assert.Equal(t, prWT, got, "status change must bypass cache and resolve to PR worktree")
+	assert.Equal(t, shared, got, "status transition must keep the same worktree")
 	saved := store.state[key.String()]
 	assert.Equal(t, config.StatusInReview, saved.Status, "saved status must match new mode")
 	assert.Equal(t, 42, saved.PRNumber)
 }
 
-// TestWorktreeManager_StatusChangeClearsSessionID guards the #40 re-open
-// fix: when WorktreeManager re-resolves to a different path (e.g. Backlog
-// throwaway → symphony PR worktree), it must invalidate the persisted
-// session_id so SessionManager mints a fresh UUID bound to the new cwd.
-// Otherwise the previous session_id would survive alongside the new path
-// and `claude --resume <old-uuid>` at the new cwd fails with
-// "No conversation found with session ID".
-func TestWorktreeManager_StatusChangeClearsSessionID(t *testing.T) {
+// TestWorktreeManager_StatusTransitionPreservesSessionID is the symmetric
+// guard for #89's session-sharing benefit: because Backlog and In Review
+// share a worktree, they should also share a Claude session_id (same cwd
+// → same `~/.claude/projects/<hash>/<sid>.jsonl`). A status change must
+// NOT clear the session_id.
+func TestWorktreeManager_StatusTransitionPreservesSessionID(t *testing.T) {
 	tmp := t.TempDir()
 	store := newFakeWorktreeStore()
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 8}
 
 	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
-	backlogWT := filepath.Join(repoDir, "myrepo--bot-issue-8-cafebabe")
-	require.NoError(t, os.MkdirAll(backlogWT, 0o700))
+	shared := filepath.Join(repoDir, "myrepo--feat-issue-8-cafebabe")
+	require.NoError(t, os.MkdirAll(shared, 0o700))
+
 	store.state[key.String()] = ThreadState{
 		ThreadKey:    key,
-		WorktreePath: backlogWT,
+		WorktreePath: shared,
 		Status:       config.StatusBacklog,
-		SessionID:    "backlog-uuid",
+		SessionID:    "shared-uuid",
 	}
-
-	prWT := filepath.Join(repoDir, "myrepo--feat-issue-8-deadbeef")
-	require.NoError(t, os.MkdirAll(prWT, 0o700))
 
 	mgr := NewWorktreeManager(store, tmp)
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42)
 	require.NoError(t, err)
-	assert.Equal(t, prWT, got)
+	assert.Equal(t, shared, got)
 
 	saved := store.state[key.String()]
-	assert.Empty(t, saved.SessionID, "session_id must be cleared when worktree path rotates so the next mint is bound to the new cwd")
+	assert.Equal(t, "shared-uuid", saved.SessionID,
+		"session_id must survive a status transition under unified naming (#89)")
 }
 
-// TestWorktreeManager_SamePathPreservesSessionID is the symmetric guard:
-// a no-op resolve (status unchanged, path still on disk) MUST NOT touch
-// session_id. Cache-hit fast path never writes, but if the row drops
-// session_id under some future code path, claude's conversation memory
-// would reset on every mention.
+// TestWorktreeManager_SamePathPreservesSessionID is the cache-hit fast-path
+// guard: a no-op resolve (status unchanged, path still on disk) MUST NOT
+// touch session_id. Without this, claude's conversation memory would reset
+// on every mention.
 func TestWorktreeManager_SamePathPreservesSessionID(t *testing.T) {
 	tmp := t.TempDir()
 	store := newFakeWorktreeStore()
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 9}
 
 	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
-	wt := filepath.Join(repoDir, "myrepo--bot-issue-9-cafebabe")
+	wt := filepath.Join(repoDir, "myrepo--feat-issue-9-cafebabe")
 	require.NoError(t, os.MkdirAll(wt, 0o700))
 	store.state[key.String()] = ThreadState{
 		ThreadKey:    key,
@@ -238,9 +250,14 @@ func TestWorktreeManager_SamePathPreservesSessionID(t *testing.T) {
 	assert.Equal(t, "stable-uuid", saved.SessionID, "session_id must survive a cache-hit resolve")
 }
 
+func TestBuildIssueURL(t *testing.T) {
+	got := buildIssueURL(ThreadKey{NameWithOwner: "rengotaku/symphony", Number: 89})
+	assert.Equal(t, "https://github.com/rengotaku/symphony/issues/89", got)
+}
+
 func TestClaudeProjectsDir_FollowsClaudeConvention(t *testing.T) {
-	got := ClaudeProjectsDir("/home/u", "/home/u/Workspace/repo/repo--bot-issue-1-abc")
-	want := "/home/u/.claude/projects/-home-u-Workspace-repo-repo--bot-issue-1-abc"
+	got := ClaudeProjectsDir("/home/u", "/home/u/Workspace/repo/repo--feat-issue-1-abc")
+	want := "/home/u/.claude/projects/-home-u-Workspace-repo-repo--feat-issue-1-abc"
 	assert.Equal(t, want, got)
 }
 
@@ -258,8 +275,8 @@ func TestEnsureClaudeProjectsDir_CreatesWith0700(t *testing.T) {
 }
 
 // sanitize is the test-side approximation of wt's branch→worktree-suffix
-// transformation. wt replaces '/' with '-' so `bot/issue-1-X` becomes
-// `bot-issue-1-X`.
+// transformation. wt replaces '/' with '-' so `feat/issue-1-X` becomes
+// `feat-issue-1-X`.
 func sanitize(branch string) string {
 	out := []byte(branch)
 	for i, b := range out {

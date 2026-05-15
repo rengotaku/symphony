@@ -41,6 +41,12 @@ type Runner struct {
 	logDir   string
 	recorder *metrics.Recorder // nil は許容（記録しない）
 	tokenSrc installTokenSource
+	// sessions resolves a thread's existing Claude session_id so the flow
+	// can `--resume` instead of starting fresh when a bot mention has
+	// already opened a conversation in the same worktree (#89). nil is
+	// allowed: the flow then runs with a fresh session, as it did
+	// pre-#89.
+	sessions SessionLookup
 }
 
 // NewRunner creates a Runner.
@@ -63,6 +69,17 @@ func NewRunner(cfg *config.Config, recorder *metrics.Recorder, tokenSrc installT
 		recorder: recorder,
 		tokenSrc: tokenSrc,
 	}, nil
+}
+
+// WithSessionLookup enables the #89 session-sharing path: when set, Run
+// will look up the thread's existing session_id and pass `--resume` to
+// claude instead of starting a fresh session, after a /compact preflight
+// keeps the inherited context within budget. Callers pass nil (or omit
+// the call entirely) to keep the pre-#89 behaviour of always running
+// claude with a fresh, anonymous session.
+func (r *Runner) WithSessionLookup(s SessionLookup) *Runner {
+	r.sessions = s
+	return r
 }
 
 // Run executes one item end-to-end:
@@ -92,7 +109,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 	}
 
 	// 2. Create worktree
-	worktreePath, branchName, err := addWorktree(ctx, item.URL, r.home)
+	worktreePath, branchName, err := AddWorktree(ctx, item.URL, r.home)
 	if err != nil {
 		r.postPreClaudeFailureComment(ctx, item, "worktree", err)
 		return err
@@ -224,11 +241,24 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		return fmt.Errorf("refresh oauth credentials: %w", err)
 	}
 
-	// 6. Run claude in sandbox
+	// 6. Run claude in sandbox.
+	//
+	// #89: if a bot mention has already opened a session in this worktree
+	// (1 issue = 1 worktree), the flow runs `--resume <sid>` so it picks
+	// up the Q&A history rather than starting a parallel conversation.
+	// A /compact preflight summarizes the inherited context first when
+	// usage.input_tokens crosses CompactThresholdTokens, keeping the
+	// resumed prompt within budget.
+	claudeOpts := r.resolveClaudeRunOptions(ctx, item.NameWithOwner, item.Number, worktreePath)
+	if claudeOpts.SessionID != "" && claudeOpts.Resume {
+		if err := compactPreflight(ctx, r.cfg.Runner, r.home, worktreePath, claudeOpts.SessionID, sbCfg); err != nil {
+			slog.WarnContext(ctx, "compact preflight failed; proceeding without compaction", "error", err)
+		}
+	}
 	if n := countClaudeProcesses(ctx); n > 0 {
 		slog.WarnContext(ctx, "other claude processes detected, may compete for rate limit quota", "count", n)
 	}
-	res, runErr := runClaude(ctx, r.cfg.Runner, worktreePath, prompt, logPath, debugPath, sbCfg)
+	res, runErr := runClaude(ctx, r.cfg.Runner, worktreePath, prompt, logPath, debugPath, sbCfg, claudeOpts)
 	finishedAt := time.Now()
 
 	if runErr != nil {
@@ -270,6 +300,37 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 	r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, nil)
 	slog.InfoContext(ctx, "runner finished", "id", item.ID, "pr", prURL)
 	return nil
+}
+
+// resolveClaudeRunOptions returns the session-related claude flags for
+// the current item. Without a SessionLookup wired the result is the
+// zero value — the pre-#89 anonymous-fresh-session behaviour. With a
+// lookup, an existing session_id triggers `--resume`; otherwise the
+// flow uses no session flag, letting claude mint its own session UUID
+// for the run.
+//
+// Lookup failure is logged and treated as "no session" so a transient
+// SQLite hiccup cannot break the main run — the flow continues with a
+// fresh session, just as it did before #89.
+func (r *Runner) resolveClaudeRunOptions(ctx context.Context, nameWithOwner string, issueNumber int, worktreePath string) claudeRunOptions {
+	if r.sessions == nil {
+		return claudeRunOptions{}
+	}
+	sid, err := r.sessions.LookupSession(ctx, nameWithOwner, issueNumber)
+	if err != nil {
+		slog.WarnContext(ctx, "session lookup failed; falling back to fresh session", "issue", issueNumber, "repo", nameWithOwner, "error", err)
+		return claudeRunOptions{}
+	}
+	if sid == "" {
+		return claudeRunOptions{}
+	}
+	// If the JSONL transcript already exists, use --resume; otherwise
+	// claude expects --session-id for the first turn binding.
+	transcriptPath := transcriptFilePath(r.home, worktreePath, sid)
+	if _, statErr := os.Stat(transcriptPath); statErr == nil {
+		return claudeRunOptions{SessionID: sid, Resume: true}
+	}
+	return claudeRunOptions{SessionID: sid, Resume: false}
 }
 
 // recordRun は recorder が非 nil の場合に metrics を記録する。エラーは warn で握りつぶす。

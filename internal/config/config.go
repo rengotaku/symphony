@@ -159,6 +159,13 @@ type RunnerConfig struct {
 	ContextCommentLimit        int           `env:"SYMPHONY_RUNNER_CONTEXT_COMMENT_LIMIT,default=5"`
 	ContextCommentBodyMaxChars int           `env:"SYMPHONY_RUNNER_CONTEXT_COMMENT_BODY_MAX_CHARS,default=1000"`
 	ContextRelatedBodyMaxChars int           `env:"SYMPHONY_RUNNER_CONTEXT_RELATED_BODY_MAX_CHARS,default=200"`
+	// CompactThresholdTokens triggers a `/compact` preflight against the
+	// existing Claude session when its last recorded `usage.input_tokens`
+	// exceeds this value (#89 decision (3)). Set to 0 to disable. Only fires
+	// when a session_id is already bound to the worktree — typically because
+	// a bot mention created the session before the flow runner picked up
+	// the issue under the unified 1-issue-1-worktree model.
+	CompactThresholdTokens int64 `env:"SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS,default=120000"`
 }
 
 // tomlFile represents the optional ~/.config/symphony/config.toml structure.
@@ -179,6 +186,7 @@ type tomlFile struct {
 		ContextCommentLimit        int    `toml:"context_comment_limit"`
 		ContextCommentBodyMaxChars int    `toml:"context_comment_body_max_chars"`
 		ContextRelatedBodyMaxChars int    `toml:"context_related_body_max_chars"`
+		CompactThresholdTokens     int64  `toml:"compact_threshold_tokens"`
 	} `toml:"runner"`
 	Sandbox struct {
 		CacheDirs              []string `toml:"cache_dirs"`
@@ -287,6 +295,7 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_COMMENT_LIMIT", tf.Runner.ContextCommentLimit, &cfg.Runner.ContextCommentLimit)
 	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_COMMENT_BODY_MAX_CHARS", tf.Runner.ContextCommentBodyMaxChars, &cfg.Runner.ContextCommentBodyMaxChars)
 	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_RELATED_BODY_MAX_CHARS", tf.Runner.ContextRelatedBodyMaxChars, &cfg.Runner.ContextRelatedBodyMaxChars)
+	applyTomlInt64("SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS", tf.Runner.CompactThresholdTokens, &cfg.Runner.CompactThresholdTokens)
 
 	if len(tf.Sandbox.CacheDirs) > 0 {
 		cfg.Sandbox.CacheDirs = tf.Sandbox.CacheDirs

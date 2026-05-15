@@ -99,6 +99,20 @@ type rateLimitWait struct {
 	WaitSec       int
 }
 
+// claudeRunOptions configures optional behaviours on top of the fixed
+// stream-json / sandbox pipeline. Zero values keep the pre-#89 behaviour
+// (anonymous fresh session, no --session-id / --resume).
+type claudeRunOptions struct {
+	// SessionID, when non-empty, is passed as `--session-id` (first turn)
+	// or `--resume` (subsequent turns) so the flow inherits the bot's
+	// existing conversation in the same worktree (#89).
+	SessionID string
+	// Resume controls which flag accompanies SessionID: true = --resume,
+	// false = --session-id. Callers determine which based on whether the
+	// JSONL transcript at sessionID already exists.
+	Resume bool
+}
+
 // runClaude executes claude -p inside a bwrap sandbox with stream-json output,
 // tees each event line to logPath, and implements an idle-timeout watchdog.
 // On heartbeat kill, process-tree/socket diagnostics are captured to debugPath.
@@ -106,7 +120,7 @@ type rateLimitWait struct {
 // runnerCfg supplies all timeout/heartbeat thresholds (configurable via env or
 // config.toml; see config.RunnerConfig). The previous compile-time defaults are
 // reproduced when no overrides are set.
-func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath, prompt, logPath, debugPath string, sbCfg WorkSandboxConfig) (claudeOutput, error) {
+func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath, prompt, logPath, debugPath string, sbCfg WorkSandboxConfig, opts claudeRunOptions) (claudeOutput, error) {
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return claudeOutput{}, fmt.Errorf("mkdir log dir: %w", err)
 	}
@@ -126,6 +140,13 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 		"--dangerously-skip-permissions",
 		"--model", claudeModel,
 	)
+	if opts.SessionID != "" {
+		if opts.Resume {
+			bwrapArgs = append(bwrapArgs, "--resume", opts.SessionID)
+		} else {
+			bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
+		}
+	}
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

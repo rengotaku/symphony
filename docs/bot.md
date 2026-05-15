@@ -149,18 +149,67 @@ an event with an unsupported or empty Status (#30 やってはいけないこと
 defaulting to a mode would risk pushing PR Ops actions to a Backlog item or
 vice versa.
 
-## Worktree resolution
+## Worktree resolution (#89 — 1 issue = 1 worktree)
 
-Each thread maps to one worktree on disk; the mapping depends on mode:
+Each Issue has exactly one worktree on disk, shared across both the bot
+(Backlog Q&A / Issue Ops, In Review PR Ops) and the coding flow runner
+(Project v2 dispatch). The directory is named
+`<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>` and is created on
+first contact with the Issue — whichever path (bot or flow) runs first
+calls `wt tree add --issue <url>`; subsequent runs reuse it.
 
-| Mode      | Worktree path                                         | How it is created               |
+The two execution paths cooperate on a single Claude conversation:
+
+- The **bot** opens the session on the first mention (assigns
+  `session_id`, persists it in `bot_threads`) and `--resume`s on every
+  subsequent mention.
+- The **flow runner**, when it picks up the same Issue, looks up
+  `bot_threads.session_id` via `runner.SessionLookup`. When a session
+  already exists it (a) runs `/compact` as a preflight if the recorded
+  `usage.input_tokens` is above
+  `SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS` (default `120000`), then
+  (b) `--resume`s that session. Without a prior bot session the runner
+  starts fresh with its usual `--session-id <uuid>`.
+
+There is **no separate `bot/issue-<N>-<hash>` branch anymore.** The old
+Issue Ops path used to create a throwaway `bot/issue-*` branch; #89
+unified everything onto the flow runner's `feat/issue-<N>-<hash>`
+naming so a `Backlog → In Review` transition does not need cache
+invalidation — bot and flow see the same files and the same Claude
+context.
+
+| Mode      | Worktree path                                         | Worktree resolution             |
 |-----------|-------------------------------------------------------|---------------------------------|
-| Issue Ops | `<workspace>/<repo>/<repo>--bot-issue-<N>-<hash>`     | `wt tree add` on first mention. Branch is `bot/issue-<N>-<hash>` (deterministic hash of `owner/repo#N`), based off `main` HEAD. Re-used across mentions for the same thread until the cache is invalidated. |
-| PR Ops    | `<workspace>/<repo>/<repo>--feat-issue-<N>-*`         | The worktree symphony already created for the PR. The bot does NOT spawn a parallel worktree for an in-flight PR (#19 やってはいけないこと #1). When several `feat-issue-<N>-*` worktrees exist (e.g. a stale closed PR's tree is still on disk), the most-recently-modified one wins. |
+| Issue Ops | `<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>`    | Glob the workspace first; on miss, `wt tree add --issue <issue url>` (NOT idempotent — never call twice for the same Issue). Branch is `feat/issue-<N>-<hash>` cut off `main` HEAD. |
+| PR Ops    | `<workspace>/<repo>/<repo>--feat-issue-<N>-*`         | Same worktree as Issue Ops. The bot does NOT spawn a parallel worktree for an in-flight PR (#19 やってはいけないこと #1). When several `feat-issue-<N>-*` worktrees exist (e.g. a stale closed PR's tree is still on disk), the most-recently-modified one wins. |
+| Flow run  | `<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>`    | Same path. The flow runner calls the same `runner.AddWorktree` shared with the bot. |
 
-A status transition (`Backlog → In Review`) bypasses the cache: the next
-mention re-resolves against the new mode's policy so PR Ops never lands on
-the throwaway `bot/issue-N-*` branch.
+A status transition (`Backlog → In Review`) no longer bypasses the
+cache: the worktree is the same on both sides of the transition. The
+cache key was rewritten in #89 to drop `Status` so Issue Ops and PR Ops
+share a single entry per `(NameWithOwner, Number)`.
+
+### /compact preflight (#89)
+
+Long-running bot conversations can push `usage.input_tokens` past
+Claude Code's effective context, at which point the next `--resume`
+will fail or get truncated silently. The flow runner therefore runs
+`claude --resume <sid> -p /compact` inside the sandbox **before** its
+main turn when:
+
+1. A previous bot session is bound to the Issue (looked up via
+   `runner.SessionLookup` → `bot.ThreadStore`).
+2. The most recent `result` / `assistant` event in
+   `~/.claude/projects/<encoded-cwd>/<sid>.jsonl` reports a total of
+   `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+   over the threshold.
+
+`SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS` (default `120000`, set to
+`0` to disable) gates the preflight. /compact failures are
+best-effort: the main run still proceeds with the un-compacted
+session. The /compact subprocess is capped at 5 minutes (or
+`SYMPHONY_RUNNER_CLAUDE_TIMEOUT`, whichever is smaller) so a hung
+preflight cannot eat the main run's clock budget.
 
 ## Concurrency
 
@@ -182,6 +231,19 @@ Each thread has a rolling 24-hour window with a per-thread turn cap
 (`SYMPHONY_BOT_TOKEN_CAP_INPUT` / `SYMPHONY_BOT_TOKEN_CAP_OUTPUT`). When
 either is exceeded, the dispatcher posts a one-off warning and skips
 further mentions on that thread until the window rolls over.
+
+### Scope (#89)
+
+All three knobs — short-burst cooldown
+(`SYMPHONY_BOT_COOLDOWN`, default 60s), per-window turn cap, and
+token caps — apply **only** to bot mention dispatches (`qa` /
+`issue_ops` / `pr_ops`). The coding flow runner does not consult any
+of them: a cooldown triggered by a 🛑 reaction on a Q&A reply does
+**not** prevent the flow runner from picking up the same Issue when
+its Project status transitions to `In Progress`. This is deliberate —
+the cooldown is a "shut the bot up briefly after the last reply"
+knob, and the flow runner is driven by explicit Project moves rather
+than chatter, so the same gate would mostly fire spuriously there.
 
 ### Per-mode buckets (#60)
 
@@ -332,17 +394,22 @@ Each turn appends one structured log line at level INFO with `mode`,
 written to `~/.config/symphony/logs/bot/<thread>-<unix-ts>.log` so a single
 thread is easy to grep across mentions.
 
-### Active Runs in the web UI (#74)
+### Active Runs in the web UI (#74, #89)
 
 A live bot turn appears in `/runs/live` next to coding flow runs, tagged
-with a `bot` kind badge so the two are visually distinct. When
-`runner.RunBot` boots the per-run `tinyproxy`, `internal/proxy.Manager`
-also writes a sidecar `~/.config/symphony/run/<stem>.run.json` carrying
+with a kind badge so the two are visually distinct. Since #89 the
+badges read **QA** for bot Q&A / Issue Ops / PR Ops turns and **impl**
+for flow runs (Project v2 dispatch); the underlying stored values
+remain `bot` / `flow` so existing log paths and filter URLs stay
+stable. When `runner.RunBot` boots the per-run `tinyproxy`,
+`internal/proxy.Manager` also writes a sidecar
+`~/.config/symphony/run/<stem>.run.json` carrying
 `{kind: "bot", log_path: ".../logs/bot/<stem>.log"}`. `scanActiveRuns`
 reads the sidecar and joins it back to the actual log path, which is
 why the bot subdirectory does not break Active Runs the way it would
-under the legacy `<LogsDir>/<run_id>.log` convention. Clicking a bot row
-opens `/runs/live/<run_id>` and streams the same transcript via SSE.
+under the legacy `<LogsDir>/<run_id>.log` convention. Clicking a bot
+row opens `/runs/live/<run_id>` and streams the same transcript via
+SSE.
 
 ## Egress proxy (#79)
 
