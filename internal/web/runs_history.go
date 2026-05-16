@@ -43,9 +43,13 @@ var historyIDRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // HistoryRun is the JSON shape returned by /api/runs/history.
 type HistoryRun struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	Source    string `json:"source"`
+	ID     string `json:"id"`
+	ItemID string `json:"item_id"` // decoded itemID without _attempt-N suffix (#121)
+	Kind   string `json:"kind"`
+	Source string `json:"source"`
+	// Attempt is 1-based; 1 for first run, 2+ for retries (#121).
+	// Added as an additive field — existing clients that ignore it are unaffected.
+	Attempt   int    `json:"attempt"`
 	StartedAt string `json:"started_at"`
 	EndedAt   string `json:"ended_at,omitempty"`
 	LogSize   int64  `json:"log_size_bytes"`
@@ -72,6 +76,8 @@ func (a *RunsAPI) historyList(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "kind must be flow|bot|all")
 		return
 	}
+
+	groupBy := strings.TrimSpace(q.Get("group_by"))
 
 	repo := strings.TrimSpace(q.Get("repo"))
 	search := strings.TrimSpace(q.Get("q"))
@@ -125,6 +131,19 @@ func (a *RunsAPI) historyList(c *gin.Context) {
 		filtered = append(filtered, run)
 	}
 
+	// group_by=item re-sorts the filtered slice so rows with the same itemID
+	// are clustered together (itemID ASC, startedAt DESC). The default sort
+	// (newest first globally) is preserved when group_by is absent so existing
+	// clients (dashboards, curl) are unaffected.
+	if groupBy == "item" {
+		sort.Slice(filtered, func(i, j int) bool {
+			if filtered[i].ItemID != filtered[j].ItemID {
+				return filtered[i].ItemID < filtered[j].ItemID
+			}
+			return filtered[i].StartedAt > filtered[j].StartedAt
+		})
+	}
+
 	total := len(filtered)
 	if offset >= total {
 		c.JSON(http.StatusOK, gin.H{"data": []HistoryRun{}, "meta": gin.H{"total": total, "limit": limit, "offset": offset}})
@@ -167,15 +186,14 @@ func (a *RunsAPI) scanHistoryRuns() ([]HistoryRun, error) {
 		flowStems := make([]string, 0, len(runs))
 		for _, run := range runs {
 			if run.Kind == "flow" {
-				flowStems = append(flowStems, itemIDFromRunID(run.ID))
+				flowStems = append(flowStems, run.ItemID)
 			}
 		}
 		if len(flowStems) > 0 {
 			if paths, err := a.Metrics.BulkLookupWorktreePaths(context.Background(), flowStems); err == nil {
 				for i, run := range runs {
 					if run.Kind == "flow" {
-						stem := itemIDFromRunID(run.ID)
-						if p := paths[stem]; p != "" {
+						if p := paths[run.ItemID]; p != "" {
 							runs[i].Source = sourceFromID(run.ID, run.Kind, p)
 						}
 					}
@@ -234,14 +252,17 @@ func scanHistoryDir(dir, kind string) ([]HistoryRun, error) {
 		if st, err := os.Stat(eventsPath); err == nil && st.Size() > 0 {
 			hasEvents = true
 		}
+		itemID, attempt := parseRunID(id)
 		out = append(out, HistoryRun{
 			ID:        id,
+			ItemID:    itemID,
 			Kind:      kind,
 			Source:    sourceFromID(id, kind, ""),
 			StartedAt: startedAtFromRunID(id),
 			EndedAt:   info.ModTime().UTC().Format(time.RFC3339),
 			LogSize:   info.Size(),
 			HasEvents: hasEvents,
+			Attempt:   attempt,
 		})
 	}
 	return out, nil

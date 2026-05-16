@@ -210,8 +210,15 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// run's allow-list denials can be attributed unambiguously to this item,
 	// even if multiple items run concurrently in the future.
 	startedAt := time.Now()
+	// attempt >= 2 appends "_attempt-N" to the item ID so retried runs get
+	// distinct log file stems. attempt=1 uses the plain item ID for backward
+	// compatibility with existing log parsers and history scans.
+	runIDBase := item.ID
+	if attempt >= 2 {
+		runIDBase = item.ID + "_attempt-" + strconv.Itoa(attempt)
+	}
 	logBase := filepath.Join(r.logDir, "logs",
-		item.ID+"-"+strconv.FormatInt(startedAt.Unix(), 10))
+		runIDBase+"-"+strconv.FormatInt(startedAt.Unix(), 10))
 	logPath := logBase + ".log"
 	debugPath := logBase + "-debug.txt"
 	proxyLogPath := logBase + "-proxy.log"

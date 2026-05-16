@@ -71,6 +71,7 @@ export function HistoryRunsPage() {
         from: from || undefined,
         to: to || undefined,
         limit: 200,
+        groupBy: "item",
       }),
       [kind, repo, q, from, to]
     )
@@ -203,6 +204,7 @@ export function HistoryRunsPage() {
                 <TableHead className="w-16">Kind</TableHead>
                 <TableHead>ID</TableHead>
                 <TableHead>Source</TableHead>
+                <TableHead className="w-20">Attempt</TableHead>
                 <TableHead>Started</TableHead>
                 <TableHead>Ended</TableHead>
                 <TableHead className="w-24">Size</TableHead>
@@ -210,51 +212,75 @@ export function HistoryRunsPage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {query.data.data.map((run) => (
-                <TableRow key={run.id}>
-                  <TableCell>
-                    <span
-                      className={
-                        run.kind === "bot"
-                          ? "inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
-                          : "inline-flex rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300"
-                      }
-                      title={
-                        run.kind === "bot"
-                          ? "@symphony Q&A (bot mention)"
-                          : "implementation run (Project v2 dispatch)"
-                      }
+              {(() => {
+                let groupIndex = -1;
+                let prevItemID = "";
+                return query.data.data.map((run) => {
+                  if (run.item_id !== prevItemID) {
+                    groupIndex++;
+                    prevItemID = run.item_id;
+                  }
+                  const isOddGroup = groupIndex % 2 !== 0;
+                  return (
+                    <TableRow
+                      key={run.id}
+                      className={isOddGroup ? "bg-muted/30" : undefined}
                     >
-                      {run.kind === "bot" ? "QA" : "impl"}
-                    </span>
-                  </TableCell>
-                  <TableCell className="font-mono text-xs">{run.id}</TableCell>
-                  <TableCell className="whitespace-nowrap">{run.source}</TableCell>
-                  <TableCell
-                    className="whitespace-nowrap"
-                    title={formatRelativeTime(run.started_at)}
-                  >
-                    {run.started_at ? formatAbsoluteTime(run.started_at) : "—"}
-                  </TableCell>
-                  <TableCell
-                    className="whitespace-nowrap"
-                    title={formatRelativeTime(run.ended_at)}
-                  >
-                    {run.ended_at ? formatRelativeTime(run.ended_at) : "—"}
-                  </TableCell>
-                  <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                    {formatSize(run.log_size_bytes)}
-                  </TableCell>
-                  <TableCell>
-                    <Link
-                      to={`/runs/history/${encodeURIComponent(run.id)}`}
-                      className="text-primary underline-offset-2 hover:underline"
-                    >
-                      View logs
-                    </Link>
-                  </TableCell>
-                </TableRow>
-              ))}
+                      <TableCell>
+                        <span
+                          className={
+                            run.kind === "bot"
+                              ? "inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
+                              : "inline-flex rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300"
+                          }
+                          title={
+                            run.kind === "bot"
+                              ? "@symphony Q&A (bot mention)"
+                              : "implementation run (Project v2 dispatch)"
+                          }
+                        >
+                          {run.kind === "bot" ? "QA" : "impl"}
+                        </span>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{run.id}</TableCell>
+                      <TableCell className="whitespace-nowrap">{run.source}</TableCell>
+                      <TableCell>
+                        {run.attempt >= 2 ? (
+                          <span
+                            className="inline-flex rounded-md border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+                            aria-label={`attempt ${run.attempt}`}
+                          >
+                            {run.attempt}
+                          </span>
+                        ) : null}
+                      </TableCell>
+                      <TableCell
+                        className="whitespace-nowrap"
+                        title={formatRelativeTime(run.started_at)}
+                      >
+                        {run.started_at ? formatAbsoluteTime(run.started_at) : "—"}
+                      </TableCell>
+                      <TableCell
+                        className="whitespace-nowrap"
+                        title={formatRelativeTime(run.ended_at)}
+                      >
+                        {run.ended_at ? formatRelativeTime(run.ended_at) : "—"}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                        {formatSize(run.log_size_bytes)}
+                      </TableCell>
+                      <TableCell>
+                        <Link
+                          to={`/runs/history/${encodeURIComponent(run.id)}`}
+                          className="text-primary underline-offset-2 hover:underline"
+                        >
+                          View logs
+                        </Link>
+                      </TableCell>
+                    </TableRow>
+                  );
+                });
+              })()}
             </TableBody>
           </Table>
         </div>

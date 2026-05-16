@@ -368,6 +368,83 @@ func TestHistory_List_FlowSource_MetricsNil(t *testing.T) {
 	assert.Equal(t, "PVTI_zzz", rows[0].(map[string]any)["source"], "nil metrics should fall back to stem")
 }
 
+func TestHistory_List_AttemptField_InResponse(t *testing.T) {
+	// Both attempt=1 (no suffix) and attempt=2 (_attempt-2) rows must include
+	// the attempt and item_id fields in the response.
+	api, logsDir, _ := historySetup(t)
+	t0 := time.Date(2026, 5, 13, 7, 0, 0, 0, time.UTC)
+	writeHistoryFlowLog(t, logsDir, "PVTI_abc-1778444000", "log\n", t0)
+	writeHistoryFlowLog(t, logsDir, "PVTI_abc_attempt-2-1778444100", "log\n", t0.Add(100*time.Second))
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs/history")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rows := decode(t, rec)["data"].([]any)
+	require.Len(t, rows, 2)
+
+	// Sorted newest first by default; attempt-2 is at t0+100s so it comes first.
+	r2 := rows[0].(map[string]any)
+	assert.Equal(t, "PVTI_abc_attempt-2-1778444100", r2["id"])
+	assert.Equal(t, "PVTI_abc", r2["item_id"])
+	assert.Equal(t, float64(2), r2["attempt"])
+
+	r1 := rows[1].(map[string]any)
+	assert.Equal(t, "PVTI_abc-1778444000", r1["id"])
+	assert.Equal(t, "PVTI_abc", r1["item_id"])
+	assert.Equal(t, float64(1), r1["attempt"])
+}
+
+func TestHistory_List_GroupByItem_Sort(t *testing.T) {
+	// group_by=item sorts by (itemID ASC, startedAt DESC) so attempts of the
+	// same item are grouped together; newest attempt comes first within the group.
+	api, logsDir, _ := historySetup(t)
+	t0 := time.Date(2026, 5, 13, 7, 0, 0, 0, time.UTC)
+	writeHistoryFlowLog(t, logsDir, "PVTI_xyz-1778444000", "log\n", t0)
+	writeHistoryFlowLog(t, logsDir, "PVTI_abc-1778444050", "log\n", t0.Add(50*time.Second))
+	writeHistoryFlowLog(t, logsDir, "PVTI_abc_attempt-2-1778444100", "log\n", t0.Add(100*time.Second))
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs/history?group_by=item")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rows := decode(t, rec)["data"].([]any)
+	require.Len(t, rows, 3)
+
+	// Expect: PVTI_abc attempt-2 (newest within group), PVTI_abc attempt-1, then PVTI_xyz.
+	assert.Equal(t, "PVTI_abc_attempt-2-1778444100", rows[0].(map[string]any)["id"])
+	assert.Equal(t, "PVTI_abc-1778444050", rows[1].(map[string]any)["id"])
+	assert.Equal(t, "PVTI_xyz-1778444000", rows[2].(map[string]any)["id"])
+}
+
+func TestHistory_List_GroupByItem_MultipleItems(t *testing.T) {
+	// With three items interleaved by time, group_by=item clusters same-itemID rows.
+	api, logsDir, _ := historySetup(t)
+	t0 := time.Date(2026, 5, 13, 7, 0, 0, 0, time.UTC)
+	writeHistoryFlowLog(t, logsDir, "PVTI_aaa-1778444010", "log\n", t0.Add(10*time.Second))
+	writeHistoryFlowLog(t, logsDir, "PVTI_bbb-1778444020", "log\n", t0.Add(20*time.Second))
+	writeHistoryFlowLog(t, logsDir, "PVTI_aaa_attempt-2-1778444030", "log\n", t0.Add(30*time.Second))
+	writeHistoryFlowLog(t, logsDir, "PVTI_bbb_attempt-2-1778444040", "log\n", t0.Add(40*time.Second))
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs/history?group_by=item")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rows := decode(t, rec)["data"].([]any)
+	require.Len(t, rows, 4)
+
+	ids := []string{
+		rows[0].(map[string]any)["id"].(string),
+		rows[1].(map[string]any)["id"].(string),
+		rows[2].(map[string]any)["id"].(string),
+		rows[3].(map[string]any)["id"].(string),
+	}
+	// PVTI_aaa group (newest first), then PVTI_bbb group (newest first).
+	assert.Equal(t, []string{
+		"PVTI_aaa_attempt-2-1778444030",
+		"PVTI_aaa-1778444010",
+		"PVTI_bbb_attempt-2-1778444040",
+		"PVTI_bbb-1778444020",
+	}, ids)
+}
+
 // jsonInt is a tiny helper used only by the pagination test; keeps
 // the test free of fmt imports for one call.
 func jsonInt(v int64) string {
