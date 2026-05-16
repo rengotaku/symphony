@@ -60,6 +60,28 @@ func daemonCmd() *cobra.Command {
 				return fmt.Errorf("build installation token source: %w", err)
 			}
 
+			// #111: prior runs may have left `bot_threads` rows whose
+			// session_id points at a Claude JSONL that no longer exists at
+			// the cwd we would compute from worktree_path (e.g. the worktree
+			// base was renamed by a #102-style refactor and the physical
+			// JSONL stayed behind in the old ~/.claude/projects encoded
+			// dir). Walk the table once and clear stale session_id values
+			// before any poller can hand them to `claude --resume`. The
+			// pass is best-effort: failures log WARN and the daemon still
+			// boots (a stale row at worst costs one fallback mention).
+			threadStoreForHeal := bot.NewThreadStore(store.DB())
+			healReport, healErr := bot.SelfHealSessions(ctx, threadStoreForHeal, home)
+			if healErr != nil {
+				slog.WarnContext(ctx, "bot session self-heal failed; continuing without it",
+					"err", healErr,
+				)
+			} else {
+				slog.InfoContext(ctx, "bot session self-heal",
+					"checked", healReport.Checked,
+					"invalidated", healReport.Invalidated,
+				)
+			}
+
 			client := projects.NewClient(cfg.GHClassicToken)
 			state := symphony.NewState()
 			r, err := runner.NewRunner(cfg, rec, tokenSource)
