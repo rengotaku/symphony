@@ -138,8 +138,8 @@ func TestPoller_Poll_ReturnsInReviewItems(t *testing.T) {
 }
 
 // TestPoller_Poll_ExcludesOtherStatuses verifies that statuses outside of
-// {Backlog, In Review} are filtered at the GraphQL layer (i.e. the poller
-// requests only those option IDs) per parent #12 Decision Log #2.
+// {Backlog, In Review, Failed} are filtered at the GraphQL layer per parent
+// #12 Decision Log #2 and #119 (Failed added so retry mentions are in scope).
 func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	client := &fakeProjectClient{
 		all: []projects.Item{
@@ -160,12 +160,11 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	for i, it := range items {
 		gotIDs[i] = it.ProjectItemID
 	}
-	assert.ElementsMatch(t, []string{"a", "d"}, gotIDs, "only Backlog and In Review must be returned")
+	assert.ElementsMatch(t, []string{"a", "d", "f"}, gotIDs, "Backlog, In Review, and Failed must be returned")
 
-	// Defensive: the poller is also expected to *request* Backlog and In
-	// Review at the GraphQL layer rather than rely on post-filtering. This
-	// keeps payload size sane even on busy projects.
-	assert.ElementsMatch(t, []string{config.StatusBacklog, config.StatusInReview}, client.filterSnapshot())
+	// Defensive: the poller is also expected to *request* Backlog, In Review,
+	// and Failed at the GraphQL layer rather than rely on post-filtering.
+	assert.ElementsMatch(t, []string{config.StatusBacklog, config.StatusInReview, config.StatusFailed}, client.filterSnapshot())
 }
 
 // TestPoller_Poll_SkipsItemsMissingThread defends in depth: the GraphQL
@@ -257,7 +256,7 @@ func TestStart_EnabledRunsPoll(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t,
-		[]string{config.StatusBacklog, config.StatusInReview},
+		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed},
 		client.filterSnapshot(),
 		"FetchItems must be called with the bot's status filter",
 	)

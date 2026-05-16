@@ -199,10 +199,11 @@ func TestParseMention_ModelAliasSuffix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMatch, gotSuffix, gotCmd := ParseMention(tc.body, aliases, validModels)
+			gotMatch, gotSuffix, gotSlashCmd, gotCmdKind := ParseMention(tc.body, aliases, validModels)
 			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
 			assert.Equal(t, tc.wantSuffix, gotSuffix, "suffix mismatch for %q", tc.body)
-			assert.Equal(t, "", gotCmd, "model-alias suffix form must not populate command")
+			assert.Equal(t, "", gotSlashCmd, "model-alias suffix form must not populate slashCmd")
+			assert.Equal(t, CommandQuery, gotCmdKind, "model-alias suffix form must use CommandQuery")
 		})
 	}
 }
@@ -213,15 +214,17 @@ func TestParseMention_ModelAliasSuffix(t *testing.T) {
 // ContainsMention sees today.
 func TestParseMention_NoValidModels(t *testing.T) {
 	aliases := []string{"symphony"}
-	gotMatch, gotSuffix, gotCmd := ParseMention("@symphony", aliases, nil)
+	gotMatch, gotSuffix, gotSlashCmd, gotCmdKind := ParseMention("@symphony", aliases, nil)
 	assert.True(t, gotMatch)
 	assert.Equal(t, "", gotSuffix)
-	assert.Equal(t, "", gotCmd)
+	assert.Equal(t, "", gotSlashCmd)
+	assert.Equal(t, CommandQuery, gotCmdKind)
 
-	gotMatch, gotSuffix, gotCmd = ParseMention("@symphony:opus", aliases, nil)
+	gotMatch, gotSuffix, gotSlashCmd, gotCmdKind = ParseMention("@symphony:opus", aliases, nil)
 	assert.False(t, gotMatch, "no validModels → :<suffix> form rejected")
 	assert.Equal(t, "", gotSuffix)
-	assert.Equal(t, "", gotCmd)
+	assert.Equal(t, "", gotSlashCmd)
+	assert.Equal(t, CommandQuery, gotCmdKind)
 }
 
 // TestParseMention_SlashCommand covers #78's `@<alias> /<command>` form.
@@ -250,10 +253,10 @@ func TestParseMention_SlashCommand(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMatch, gotSuffix, gotCmd := ParseMention(tc.body, aliases, nil)
+			gotMatch, gotSuffix, gotSlashCmd, _ := ParseMention(tc.body, aliases, nil)
 			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
 			assert.Equal(t, "", gotSuffix, "slash-command form must not populate model alias")
-			assert.Equal(t, tc.wantCmd, gotCmd, "command mismatch for %q", tc.body)
+			assert.Equal(t, tc.wantCmd, gotSlashCmd, "slash command mismatch for %q", tc.body)
 		})
 	}
 }
@@ -300,9 +303,9 @@ func TestExtractMentions_Command(t *testing.T) {
 
 	require.Len(t, events, 2)
 	assert.Equal(t, int64(20), events[0].CommentID)
-	assert.Equal(t, "", events[0].Command, "bare mention is Q&A (empty command)")
+	assert.Equal(t, "", events[0].SlashCmd, "bare mention is Q&A (empty slash command)")
 	assert.Equal(t, int64(21), events[1].CommentID)
-	assert.Equal(t, "codereset", events[1].Command)
+	assert.Equal(t, "codereset", events[1].SlashCmd)
 }
 
 // TestExtractMentions_CommandAllowlistDropped verifies that the
