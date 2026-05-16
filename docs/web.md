@@ -175,7 +175,7 @@ The embedded SPA exposes the following routes:
 | `/runs/live`          | Live             | Active run list (#11). Backed by `GET /api/runs`. Polls every 5s.                          |
 | `/runs/live/:runId`   | —                | Live log viewer (#11). One SSE connection on `/api/runs/{run_id}/log` + `/heartbeat` poll. |
 | `/runs/history`       | **Logs** / Logs  | All past run log files (flow + bot). Backed by `GET /api/runs/history`. Polls every 30s. Use this view to see bot runs or when the metrics DB has no entry for a run. |
-| `/runs/history/:id`   | —                | Past run log viewer (#86). One-shot `GET /api/runs/history/:id/log` and `…/events`. No SSE. |
+| `/runs/history/:id`   | —                | Past run log viewer (#86). One-shot `GET /api/runs/history/:id/log` and `…/events`. No SSE. Two tabs: **Log** (raw stderr, always raw) and **Events** (structured hook events timeline). |
 | `/charts`             | Charts           | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
 | `/worktrees`          | Worktrees        | List, clone, add, and remove worktrees (#100). Backed by `/api/worktrees*`. Clone / add forms support cancel via `AbortController`. |
 
@@ -187,6 +187,27 @@ The embedded SPA exposes the following routes:
 | Run kinds         | **flow only** (metrics are written by the coding daemon) | **flow + bot** (all log files)     |
 | Extra columns     | Repo, Worktree, Live highlight / Live → badge | Kind badge, file size                         |
 | Link label        | —                                            | "View logs" (previously "Open →")             |
+
+### `/runs/history/:id` — Log tab vs Events tab (#113)
+
+The detail page has two tabs that show different data sources:
+
+| Tab    | Source file           | Display mode       | Content                                                   |
+|--------|-----------------------|--------------------|-----------------------------------------------------------|
+| Log    | `<id>.log`            | **Raw only** (no toggle) | Plain stderr from the claude process — e.g. `[bot] ...` lines and Claude SDK errors. Never parsed through EventTimeline to avoid misclassification. |
+| Events | `<id>-events.jsonl`   | Parsed (toggle to raw) | Structured hook events written by Claude Code hooks. Each line is a JSON object with `hook`, `ts`, and `data` fields. Displayed as an `EventTimeline` with `hook` kind badge (violet). |
+
+Known hook names and their summaries:
+
+| `hook` value        | Summary format                                   |
+|---------------------|--------------------------------------------------|
+| `InstructionsLoaded`| `instructions: <basename> [<memory_type>]`       |
+| `PreToolUse`        | `pre_tool: <tool_name>`                          |
+| `PostToolUse`       | `post_tool: <tool_name>`                         |
+| `Stop`              | `stop: reason=<stop_reason>`                     |
+| Any other           | `hook: <hook_event_name>`                        |
+
+The `hook` `LogEventKind` is rendered with a violet badge in `EventTimeline`. Unknown `type`-based events still pass through as-is (forward-compatible; see `kindFromRecord` in `frontend/src/schemas/runs.ts`). The on-disk JSONL schema is never modified — only the read/render side is hook-aware.
 
 ### `/runs/live` & `/runs/live/:runId` behavior (#11)
 

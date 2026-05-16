@@ -235,6 +235,87 @@ describe("unknown type forward compatibility", () => {
   });
 });
 
+describe("hook events", () => {
+  it("classifies InstructionsLoaded hook events as 'hook' kind", () => {
+    const ev = parseLogLine(
+      JSON.stringify({
+        ts: "2026-05-16T11:58:03.949Z",
+        hook: "InstructionsLoaded",
+        data: {
+          session_id: "abc123",
+          file_path: "/path/to/instructions.md",
+          memory_type: "User",
+          hook_event_name: "InstructionsLoaded",
+          load_reason: "session_start",
+        },
+      })
+    );
+    expect(ev?.kind).toBe("hook");
+    expect(ev?.ts).toBe("2026-05-16T11:58:03.949Z");
+    expect(ev?.summary).toContain("instructions.md");
+    expect(ev?.summary).toContain("User");
+  });
+
+  it("summarizes PreToolUse hook events with tool_name", () => {
+    const ev = parseLogLine(
+      JSON.stringify({
+        ts: "2026-05-16T11:58:04Z",
+        hook: "PreToolUse",
+        data: { tool_name: "Read" },
+      })
+    );
+    expect(ev?.kind).toBe("hook");
+    expect(ev?.summary).toContain("pre_tool: Read");
+  });
+
+  it("summarizes PostToolUse hook events with tool_name", () => {
+    const ev = parseLogLine(
+      JSON.stringify({
+        ts: "2026-05-16T11:58:05Z",
+        hook: "PostToolUse",
+        data: { tool_name: "Bash" },
+      })
+    );
+    expect(ev?.kind).toBe("hook");
+    expect(ev?.summary).toContain("post_tool: Bash");
+  });
+
+  it("summarizes Stop hook events with stop_reason", () => {
+    const ev = parseLogLine(
+      JSON.stringify({
+        ts: "2026-05-16T11:58:06Z",
+        hook: "Stop",
+        data: { stop_reason: "end_turn" },
+      })
+    );
+    expect(ev?.kind).toBe("hook");
+    expect(ev?.summary).toContain("stop");
+    expect(ev?.summary).toContain("end_turn");
+  });
+
+  it("summarizes unknown hook names with the hook name in summary", () => {
+    const ev = parseLogLine(
+      JSON.stringify({
+        ts: "2026-05-16T11:58:07Z",
+        hook: "NewFutureHook",
+        data: { hook_event_name: "NewFutureHook" },
+      })
+    );
+    expect(ev?.kind).toBe("hook");
+    expect(ev?.summary).not.toBe("unknown");
+    expect(ev?.summary).toContain("NewFutureHook");
+  });
+
+  it("does not return 'unknown' for any hook event", () => {
+    const hooks = ["InstructionsLoaded", "PreToolUse", "PostToolUse", "Stop", "PreCompact", "Notification", "SessionStart"];
+    for (const hook of hooks) {
+      const ev = parseLogLine(JSON.stringify({ ts: "2026-05-16T12:00:00Z", hook, data: {} }));
+      expect(ev?.kind).toBe("hook");
+      expect(ev?.summary).not.toBe("unknown");
+    }
+  });
+});
+
 describe("SSE envelope with received_at", () => {
   it("extracts ts from received_at when event has no ts", () => {
     const envelope = JSON.stringify({
