@@ -56,7 +56,7 @@ func TestRuns_List_NoRunDir_Returns200Empty(t *testing.T) {
 		LogsDir: t.TempDir(),
 		Now:     time.Now,
 	}
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 
 	rec := mustGET(t, h, "/api/runs")
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -69,7 +69,7 @@ func TestRuns_List_NoRunDir_Returns200Empty(t *testing.T) {
 func TestRuns_List_EmptyRunDir_Returns200Empty(t *testing.T) {
 	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
 	api, _, _ := runsSetup(t, now)
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 
 	rec := mustGET(t, h, "/api/runs")
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -86,7 +86,7 @@ func TestRuns_List_FreshLog_IncludedStaleLog_Excluded(t *testing.T) {
 	// Stale: log modified 10 minutes ago.
 	writeRunFiles(t, runDir, logsDir, "PVTI_xyz-1778440000", now.Add(-10*time.Minute), "")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -134,7 +134,7 @@ func TestRuns_List_BotRun_PickedUpViaSidecar(t *testing.T) {
 
 	logPath := writeBotRunFiles(t, runDir, logsDir, "rengotaku_symphony_42-1778444770", now.Add(-30*time.Second), "")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].([]any)
@@ -155,7 +155,7 @@ func TestRuns_List_MixedKinds_BothListed(t *testing.T) {
 	writeRunFiles(t, runDir, logsDir, "PVTI_flow-1778444600", now.Add(-90*time.Second), "")
 	writeBotRunFiles(t, runDir, logsDir, "rengotaku_symphony_42-1778444700", now.Add(-15*time.Second), "")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].([]any)
@@ -174,7 +174,7 @@ func TestRuns_List_OrphanConf_NoLog_Skipped(t *testing.T) {
 	api, runDir, _ := runsSetup(t, now)
 	require.NoError(t, os.WriteFile(filepath.Join(runDir, "ORPHAN_id-100.conf"), []byte("x"), 0o600))
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs")
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Empty(t, decode(t, rec)["data"].([]any))
@@ -187,7 +187,7 @@ func TestRuns_List_SortedByLogModifiedDesc(t *testing.T) {
 	writeRunFiles(t, runDir, logsDir, "PVTI_bbb-1778444700", now.Add(-15*time.Second), "")
 	writeRunFiles(t, runDir, logsDir, "PVTI_ccc-1778444650", now.Add(-45*time.Second), "")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].([]any)
@@ -200,7 +200,7 @@ func TestRuns_List_SortedByLogModifiedDesc(t *testing.T) {
 func TestRuns_Log_NotFound_Returns404(t *testing.T) {
 	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
 	api, _, _ := runsSetup(t, now)
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 
 	rec := mustGET(t, h, "/api/runs/PVTI_missing-100/log")
 	assert.Equal(t, http.StatusNotFound, rec.Code, "DoD: 存在しない run_id に対して 404")
@@ -209,7 +209,7 @@ func TestRuns_Log_NotFound_Returns404(t *testing.T) {
 func TestRuns_Log_InvalidRunID_Returns400(t *testing.T) {
 	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
 	api, _, _ := runsSetup(t, now)
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 
 	// A single-segment run_id with a forbidden character (".") trips the
 	// runIDRe guard. "../" path traversal is handled separately by gin's
@@ -240,7 +240,7 @@ func TestRuns_Log_SSE_StreamsAppendedLines(t *testing.T) {
 	runID := "PVTI_abc-1778444770"
 	writeRunFiles(t, runDir, logsDir, runID, now, "")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -303,7 +303,7 @@ func TestRuns_Log_SSE_BotRun_ResolvesViaSidecar(t *testing.T) {
 	runID := "rengotaku_symphony_42-1778444770"
 	logPath := writeBotRunFiles(t, runDir, logsDir, runID, now, "")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/log", http.NoBody).WithContext(ctx)
@@ -346,7 +346,7 @@ func TestRuns_Log_SSE_ClientCancelStopsFollow(t *testing.T) {
 	runID := "PVTI_cancel-100"
 	writeRunFiles(t, runDir, logsDir, runID, now, "")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/log", http.NoBody).WithContext(ctx)
 	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
@@ -378,7 +378,7 @@ func TestRuns_Log_SSE_SinceBackfillsLastNLines(t *testing.T) {
 		`{"line":"y1"}` + "\n" + `{"line":"y2"}` + "\n"
 	writeRunFiles(t, runDir, logsDir, runID, now, body)
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/log?since=2", http.NoBody).WithContext(ctx)
 	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
@@ -412,7 +412,7 @@ func TestRuns_Heartbeat_ReturnsLatest(t *testing.T) {
 	}, "\n") + "\n"
 	writeRunFiles(t, runDir, logsDir, runID, now, body)
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs/"+runID+"/heartbeat")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].(map[string]any)
@@ -429,7 +429,7 @@ func TestRuns_Heartbeat_NoneRecorded_Returns404(t *testing.T) {
 	runID := "PVTI_nohb-100"
 	writeRunFiles(t, runDir, logsDir, runID, now, "[heartbeat] T+1m  modified=0\n")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs/"+runID+"/heartbeat")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
@@ -437,7 +437,7 @@ func TestRuns_Heartbeat_NoneRecorded_Returns404(t *testing.T) {
 func TestRuns_Heartbeat_LogMissing_Returns404(t *testing.T) {
 	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
 	api, _, _ := runsSetup(t, now)
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs/PVTI_absent-1/heartbeat")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
@@ -479,7 +479,7 @@ func TestRuns_Heartbeat_WireMatchesRunnerEmitFormat(t *testing.T) {
 	require.NoError(t, err)
 	writeRunFiles(t, runDir, logsDir, runID, now, string(b)+"\n")
 
-	h := Routes(staticStub(), nil, api)
+	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs/"+runID+"/heartbeat")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].(map[string]any)

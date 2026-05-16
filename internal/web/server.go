@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"symphony/internal/config"
+	"symphony/internal/daemonsock"
 	"symphony/internal/metrics"
 	"symphony/internal/static"
 )
@@ -38,12 +39,21 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
+	worktreesAPI, err := openWorktreesAPI()
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
-		Addr:         cfg.Addr,
-		Handler:      Routes(static.Handler(), api.api, runsAPI),
-		ReadTimeout:  cfg.ReadTimeout,
-		WriteTimeout: cfg.WriteTimeout,
-		IdleTimeout:  cfg.IdleTimeout,
+		Addr: cfg.Addr,
+		// WriteTimeout deliberately omitted from this handler chain: the
+		// /api/worktrees/clone path runs `git clone` synchronously
+		// (#100 decision a + e: no timeout, cancel via AbortController),
+		// which can outlive cfg.WriteTimeout's default 10s for a fresh
+		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI),
+		ReadTimeout: cfg.ReadTimeout,
+		IdleTimeout: cfg.IdleTimeout,
 	}
 
 	errCh := make(chan error, 1)
@@ -126,6 +136,49 @@ func openRunsAPI() (*RunsAPI, error) {
 		RunDir:  filepath.Join(base, "run"),
 		LogsDir: filepath.Join(base, "logs"),
 	}, nil
+}
+
+// openWorktreesAPI wires the worktree HTTP surface (#100). The token
+// source is the daemon socket — the same well-known unix path
+// `~/.config/symphony/daemon.sock` that `symphony clone` already uses.
+// We do NOT fail server startup when the daemon is absent: TokenSource
+// degrades to ("", nil) on a missing socket, and public-repo clones
+// keep working under ambient git auth (mirrors resolveCLIToken's
+// semantics). Credentials never come from HTTP request bodies (#100
+// "やってはいけないこと" 1).
+func openWorktreesAPI() (*WorktreesAPI, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home dir: %w", err)
+	}
+	workspaceDir := config.LoadWorkspaceDir(home)
+	return NewWorktreesAPI(workspaceDir, daemonSocketTokenSource()), nil
+}
+
+// daemonSocketTokenSource returns a TokenSource that dials the daemon
+// socket on each request. We re-dial per request instead of caching:
+// the daemon mints tokens with at least 10 min TTL, but the web process
+// can outlive a daemon restart and a cached source would hand out
+// stale tokens that fail mid-clone. Per-request dialing also means the
+// function is naturally context-aware — the request's AbortController
+// propagates to the unix socket Dial.
+func daemonSocketTokenSource() TokenSource {
+	return func(ctx context.Context) (string, error) {
+		sockPath, err := daemonsock.DefaultSocketPath()
+		if err != nil {
+			return "", fmt.Errorf("resolve socket path: %w", err)
+		}
+		tok, err := daemonsock.FetchToken(ctx, sockPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Daemon not running → degrade to ambient git auth,
+				// same as CLI behavior. Public repos still work.
+				return "", nil
+			}
+			return "", err
+		}
+		return tok, nil
+	}
 }
 
 // validateAddr rejects non-loopback bind addresses. Issue #6 "やってはいけ

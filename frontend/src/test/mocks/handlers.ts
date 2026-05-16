@@ -176,8 +176,74 @@ export const mockHeartbeat = {
   phase: "writing",
 };
 
+export interface MockWorktree {
+  repo: string;
+  path: string;
+  branch: string;
+  head: string;
+}
+
+export const mockWorktrees: MockWorktree[] = [
+  {
+    repo: "symphony",
+    path: "/home/u/Workspace/symphony/main",
+    branch: "main",
+    head: "deadbeef0000000000000000000000000000feed",
+  },
+  {
+    repo: "symphony",
+    path: "/home/u/Workspace/symphony/symphony--feat-issue-9-abc123",
+    branch: "feat/issue-9-abc123",
+    head: "cafebabe0000000000000000000000000000beef",
+  },
+];
+
 export const handlers = [
   http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: mockActiveRuns })),
+
+  http.get(`${API_BASE}/api/worktrees`, ({ request }) => {
+    const url = new URL(request.url);
+    const repo = url.searchParams.get("repo") ?? "";
+    const rows = repo
+      ? mockWorktrees.filter((w) => w.repo === repo.split("/").pop())
+      : mockWorktrees;
+    return HttpResponse.json({ data: rows });
+  }),
+
+  http.post(`${API_BASE}/api/worktrees/clone`, async ({ request }) => {
+    const body = (await request.json()) as { repo?: string };
+    if (!body.repo) {
+      return HttpResponse.json(
+        { error: { code: "INVALID_BODY", message: "repo is required" } },
+        { status: 400 }
+      );
+    }
+    return HttpResponse.json(
+      { data: { repo: body.repo, path: `/home/u/Workspace/symphony/main` } },
+      { status: 201 }
+    );
+  }),
+
+  http.post(`${API_BASE}/api/worktrees`, async ({ request }) => {
+    const body = (await request.json()) as { issue_url?: string };
+    if (!body.issue_url) {
+      return HttpResponse.json(
+        { error: { code: "INVALID_BODY", message: "issue_url is required" } },
+        { status: 400 }
+      );
+    }
+    return HttpResponse.json(
+      {
+        data: {
+          path: "/home/u/Workspace/symphony/symphony--feat-issue-42-abc123",
+          branch: "feat/issue-42-abc123",
+        },
+      },
+      { status: 201 }
+    );
+  }),
+
+  http.delete(`${API_BASE}/api/worktrees`, () => new HttpResponse(null, { status: 204 })),
 
   http.get(`${API_BASE}/api/runs/:runId/heartbeat`, ({ params }) => {
     if (params.runId === "missing") {

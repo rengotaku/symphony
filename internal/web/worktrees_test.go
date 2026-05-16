@@ -1,0 +1,408 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// newWorktreesHandler builds a router with just the worktrees API
+// registered so individual cases don't have to spell out the full
+// Routes(...) call.
+func newWorktreesHandler(t *testing.T, api *WorktreesAPI) http.Handler {
+	t.Helper()
+	return Routes(staticStub(), nil, nil, api)
+}
+
+func TestWorktreesAPI_ParseOwnerRepo(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		owner     string
+		repo      string
+		wantError bool
+	}{
+		{name: "shorthand", in: "rengotaku/symphony", owner: "rengotaku", repo: "symphony"},
+		{name: "https with .git", in: "https://github.com/rengotaku/symphony.git", owner: "rengotaku", repo: "symphony"},
+		{name: "https plain", in: "https://github.com/rengotaku/symphony", owner: "rengotaku", repo: "symphony"},
+		{name: "ssh rejected", in: "git@github.com:rengotaku/symphony.git", wantError: true},
+		{name: "non-github host", in: "https://gitlab.com/foo/bar", wantError: true},
+		{name: "missing repo", in: "rengotaku/", wantError: true},
+		{name: "empty", in: "  ", wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, repo, err := parseOwnerRepo(tc.in)
+			if tc.wantError {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.owner, owner)
+			assert.Equal(t, tc.repo, repo)
+		})
+	}
+}
+
+func TestWorktreesAPI_AssertUnderWorkspace(t *testing.T) {
+	ws := t.TempDir()
+
+	cases := []struct {
+		name      string
+		target    string
+		workspace string
+		wantError bool
+	}{
+		{name: "child ok", target: filepath.Join(ws, "repo", "wt"), workspace: ws},
+		{name: "exact root rejected", target: ws, workspace: ws, wantError: true},
+		{name: "escape via .. rejected", target: filepath.Join(ws, "..", "evil"), workspace: ws, wantError: true},
+		{name: "absolute outside rejected", target: "/tmp/elsewhere", workspace: ws, wantError: true},
+		{name: "empty workspace rejected", target: "/x", workspace: "", wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			abs, _ := filepath.Abs(tc.target)
+			err := assertUnderWorkspace(abs, tc.workspace)
+			if tc.wantError {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// TestWorktreesAPI_List_EmptyWorkspace covers the fresh-install case:
+// WorkspaceDir does not exist yet, so the daemon has never run. The
+// handler must return 200 with an empty array — not 500 — so the SPA
+// can render the empty state cleanly on first load.
+func TestWorktreesAPI_List_EmptyWorkspace(t *testing.T) {
+	h := newWorktreesHandler(t, NewWorktreesAPI(filepath.Join(t.TempDir(), "does-not-exist"), nil))
+
+	req := httptest.NewRequest(http.MethodGet, "/api/worktrees", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data []WorktreeRow `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Empty(t, body.Data)
+}
+
+// TestWorktreesAPI_Clone_RejectsInvalidBody exercises the input-validation
+// arm: a missing body, a bare string, or an SSH origin URL must all 400
+// before we even touch the inflight map.
+func TestWorktreesAPI_Clone_RejectsInvalidBody(t *testing.T) {
+	h := newWorktreesHandler(t, NewWorktreesAPI(t.TempDir(), nil))
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty", body: `{}`},
+		{name: "ssh url", body: `{"repo":"git@github.com:rengotaku/symphony.git"}`},
+		{name: "missing owner segment", body: `{"repo":"justarepo"}`},
+		{name: "non-github host", body: `{"repo":"https://gitlab.com/foo/bar"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "body=%s", rec.Body.String())
+		})
+	}
+}
+
+// TestWorktreesAPI_Clone_409WhenInflight verifies #100 decision h: when
+// a clone for owner/repo is already running, the next POST gets 409
+// Conflict — not queued and not 200. We seed the inflight map directly
+// instead of racing two requests so the assertion is deterministic.
+func TestWorktreesAPI_Clone_409WhenInflight(t *testing.T) {
+	api := NewWorktreesAPI(t.TempDir(), nil)
+	require.True(t, api.markInflight("rengotaku/symphony"))
+	defer api.releaseInflight("rengotaku/symphony")
+
+	h := newWorktreesHandler(t, api)
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"rengotaku/symphony"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusConflict, rec.Code, "body=%s", rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "ALREADY_RUNNING")
+}
+
+// TestWorktreesAPI_Clone_TokenSourceErrorReturns500 makes sure a broken
+// token mint (e.g. daemon socket returns an HTTP error) does not crash
+// the handler nor leak the token into the response — it just becomes a
+// 500 with a TOKEN_FAILED code.
+func TestWorktreesAPI_Clone_TokenSourceErrorReturns500(t *testing.T) {
+	api := NewWorktreesAPI(t.TempDir(), func(_ context.Context) (string, error) {
+		return "", fmt.Errorf("daemon hiccup")
+	})
+	h := newWorktreesHandler(t, api)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"rengotaku/symphony"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, rec.Body.String(), "TOKEN_FAILED")
+}
+
+func TestWorktreesAPI_Add_RejectsInvalidIssueURL(t *testing.T) {
+	h := newWorktreesHandler(t, NewWorktreesAPI(t.TempDir(), nil))
+
+	cases := []string{
+		`{}`,
+		`{"issue_url":""}`,
+		`{"issue_url":"https://gitlab.com/owner/repo/issues/1"}`,
+		`{"issue_url":"https://github.com/owner/repo/pull/1"}`,
+		`{"issue_url":"not-a-url"}`,
+	}
+	for _, body := range cases {
+		t.Run(body, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/worktrees", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "body=%s", rec.Body.String())
+		})
+	}
+}
+
+// TestWorktreesAPI_Remove_RejectsPathOutsideWorkspace is the security
+// guard from #100 "やってはいけないこと" 3 — any path that does not sit
+// under WorkspaceDir, including `..` escapes, must be 400'd before we
+// shell out to `git worktree remove`.
+func TestWorktreesAPI_Remove_RejectsPathOutsideWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	h := newWorktreesHandler(t, NewWorktreesAPI(ws, nil))
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "absolute outside", path: "/tmp/elsewhere"},
+		{name: "dot-dot escape", path: filepath.Join(ws, "..", "evil")},
+		{name: "exact workspace root", path: ws},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"path":%q}`, tc.path)
+			req := httptest.NewRequest(http.MethodDelete, "/api/worktrees", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "path=%s body=%s", tc.path, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "INVALID_PATH")
+		})
+	}
+}
+
+func TestWorktreesAPI_Remove_RejectsEmptyBody(t *testing.T) {
+	h := newWorktreesHandler(t, NewWorktreesAPI(t.TempDir(), nil))
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/worktrees", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "INVALID_BODY")
+}
+
+// TestWorktreesAPI_RoundTrip_LocalOrigin is the end-to-end test: clone a
+// local bare repo, list it back over HTTP, add an issue worktree, list,
+// then remove. It exercises every endpoint against real `git`. Skips if
+// git is not installed (CI sanity, matches worktree_test.go's guard).
+func TestWorktreesAPI_RoundTrip_LocalOrigin(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	workspaceDir := t.TempDir()
+	bare := setupBareOriginForWebTest(t)
+
+	// Insert insteadOf so https://github.com/owner/repo.git redirects to
+	// the on-disk bare. EnsureMain / AddIssueWorktree run unchanged.
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/owner/repo.git\n", bare)
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	api := NewWorktreesAPI(workspaceDir, nil)
+	h := newWorktreesHandler(t, api)
+
+	// 1. POST /clone — fresh → 201.
+	cloneReq := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"owner/repo"}`))
+	cloneReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, cloneReq)
+	require.Equal(t, http.StatusCreated, rec.Code, "first clone body=%s", rec.Body.String())
+
+	// 2. POST /clone again — main exists → 200.
+	cloneReq2 := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"owner/repo"}`))
+	cloneReq2.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, cloneReq2)
+	require.Equal(t, http.StatusOK, rec.Code, "second clone (existed) body=%s", rec.Body.String())
+
+	// 3. GET /api/worktrees — main is listed.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/worktrees", http.NoBody))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var listBody struct {
+		Data []WorktreeRow `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listBody))
+	require.Len(t, listBody.Data, 1)
+	assert.Equal(t, "repo", listBody.Data[0].Repo)
+
+	// 4. POST /api/worktrees — add an issue worktree → 201.
+	addReq := httptest.NewRequest(http.MethodPost, "/api/worktrees",
+		strings.NewReader(`{"issue_url":"https://github.com/owner/repo/issues/42"}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, addReq)
+	require.Equal(t, http.StatusCreated, rec.Code, "add body=%s", rec.Body.String())
+	var addBody struct {
+		Data struct {
+			Path   string `json:"path"`
+			Branch string `json:"branch"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &addBody))
+	assert.True(t, strings.HasPrefix(addBody.Data.Branch, "feat/issue-42-"))
+	addedPath := addBody.Data.Path
+	assert.True(t, strings.HasPrefix(filepath.Base(addedPath), "repo--feat-issue-42-"))
+
+	// 5. GET /api/worktrees?repo=repo — both worktrees listed.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/worktrees?repo=owner/repo", http.NoBody))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listBody))
+	assert.Len(t, listBody.Data, 2)
+
+	// 6. DELETE /api/worktrees — drop the issue worktree.
+	delBody := fmt.Sprintf(`{"path":%q}`, addedPath)
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/worktrees", strings.NewReader(delBody))
+	delReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, delReq)
+	require.Equal(t, http.StatusNoContent, rec.Code, "delete body=%s", rec.Body.String())
+
+	// 7. After delete, list shrinks back to 1.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/worktrees", http.NoBody))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listBody))
+	assert.Len(t, listBody.Data, 1)
+}
+
+// TestWorktreesAPI_Clone_409UnderConcurrentLoad is the racy variant of
+// the 409 test: fire many concurrent clone POSTs against a slow token
+// source so all but one observe the inflight slot taken. We assert at
+// least one 201/200 (the winner) and at least one 409 (a loser).
+func TestWorktreesAPI_Clone_409UnderConcurrentLoad(t *testing.T) {
+	gate := make(chan struct{})
+	tokenCalls := 0
+	var mu sync.Mutex
+	api := NewWorktreesAPI(t.TempDir(), func(_ context.Context) (string, error) {
+		mu.Lock()
+		tokenCalls++
+		mu.Unlock()
+		<-gate
+		return "", nil
+	})
+	h := newWorktreesHandler(t, api)
+
+	const N = 8
+	codes := make(chan int, N)
+	var wg sync.WaitGroup
+	for i := 0; i < N; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+				bytes.NewReader([]byte(`{"repo":"owner/repo"}`)))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes <- rec.Code
+		}()
+	}
+
+	// Once one goroutine has reached the token source, the inflight slot
+	// is held — release the gate so the winner proceeds. The remaining
+	// goroutines will already have observed the slot taken and returned
+	// 409, OR they have not yet entered (in which case they will after
+	// the winner finishes and free the slot, also yielding a non-409).
+	// We assert "at least one 409" rather than an exact count to keep
+	// the test stable on slow CI.
+	close(gate)
+	wg.Wait()
+	close(codes)
+
+	got := map[int]int{}
+	for code := range codes {
+		got[code]++
+	}
+	assert.GreaterOrEqual(t, got[http.StatusConflict], 1, "expected at least one 409 Conflict, got %v", got)
+}
+
+// --- helpers copied from internal/worktree/worktree_test.go ---
+// We can't import the worktree test fixtures (internal test code is not
+// re-exported), but the setup is small enough to inline.
+
+func setupBareOriginForWebTest(t *testing.T) string {
+	t.Helper()
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	src := t.TempDir()
+	mustRunWeb(t, src, "git", "init", "-b", "main")
+	mustRunWeb(t, src, "git", "config", "user.email", "test@example.invalid")
+	mustRunWeb(t, src, "git", "config", "user.name", "Test")
+	require.NoError(t, os.WriteFile(filepath.Join(src, "README.md"), []byte("hi"), 0o644))
+	mustRunWeb(t, src, "git", "add", ".")
+	mustRunWeb(t, src, "git", "commit", "-m", "init")
+	mustRunWeb(t, "", "git", "clone", "--bare", src, bareDir)
+	mustRunWeb(t, bareDir, "git", "symbolic-ref", "HEAD", "refs/heads/main")
+	return "file://" + bareDir
+}
+
+func mustRunWeb(t *testing.T, dir, name string, args ...string) {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.invalid",
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoErrorf(t, err, "%s %v: %s", name, args, string(out))
+}
