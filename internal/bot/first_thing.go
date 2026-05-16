@@ -125,13 +125,8 @@ func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 		return fmt.Errorf("first thing: cap check: %w", err)
 	}
 	if ran {
-		slog.InfoContext(ctx, "first thing: already verified, posting warning",
+		slog.InfoContext(ctx, "first thing: already verified, skipping",
 			"item", item.ProjectItemID, "thread", item.Thread.String())
-		warn := "🤔 既に First thing 検証は実施済みです。再検証が必要な場合は手動で issue 本文を更新してから Backlog → First thing に戻してください。"
-		if postErr := r.poster.Post(ctx, item.Thread, warn); postErr != nil {
-			slog.WarnContext(ctx, "first thing: warning post failed",
-				"item", item.ProjectItemID, "error", postErr)
-		}
 		return nil
 	}
 
