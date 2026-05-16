@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -169,9 +170,15 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	)
 
 	poster := bot.NewIssueResponseClient(hc)
+	// #98 interim: wire a TokenMinter into WorktreeManager so each
+	// `wt tree add` invocation is preceded by an installation token
+	// refresh on the main worktree's origin URL. Removed in Phase 1.
+	worktreeMinter := func(ctx context.Context) (string, error) {
+		return tokenSource.InstallationTokenWithMinTTL(ctx, 10*time.Minute)
+	}
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
 		Sessions:  bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
-		Worktrees: bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
+		Worktrees: bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home).WithTokenMinter(worktreeMinter)),
 		Runner:    bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
 		Poster:    poster,
 		Reactor:   poster,

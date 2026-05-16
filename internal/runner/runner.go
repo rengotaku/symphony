@@ -108,6 +108,23 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		return nil
 	}
 
+	// #98 interim: refresh main worktree's origin URL with a fresh
+	// installation token BEFORE AddWorktree shells out to `wt tree add`,
+	// which internally runs `git -C <main> fetch origin`. Without this the
+	// 1h TTL token baked into the URL at daemon startup expires and the
+	// fetch dies with "Invalid username or token". Phase 1 (#98) replaces
+	// this helper with extraHeader injection via tmp gitconfig.
+	if owner != "" && repo != "" {
+		refreshToken, mintErr := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
+		if mintErr != nil {
+			r.postPreClaudeFailureComment(ctx, item, "install_token", mintErr)
+			return fmt.Errorf("mint installation token for worktree refresh: %w", mintErr)
+		}
+		if refreshErr := RefreshMainOriginToken(ctx, filepath.Join(r.home, "Workspace"), owner, repo, refreshToken); refreshErr != nil {
+			slog.WarnContext(ctx, "refresh main origin token failed (interim #98)", "owner", owner, "repo", repo, "error", refreshErr)
+		}
+	}
+
 	// 2. Create worktree
 	worktreePath, branchName, err := AddWorktree(ctx, item.URL, r.home)
 	if err != nil {
