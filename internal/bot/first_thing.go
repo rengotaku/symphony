@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"symphony/internal/config"
 	"symphony/internal/metrics"
 	"symphony/internal/runner"
@@ -73,6 +75,11 @@ type FirstThingRunner struct {
 	poster      CommentPoster
 	tokenSource InstallationTokenSource
 
+	// newSessionID mints a fresh UUID for each verification run.
+	// Matches the same injectable pattern used by SessionManager.newID.
+	// In production it is uuid.NewString; tests may override for determinism.
+	newSessionID func() string
+
 	// runFn allows tests to inject a fake runner.RunBot.
 	runFn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
 }
@@ -88,13 +95,14 @@ func NewFirstThingRunner(
 ) *FirstThingRunner {
 	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
 	return &FirstThingRunner{
-		cfg:         cfg,
-		home:        home,
-		logDir:      filepath.Join(home, ".config", "symphony", "logs", "first-thing"),
-		hc:          hc,
-		store:       store,
-		poster:      poster,
-		tokenSource: tokenSource,
+		cfg:          cfg,
+		home:         home,
+		logDir:       filepath.Join(home, ".config", "symphony", "logs", "first-thing"),
+		hc:           hc,
+		store:        store,
+		poster:       poster,
+		tokenSource:  tokenSource,
+		newSessionID: uuid.NewString,
 	}
 }
 
@@ -221,9 +229,21 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 	}
 
 	// Fresh session UUID per run — verification runs never resume past sessions.
-	sessionID := fmt.Sprintf("ft-%s-%d", safeFilename(item.Thread.String()), time.Now().UnixNano())
+	sessionID := r.newSessionID()
 	logPath := filepath.Join(r.logDir, fmt.Sprintf("ft-%s-%d.log",
 		safeFilename(item.Thread.String()), time.Now().Unix()))
+
+	// First thing always runs on opus for thorough analysis.
+	const firstThingModelAlias = "opus"
+	resolvedModel := runner.ResolveModel(r.cfg, firstThingModelAlias)
+
+	// Post progress notification before launching Claude so the issue is not
+	// silent during the potentially long verification run.
+	progressMsg := fmt.Sprintf("🔄 First thing 自動検証を開始しました (model: %s)。完了までしばらくお待ちください。", resolvedModel)
+	if progressErr := r.poster.Post(ctx, item.Thread, progressMsg); progressErr != nil {
+		slog.WarnContext(ctx, "first thing: progress comment post failed",
+			"item", item.ProjectItemID, "error", progressErr)
+	}
 
 	startedAt := time.Now()
 	res, runErr := r.runFn(ctx, runner.BotRunOptions{
@@ -237,6 +257,7 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		LogPath:           logPath,
 		Timeout:           DefaultBotTimeout,
 		InstallationToken: installToken,
+		ModelAlias:        firstThingModelAlias,
 	})
 	finishedAt := time.Now()
 
@@ -245,7 +266,6 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 	if runErr != nil {
 		status = "error"
 	}
-	resolvedModel := runner.ResolveModel(r.cfg, "")
 	_ = r.store.Insert(ctx, metrics.Row{
 		ItemID:       item.ProjectItemID,
 		IssueURL:     issueURL,
