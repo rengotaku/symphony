@@ -116,11 +116,15 @@ func TestDispatcher_PRReviewLine_UsesReviewReplyEndpoint(t *testing.T) {
 	assert.Empty(t, poster.posts, "review-line mention must NOT fall back to /issues/comments")
 }
 
-// fakeReactor records every AddMentionReaction call and optionally fails.
+// fakeReactor records every AddMentionReaction / AddCooldownReaction call
+// and optionally fails. mentionErr / cooldownErr default to err for
+// back-compat with existing tests that set the single `err` field.
 type fakeReactor struct {
-	mu    sync.Mutex
-	calls []MentionEvent
-	err   error
+	mu            sync.Mutex
+	calls         []MentionEvent
+	cooldownCalls []MentionEvent
+	err           error
+	cooldownErr   error
 }
 
 func (f *fakeReactor) AddMentionReaction(_ context.Context, ev MentionEvent) error {
@@ -130,11 +134,29 @@ func (f *fakeReactor) AddMentionReaction(_ context.Context, ev MentionEvent) err
 	return f.err
 }
 
+func (f *fakeReactor) AddCooldownReaction(_ context.Context, ev MentionEvent) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cooldownCalls = append(f.cooldownCalls, ev)
+	if f.cooldownErr != nil {
+		return f.cooldownErr
+	}
+	return nil
+}
+
 func (f *fakeReactor) snapshot() []MentionEvent {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]MentionEvent, len(f.calls))
 	copy(out, f.calls)
+	return out
+}
+
+func (f *fakeReactor) cooldownSnapshot() []MentionEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]MentionEvent, len(f.cooldownCalls))
+	copy(out, f.cooldownCalls)
 	return out
 }
 
