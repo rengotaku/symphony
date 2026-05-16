@@ -19,9 +19,9 @@ import (
 
 // fakeFirstThingStore implements FirstThingStore for tests.
 type fakeFirstThingStore struct {
-	hasRun  bool
-	hasErr  error
-	rows    []metrics.Row
+	hasRun    bool
+	hasErr    error
+	rows      []metrics.Row
 	insertErr error
 }
 
@@ -116,8 +116,8 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
-		store:  store,
-		poster: poster,
+		store:       store,
+		poster:      poster,
 		tokenSource: stubTokenSource("install-token"),
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
@@ -191,8 +191,8 @@ func TestFirstThingRunner_SubIssue_IncludesParentAndSiblings(t *testing.T) {
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
-		store:  store,
-		poster: poster,
+		store:       store,
+		poster:      poster,
 		tokenSource: stubTokenSource("install-token"),
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
@@ -230,12 +230,12 @@ func TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:    ftTestConfig(),
-		home:   t.TempDir(),
-		logDir: t.TempDir(),
-		hc: &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:  store,
-		poster: poster,
+		cfg:         ftTestConfig(),
+		home:        t.TempDir(),
+		logDir:      t.TempDir(),
+		hc:          &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:       store,
+		poster:      poster,
 		tokenSource: stubTokenSource("tok"),
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: ""}, nil
@@ -259,12 +259,12 @@ func TestFirstThingRunner_RunError_PostsErrorComment(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:    ftTestConfig(),
-		home:   t.TempDir(),
-		logDir: t.TempDir(),
-		hc: &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:  store,
-		poster: poster,
+		cfg:         ftTestConfig(),
+		home:        t.TempDir(),
+		logDir:      t.TempDir(),
+		hc:          &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:       store,
+		poster:      poster,
 		tokenSource: stubTokenSource("tok"),
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{}, fmt.Errorf("claude crashed")
@@ -293,11 +293,11 @@ func TestParseGHIssueURL(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			url: "https://github.com/owner/repo/issues/42",
+			url:    "https://github.com/owner/repo/issues/42",
 			number: 42, owner: "owner", repo: "repo",
 		},
 		{
-			url: "https://github.com/org/project/issues/1",
+			url:    "https://github.com/org/project/issues/1",
 			number: 1, owner: "org", repo: "project",
 		},
 		{url: "https://github.com/owner/repo/pulls/5", wantErr: true},

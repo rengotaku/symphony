@@ -12,6 +12,7 @@ BIN_DIR := bin
 COVERAGE_FILE := coverage.out
 FRONTEND_DIR := frontend
 MIN_COVERAGE ?= 39
+AWK := $(shell command -v awk 2>/dev/null || command -v mawk 2>/dev/null || echo /usr/bin/mawk)
 
 ## install: Install Go modules and frontend deps
 install:
@@ -60,9 +61,9 @@ test-cov:
 
 ## test-cov-check: Run test-cov and fail if total coverage < MIN_COVERAGE (default $(MIN_COVERAGE)%)
 test-cov-check: test-cov
-	@total=$$(go tool cover -func=$(COVERAGE_FILE) | awk '/^total:/ {print $$3}' | tr -d '%'); \
+	@total=$$(go tool cover -func=$(COVERAGE_FILE) | $(AWK) '/^total:/ {print $$3}' | tr -d '%'); \
 	echo "Total coverage: $$total% (minimum: $(MIN_COVERAGE)%)"; \
-	awk -v t="$$total" -v m="$(MIN_COVERAGE)" 'BEGIN { if (t+0 < m+0) exit 1 }' || { \
+	$(AWK) -v t="$$total" -v m="$(MIN_COVERAGE)" 'BEGIN { if (t+0 < m+0) exit 1 }' || { \
 		echo "FAIL: coverage $$total% is below minimum $(MIN_COVERAGE)%"; exit 1; }
 
 ## check: Run lint + test

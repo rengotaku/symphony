@@ -311,7 +311,7 @@ func (r *FirstThingRunner) postError(ctx context.Context, item Item, cause error
 // fetchIssue retrieves title/body/parent_issue_url for one GitHub issue.
 func (r *FirstThingRunner) fetchIssue(ctx context.Context, owner, repo string, number int) (*ghIssuePayload, error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
@@ -340,7 +340,7 @@ func (r *FirstThingRunner) fetchIssue(ctx context.Context, owner, repo string, n
 func (r *FirstThingRunner) fetchClosedSubIssues(ctx context.Context, owner, repo string, parentNumber int) ([]runner.IssueRef, error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d/sub_issues?state=closed&per_page=100",
 		owner, repo, parentNumber)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("build sub_issues request: %w", err)
 	}

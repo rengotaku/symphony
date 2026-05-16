@@ -55,21 +55,21 @@ func BuildFirstThingPrompt(in FirstThingInput) string {
 	}
 	b.WriteString("応答は (1)(2)(3) 形式の箇条書きで、3-7 件、各 50-150 字。不明点がなければ「不明点は検出されませんでした」と一行で返してください。\n\n")
 
-	b.WriteString(fmt.Sprintf("## 対象 issue: %s/%s#%d %s\n\n", in.IssueOwner, in.IssueRepo, in.IssueNumber, in.IssueTitle))
+	fmt.Fprintf(&b, "## 対象 issue: %s/%s#%d %s\n\n", in.IssueOwner, in.IssueRepo, in.IssueNumber, in.IssueTitle)
 	b.WriteString("### 本文\n\n")
 	b.WriteString(truncateFirstThingBody(in.IssueBody))
 	b.WriteString("\n\n")
 
 	if in.ParentIssue != nil {
-		b.WriteString(fmt.Sprintf("## 親 issue: %s/%s#%d %s\n\n", in.ParentIssue.Owner, in.ParentIssue.Repo, in.ParentIssue.Number, in.ParentIssue.Title))
+		fmt.Fprintf(&b, "## 親 issue: %s/%s#%d %s\n\n", in.ParentIssue.Owner, in.ParentIssue.Repo, in.ParentIssue.Number, in.ParentIssue.Title)
 		b.WriteString("### 本文\n\n")
 		b.WriteString(truncateFirstThingBody(in.ParentIssue.Body))
 		b.WriteString("\n\n")
 	}
 
 	for i, sib := range in.DoneSiblings {
-		b.WriteString(fmt.Sprintf("## 完了済み兄弟 sub-issue (%d/%d): %s/%s#%d %s\n\n",
-			i+1, len(in.DoneSiblings), sib.Owner, sib.Repo, sib.Number, sib.Title))
+		fmt.Fprintf(&b, "## 完了済み兄弟 sub-issue (%d/%d): %s/%s#%d %s\n\n",
+			i+1, len(in.DoneSiblings), sib.Owner, sib.Repo, sib.Number, sib.Title)
 		b.WriteString("### 本文\n\n")
 		b.WriteString(truncateFirstThingBody(sib.Body))
 		b.WriteString("\n\n")
