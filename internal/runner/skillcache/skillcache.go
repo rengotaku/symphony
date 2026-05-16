@@ -75,9 +75,13 @@ func Sync(repoSandboxDir, hostSkillsDir, cacheDir string) (Report, error) {
 
 	for _, name := range allowed {
 		src := filepath.Join(hostSkillsDir, name)
+		dst := filepath.Join(cacheDir, name)
 		info, statErr := os.Stat(src)
 		if os.IsNotExist(statErr) {
 			report.Missing = append(report.Missing, name)
+			if err := os.RemoveAll(dst); err != nil {
+				return report, fmt.Errorf("evict missing %s: %w", dst, err)
+			}
 			continue
 		}
 		if statErr != nil {
@@ -85,9 +89,11 @@ func Sync(repoSandboxDir, hostSkillsDir, cacheDir string) (Report, error) {
 		}
 		if !info.IsDir() {
 			report.Missing = append(report.Missing, name)
+			if err := os.RemoveAll(dst); err != nil {
+				return report, fmt.Errorf("evict non-dir %s: %w", dst, err)
+			}
 			continue
 		}
-		dst := filepath.Join(cacheDir, name)
 		// Replace existing destination atomically-ish: remove then copy.
 		// Skill content is small (KB-scale), so the simplicity of "wipe and
 		// re-copy" outweighs the benefit of mtime-based incremental sync.
