@@ -116,13 +116,22 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 	// in the on-disk `origin` URL, and the tmp file is removed by the
 	// time AddIssueWorktree returns.
 	//
-	// `install_token` and `worktree` are surfaced as separate fallback
-	// stages so an operator triaging a clone failure can tell a stale
-	// private key (mint) from a missing branch / network error (resolve).
+	// Three stages are surfaced as separate fallback stages so an operator
+	// triaging a failure can tell a stale private key (install_token) from
+	// a missing/bad clone (worktree_ensure_clone) from a branch conflict or
+	// disk-space issue (worktree).
 	worktreeToken, mintErr := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
 	if mintErr != nil {
 		r.postPreClaudeFailureComment(ctx, item, "install_token", mintErr)
 		return fmt.Errorf("mint installation token for worktree resolve: %w", mintErr)
+	}
+	ensureOpts := worktree.AddOptions{
+		WorkspaceDir: r.cfg.ResolveWorkspaceDir(r.home),
+		Token:        worktreeToken,
+	}
+	if ensureErr := worktree.EnsureMain(ctx, owner, repo, ensureOpts); ensureErr != nil {
+		r.postPreClaudeFailureComment(ctx, item, "worktree_ensure_clone", ensureErr)
+		return fmt.Errorf("ensure main worktree: %w", ensureErr)
 	}
 	worktreePath, branchName, err := worktree.AddIssueWorktree(ctx, worktree.AddOptions{
 		IssueURL:     item.URL,

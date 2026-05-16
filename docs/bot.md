@@ -158,6 +158,10 @@ first contact with the Issue — whichever path (bot or flow) runs first
 calls `worktree.AddIssueWorktree` (in-process; see #102 below);
 subsequent runs reuse it.
 
+### Auto-clone on first mention (#106)
+
+**`<workspace>/<repo>/main` を事前に手動 clone しておく必要はありません。** bot への mention または flow runner が新規 repo の worktree を作ろうとしたとき、`<workspace>/<repo>/main` が存在しなければ symphony が自動的に `git clone https://github.com/<owner>/<repo>.git` を実行します (`EnsureMain`)。clone には GitHub App installation token を使い、トークンはコマンドライン引数や origin URL には残りません (tmp gitconfig `http.extraHeader` 方式)。clone 失敗時は partial ディレクトリを残さず削除してから失敗コメント (`worktree_ensure_clone` ステージ) を Issue に投稿します。詳細は [`docs/worktree.md`](worktree.md) を参照してください。
+
 The two execution paths cooperate on a single Claude conversation:
 
 - The **bot** opens the session on the first mention (assigns

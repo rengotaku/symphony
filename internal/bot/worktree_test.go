@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,16 +31,18 @@ func TestWorktreeManager_BacklogCreatesNewWorktreeOnce(t *testing.T) {
 	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 	addCalls := 0
-	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(_ context.Context, opts worktree.AddOptions) (string, string, error) {
-		addCalls++
-		assert.Equal(t, "https://github.com/owner/myrepo/issues/1", opts.IssueURL)
-		assert.Equal(t, workspaceDir, opts.WorkspaceDir)
-		assert.Equal(t, "install-token-xyz", opts.Token, "manager must forward the dispatcher's installation token")
-		branch := "feat/issue-1-deadbeef"
-		path := filepath.Join(workspaceDir, "myrepo", "myrepo--"+sanitize(branch))
-		require.NoError(t, os.MkdirAll(path, 0o700))
-		return path, branch, nil
-	})
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, opts worktree.AddOptions) (string, string, error) {
+			addCalls++
+			assert.Equal(t, "https://github.com/owner/myrepo/issues/1", opts.IssueURL)
+			assert.Equal(t, workspaceDir, opts.WorkspaceDir)
+			assert.Equal(t, "install-token-xyz", opts.Token, "manager must forward the dispatcher's installation token")
+			branch := "feat/issue-1-deadbeef"
+			path := filepath.Join(workspaceDir, "myrepo", "myrepo--"+sanitize(branch))
+			require.NoError(t, os.MkdirAll(path, 0o700))
+			return path, branch, nil
+		})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 1}
 	got1, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "install-token-xyz")
@@ -155,12 +158,14 @@ func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
 	}
 
 	addCalls := 0
-	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
-		addCalls++
-		path := filepath.Join(tmp, "fresh-worktree")
-		require.NoError(t, os.MkdirAll(path, 0o700))
-		return path, "feat/issue-3-fa11ed00", nil
-	})
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			addCalls++
+			path := filepath.Join(tmp, "fresh-worktree")
+			require.NoError(t, os.MkdirAll(path, 0o700))
+			return path, "feat/issue-3-fa11ed00", nil
+		})
 
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
 	require.NoError(t, err)
@@ -259,6 +264,70 @@ func TestWorktreeManager_SamePathPreservesSessionID(t *testing.T) {
 
 	saved := store.state[key.String()]
 	assert.Equal(t, "stable-uuid", saved.SessionID, "session_id must survive a cache-hit resolve")
+}
+
+// TestWorktreeManager_BacklogCallsEnsureMain verifies that GetOrCreate
+// invokes the EnsureMainFunc before calling the WorktreeAdder in the
+// Backlog path (#106). This ensures the main worktree is clone-on-demand
+// even for repos that have never been manually cloned.
+func TestWorktreeManager_BacklogCallsEnsureMain(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	ensureMainCalled := false
+	addCalled := false
+
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithEnsureMain(func(_ context.Context, owner, repo string, opts worktree.AddOptions) error {
+			ensureMainCalled = true
+			assert.Equal(t, "owner", owner)
+			assert.Equal(t, "myrepo", repo)
+			assert.Equal(t, workspaceDir, opts.WorkspaceDir)
+			assert.Equal(t, "token-xyz", opts.Token)
+			return nil
+		}).
+		WithWorktreeAdder(func(_ context.Context, opts worktree.AddOptions) (string, string, error) {
+			addCalled = true
+			path := filepath.Join(workspaceDir, "myrepo", "myrepo--feat-issue-10-deadbeef")
+			require.NoError(t, os.MkdirAll(path, 0o700))
+			return path, "feat/issue-10-deadbeef", nil
+		})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 10}
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "token-xyz")
+	require.NoError(t, err)
+	assert.True(t, ensureMainCalled, "EnsureMain must be called in Backlog path")
+	assert.True(t, addCalled, "WorktreeAdder must be called after EnsureMain succeeds")
+}
+
+// TestWorktreeManager_BacklogEnsureMainFailurePreventsAdd verifies that
+// when EnsureMain fails the WorktreeAdder is NOT called and the returned
+// error contains the "worktree ensure clone" stage name so operators can
+// triage clone failures separately from worktree-add failures.
+func TestWorktreeManager_BacklogEnsureMainFailurePreventsAdd(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	addCalled := false
+
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error {
+			return fmt.Errorf("simulated clone failure")
+		}).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			addCalled = true
+			t.Error("WorktreeAdder must NOT be called when EnsureMain fails")
+			return "", "", nil
+		})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 11}
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worktree ensure clone",
+		"error must contain stage name for operator triage")
+	assert.False(t, addCalled, "WorktreeAdder must not be called after EnsureMain failure")
 }
 
 func TestBuildIssueURL(t *testing.T) {
