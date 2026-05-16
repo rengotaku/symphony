@@ -34,7 +34,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 	}
 	defer api.close()
 
-	runsAPI, err := openRunsAPI()
+	runsAPI, err := openRunsAPI(api.store)
 	if err != nil {
 		return err
 	}
@@ -126,7 +126,7 @@ func openMetricsAPI(ctx context.Context) (*metricsResources, error) {
 // run-listing and live-log endpoints. The directories may not exist yet
 // (the daemon creates them on first run); list/heartbeat handlers treat
 // the absence as "no runs" rather than 500.
-func openRunsAPI() (*RunsAPI, error) {
+func openRunsAPI(store *metrics.Store) (*RunsAPI, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve home dir: %w", err)
@@ -135,6 +135,7 @@ func openRunsAPI() (*RunsAPI, error) {
 	return &RunsAPI{
 		RunDir:  filepath.Join(base, "run"),
 		LogsDir: filepath.Join(base, "logs"),
+		Metrics: store, // nil when metrics.db does not exist yet
 	}, nil
 }
 

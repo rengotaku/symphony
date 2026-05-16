@@ -2,6 +2,7 @@ package web
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -160,6 +161,29 @@ func (a *RunsAPI) scanHistoryRuns() ([]HistoryRun, error) {
 		runs = append(runs, more...)
 	}
 
+	// Enrich flow run sources with worktree basenames looked up from metrics DB.
+	// Best-effort: any lookup error leaves sources at their stem fallback.
+	if a.Metrics != nil {
+		flowStems := make([]string, 0, len(runs))
+		for _, run := range runs {
+			if run.Kind == "flow" {
+				flowStems = append(flowStems, itemIDFromRunID(run.ID))
+			}
+		}
+		if len(flowStems) > 0 {
+			if paths, err := a.Metrics.BulkLookupWorktreePaths(context.Background(), flowStems); err == nil {
+				for i, run := range runs {
+					if run.Kind == "flow" {
+						stem := itemIDFromRunID(run.ID)
+						if p := paths[stem]; p != "" {
+							runs[i].Source = sourceFromID(run.ID, run.Kind, p)
+						}
+					}
+				}
+			}
+		}
+	}
+
 	sort.Slice(runs, func(i, j int) bool {
 		// Newest first. StartedAt is RFC3339; lexical compare matches
 		// time order. When unparseable (no -<unix> tail) fall back to
@@ -213,7 +237,7 @@ func scanHistoryDir(dir, kind string) ([]HistoryRun, error) {
 		out = append(out, HistoryRun{
 			ID:        id,
 			Kind:      kind,
-			Source:    sourceFromID(id, kind),
+			Source:    sourceFromID(id, kind, ""),
 			StartedAt: startedAtFromRunID(id),
 			EndedAt:   info.ModTime().UTC().Format(time.RFC3339),
 			LogSize:   info.Size(),
@@ -223,15 +247,31 @@ func scanHistoryDir(dir, kind string) ([]HistoryRun, error) {
 	return out, nil
 }
 
+// worktreeBasename returns the last path segment of p for compact display,
+// matching the frontend worktreeLabel behaviour (MetricsTable.tsx:32-38).
+// Handles Unix and Windows separators; empty or separator-only input returns "".
+func worktreeBasename(p string) string {
+	p = strings.TrimRight(p, "/\\")
+	if p == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(p, "/\\"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
 // sourceFromID turns "<owner>_<repo>_<num>-<unix>" or "<item>-<unix>"
-// into a display string. flow ids keep their item_id; bot ids are
-// rendered as `<owner>/<repo>#<num>` when the underscore count matches
-// the expected layout. Ambiguous bot stems (repos with `_` in their
-// name) fall back to the raw item_id segment so we never silently
-// invent a wrong repo path.
-func sourceFromID(id, kind string) string {
+// into a display string.
+//   - flow + non-empty worktreePath → worktree basename (human-readable)
+//   - flow + empty worktreePath    → raw item_id stem (fallback)
+//   - bot                          → owner/repo#num when parseable, else stem
+func sourceFromID(id, kind, worktreePath string) string {
 	stem := itemIDFromRunID(id)
 	if kind != "bot" {
+		if wt := worktreeBasename(worktreePath); wt != "" {
+			return wt
+		}
 		return stem
 	}
 	// bot stem: owner_repo_num

@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"symphony/internal/logview"
+	"symphony/internal/metrics"
 )
 
 // RunsAPI wires the `/api/runs*` endpoints. Both directories may be missing
@@ -41,6 +42,10 @@ type RunsAPI struct {
 	// comment line so proxies/browsers do not time the connection out.
 	// Zero falls back to defaultKeepAlive.
 	SSEKeepAlive time.Duration
+	// Metrics is the read-only metrics store used to look up worktree_path for
+	// flow runs in /api/runs/history. May be nil — scanning still works but
+	// flow sources fall back to the raw item_id stem.
+	Metrics *metrics.Store
 }
 
 const (

@@ -44,7 +44,7 @@ describe("HistoryRunsPage", () => {
             {
               id: "PVTI_old-1778000000",
               kind: "flow",
-              source: "PVTI_old",
+              source: "symphony--feat-issue-9-abc123",
               started_at: "2026-05-01T00:00:00Z",
               ended_at: "2026-05-01T00:05:00Z",
               log_size_bytes: 4321,
