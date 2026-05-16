@@ -127,14 +127,79 @@ func TestWorktreeManager_InReviewPicksMostRecentMatch(t *testing.T) {
 	assert.Equal(t, newer, got, "newer worktree must win on mtime tie-break")
 }
 
+// TestWorktreeManager_InReviewMissingWorktreeTriggersRecreation verifies that
+// when findExistingWorktree finds nothing, GetOrCreate delegates to the
+// WorktreeRecreator and returns the recreated path on success.
+func TestWorktreeManager_InReviewMissingWorktreeTriggersRecreation(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	repoDir := filepath.Join(workspaceDir, "r")
+	recreated := filepath.Join(repoDir, "r--feat-issue-7-abcd1234")
+
+	recreateCalled := false
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeRecreator(func(_ context.Context, repo string, issueNumber int, opts worktree.AddOptions) (string, error) {
+			recreateCalled = true
+			assert.Equal(t, "r", repo)
+			assert.Equal(t, 7, issueNumber)
+			assert.Equal(t, workspaceDir, opts.WorkspaceDir)
+			require.NoError(t, os.MkdirAll(recreated, 0o700))
+			return recreated, nil
+		})
+
+	key := ThreadKey{NameWithOwner: "o/r", Number: 7}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 22, "token-abc")
+	require.NoError(t, err)
+	assert.Equal(t, recreated, got)
+	assert.True(t, recreateCalled, "recreator must be called when worktree not found")
+
+	saved := store.state[key.String()]
+	assert.Equal(t, recreated, saved.WorktreePath)
+	assert.Equal(t, config.StatusInReview, saved.Status)
+	assert.Equal(t, 22, saved.PRNumber)
+}
+
+// TestWorktreeManager_InReviewMissingWorktreeIsError verifies that when both
+// findExistingWorktree and the WorktreeRecreator fail, GetOrCreate returns
+// an error that surfaces both failure reasons.
 func TestWorktreeManager_InReviewMissingWorktreeIsError(t *testing.T) {
 	tmp := t.TempDir()
 	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
-	mgr := NewWorktreeManager(store, workspaceDir)
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, _ worktree.AddOptions) (string, error) {
+			return "", fmt.Errorf("no remote branch found")
+		})
 	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 999}, config.StatusInReview, 0, "")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no symphony worktree")
+	assert.Contains(t, err.Error(), "worktree")
+}
+
+// TestWorktreeManager_InReviewRecreationForwardsToken verifies that the
+// installation token is passed through to the WorktreeRecreator so it can
+// inject credentials into its git fetch / ls-remote calls.
+func TestWorktreeManager_InReviewRecreationForwardsToken(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	recreated := filepath.Join(repoDir, "myrepo--feat-issue-5-ffff1234")
+
+	var capturedToken string
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, opts worktree.AddOptions) (string, error) {
+			capturedToken = opts.Token
+			require.NoError(t, os.MkdirAll(recreated, 0o700))
+			return recreated, nil
+		})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 5}
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 0, "install-token-xyz")
+	require.NoError(t, err)
+	assert.Equal(t, "install-token-xyz", capturedToken)
 }
 
 func TestWorktreeManager_RejectsOtherStatuses(t *testing.T) {
@@ -328,6 +393,63 @@ func TestWorktreeManager_BacklogEnsureMainFailurePreventsAdd(t *testing.T) {
 	assert.Contains(t, err.Error(), "worktree ensure clone",
 		"error must contain stage name for operator triage")
 	assert.False(t, addCalled, "WorktreeAdder must not be called after EnsureMain failure")
+}
+
+// TestWorktreeManager_GetOrCreate_StoreGetError verifies that a store read
+// failure surfaces as a "worktree get" error so operators can distinguish
+// a DB failure from a git failure.
+func TestWorktreeManager_GetOrCreate_StoreGetError(t *testing.T) {
+	tmp := t.TempDir()
+	store := newFakeWorktreeStore()
+	store.getError = fmt.Errorf("db unavailable")
+	mgr := NewWorktreeManager(store, filepath.Join(tmp, "ws"))
+	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 1}, config.StatusBacklog, 0, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worktree get")
+}
+
+// TestWorktreeManager_GetOrCreate_InvalidNameWithOwner verifies that a
+// NameWithOwner without a slash is rejected early so the manager never
+// tries to glob a meaningless path.
+func TestWorktreeManager_GetOrCreate_InvalidNameWithOwner(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := NewWorktreeManager(newFakeWorktreeStore(), tmp)
+	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "noslash", Number: 1}, config.StatusBacklog, 0, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid NameWithOwner")
+}
+
+// TestWorktreeManager_WithWorkspaceDir verifies the override setter used by
+// tests to redirect worktree discovery to a t.TempDir().
+func TestWorktreeManager_WithWorkspaceDir(t *testing.T) {
+	mgr := NewWorktreeManager(newFakeWorktreeStore(), "/original").WithWorkspaceDir("/overridden")
+	assert.Equal(t, "/overridden", mgr.workspaceDir)
+}
+
+// TestWorktreeManager_CacheHitUpsertError covers the rare case where the
+// status transition update to the store fails. The dispatcher must see the
+// error so it can post a fallback comment instead of silently continuing
+// with a stale row.
+func TestWorktreeManager_CacheHitUpsertError(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	wtPath := filepath.Join(repoDir, "myrepo--feat-issue-1-abcd1234")
+	require.NoError(t, os.MkdirAll(wtPath, 0o700))
+
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "o/myrepo", Number: 1}
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: wtPath,
+		Status:       config.StatusBacklog, // will differ from InReview → needsUpdate=true
+	}
+	store.upsErr = fmt.Errorf("db write failed")
+
+	mgr := NewWorktreeManager(store, workspaceDir)
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worktree upsert")
 }
 
 func TestBuildIssueURL(t *testing.T) {

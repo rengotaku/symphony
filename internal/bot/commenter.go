@@ -259,9 +259,16 @@ func (c *IssueResponseClient) postReaction(ctx context.Context, endpoint string,
 }
 
 // FormatFallback is the user-facing reply posted when a Q&A turn fails
-// before claude could produce text. The wording is intentionally generic so
-// it does not leak the underlying error class (timeout vs. exit-code) into
-// a public GitHub thread.
-func FormatFallback() string {
-	return "⚠️ 応答生成に失敗しました。再度メンションするか、しばらく待ってからお試しください。"
+// before claude could produce text. stage is the pipeline step that failed
+// ("worktree resolve", "claude run", …) and is surfaced so users can
+// self-triage or report the right information to an operator.
+// For the "worktree resolve" stage an extra hint is appended because the
+// most common cause — the worktree directory was externally deleted — has
+// a straightforward manual recovery path.
+func FormatFallback(stage string) string {
+	base := "⚠️ 応答生成に失敗しました (stage: " + stage + ")。再度メンションするか、しばらく待ってからお試しください。"
+	if stage == "worktree resolve" {
+		base += "\nworktree が見つからない場合は手動で `git worktree add` してください。"
+	}
+	return base
 }

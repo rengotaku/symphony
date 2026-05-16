@@ -325,6 +325,128 @@ func TestSanitizeErr_RedactsToken(t *testing.T) {
 	assert.Contains(t, sanitized.Error(), "<redacted-token>")
 }
 
+// TestIsValidHash verifies the 8-lowercase-hex constraint that symphony uses
+// for the worktree suffix, matching the randomHash output format.
+func TestIsValidHash(t *testing.T) {
+	cases := []struct {
+		input string
+		want  bool
+	}{
+		{"abcd1234", true},
+		{"00000000", true},
+		{"ffffffff", true},
+		{"deadbeef", true},
+		{"ABCD1234", false},   // uppercase rejected
+		{"abcd123", false},    // too short
+		{"abcd12345", false},  // too long
+		{"abcd123g", false},   // non-hex char
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			assert.Equal(t, tc.want, isValidHash(tc.input))
+		})
+	}
+}
+
+// TestRecreateIssueWorktree_NoWorkspaceDir verifies that a missing
+// WorkspaceDir is caught before any filesystem access.
+func TestRecreateIssueWorktree_NoWorkspaceDir(t *testing.T) {
+	_, _, err := RecreateIssueWorktree(context.Background(), "repo", 1, AddOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "WorkspaceDir")
+}
+
+// TestRecreateIssueWorktree_NoMainWorktree verifies that a missing main
+// worktree is caught with a clear error.
+func TestRecreateIssueWorktree_NoMainWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	_, _, err := RecreateIssueWorktree(context.Background(), "repo", 1, AddOptions{WorkspaceDir: tmp})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "main worktree not found")
+}
+
+// TestRecreateIssueWorktree_EndToEnd_LocalOrigin drives the full
+// RecreateIssueWorktree path against a local bare-repo origin that has
+// a feat/issue-N-hash branch. It verifies:
+//   - the worktree directory is created at the expected path
+//   - the returned branch name matches the remote branch
+//   - the returned path follows the symphony naming convention
+func TestRecreateIssueWorktree_EndToEnd_LocalOrigin(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	const issueBranch = "feat/issue-229-abcd1234"
+	workspaceDir := t.TempDir()
+	bare := setupBareOriginWithIssueBranch(t, issueBranch)
+
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/owner/repo.git\n", bare)
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Ensure main exists (simulating what the flow runner would have done).
+	require.NoError(t, EnsureMain(ctx, "owner", "repo", AddOptions{WorkspaceDir: workspaceDir}))
+
+	path, branch, err := RecreateIssueWorktree(ctx, "repo", 229, AddOptions{WorkspaceDir: workspaceDir})
+	require.NoError(t, err)
+
+	assert.Equal(t, issueBranch, branch)
+	expectedPath := filepath.Join(workspaceDir, "repo", "repo--feat-issue-229-abcd1234")
+	assert.Equal(t, expectedPath, path)
+	assert.DirExists(t, path)
+}
+
+// TestRecreateIssueWorktree_NoBranchOnRemote verifies that when no remote
+// branch matches feat/issue-<N>-<hash>, RecreateIssueWorktree returns an
+// error containing "no remote branch".
+func TestRecreateIssueWorktree_NoBranchOnRemote(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	workspaceDir := t.TempDir()
+	bare := setupBareOrigin(t) // no issue branches
+
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/owner/repo.git\n", bare)
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	require.NoError(t, EnsureMain(ctx, "owner", "repo", AddOptions{WorkspaceDir: workspaceDir}))
+
+	_, _, err := RecreateIssueWorktree(ctx, "repo", 999, AddOptions{WorkspaceDir: workspaceDir})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no remote branch")
+}
+
+// setupBareOriginWithIssueBranch builds a bare git repo with main plus an
+// additional branch matching symphony's naming convention, so
+// RecreateIssueWorktree can discover it via ls-remote.
+func setupBareOriginWithIssueBranch(t *testing.T, branchName string) string {
+	t.Helper()
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	src := t.TempDir()
+	mustRun(t, src, "git", "init", "-b", "main")
+	mustRun(t, src, "git", "config", "user.email", "test@example.invalid")
+	mustRun(t, src, "git", "config", "user.name", "Test")
+	require.NoError(t, os.WriteFile(filepath.Join(src, "README.md"), []byte("hi"), 0o644))
+	mustRun(t, src, "git", "add", ".")
+	mustRun(t, src, "git", "commit", "-m", "init")
+	mustRun(t, src, "git", "checkout", "-b", branchName)
+	mustRun(t, src, "git", "checkout", "main")
+	mustRun(t, "", "git", "clone", "--bare", src, bareDir)
+	mustRun(t, bareDir, "git", "symbolic-ref", "HEAD", "refs/heads/main")
+	return "file://" + bareDir
+}
+
 // setupBareOrigin builds a bare git repo with one commit on the default
 // branch (`main`) so the AddIssueWorktree end-to-end test has something
 // to clone. Returns the on-disk path (file://-style URL).

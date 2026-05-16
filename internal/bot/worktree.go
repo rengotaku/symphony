@@ -20,6 +20,14 @@ type WorktreeStore interface {
 	UpsertSession(ctx context.Context, st ThreadState) error
 }
 
+// WorktreeRecreator recreates an In Review worktree from the remote when the
+// local directory has been externally deleted. Invoked by GetOrCreate only
+// when findExistingWorktree returns zero matches for StatusInReview. The
+// implementation fetches the remote branch and runs `git worktree add`.
+// Returning an error causes GetOrCreate to surface a combined message so
+// operators can distinguish a missing-branch failure from other errors.
+type WorktreeRecreator func(ctx context.Context, repo string, issueNumber int, opts worktree.AddOptions) (worktreePath string, err error)
+
 // WorktreeAdder creates a new worktree for the given issue and returns the
 // worktree's absolute path and the branch name allocated by the worktree
 // subsystem.
@@ -49,17 +57,18 @@ type EnsureMainFunc func(ctx context.Context, owner, repo string, opts worktree.
 //   - Backlog mention: glob `<workspace>/<repo>/<repo>--feat-issue-<N>-*`;
 //     if absent, the WorktreeAdder creates one via internal/worktree.
 //   - In Review mention: glob the same pattern; if absent (the flow runner
-//     hasn't created one yet — unusual), return an error rather than spawn
-//     a parallel tree.
+//     hasn't created one yet — or it was externally deleted), the
+//     WorktreeRecreator fetches the remote branch and recreates it.
 //
 // First successful resolution caches the path in bot_threads; subsequent
 // calls return the cached value (idempotent) without re-shelling to git
 // or the filesystem.
 type WorktreeManager struct {
-	store        WorktreeStore
-	workspaceDir string // <home>/Workspace by default, overridable via cfg.WorkspaceDir
-	addWorktree  WorktreeAdder
-	ensureMain   EnsureMainFunc
+	store            WorktreeStore
+	workspaceDir     string // <home>/Workspace by default, overridable via cfg.WorkspaceDir
+	addWorktree      WorktreeAdder
+	ensureMain       EnsureMainFunc
+	recreateWorktree WorktreeRecreator
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -67,10 +76,11 @@ type WorktreeManager struct {
 // non-default `[workspace] dir = ...` config flows through to the bot.
 func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManager {
 	return &WorktreeManager{
-		store:        store,
-		workspaceDir: workspaceDir,
-		addWorktree:  defaultWorktreeAdd,
-		ensureMain:   defaultEnsureMain,
+		store:            store,
+		workspaceDir:     workspaceDir,
+		addWorktree:      defaultWorktreeAdd,
+		ensureMain:       defaultEnsureMain,
+		recreateWorktree: defaultWorktreeRecreate,
 	}
 }
 
@@ -85,6 +95,13 @@ func (m *WorktreeManager) WithWorktreeAdder(fn WorktreeAdder) *WorktreeManager {
 // inject a fake that avoids filesystem and git side-effects.
 func (m *WorktreeManager) WithEnsureMain(fn EnsureMainFunc) *WorktreeManager {
 	m.ensureMain = fn
+	return m
+}
+
+// WithWorktreeRecreator overrides the worktree recreator. Used in tests to
+// inject a fake that avoids filesystem and git side-effects.
+func (m *WorktreeManager) WithWorktreeRecreator(fn WorktreeRecreator) *WorktreeManager {
+	m.recreateWorktree = fn
 	return m
 }
 
@@ -175,7 +192,18 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 	case config.StatusInReview:
 		p, findErr := m.findExistingWorktree(repo, key.Number)
 		if findErr != nil {
-			return "", fmt.Errorf("worktree find: %w", findErr)
+			// Worktree was deleted externally; attempt to recreate it from
+			// the remote branch (feat/issue-N-hash naming convention). If
+			// recreation also fails, report both errors so operators can
+			// distinguish "no remote branch" from other failures.
+			recreated, recreateErr := m.recreateWorktree(ctx, repo, key.Number, worktree.AddOptions{
+				WorkspaceDir: m.workspaceDir,
+				Token:        token,
+			})
+			if recreateErr != nil {
+				return "", fmt.Errorf("worktree find: %w; worktree recreate: %v", findErr, recreateErr)
+			}
+			p = recreated
 		}
 		path = p
 	default:
@@ -264,6 +292,12 @@ func defaultWorktreeAdd(ctx context.Context, opts worktree.AddOptions) (worktree
 // defaultEnsureMain delegates to internal/worktree.EnsureMain.
 func defaultEnsureMain(ctx context.Context, owner, repo string, opts worktree.AddOptions) error {
 	return worktree.EnsureMain(ctx, owner, repo, opts)
+}
+
+// defaultWorktreeRecreate delegates to internal/worktree.RecreateIssueWorktree.
+func defaultWorktreeRecreate(ctx context.Context, repo string, issueNumber int, opts worktree.AddOptions) (string, error) {
+	path, _, err := worktree.RecreateIssueWorktree(ctx, repo, issueNumber, opts)
+	return path, err
 }
 
 // dirExists is a small helper so the manager does not depend on runner's
