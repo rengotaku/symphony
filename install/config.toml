@@ -207,3 +207,23 @@ mise_trusted_config_paths = [
 # read_timeout = "10s"
 # write_timeout = "10s"
 # idle_timeout = "60s"
+
+# [workspace] は `symphony clone` / `symphony tree …` (#99 Phase 2) と
+# bot/runner の worktree subsystem (#98) が共有する on-disk ルートを指定する。
+# 構造:
+#   <workspace.dir>/
+#   └── <repo>/
+#       ├── main/                                  ← `symphony clone` 作成
+#       └── <repo>--feat-issue-<N>-<hex>/          ← `symphony tree add` 作成
+#
+# 解決順:
+#   1. SYMPHONY_WORKSPACE_DIR env
+#   2. [workspace] dir (このファイル)
+#   3. <home>/Workspace  ← デフォルト
+#
+# デフォルトの ~/Workspace で問題なければ未設定で良い。dotfiles で
+# ~/Code 等を使っている場合のみ override する。
+# 注意: `~` 展開はされない。絶対パスで書くこと
+# (`SYMPHONY_WORKSPACE_DIR` env も同様)。
+# [workspace]
+# dir = "/home/operator/Workspace"
