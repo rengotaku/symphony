@@ -17,6 +17,8 @@ const (
 	StatusFieldID = "PVTSSF_lAHOADGAFs4BWfYuzhRzN14"
 
 	StatusBacklog    = "132beccd"
+	StatusFirstThing = "eb310bc8"
+	StatusDiscussion = "4cc7ec45"
 	StatusReady      = "61e5a76f"
 	StatusInProgress = "9df55632"
 	StatusInReview   = "5f7caced"
@@ -32,6 +34,12 @@ type Config struct {
 	PollInterval   time.Duration `env:"SYMPHONY_POLL_INTERVAL,default=30s"`
 	ProjectID      string        `env:"SYMPHONY_PROJECT_ID,default=PVT_kwHOADGAFs4BWfYu"`
 	StatusFieldID  string        `env:"SYMPHONY_STATUS_FIELD_ID,default=PVTSSF_lAHOADGAFs4BWfYuzhRzN14"`
+	// StatusFirstThingID is the Project v2 Status option ID for "First thing".
+	// Override via SYMPHONY_STATUS_FIRST_THING_ID when the board uses a different ID.
+	StatusFirstThingID string `env:"SYMPHONY_STATUS_FIRST_THING_ID,default=eb310bc8"`
+	// StatusDiscussionID is the Project v2 Status option ID for "Discussion".
+	// Override via SYMPHONY_STATUS_DISCUSSION_ID when the board uses a different ID.
+	StatusDiscussionID string `env:"SYMPHONY_STATUS_DISCUSSION_ID,default=4cc7ec45"`
 	// BotEnabled gates the GitHub bot feature (issue/PR mention reply).
 	// Default is off so existing users see no behavior change; flip on once
 	// GithubApp credentials are configured.

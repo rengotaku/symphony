@@ -258,7 +258,13 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// CommentClient gains a parallel /pulls/comments stream. Both paths are
 	// opt-in via WithPRDirectMentions so legacy tests stay on the #31 path.
 	prResolver := bot.NewPRParentResolver(botProjects)
-	started, done := bot.StartWithCommentsAndPR(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments)
+
+	// #124: First thing verification runner. Uses the classic token for GitHub
+	// REST reads (parent/sibling fetch) and the App installation token for the
+	// Claude sandbox. The metrics store records one row per item so re-flips
+	// are capped at one verification run.
+	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource)
+	started, done := bot.StartFull(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner)
 	if !started {
 		return nil, nil
 	}
