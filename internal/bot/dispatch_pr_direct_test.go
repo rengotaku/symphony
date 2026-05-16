@@ -288,6 +288,37 @@ func TestDispatcher_PRConversation_NoReactor_NoOp(t *testing.T) {
 	require.Len(t, poster.posts, 1)
 }
 
+// TestDispatcher_IssueConversation_AddsEyesReaction asserts #109 (#46
+// policy change): Issue-conversation mentions now trigger the reactor so
+// the user sees 👀 on the Issue comment before the Q&A reply arrives.
+func TestDispatcher_IssueConversation_AddsEyesReaction(t *testing.T) {
+	issue := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "answer"}}
+	poster := &fakeReviewPoster{}
+	reactor := &fakeReactor{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run,
+		Poster: poster, Reactor: reactor,
+	})
+	ev := MentionEvent{
+		Thread:             issue,
+		Source:             issue,
+		SourceKind:         SourceKindIssueConversation,
+		CommentID:          400,
+		ItemStatusOptionID: config.StatusBacklog,
+		ProjectItemID:      "PVTI_issue",
+	}
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	calls := reactor.snapshot()
+	require.Len(t, calls, 1, "reactor must fire once per Issue mention")
+	assert.Equal(t, int64(400), calls[0].CommentID)
+	assert.Equal(t, SourceKindIssueConversation, calls[0].SourceKind)
+}
+
 // TestDispatcher_PRReviewLine_TopLevelMention_UsesCommentIDAsAnchor covers
 // the case where the user starts a brand-new review thread (no InReplyToID):
 // the dispatcher anchors on the mention's own CommentID so the reply still
