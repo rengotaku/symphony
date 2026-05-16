@@ -550,6 +550,68 @@ query strings are dropped before any output to keep URL-embedded tokens
 out of stdout. The `--format json` flag emits the same data as a JSON
 array for piping into a longer-term aggregator.
 
+## First thing 自動検証 (#124)
+
+When a Project v2 item is moved to the **First thing** status (`eb310bc8`,
+env override `SYMPHONY_STATUS_FIRST_THING_ID`), the bot poller runs a
+one-shot Claude QA pass before the engineer begins implementation.
+
+### Flow
+
+1. On each poll tick, items in `First thing` status are partitioned away
+   from comment-scope items so they never reach the mention dispatcher.
+2. For each First thing item, `FirstThingRunner.Dispatch` is called:
+   - **Cap check** — `metrics` table records one row per item ID with
+     `issue_kind = "first_thing"`. If a row already exists the runner
+     posts a warning comment and returns without calling Claude:
+     > 🤔 既に First thing 検証は実施済みです。…
+   - **Issue fetch** — the classic PAT fetches title, body, and
+     `parent_issue_url` from `GET /repos/{owner}/{repo}/issues/{n}`.
+   - **Parent + siblings** — when `parent_issue_url` is set, the runner
+     also fetches the parent issue body and all *closed* sub-issues
+     (`GET /repos/{owner}/{repo}/issues/{parent}/sub_issues?state=closed`).
+     Open siblings are excluded because their scope is still evolving.
+   - **Prompt** — `runner.BuildFirstThingPrompt` assembles a structured
+     prompt asking Claude to list ambiguities, contradictions, and design
+     gaps in numbered `(1)(2)(3)` format (3–7 items, 50–150 chars each).
+     When closed siblings exist the prompt also asks Claude to flag scope
+     conflicts with their DoD.
+   - **Run** — `runner.RunBot` executes Claude in the standard bubblewrap
+     sandbox with the App installation token as `GH_TOKEN`. The run uses a
+     fresh session UUID each time (no resume) under a stable per-item
+     workspace at `~/.config/symphony/first-thing/<thread>/`.
+   - **Post** — the reply is posted as a comment with header
+     `🤔 First thing 自動検証 (model: <alias>, attempt: 1)`. An empty
+     Claude reply produces `不明点は検出されませんでした。` instead of a
+     blank comment.
+3. The **human** reviews the comment and decides whether to move the item
+   to **Ready**. The bot never auto-flips from First thing to Ready.
+
+### Error handling
+
+If Claude fails (non-zero exit, network error, etc.), the runner:
+- Records the run in `metrics` with `status = "error"` so the one-run cap
+  fires on any subsequent re-flip.
+- Posts `⚠️ First thing 検証中にエラー (cause: …)` to the issue.
+- Leaves the item in First thing status.
+
+### Comment leak guard
+
+The verification comment passes through `AssertNoLeak` before posting so
+home-directory paths, workspace roots, `.ssh/` fragments, and token
+assignments are never surfaced in GitHub.
+
+### Metrics
+
+| Column | Value |
+|---|---|
+| `issue_kind` | `first_thing` |
+| `status` | `success` \| `error` |
+| `attempt` | always `1` (no retry) |
+
+The `HasFirstThingRun` query on the metrics store uses `issue_kind =
+'first_thing'` so it is fully isolated from the bot turn-quota counters.
+
 ## Out of scope (#30)
 
 - A `@<bot> revert` command to roll back a misfired bot push. Tracked as a

@@ -87,15 +87,19 @@ type PRReviewCommenter interface {
 // keep working), and PR review-line comments are polled from a parallel
 // /pulls/comments stream. Both fields may be nil — when they are, the
 // poller behaves exactly as before (#31 path only).
+//
+// firstThingDispatcher is added by #124: when non-nil the poller dispatches
+// First thing verification runs for items whose Status is First thing.
 type Poller struct {
-	client           ProjectClient
-	cfg              *config.Config
-	repos            RepoCursorStore
-	comments         RepoCommenter
-	sink             MentionSink
-	prResolver       PRResolver
-	prReviewComments PRReviewCommenter
-	prParentCache    map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
+	client               ProjectClient
+	cfg                  *config.Config
+	repos                RepoCursorStore
+	comments             RepoCommenter
+	sink                 MentionSink
+	prResolver           PRResolver
+	prReviewComments     PRReviewCommenter
+	prParentCache        map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
+	firstThingDispatcher FirstThingDispatcher
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -132,17 +136,29 @@ func (p *Poller) WithPRDirectMentions(resolver PRResolver, reviewComments PRRevi
 	return p
 }
 
-// Poll fetches the current Backlog and In Review items.
+// WithFirstThingDispatcher wires the First thing verification runner (#124).
+// When non-nil the poller dispatches a verification run for every item whose
+// Status is First thing. Pass nil to keep the poller in the pre-#124 mode
+// (First thing items are fetched but ignored).
+func (p *Poller) WithFirstThingDispatcher(d FirstThingDispatcher) *Poller {
+	p.firstThingDispatcher = d
+	return p
+}
+
+// Poll fetches the current Backlog, In Review, Failed, and First thing items.
 //
-// Per parent #12 Decision Log #2 the bot scope is limited to those two
-// statuses, so Poll passes both option IDs to the GraphQL layer rather than
-// fetching everything and post-filtering. Items whose content has no
-// repo/number coordinates (DraftIssue or unexpected schema rows) are
-// dropped defensively.
+// Per parent #12 Decision Log #2 the bot scope is limited to those statuses,
+// so Poll passes all option IDs to the GraphQL layer rather than fetching
+// everything and post-filtering. First thing items (#124) are included so the
+// poller can dispatch verification runs; they are excluded from the comment-
+// polling scope in tick() so mentions on those issues are not routed to the
+// mention dispatcher. Items whose content has no repo/number coordinates
+// (DraftIssue or unexpected schema rows) are dropped defensively.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
-	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusBacklog, config.StatusInReview, config.StatusFailed)
+	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID,
+		config.StatusBacklog, config.StatusInReview, config.StatusFailed, p.cfg.StatusFirstThingID)
 	if err != nil {
-		return nil, fmt.Errorf("fetch backlog/in-review/failed items: %w", err)
+		return nil, fmt.Errorf("fetch backlog/in-review/failed/first-thing items: %w", err)
 	}
 
 	out := make([]Item, 0, len(raw))
@@ -200,14 +216,22 @@ func (p *Poller) tick(ctx context.Context) error {
 		return err
 	}
 	slog.DebugContext(ctx, "bot poll fetched items", "count", len(items))
+
+	// Separate First thing items from the rest before building the comment scope.
+	// First thing items are in "waiting" mode — mentions on those issues must
+	// not reach the mention dispatcher, and the verification runner is a
+	// separate path that does not participate in the quote/throttle machinery.
+	firstThingItems, commentItems := partitionFirstThing(items, p.cfg.StatusFirstThingID)
+	p.processFirstThingItems(ctx, firstThingItems)
+
 	if !p.commentPollingEnabled() {
-		for _, it := range items {
+		for _, it := range commentItems {
 			slog.DebugContext(ctx, "bot item", "thread", it.Thread.String(), "status", it.StatusOptionID, "url", it.URL)
 		}
 		return nil
 	}
 
-	scope, repos := buildScope(items)
+	scope, repos := buildScope(commentItems)
 	for _, repo := range repos {
 		p.pollRepo(ctx, repo, scope)
 		if p.prReviewComments != nil {
@@ -215,6 +239,36 @@ func (p *Poller) tick(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// partitionFirstThing splits items into two groups: those whose status matches
+// firstThingID (First thing items) and all others (comment-polling scope).
+func partitionFirstThing(items []Item, firstThingID string) (firstThing, others []Item) {
+	for _, it := range items {
+		if it.StatusOptionID == firstThingID {
+			firstThing = append(firstThing, it)
+		} else {
+			others = append(others, it)
+		}
+	}
+	return firstThing, others
+}
+
+// processFirstThingItems dispatches First thing verification for each item
+// that has not yet been verified. Errors are logged at warn level so one
+// failing item does not block the rest.
+func (p *Poller) processFirstThingItems(ctx context.Context, items []Item) {
+	if p.firstThingDispatcher == nil || len(items) == 0 {
+		return
+	}
+	for _, it := range items {
+		slog.InfoContext(ctx, "bot poller: dispatching first thing verification",
+			"thread", it.Thread.String(), "item", it.ProjectItemID)
+		if err := p.firstThingDispatcher.Dispatch(ctx, it); err != nil {
+			slog.WarnContext(ctx, "bot poller: first thing dispatch failed",
+				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
+		}
+	}
 }
 
 func (p *Poller) commentPollingEnabled() bool {
@@ -633,6 +687,14 @@ func StartWithComments(ctx context.Context, client ProjectClient, cfg *config.Co
 // practice). When both are nil the poller behaves exactly like
 // StartWithComments.
 func StartWithCommentsAndPR(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter) (started bool, done <-chan struct{}) {
+	return StartFull(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, nil)
+}
+
+// StartFull is the full-featured variant of StartWithCommentsAndPR that also
+// wires the First thing verification dispatcher (#124). When ftDispatcher is
+// non-nil the poller triggers a verification run for every item in First thing
+// status. Pass nil to keep the pre-#124 behaviour.
+func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -642,6 +704,9 @@ func StartWithCommentsAndPR(ctx context.Context, client ProjectClient, cfg *conf
 	}
 	if resolver != nil || reviewComments != nil {
 		p.WithPRDirectMentions(resolver, reviewComments)
+	}
+	if ftDispatcher != nil {
+		p.WithFirstThingDispatcher(ftDispatcher)
 	}
 	exited := make(chan struct{})
 	go func() {

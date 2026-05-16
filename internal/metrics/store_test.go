@@ -390,3 +390,78 @@ func TestStore_RepoFilter(t *testing.T) {
 		t.Errorf("Repo = %q, want %q", stats[0].Repo, "owner/repoA")
 	}
 }
+
+// TestStore_HasFirstThingRun_FalseWhenNoRow verifies that HasFirstThingRun
+// returns false when no first_thing row exists for the given itemID.
+func TestStore_HasFirstThingRun_FalseWhenNoRow(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	ran, err := s.HasFirstThingRun(ctx, "item-xyz")
+	if err != nil {
+		t.Fatalf("HasFirstThingRun: %v", err)
+	}
+	if ran {
+		t.Error("expected false for unknown item, got true")
+	}
+}
+
+// TestStore_HasFirstThingRun_TrueAfterInsert verifies the cap fires after a
+// first_thing row is inserted.
+func TestStore_HasFirstThingRun_TrueAfterInsert(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	row := sampleRow("item-ft-1", "owner/repo", "first_thing", "success", 0, 500, 200)
+	if err := s.Insert(ctx, row); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ran, err := s.HasFirstThingRun(ctx, "item-ft-1")
+	if err != nil {
+		t.Fatalf("HasFirstThingRun: %v", err)
+	}
+	if !ran {
+		t.Error("expected true after insert, got false")
+	}
+}
+
+// TestStore_HasFirstThingRun_OtherKindDoesNotTrigger verifies that a row with
+// a different issue_kind (e.g. "feat") does not count as a first_thing run.
+func TestStore_HasFirstThingRun_OtherKindDoesNotTrigger(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	row := sampleRow("item-ft-2", "owner/repo", "feat", "success", 0, 1000, 500)
+	if err := s.Insert(ctx, row); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ran, err := s.HasFirstThingRun(ctx, "item-ft-2")
+	if err != nil {
+		t.Fatalf("HasFirstThingRun: %v", err)
+	}
+	if ran {
+		t.Error("expected false for non-first_thing kind, got true")
+	}
+}
+
+// TestStore_HasFirstThingRun_IsolatedByItemID verifies that a first_thing run
+// for one item does not affect another item's cap.
+func TestStore_HasFirstThingRun_IsolatedByItemID(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	row := sampleRow("item-ft-3", "owner/repo", "first_thing", "success", 0, 500, 200)
+	if err := s.Insert(ctx, row); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ran, err := s.HasFirstThingRun(ctx, "item-ft-4")
+	if err != nil {
+		t.Fatalf("HasFirstThingRun: %v", err)
+	}
+	if ran {
+		t.Error("expected false for different itemID, got true")
+	}
+}

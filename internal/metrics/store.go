@@ -432,6 +432,22 @@ func (s *Store) ItemIDForIssueNumber(ctx context.Context, issueNumber string) (s
 	return itemID, nil
 }
 
+// HasFirstThingRun reports whether a first_thing verification run has already
+// been recorded for the given itemID. Used to enforce the one-run-per-item cap
+// so a re-flip of Backlog → First thing does not spawn a second Claude run.
+func (s *Store) HasFirstThingRun(ctx context.Context, itemID string) (bool, error) {
+	const q = `SELECT 1 FROM metrics WHERE item_id = ? AND issue_kind = 'first_thing' LIMIT 1`
+	var x int
+	err := s.db.QueryRowContext(ctx, q, itemID).Scan(&x)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check first_thing run: %w", err)
+	}
+	return true, nil
+}
+
 // RecentRuns は直近 n 件の実行履歴を返す。
 func (s *Store) RecentRuns(ctx context.Context, n int, f Filter) ([]RunStat, error) {
 	where, args := whereClause(f)
