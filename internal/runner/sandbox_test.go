@@ -263,6 +263,28 @@ func TestBuildBwrapArgs_EmptyOptionalFields_NoOptBinds(t *testing.T) {
 	}
 }
 
+// TestClaudeProjectsDirFor_ReplacesSlashesAndDots is a direct unit test for
+// the encoding helper in this package. The bot package has its own copy
+// (bot.ClaudeProjectsDir) intentionally so the runner doesn't depend on
+// the bot; that means each copy needs its own regression coverage so they
+// don't silently drift. Issue #114: '.' must be replaced for ~/.symphony/
+// worktrees to round-trip.
+func TestClaudeProjectsDirFor_ReplacesSlashesAndDots(t *testing.T) {
+	home := filepath.Join(string(filepath.Separator), "home", "u")
+
+	got := claudeProjectsDirFor(home, "/home/u/Workspace/repo/wt")
+	want := filepath.Join(home, ".claude", "projects", "-home-u-Workspace-repo-wt")
+	if got != want {
+		t.Errorf("slash-only path encoded wrong:\n got=%q\nwant=%q", got, want)
+	}
+
+	got = claudeProjectsDirFor(home, "/home/u/.symphony/repo/wt")
+	want = filepath.Join(home, ".claude", "projects", "-home-u--symphony-repo-wt")
+	if got != want {
+		t.Errorf("dotted path encoded wrong (issue #114 regression):\n got=%q\nwant=%q", got, want)
+	}
+}
+
 func TestBuildBwrapArgs_ClaudeProjectsDir_Empty(t *testing.T) {
 	cfg := WorkSandboxConfig{
 		WorktreePath: "/home/user/repos/proj--issue1",

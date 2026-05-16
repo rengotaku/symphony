@@ -232,10 +232,19 @@ func TestThreadStore_ClearSession_NoRowIsNoOp(t *testing.T) {
 // Sanity-check on the encoded path so a future change to ClaudeProjectsDir
 // (e.g. a different encoding) doesn't break the self-heal in a way the
 // other tests would miss (they all go through the same helper).
-func TestClaudeProjectsDir_EncodesSlashes(t *testing.T) {
+func TestClaudeProjectsDir_EncodesSlashesAndDots(t *testing.T) {
 	home := filepath.Join(string(filepath.Separator), "home", "u")
+
 	got := ClaudeProjectsDir(home, "/a/b/c")
 	want := filepath.Join(home, ".claude", "projects", "-a-b-c")
 	assert.Equal(t, want, got)
 	assert.True(t, strings.HasSuffix(got, "-a-b-c"))
+
+	// Issue #114: '.' must be replaced too — self-heal walks
+	// `<ClaudeProjectsDir>/<sid>.jsonl` to decide if the row is stale, and
+	// if the encoding doesn't match what claude itself uses, *every* row
+	// under a ~/.symphony/ worktree would be invalidated falsely.
+	got = ClaudeProjectsDir(home, "/a/.dot/c")
+	want = filepath.Join(home, ".claude", "projects", "-a--dot-c")
+	assert.Equal(t, want, got)
 }

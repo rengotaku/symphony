@@ -278,11 +278,16 @@ func dirExists(path string) bool {
 
 // ClaudeProjectsDir returns the absolute host path of Claude's per-cwd
 // session directory for the given worktree, following Claude Code's
-// convention of replacing each '/' in the cwd with '-' under
+// convention of replacing each '/' AND each '.' in the cwd with '-' under
 // ~/.claude/projects/. Used by the runner to ro/rw-bind only the
 // thread-specific directory into the sandbox (DL13: no bulk-bind).
+//
+// Both '/' and '.' must be replaced: when workspace base contains a dot
+// (e.g. ~/.symphony/...) and we replace only '/', the dir bot pre-creates
+// differs from the path Claude actually writes to, so JSONL writes land
+// in sandbox tmpfs and evaporate on sandbox exit (issue #114).
 func ClaudeProjectsDir(home, worktreePath string) string {
-	encoded := strings.ReplaceAll(worktreePath, "/", "-")
+	encoded := strings.ReplaceAll(strings.ReplaceAll(worktreePath, "/", "-"), ".", "-")
 	return filepath.Join(home, ".claude", "projects", encoded)
 }
 
