@@ -163,9 +163,10 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 	}
 
 	sres := runClaudeStreamingLoop(cmd, stdoutPipe, runnerCfg, logFile, streamingLoopOptions{
-		debugPath:    debugPath,
-		worktreePath: worktreePath,
-		pm:           newPatternMonitor(runnerCfg),
+		debugPath:       debugPath,
+		worktreePath:    worktreePath,
+		pm:              newPatternMonitor(runnerCfg),
+		eventsJSONLPath: sbCfg.EventsLogPath,
 	})
 
 	runErr := cmd.Wait()
@@ -187,10 +188,16 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 // debugPath is the path captureDiagnostics writes to on heartbeat kill.
 // Empty disables diagnostic capture (used in unit tests; the bot leaves it
 // non-empty to retain pstree/lsof/ss on watchdog kill).
+//
+// eventsJSONLPath is the host path of the Claude Code hook events JSONL file
+// (e.g. <logBase>-events.jsonl). When non-empty, a tail goroutine watches for
+// PreCompact / PostCompact hook events and updates compactGraceUntil so the
+// watchdog does not kill during an autonomous /compact operation (#127).
 type streamingLoopOptions struct {
-	debugPath    string
-	worktreePath string
-	pm           *patternMonitor
+	debugPath       string
+	worktreePath    string
+	pm              *patternMonitor
+	eventsJSONLPath string
 }
 
 // streamingLoopResult captures every signal the scanner+watchdog produced.
@@ -234,6 +241,7 @@ func runClaudeStreamingLoop(
 		apiCalls          int       // cumulative message_start count (API call approximation)
 		hasWrite          bool      // true once Edit/Write/MultiEdit has been called
 		pushGraceUntil    time.Time // extended watchdog deadline after git push / gh pr create
+		compactGraceUntil time.Time // extended watchdog deadline while /compact is running (#127)
 	)
 
 	// pendingBashCmds maps tool_use_id → bash command for Bash tool_use blocks.
@@ -274,29 +282,36 @@ func runClaudeStreamingLoop(
 				threshold := currentIdleThreshold(runnerCfg, len(inFlightTools))
 				hbLastActivity := lastActivity
 				hbGraceUntil := pushGraceUntil
+				hbCompactGrace := compactGraceUntil
 				mu.Unlock()
 
+				now := time.Now()
 				ciGrace := ""
-				if hbGraceUntil.After(time.Now()) {
+				if hbGraceUntil.After(now) {
 					ciGrace = hbGraceUntil.Format(time.RFC3339)
 				}
+				compactGraceStr := ""
+				if hbCompactGrace.After(now) {
+					compactGraceStr = hbCompactGrace.Format(time.RFC3339)
+				}
 				hb := heartbeatEvent{
-					Ts:         time.Now().UTC().Format(time.RFC3339),
-					Kind:       "heartbeat",
-					ElapsedMin: elapsedMin,
-					Modified:   modified,
-					Tools:      hbTools,
-					LastTool:   hbLastTool,
-					API:        hbAPI,
-					Phase:      hbPhase,
-					CIGrace:    ciGrace,
+					Ts:           now.UTC().Format(time.RFC3339),
+					Kind:         "heartbeat",
+					ElapsedMin:   elapsedMin,
+					Modified:     modified,
+					Tools:        hbTools,
+					LastTool:     hbLastTool,
+					API:          hbAPI,
+					Phase:        hbPhase,
+					CIGrace:      ciGrace,
+					CompactGrace: compactGraceStr,
 				}
 				if hbJSON, err := json.Marshal(hb); err == nil {
 					_, _ = fmt.Fprintf(logFile, "%s\n", hbJSON)
 				}
 
-				deadline := computeKillDeadline(hbLastActivity, threshold, hbGraceUntil)
-				if time.Now().After(deadline) {
+				deadline := computeKillDeadline(hbLastActivity, threshold, hbGraceUntil, hbCompactGrace)
+				if now.After(deadline) {
 					mu.Lock()
 					heartbeatKilled = true
 					mu.Unlock()
@@ -307,6 +322,19 @@ func runClaudeStreamingLoop(
 					return
 				}
 			}
+		}
+	}()
+
+	// tail goroutine: watches events.jsonl for PreCompact / PostCompact hook
+	// events and updates compactGraceUntil so the watchdog does not kill
+	// during an autonomous /compact operation (#127). No-op when eventsJSONLPath
+	// is empty (tests, bot runs that do not set EventsLogPath).
+	stopTail := make(chan struct{})
+	tailDone := make(chan struct{})
+	go func() {
+		defer close(tailDone)
+		if opts.eventsJSONLPath != "" {
+			tailEvents(stopTail, opts.eventsJSONLPath, &mu, &compactGraceUntil, logFile, runStart, runnerCfg)
 		}
 	}()
 
@@ -457,7 +485,9 @@ scanLoop:
 	}
 
 	close(stopWatchdog)
+	close(stopTail)
 	<-watchdogDone
+	<-tailDone
 
 	mu.Lock()
 	res := streamingLoopResult{
@@ -754,15 +784,16 @@ func currentBranch(ctx context.Context, worktreePath string) (string, error) {
 
 // heartbeatEvent is the JSON Lines record written to the log on each watchdog tick.
 type heartbeatEvent struct {
-	Ts         string `json:"ts"`
-	Kind       string `json:"kind"`
-	ElapsedMin int    `json:"elapsed_min"`
-	Modified   int    `json:"modified"`
-	Tools      int    `json:"tools"`
-	LastTool   string `json:"last_tool,omitempty"`
-	API        int    `json:"api"`
-	Phase      string `json:"phase"`
-	CIGrace    string `json:"ci_grace,omitempty"` // RFC3339 timestamp when active, empty otherwise
+	Ts           string `json:"ts"`
+	Kind         string `json:"kind"`
+	ElapsedMin   int    `json:"elapsed_min"`
+	Modified     int    `json:"modified"`
+	Tools        int    `json:"tools"`
+	LastTool     string `json:"last_tool,omitempty"`
+	API          int    `json:"api"`
+	Phase        string `json:"phase"`
+	CIGrace      string `json:"ci_grace,omitempty"`      // RFC3339 when push grace is active
+	CompactGrace string `json:"compact_grace,omitempty"` // RFC3339 when compact grace is active (#127)
 }
 
 // heartbeatPhase returns the current execution phase based on cumulative counters.
@@ -781,13 +812,15 @@ func heartbeatPhase(totalTools int, hasWrite bool, apiCalls int) string {
 }
 
 // computeKillDeadline returns the time at which the watchdog should kill claude.
-// It is the later of:
+// It is the latest of:
 //   - lastActivity + threshold (normal idle deadline)
-//   - pushGraceUntil (extended deadline after a successful git push / gh pr create)
-func computeKillDeadline(lastActivity time.Time, threshold time.Duration, pushGraceUntil time.Time) time.Time {
+//   - any grace time in graces (e.g. pushGraceUntil, compactGraceUntil)
+func computeKillDeadline(lastActivity time.Time, threshold time.Duration, graces ...time.Time) time.Time {
 	deadline := lastActivity.Add(threshold)
-	if pushGraceUntil.After(deadline) {
-		return pushGraceUntil
+	for _, g := range graces {
+		if g.After(deadline) {
+			deadline = g
+		}
 	}
 	return deadline
 }
@@ -805,5 +838,128 @@ func isWriteTool(name string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// hooksEvent is the minimal shape of a JSON line from <runID>-events.jsonl
+// that carries Claude Code hook events. Only the "hook" field is read here;
+// data contents are intentionally not logged to avoid leaking secrets.
+type hooksEvent struct {
+	Hook string `json:"hook"`
+}
+
+// tailEvents reads new lines from eventsPath and updates compactGraceUntil
+// when PreCompact / PostCompact hook events are detected. It returns when stop
+// is closed. The function is safe to call with an empty eventsPath — it returns
+// immediately, making it a no-op when the caller does not set eventsJSONLPath.
+//
+// File-not-found is tolerated for up to 30 s (the file is pre-created in
+// production but may lag in test environments). After 30 s a single warn log
+// is emitted and the function returns, disabling compact detection for this run
+// without affecting the main watchdog.
+func tailEvents(
+	stop <-chan struct{},
+	eventsPath string,
+	mu *sync.Mutex,
+	compactGraceUntil *time.Time,
+	logFile io.Writer,
+	runStart time.Time,
+	runnerCfg config.RunnerConfig,
+) {
+	if eventsPath == "" {
+		return
+	}
+
+	hardCap := runStart.Add(runnerCfg.ClaudeTimeout)
+	openDeadline := time.Now().Add(30 * time.Second)
+
+	var f *os.File
+	for f == nil {
+		var err error
+		f, err = os.Open(eventsPath)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) {
+			_, _ = fmt.Fprintf(logFile, "[compact-grace] events.jsonl open error: %v\n", err)
+			return
+		}
+		if time.Now().After(openDeadline) {
+			_, _ = fmt.Fprintf(logFile, "[compact-grace] events.jsonl not found after 30s, compact detection disabled\n")
+			return
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	defer func() { _ = f.Close() }()
+
+	reader := bufio.NewReader(f)
+	var partial []byte
+	pollTicker := time.NewTicker(100 * time.Millisecond)
+	defer pollTicker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-pollTicker.C:
+			for {
+				data, err := reader.ReadBytes('\n')
+				if len(data) > 0 {
+					if data[len(data)-1] == '\n' {
+						full := append(partial, data[:len(data)-1]...) //nolint:gocritic
+						partial = nil
+						processCompactHookLine(full, mu, compactGraceUntil, logFile, hardCap, runnerCfg)
+					} else {
+						partial = append(partial, data...)
+					}
+				}
+				if err != nil {
+					break // EOF or real error — wait for next poll
+				}
+			}
+		}
+	}
+}
+
+// processCompactHookLine parses a single events.jsonl line and updates
+// compactGraceUntil based on the hook type. Only "hook" field is inspected;
+// the data payload is not logged (secrets guard, DL from issue #127).
+func processCompactHookLine(
+	line []byte,
+	mu *sync.Mutex,
+	compactGraceUntil *time.Time,
+	logFile io.Writer,
+	hardCap time.Time,
+	runnerCfg config.RunnerConfig,
+) {
+	if len(line) == 0 {
+		return
+	}
+	var ev hooksEvent
+	if err := json.Unmarshal(line, &ev); err != nil {
+		return
+	}
+	switch ev.Hook {
+	case "PreCompact":
+		grace := time.Now().Add(runnerCfg.CompactGrace)
+		if grace.After(hardCap) {
+			grace = hardCap
+		}
+		mu.Lock()
+		if grace.After(*compactGraceUntil) {
+			*compactGraceUntil = grace
+		}
+		mu.Unlock()
+		_, _ = fmt.Fprintf(logFile, "[compact-grace] PreCompact detected, grace until %s\n",
+			grace.Format(time.RFC3339))
+	case "PostCompact", "Stop":
+		mu.Lock()
+		*compactGraceUntil = time.Now()
+		mu.Unlock()
+		_, _ = fmt.Fprintf(logFile, "[compact-grace] %s detected, grace expired\n", ev.Hook)
 	}
 }

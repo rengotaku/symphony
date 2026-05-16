@@ -132,6 +132,22 @@ export function HeartbeatPanel({
         <StatCell label="Modified" value={heartbeat.modified} />
         <StatCell label="Phase" value={heartbeat.phase || "—"} />
       </div>
+
+      {(heartbeat.ci_grace || heartbeat.compact_grace) && (
+        <div className="space-y-1 text-xs text-muted-foreground">
+          {heartbeat.ci_grace && (
+            <div data-testid="ci-grace">
+              CI grace until: <span className="font-mono">{heartbeat.ci_grace}</span>
+            </div>
+          )}
+          {heartbeat.compact_grace && (
+            <div data-testid="compact-grace">
+              Compact grace until:{" "}
+              <span className="font-mono">{heartbeat.compact_grace}</span>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

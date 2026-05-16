@@ -11,6 +11,8 @@ const HB = {
   last_tool: "Bash",
   api: 4,
   phase: "writing",
+  ci_grace: "",
+  compact_grace: "",
 };
 
 describe("HeartbeatPanel", () => {
