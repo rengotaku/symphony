@@ -50,15 +50,16 @@ type ReviewReplyPoster interface {
 }
 
 // MentionReactor adds reactions to the mention comment so the user gets
-// feedback before (and, on cooldown skip, instead of) the bot's reply.
+// feedback before (and, on silent-drop, instead of) the bot's reply.
 //
 //   - AddMentionReaction: 👀 on PR mentions — "拾われた / 処理中" before the
-//     Q&A reply lands (#46). Issue threads get Project Status feedback so
-//     the implementation skips them.
+//     Q&A reply lands (#46). Issue threads are skipped — the reply comment
+//     itself is the primary feedback there, and adding 👀 to issues was
+//     unnecessary even before the Processing-flip removal (#93).
 //   - AddCooldownReaction: 😕 when a mention is silently dropped because
-//     of the per-thread cooldown (#87). Without this the user sees no
-//     feedback at all on rapid re-mentions ("did the bot even see me?").
-//     Fires on every comment surface; the silent-drop applies everywhere.
+//     of the per-thread cooldown (#87) or a concurrent in-process lock (#93).
+//     Without this the user sees no feedback at all on rapid re-mentions
+//     ("did the bot even see me?"). Fires on every comment surface.
 //
 // Both are best-effort: the dispatcher logs warnings on failure and never
 // aborts a run because a reaction POST returned non-2xx.
@@ -82,20 +83,12 @@ type GuardStore interface {
 	ResetQuotaWindow(ctx context.Context, key QuotaKey) error
 }
 
-// ProjectStatusUpdater toggles a Project v2 item's Status field. The
-// dispatcher calls this once at run start (→ Processing) and once at run
-// end (→ original status) so #29's exclusive lock holds even when the
-// Q&A run panics or times out.
-type ProjectStatusUpdater interface {
-	UpdateStatus(ctx context.Context, projectID, itemID, fieldID, optionID string) error
-}
-
 // Dispatcher wires the Q&A pipeline. It implements MentionSink so the
 // existing comment poller can plug it in unchanged.
 //
 // On every mention it:
-//  1. Transitions the Project item to Processing (#29) so concurrent
-//     mentions on the same thread are excluded.
+//  1. Acquires a per-thread in-process mutex (#93) so concurrent mentions on
+//     the same thread are excluded without touching Project v2 Status.
 //  2. Resolves the per-thread session_id (new on first call, resume after).
 //  3. Resolves the per-thread worktree path (new for Backlog, the symphony
 //     PR worktree for In Review).
@@ -103,22 +96,18 @@ type ProjectStatusUpdater interface {
 //  5. Renders the prompt and runs claude in the sandbox.
 //  6. Posts the assistant reply to the thread; on any failure posts a
 //     fallback warning so the user is not left waiting silently.
-//  7. Restores the Project item's original Status (success or failure).
 type Dispatcher struct {
-	sessions      SessionResolver
-	worktrees     WorktreeResolver
-	runner        ClaudeRunner
-	poster        CommentPoster
-	reactor       MentionReactor
-	guard         GuardStore
-	throttles     map[QuotaMode]Throttle
-	costCaps      map[QuotaMode]CostCap
-	projectStatus ProjectStatusUpdater
-	projectID     string
-	statusFieldID string
-	statusProcID  string
-	botName       string
-	now           func() time.Time
+	sessions        SessionResolver
+	worktrees       WorktreeResolver
+	runner          ClaudeRunner
+	poster          CommentPoster
+	reactor         MentionReactor
+	guard           GuardStore
+	throttles       map[QuotaMode]Throttle
+	costCaps        map[QuotaMode]CostCap
+	processingLocks sync.Map // map[string]*sync.Mutex keyed by ThreadKey.String()
+	botName         string
+	now             func() time.Time
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -128,11 +117,6 @@ type Dispatcher struct {
 // limits and token caps. Guard may be nil in tests that intentionally
 // exercise the legacy unguarded path; production wiring (cmd/daemon.go)
 // always supplies all three.
-//
-// ProjectStatus / ProjectID / StatusFieldID / ProjectStatusProcessing are
-// added by #29 for the Processing exclusive lock. ProjectStatus may be nil
-// in tests that pre-date #29; when nil the dispatcher skips the transition
-// and behaves as before.
 //
 // BotName is the GitHub App's bot login (without the `[bot]` suffix). It is
 // rendered into the prompt's system role so the model addresses itself by
@@ -149,15 +133,11 @@ type DispatcherDeps struct {
 	// They are kept for back-compat with pre-#60 callers; pass per-mode
 	// overrides via Throttles / CostCaps which take precedence on the
 	// modes they cover.
-	Throttle                Throttle
-	CostCap                 CostCap
-	Throttles               map[QuotaMode]Throttle
-	CostCaps                map[QuotaMode]CostCap
-	ProjectStatus           ProjectStatusUpdater
-	ProjectID               string
-	StatusFieldID           string
-	ProjectStatusProcessing string
-	BotName                 string
+	Throttle  Throttle
+	CostCap   CostCap
+	Throttles map[QuotaMode]Throttle
+	CostCaps  map[QuotaMode]CostCap
+	BotName   string
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -169,20 +149,16 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:      deps.Sessions,
-		worktrees:     deps.Worktrees,
-		runner:        deps.Runner,
-		poster:        deps.Poster,
-		reactor:       deps.Reactor,
-		guard:         deps.Guard,
-		throttles:     throttles,
-		costCaps:      costCaps,
-		projectStatus: deps.ProjectStatus,
-		projectID:     deps.ProjectID,
-		statusFieldID: deps.StatusFieldID,
-		statusProcID:  deps.ProjectStatusProcessing,
-		botName:       deps.BotName,
-		now:           time.Now,
+		sessions:  deps.Sessions,
+		worktrees: deps.Worktrees,
+		runner:    deps.Runner,
+		poster:    deps.Poster,
+		reactor:   deps.Reactor,
+		guard:     deps.Guard,
+		throttles: throttles,
+		costCaps:  costCaps,
+		botName:   deps.BotName,
+		now:       time.Now,
 	}
 }
 
@@ -256,17 +232,20 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return errors.New("dispatcher: missing dependencies (sessions/worktrees/runner/poster)")
 	}
 
-	// Processing is a transient lock state, not a mode-bearing state. An
-	// event arriving with Status==Processing means another dispatch run
-	// (this process or a peer) is already executing on this item. Skip
-	// silently rather than racing — the next polling tick will pick the
-	// mention up if appropriate. This pre-empts mode resolution because
-	// Processing does not map to Issue Ops or PR Ops.
-	if d.statusProcID != "" && ev.ItemStatusOptionID == d.statusProcID {
-		slog.InfoContext(ctx, "bot dispatch: skipped (already Processing)",
+	// #93: in-process mutex — acquire exclusive lock for this thread key so
+	// concurrent mentions on the same thread are serialised without touching
+	// Project v2 Status. If TryLock fails another goroutine is already
+	// running a mention on this thread; silent-drop and add 😕 reaction so
+	// the user gets some feedback (same reaction as cooldown skip per #93
+	// decision (2)).
+	mu := d.threadMutex(ev.Thread)
+	if !mu.TryLock() {
+		slog.InfoContext(ctx, "bot dispatch: skipped (concurrent processing on same thread)",
 			"thread", ev.Thread.String(), "comment_id", ev.CommentID)
+		d.tryReactCooldown(ctx, ev)
 		return nil
 	}
+	defer mu.Unlock()
 
 	// #78: slash-command early-route. `/codereset` is a host-side worktree
 	// reset — it does NOT spawn a sandbox or call claude (やってはいけ
@@ -296,20 +275,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return nil
 	}
 
-	// #29: take the Processing lock before any work so concurrent mentions
-	// on the same thread are excluded. Failure here is fatal (排他制御が
-	// 崩れるため早期 abort) — we explicitly do NOT proceed with Q&A. The
-	// returned restore func runs even on panic via defer.
-	restore, err := d.acquireProcessing(ctx, ev)
-	if err != nil {
-		d.postFallback(ctx, ev, "processing transition", err)
-		return fmt.Errorf("processing transition %s: %w", ev.Thread.String(), err)
-	}
-	defer restore()
-
-	// #46: 👀 reaction on the PR mention. Issue mentions already get Project
-	// Status feedback; PR threads otherwise stay silent until reply lands.
-	// Best-effort — failures must not abort the run.
+	// #46: 👀 reaction on the PR mention. PR threads otherwise stay silent
+	// until reply lands. Best-effort — failures must not abort the run.
 	d.tryReact(ctx, ev)
 
 	// Worktree must resolve BEFORE session acquire so the session can be
@@ -470,53 +437,14 @@ func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source Thre
 	return d.poster.Post(ctx, source, body)
 }
 
-// acquireProcessing flips the Project item's Status to the configured
-// Processing option and returns a restore func that flips it back to the
-// original status. The restore runs once even if called multiple times,
-// and uses context.Background so cancellation of the run context cannot
-// prevent the unlock — leaving Processing stuck would block all future
-// mentions on the thread.
-//
-// Returns a no-op restore in any of the following cases:
-//   - dispatcher was constructed without a ProjectStatusUpdater (legacy
-//     tests or pre-#29 wiring),
-//   - the MentionEvent lacks ProjectItemID / ItemStatusOptionID (synthesized
-//     events from non-poller sources),
-//   - the configured Processing option ID is empty (not configured),
-//   - the original status is already Processing (no-op transition).
-//
-// In any other case, an UpdateStatus failure is returned to Handle so the
-// run aborts before Q&A starts (#29 spec: 遷移失敗は早期 abort).
-func (d *Dispatcher) acquireProcessing(ctx context.Context, ev MentionEvent) (func(), error) {
-	noop := func() {}
-	if d.projectStatus == nil || d.statusProcID == "" || d.projectID == "" || d.statusFieldID == "" {
-		return noop, nil
-	}
-	if ev.ProjectItemID == "" || ev.ItemStatusOptionID == "" {
-		return noop, nil
-	}
-	if ev.ItemStatusOptionID == d.statusProcID {
-		return noop, nil
-	}
-
-	if err := d.projectStatus.UpdateStatus(ctx, d.projectID, ev.ProjectItemID, d.statusFieldID, d.statusProcID); err != nil {
-		return noop, fmt.Errorf("set Processing: %w", err)
-	}
-
-	original := ev.ItemStatusOptionID
-	itemID := ev.ProjectItemID
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			// Use a fresh context so a canceled run still releases the lock.
-			restoreCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := d.projectStatus.UpdateStatus(restoreCtx, d.projectID, itemID, d.statusFieldID, original); err != nil {
-				slog.WarnContext(ctx, "bot dispatch: restore status failed",
-					"thread", ev.Thread.String(), "item", itemID, "target", original, "error", err)
-			}
-		})
-	}, nil
+// threadMutex returns the per-thread *sync.Mutex for the given key,
+// creating it if necessary. The mutex lives for the lifetime of the
+// Dispatcher; it is never removed (threads are finite in practice and
+// the overhead is negligible). Callers use TryLock to detect concurrent
+// processing and Unlock via defer to release when done.
+func (d *Dispatcher) threadMutex(key ThreadKey) *sync.Mutex {
+	v, _ := d.processingLocks.LoadOrStore(key.String(), &sync.Mutex{})
+	return v.(*sync.Mutex)
 }
 
 // checkGuards is the throttle + cost-cap gate. It returns the loaded

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,57 +109,6 @@ func sampleEvent() MentionEvent {
 		IssueTitle:         "Test issue",
 		ItemStatusOptionID: config.StatusBacklog,
 		ProjectItemID:      "PVTI_test_item",
-	}
-}
-
-// fakeProjectStatusUpdater records every UpdateStatus call so tests can
-// assert the Processing transition order. failOn picks the 1-based call
-// index that should return an error (0 disables).
-type fakeProjectStatusUpdater struct {
-	mu     sync.Mutex
-	calls  []fakeStatusCall
-	failOn int
-	err    error
-}
-
-type fakeStatusCall struct {
-	ProjectID string
-	ItemID    string
-	FieldID   string
-	OptionID  string
-}
-
-func (f *fakeProjectStatusUpdater) UpdateStatus(_ context.Context, projectID, itemID, fieldID, optionID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, fakeStatusCall{ProjectID: projectID, ItemID: itemID, FieldID: fieldID, OptionID: optionID})
-	if f.failOn > 0 && len(f.calls) == f.failOn {
-		if f.err != nil {
-			return f.err
-		}
-		return errors.New("status update boom")
-	}
-	return nil
-}
-
-func (f *fakeProjectStatusUpdater) snapshot() []fakeStatusCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]fakeStatusCall, len(f.calls))
-	copy(out, f.calls)
-	return out
-}
-
-func dispatchDepsWithStatus(sess *fakeSessionResolver, wt *fakeWorktreeResolver, run *fakeRunner, poster *fakePoster, ps *fakeProjectStatusUpdater) DispatcherDeps {
-	return DispatcherDeps{
-		Sessions:                sess,
-		Worktrees:               wt,
-		Runner:                  run,
-		Poster:                  poster,
-		ProjectStatus:           ps,
-		ProjectID:               "PVT_proj",
-		StatusFieldID:           "PVTSSF_status",
-		ProjectStatusProcessing: "OPT_processing",
 	}
 }
 
@@ -383,133 +333,6 @@ func (r *orderingWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, _ str
 	return r.path, nil
 }
 
-// TestDispatcher_Processing_TransitionsAndRestores verifies #29's
-// happy-path: Status flips to Processing before Q&A and back to the
-// original after a successful reply.
-func TestDispatcher_Processing_TransitionsAndRestores(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
-	poster := &fakePoster{}
-	ps := &fakeProjectStatusUpdater{}
-
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
-
-	calls := ps.snapshot()
-	require.Len(t, calls, 2, "expected one transition to Processing and one restore")
-	assert.Equal(t, "OPT_processing", calls[0].OptionID, "first transition must be to Processing")
-	assert.Equal(t, "PVT_proj", calls[0].ProjectID)
-	assert.Equal(t, "PVTI_test_item", calls[0].ItemID)
-	assert.Equal(t, "PVTSSF_status", calls[0].FieldID)
-	assert.Equal(t, config.StatusBacklog, calls[1].OptionID, "restore must target the event's original status")
-	assert.Equal(t, "PVTI_test_item", calls[1].ItemID)
-}
-
-// TestDispatcher_Processing_RestoresInReviewStatus verifies the original
-// Status is preserved per-event: an In Review item must restore to In
-// Review, not a hardcoded Backlog default.
-func TestDispatcher_Processing_RestoresInReviewStatus(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
-	poster := &fakePoster{}
-	ps := &fakeProjectStatusUpdater{}
-
-	ev := sampleEvent()
-	ev.ItemStatusOptionID = config.StatusInReview
-
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
-	require.NoError(t, d.Handle(context.Background(), ev))
-
-	calls := ps.snapshot()
-	require.Len(t, calls, 2)
-	assert.Equal(t, "OPT_processing", calls[0].OptionID)
-	assert.Equal(t, config.StatusInReview, calls[1].OptionID, "restore must preserve In Review")
-}
-
-// TestDispatcher_Processing_RestoresOnRunFailure verifies the defer-restore
-// fires when claude crashes — the item must not be left stuck in Processing.
-func TestDispatcher_Processing_RestoresOnRunFailure(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{err: errors.New("claude crashed")}
-	poster := &fakePoster{}
-	ps := &fakeProjectStatusUpdater{}
-
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
-	err := d.Handle(context.Background(), sampleEvent())
-	require.Error(t, err, "Handle returns the underlying error")
-
-	calls := ps.snapshot()
-	require.Len(t, calls, 2, "restore must fire even on failure")
-	assert.Equal(t, "OPT_processing", calls[0].OptionID)
-	assert.Equal(t, config.StatusBacklog, calls[1].OptionID)
-}
-
-// TestDispatcher_Processing_TransitionFailureAbortsRun: when the initial
-// Processing transition fails, Q&A must NOT proceed (#29: 排他制御が崩れる
-// ため早期 abort). The fallback comment is posted so the user knows.
-func TestDispatcher_Processing_TransitionFailureAbortsRun(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{out: BotRunOutput{Reply: "should-never-post"}}
-	poster := &fakePoster{}
-	ps := &fakeProjectStatusUpdater{failOn: 1, err: errors.New("graphql forbidden")}
-
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
-	err := d.Handle(context.Background(), sampleEvent())
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "processing transition")
-	require.Empty(t, run.inputs, "claude must not run when Processing transition fails")
-	require.Len(t, ps.snapshot(), 1, "no restore call when initial transition failed")
-	require.Len(t, poster.posts, 1, "user-facing fallback should be posted")
-	assert.Contains(t, poster.posts[0], "応答生成に失敗")
-}
-
-// TestDispatcher_Processing_DisabledWhenStatusUpdaterMissing: legacy callers
-// that constructed DispatcherDeps without ProjectStatus must keep working.
-func TestDispatcher_Processing_DisabledWhenStatusUpdaterMissing(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
-	poster := &fakePoster{}
-
-	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
-	})
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
-	require.Len(t, run.inputs, 1)
-	require.Len(t, poster.posts, 1)
-}
-
-// TestDispatcher_Processing_SkippedWhenAlreadyProcessing guards against a
-// (rare) race where the event was generated for an item already in
-// Processing — we must not transition, must not run claude, and must not
-// post anything. The next polling tick will re-pick the mention if the
-// item is no longer Processing by then.
-//
-// Pre-#30 this test asserted "no transition but still run claude"; #30 mode
-// dispatch tightened the contract to "skip the entire run" because
-// Processing has no mode and the dispatcher refuses to default.
-func TestDispatcher_Processing_SkippedWhenAlreadyProcessing(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
-	poster := &fakePoster{}
-	ps := &fakeProjectStatusUpdater{}
-
-	ev := sampleEvent()
-	ev.ItemStatusOptionID = "OPT_processing" // matches ProjectStatusProcessing
-
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
-	require.NoError(t, d.Handle(context.Background(), ev))
-	assert.Empty(t, ps.snapshot(), "no transition/restore when already Processing")
-	assert.Empty(t, run.inputs, "claude must not run when source status is Processing")
-	assert.Empty(t, poster.posts, "no comment when skipping")
-}
-
 // TestDispatcher_UnsupportedStatusAbortsAndPostsFallback verifies the #30
 // early-abort: a mention on an item whose Status is neither Backlog nor
 // In Review (e.g. In Progress, Done) must NOT default to a mode. The run
@@ -617,23 +440,6 @@ func TestDispatcher_InReviewUsesStreaming(t *testing.T) {
 
 	require.Len(t, run.inputs, 1)
 	assert.True(t, run.inputs[0].Streaming, "In Review event must run on the streaming path (Streaming=true)")
-}
-
-// TestDispatcher_Processing_SkippedWhenItemIDMissing: a synthesized event
-// without ProjectItemID must not attempt a transition.
-func TestDispatcher_Processing_SkippedWhenItemIDMissing(t *testing.T) {
-	sess := &fakeSessionResolver{id: "uuid"}
-	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{out: BotRunOutput{Reply: "ok"}}
-	poster := &fakePoster{}
-	ps := &fakeProjectStatusUpdater{}
-
-	ev := sampleEvent()
-	ev.ProjectItemID = ""
-
-	d := NewDispatcher(dispatchDepsWithStatus(sess, wt, run, poster, ps))
-	require.NoError(t, d.Handle(context.Background(), ev))
-	assert.Empty(t, ps.snapshot(), "no transition without ProjectItemID")
 }
 
 // TestDispatcher_NoActionFirstTurn_RetriesAndSucceedsOnReply verifies the
@@ -798,4 +604,117 @@ func (f *dispatchFakeSessionStore) UpsertSession(_ context.Context, st ThreadSta
 	defer f.mu.Unlock()
 	f.rows[st.ThreadKey.String()] = st
 	return nil
+}
+
+// TestDispatcher_ConcurrentSameThread_SecondDropped verifies the #93
+// in-process mutex: when two goroutines call Handle concurrently on the
+// same thread, the second must be silently dropped (no claude run, no
+// post) while the first completes normally. This replaces the former
+// Project v2 Processing-flip mutex.
+func TestDispatcher_ConcurrentSameThread_SecondDropped(t *testing.T) {
+	// Use channels to hold the first Handle goroutine inside Run()
+	// while we fire the second one.
+	unblock := make(chan struct{})
+	firstStarted := make(chan struct{})
+
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	poster := &fakePoster{}
+
+	// Blocking runner: signals when it starts, then waits for unblock.
+	blockingRun := &blockingFakeRunner{
+		started: firstStarted,
+		unblock: unblock,
+		out:     BotRunOutput{Reply: "first reply"},
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: blockingRun, Poster: poster,
+	})
+
+	// Start first Handle — it will block inside Run().
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	}()
+
+	// Wait until the first goroutine has acquired the mutex and entered Run().
+	<-firstStarted
+
+	// Second Handle on same thread — must be silently dropped.
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	assert.Equal(t, int32(1), blockingRun.runCalls.Load(), "only one claude run must start while the mutex is held")
+	assert.Empty(t, poster.posts, "second mention must produce no post while first is running")
+
+	// Release the first goroutine.
+	close(unblock)
+	wg.Wait()
+
+	// First goroutine completed — its reply should have been posted.
+	require.Len(t, poster.posts, 1)
+	assert.Equal(t, "first reply", poster.posts[0])
+}
+
+// TestDispatcher_ConcurrentDifferentThreads_BothRun verifies that the
+// in-process mutex is per-thread: two concurrent mentions on different
+// threads must both proceed independently without blocking each other.
+func TestDispatcher_ConcurrentDifferentThreads_BothRun(t *testing.T) {
+	unblock1 := make(chan struct{})
+	unblock2 := make(chan struct{})
+	started1 := make(chan struct{})
+	started2 := make(chan struct{})
+
+	run1 := &blockingFakeRunner{started: started1, unblock: unblock1, out: BotRunOutput{Reply: "thread1"}}
+	run2 := &blockingFakeRunner{started: started2, unblock: unblock2, out: BotRunOutput{Reply: "thread2"}}
+
+	poster1 := &fakePoster{}
+	poster2 := &fakePoster{}
+	sess := &fakeSessionResolver{id: "uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+
+	d1 := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run1, Poster: poster1})
+	d2 := NewDispatcher(DispatcherDeps{Sessions: sess, Worktrees: wt, Runner: run2, Poster: poster2})
+
+	ev1 := sampleEvent() // thread owner/repo#7
+	ev2 := sampleEvent()
+	ev2.Thread = ThreadKey{NameWithOwner: "owner/repo", Number: 8} // different thread
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		require.NoError(t, d1.Handle(context.Background(), ev1))
+	}()
+	go func() {
+		defer wg.Done()
+		require.NoError(t, d2.Handle(context.Background(), ev2))
+	}()
+
+	// Both runners must start (different mutexes, no blocking).
+	<-started1
+	<-started2
+	assert.Equal(t, int32(1), run1.runCalls.Load(), "thread 1 must start its run")
+	assert.Equal(t, int32(1), run2.runCalls.Load(), "thread 2 must start its run independently")
+
+	close(unblock1)
+	close(unblock2)
+	wg.Wait()
+}
+
+// blockingFakeRunner is a test double whose Run() signals started then
+// blocks until unblock is closed, letting tests verify concurrent behaviour.
+type blockingFakeRunner struct {
+	started  chan struct{}
+	unblock  chan struct{}
+	out      BotRunOutput
+	runCalls atomic.Int32
+}
+
+func (b *blockingFakeRunner) Run(_ context.Context, _ BotRunInput) (BotRunOutput, error) {
+	b.runCalls.Add(1)
+	close(b.started)
+	<-b.unblock
+	return b.out, nil
 }

@@ -397,14 +397,12 @@ func TestLoad_BotMentionAliases_Defaults(t *testing.T) {
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_NAME"))
-	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING"))
 
 	cfg, err := Load(context.Background())
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"symphony"}, cfg.BotMentionAliases)
 	assert.Empty(t, cfg.BotName, "no default — daemon validates when bot is enabled")
-	assert.Empty(t, cfg.BotProjectStatusProcessing, "no default — daemon validates when bot is enabled")
 }
 
 func TestLoad_BotMentionAliases_FromEnvCSV(t *testing.T) {
@@ -412,14 +410,12 @@ func TestLoad_BotMentionAliases_FromEnvCSV(t *testing.T) {
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
 	t.Setenv("SYMPHONY_BOT_MENTION_ALIASES", "symphony,s")
 	t.Setenv("SYMPHONY_BOT_NAME", "symphony-bot-rengotaku")
-	t.Setenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING", "ad82d645")
 
 	cfg, err := Load(context.Background())
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"symphony", "s"}, cfg.BotMentionAliases)
 	assert.Equal(t, "symphony-bot-rengotaku", cfg.BotName)
-	assert.Equal(t, "ad82d645", cfg.BotProjectStatusProcessing)
 }
 
 func TestLoad_BotMentionAliases_FromTomlFile(t *testing.T) {
@@ -429,21 +425,18 @@ func TestLoad_BotMentionAliases_FromTomlFile(t *testing.T) {
 [bot]
 mention_aliases = ["symphony", "s"]
 bot_name = "symphony-bot-rengotaku"
-project_status_processing = "ad82d645"
 `
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_NAME"))
-	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING"))
 
 	cfg, err := Load(context.Background())
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"symphony", "s"}, cfg.BotMentionAliases)
 	assert.Equal(t, "symphony-bot-rengotaku", cfg.BotName)
-	assert.Equal(t, "ad82d645", cfg.BotProjectStatusProcessing)
 }
 
 func TestLoad_BotMentionAliases_EnvOverridesToml(t *testing.T) {
@@ -453,21 +446,18 @@ func TestLoad_BotMentionAliases_EnvOverridesToml(t *testing.T) {
 [bot]
 mention_aliases = ["from-toml"]
 bot_name = "from-toml-bot"
-project_status_processing = "from-toml-proc"
 `
 	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
 	t.Setenv("SYMPHONY_BOT_MENTION_ALIASES", "from-env-1,from-env-2")
 	t.Setenv("SYMPHONY_BOT_NAME", "from-env-bot")
-	t.Setenv("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING", "from-env-proc")
 
 	cfg, err := Load(context.Background())
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"from-env-1", "from-env-2"}, cfg.BotMentionAliases, "env should override toml")
 	assert.Equal(t, "from-env-bot", cfg.BotName, "env should override toml")
-	assert.Equal(t, "from-env-proc", cfg.BotProjectStatusProcessing, "env should override toml")
 }
 
 // TestLoad_BotAllowedAuthors_Default asserts there is no built-in

@@ -105,16 +105,10 @@ type Config struct {
 	// without the "[bot]" suffix. Used as the bot's identity in the system
 	// prompt so the model addresses itself by the right name. Required when
 	// BotEnabled=true (validated at daemon startup).
-	BotName string `env:"SYMPHONY_BOT_NAME"`
-	// BotProjectStatusProcessing is the Single Select option ID that the
-	// dispatcher transitions to while running Q&A so concurrent mentions on
-	// the same thread are excluded. The option must be created manually in
-	// Project v2 (Decision Log #14). No default — the daemon errors at
-	// startup when BotEnabled=true and this is unset.
-	BotProjectStatusProcessing string `env:"SYMPHONY_BOT_PROJECT_STATUS_PROCESSING"`
-	Runner                     RunnerConfig
-	Sandbox                    SandboxConfig
-	GithubApp                  GithubAppConfig
+	BotName   string `env:"SYMPHONY_BOT_NAME"`
+	Runner    RunnerConfig
+	Sandbox   SandboxConfig
+	GithubApp GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -221,7 +215,6 @@ type tomlFile struct {
 		AllowedAuthors            []string          `toml:"allowed_authors"`
 		Models                    map[string]string `toml:"models"`
 		Name                      string            `toml:"bot_name"`
-		ProjectStatusProcessing   string            `toml:"project_status_processing"`
 	} `toml:"bot"`
 	Web struct {
 		Addr            string `toml:"addr"`
@@ -343,7 +336,6 @@ func Load(ctx context.Context) (*Config, error) {
 		cfg.BotModels[k] = v
 	}
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
-	applyTomlString("SYMPHONY_BOT_PROJECT_STATUS_PROCESSING", tf.Bot.ProjectStatusProcessing, &cfg.BotProjectStatusProcessing)
 
 	return &cfg, nil
 }

@@ -124,14 +124,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		return nil, nil
 	}
 
-	// #29: the Processing Status option ID is required for the dispatcher's
-	// exclusive lock. There is no sensible default — the option must be
-	// added manually in Project v2 and its ID exported. Failing fast here
-	// is required by the spec (排他制御が崩れるため早期 abort).
-	if cfg.BotProjectStatusProcessing == "" {
-		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_BOT_PROJECT_STATUS_PROCESSING is unset; add a Processing option to the Project's Status field and export its option ID before enabling the bot")
-	}
-
 	// #29: the bot identity (GitHub App's bot login, without the `[bot]`
 	// suffix) is rendered into the system prompt so claude addresses itself
 	// by the right name. There is no sensible default — every deployment has
@@ -178,21 +170,17 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 
 	poster := bot.NewIssueResponseClient(hc)
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
-		Sessions:                bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
-		Worktrees:               bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
-		Runner:                  bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
-		Poster:                  poster,
-		Reactor:                 poster,
-		Guard:                   threads,
-		Throttle:                bot.ThrottleFromConfig(cfg),
-		CostCap:                 bot.CostCapFromConfig(cfg),
-		Throttles:               bot.ThrottlesByMode(cfg),
-		CostCaps:                bot.CostCapsByMode(cfg),
-		ProjectStatus:           botProjects,
-		ProjectID:               cfg.ProjectID,
-		StatusFieldID:           cfg.StatusFieldID,
-		ProjectStatusProcessing: cfg.BotProjectStatusProcessing,
-		BotName:                 cfg.BotName,
+		Sessions:  bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
+		Worktrees: bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home)),
+		Runner:    bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
+		Poster:    poster,
+		Reactor:   poster,
+		Guard:     threads,
+		Throttle:  bot.ThrottleFromConfig(cfg),
+		CostCap:   bot.CostCapFromConfig(cfg),
+		Throttles: bot.ThrottlesByMode(cfg),
+		CostCaps:  bot.CostCapsByMode(cfg),
+		BotName:   cfg.BotName,
 	})
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
