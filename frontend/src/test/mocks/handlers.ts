@@ -17,6 +17,7 @@ interface MockMetric {
   status: string;
   started_at: string;
   finished_at: string;
+  worktree_path: string;
 }
 
 export const mockMetrics: MockMetric[] = [
@@ -35,6 +36,7 @@ export const mockMetrics: MockMetric[] = [
     status: "In review",
     started_at: "2026-05-12T10:00:00Z",
     finished_at: "2026-05-12T10:01:15Z",
+    worktree_path: "/home/u/Workspace/symphony/symphony--feat-issue-9-abc123",
   },
   {
     item_id: "PVTI_2",
@@ -51,6 +53,7 @@ export const mockMetrics: MockMetric[] = [
     status: "Failed",
     started_at: "2026-05-11T09:00:00Z",
     finished_at: "2026-05-11T09:00:30Z",
+    worktree_path: "",
   },
 ];
 

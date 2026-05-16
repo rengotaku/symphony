@@ -68,6 +68,7 @@ type MetricRow struct {
 	Status       string `json:"status"`
 	StartedAt    string `json:"started_at"`
 	FinishedAt   string `json:"finished_at"`
+	WorktreePath string `json:"worktree_path"`
 }
 
 func toMetricRow(r metrics.ListRow) MetricRow {
@@ -76,6 +77,7 @@ func toMetricRow(r metrics.ListRow) MetricRow {
 		Model: r.Model, InputTokens: r.InputTokens, OutputTokens: r.OutputTokens,
 		CacheRead: r.CacheRead, CacheWrite: r.CacheWrite, DurationSec: r.DurationSec,
 		ExitCode: r.ExitCode, Status: r.Status, StartedAt: r.StartedAt, FinishedAt: r.FinishedAt,
+		WorktreePath: r.WorktreePath,
 	}
 }
 

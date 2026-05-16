@@ -91,7 +91,16 @@ export function HistoryRunsPage() {
   return (
     <div className="space-y-6">
       <header className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold tracking-tight">History runs</h1>
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Logs</h1>
+          <p className="mt-1 text-xs text-muted-foreground">
+            flow + bot の全 run ログファイル一覧。flow のメトリクス集計は{" "}
+            <a href="/" className="text-primary underline-offset-2 hover:underline">
+              History runs
+            </a>{" "}
+            で参照できます。
+          </p>
+        </div>
         <span className="text-xs text-muted-foreground">
           30 秒ごとに自動更新
           {query.isFetching ? " · 取得中…" : ""}
@@ -235,7 +244,7 @@ export function HistoryRunsPage() {
                       to={`/runs/history/${encodeURIComponent(run.id)}`}
                       className="text-primary underline-offset-2 hover:underline"
                     >
-                      Open →
+                      View logs
                     </Link>
                   </TableCell>
                 </TableRow>

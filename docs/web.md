@@ -164,15 +164,24 @@ missing — past runs without hook output simply have no sidecar.
 
 The embedded SPA exposes the following routes:
 
-| Path                  | Description                                                                                |
-|-----------------------|--------------------------------------------------------------------------------------------|
-| `/`                   | Run history list. Tabular view backed by `GET /api/metrics`. Filters sync to URL query.    |
-| `/runs/:itemId`       | Run detail. Backed by `GET /api/metrics/{item_id}`.                                        |
-| `/runs/live`          | Active run list (#11). Backed by `GET /api/runs`. Polls every 5s.                          |
-| `/runs/live/:runId`   | Live log viewer (#11). One SSE connection on `/api/runs/{run_id}/log` + `/heartbeat` poll. |
-| `/runs/history`       | Past run list (#86). Backed by `GET /api/runs/history`. Filters sync to URL query, polls every 30s. |
-| `/runs/history/:id`   | Past run log viewer (#86). One-shot `GET /api/runs/history/:id/log` and `…/events`. No SSE. |
-| `/charts`             | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
+| Path                  | h1 / nav label   | Description                                                                                |
+|-----------------------|------------------|--------------------------------------------------------------------------------------------|
+| `/`                   | **History runs** / Runs | Flow run metrics list. Backed by `GET /api/metrics` (metrics DB). Shows Repo, Worktree, live highlight, and Live → badge for active runs. bot runs do not appear here — see `/runs/history`. |
+| `/runs/:itemId`       | —                | Run detail. Backed by `GET /api/metrics/{item_id}`.                                        |
+| `/runs/live`          | Live             | Active run list (#11). Backed by `GET /api/runs`. Polls every 5s.                          |
+| `/runs/live/:runId`   | —                | Live log viewer (#11). One SSE connection on `/api/runs/{run_id}/log` + `/heartbeat` poll. |
+| `/runs/history`       | **Logs** / Logs  | All past run log files (flow + bot). Backed by `GET /api/runs/history`. Polls every 30s. Use this view to see bot runs or when the metrics DB has no entry for a run. |
+| `/runs/history/:id`   | —                | Past run log viewer (#86). One-shot `GET /api/runs/history/:id/log` and `…/events`. No SSE. |
+| `/charts`             | Charts           | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
+
+### Role distinction: `/` (History runs) vs `/runs/history` (Logs)
+
+| Dimension         | `/` — History runs                           | `/runs/history` — Logs                        |
+|-------------------|----------------------------------------------|-----------------------------------------------|
+| Data source       | `metrics.db` (SQLite)                        | Log files under `~/.config/symphony/logs/`    |
+| Run kinds         | **flow only** (metrics are written by the coding daemon) | **flow + bot** (all log files)     |
+| Extra columns     | Repo, Worktree, Live highlight / Live → badge | Kind badge, file size                         |
+| Link label        | —                                            | "View logs" (previously "Open →")             |
 
 ### `/runs/live` & `/runs/live/:runId` behavior (#11)
 
