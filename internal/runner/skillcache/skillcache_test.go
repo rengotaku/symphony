@@ -143,6 +143,71 @@ func mkSkill(t *testing.T, host, name string, files map[string]string) {
 	}
 }
 
+// TestSync_EvictsMissingSkillFromCache verifies that when a skill is listed in
+// the allowlist but no longer exists on the host, any existing cache entry is
+// removed. Without this, a deleted host skill would remain in the cache and the
+// sandbox would continue using the stale copy.
+func TestSync_EvictsMissingSkillFromCache(t *testing.T) {
+	repo := t.TempDir()
+	host := t.TempDir()
+	cache := t.TempDir()
+
+	// Pre-populate cache as if skill was previously synced.
+	require.NoError(t, os.MkdirAll(filepath.Join(cache, "zombie"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "zombie", "SKILL.md"), []byte("stale copy"), 0o644))
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(repo, AllowlistFile),
+		[]byte("zombie\nreal\n"),
+		0o644,
+	))
+	// "zombie" does NOT exist on host; "real" does.
+	mkSkill(t, host, "real", map[string]string{"SKILL.md": "real"})
+
+	report, err := Sync(repo, host, cache)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"zombie"}, report.Missing, "deleted host skill must appear in Missing")
+	assert.Equal(t, []string{"real"}, report.Copied)
+
+	// Cache entry for the deleted host skill must be gone.
+	_, statErr := os.Stat(filepath.Join(cache, "zombie"))
+	assert.True(t, os.IsNotExist(statErr), "zombie cache dir must be evicted when host skill is deleted")
+}
+
+// TestSync_EvictsFileMaskedSkillFromCache covers the case where the host entry
+// for an allowlisted skill is a file or symlink rather than a directory (e.g.,
+// the operator accidentally created a file with the skill name). Any existing
+// cache directory for that name should be removed and the skill recorded as
+// Missing.
+func TestSync_EvictsFileMaskedSkillFromCache(t *testing.T) {
+	repo := t.TempDir()
+	host := t.TempDir()
+	cache := t.TempDir()
+
+	// Pre-populate cache as if skill was previously synced.
+	require.NoError(t, os.MkdirAll(filepath.Join(cache, "masked"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "masked", "SKILL.md"), []byte("old copy"), 0o644))
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(repo, AllowlistFile),
+		[]byte("masked\n"),
+		0o644,
+	))
+	// "masked" exists on host but as a file, not a directory.
+	require.NoError(t, os.WriteFile(filepath.Join(host, "masked"), []byte("not a dir"), 0o644))
+
+	report, err := Sync(repo, host, cache)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"masked"}, report.Missing, "file-masked skill must appear in Missing")
+	assert.Empty(t, report.Copied)
+
+	// Cache directory must be evicted even though host entry exists as a file.
+	_, statErr := os.Stat(filepath.Join(cache, "masked"))
+	assert.True(t, os.IsNotExist(statErr), "masked cache dir must be evicted when host entry is a file")
+}
+
 func sortedCopy(in []string) []string {
 	out := append([]string(nil), in...)
 	sort.Strings(out)
