@@ -1,13 +1,14 @@
 import { cn } from "@/lib/utils";
 import { formatAbsoluteTime } from "@/lib/format";
-import type { LogEventKind, ParsedLogEvent } from "@/schemas";
+import type { ParsedLogEvent } from "@/schemas";
 
 interface EventTimelineProps {
   events: ParsedLogEvent[];
   emptyMessage?: string;
 }
 
-const KIND_LABEL: Record<LogEventKind, string> = {
+// Known-kind label overrides. Unknown kinds fall back to the kind string itself.
+const KIND_LABEL: Partial<Record<string, string>> = {
   heartbeat: "heartbeat",
   assistant: "assistant",
   user: "user",
@@ -17,10 +18,10 @@ const KIND_LABEL: Record<LogEventKind, string> = {
   system: "system",
   rate_limit: "rate_limit",
   text: "text",
-  unknown: "?",
 };
 
-const KIND_CLASS: Record<LogEventKind, string> = {
+// Known-kind CSS classes. Unknown kinds fall back to the default gray style.
+const KIND_CLASS: Partial<Record<string, string>> = {
   heartbeat: "bg-amber-100 text-amber-800 ring-amber-600/20",
   assistant: "bg-indigo-100 text-indigo-800 ring-indigo-600/20",
   user: "bg-sky-100 text-sky-800 ring-sky-600/20",
@@ -30,8 +31,9 @@ const KIND_CLASS: Record<LogEventKind, string> = {
   system: "bg-purple-100 text-purple-800 ring-purple-600/20",
   rate_limit: "bg-red-100 text-red-800 ring-red-600/20",
   text: "bg-gray-100 text-gray-700 ring-gray-500/20",
-  unknown: "bg-gray-100 text-gray-600 ring-gray-500/20",
 };
+
+const DEFAULT_KIND_CLASS = "bg-gray-100 text-gray-600 ring-gray-500/20";
 
 export function EventTimeline({
   events,
@@ -65,10 +67,10 @@ export function EventTimeline({
           <span
             className={cn(
               "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ring-1 ring-inset",
-              KIND_CLASS[event.kind]
+              KIND_CLASS[event.kind] ?? DEFAULT_KIND_CLASS
             )}
           >
-            {KIND_LABEL[event.kind]}
+            {KIND_LABEL[event.kind] ?? event.kind}
           </span>
           <span className="min-w-0 flex-1 break-words text-foreground">
             {event.summary}

@@ -306,7 +306,11 @@ func (a *RunsAPI) logStream(c *gin.Context) {
 			if !ok {
 				return
 			}
-			if _, err := c.Writer.WriteString("data: " + line + "\n\n"); err != nil {
+			envelope, _ := json.Marshal(map[string]string{
+				"received_at": time.Now().UTC().Format(time.RFC3339),
+				"line":        line,
+			})
+			if _, err := c.Writer.WriteString("data: " + string(envelope) + "\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()

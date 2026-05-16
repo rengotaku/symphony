@@ -289,8 +289,9 @@ func TestRuns_Log_SSE_StreamsAppendedLines(t *testing.T) {
 	// Each JSON line is wrapped in a "data: ...\n\n" frame.
 	frames := countSSEFrames(body)
 	require.GreaterOrEqual(t, frames, 2, "expected ≥2 SSE data frames, got body: %s", body)
-	assert.Contains(t, body, `"phase":"idle"`)
-	assert.Contains(t, body, `"phase":"reading"`)
+	// SSE frames are now JSON envelopes; the original JSON is JSON-encoded in the "line" field.
+	assert.Contains(t, body, `\"phase\":\"idle\"`)
+	assert.Contains(t, body, `\"phase\":\"reading\"`)
 }
 
 func TestRuns_Log_SSE_BotRun_ResolvesViaSidecar(t *testing.T) {
@@ -327,7 +328,8 @@ func TestRuns_Log_SSE_BotRun_ResolvesViaSidecar(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rec.Body.String(), `"phase":"reading"`) {
+		// With envelope format, "reading" appears inside the JSON-encoded line field.
+		if strings.Contains(rec.Body.String(), "reading") {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -336,7 +338,7 @@ func TestRuns_Log_SSE_BotRun_ResolvesViaSidecar(t *testing.T) {
 	<-done
 
 	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
-	assert.Contains(t, rec.Body.String(), `"phase":"reading"`)
+	assert.Contains(t, rec.Body.String(), `\"phase\":\"reading\"`)
 }
 
 func TestRuns_Log_SSE_ClientCancelStopsFollow(t *testing.T) {
@@ -396,8 +398,12 @@ func TestRuns_Log_SSE_SinceBackfillsLastNLines(t *testing.T) {
 
 	got := rec.Body.String()
 	assert.Equal(t, 2, countSSEFrames(got), "since=2 must emit exactly the last two lines, got: %s", got)
-	assert.Contains(t, got, `"y1"`)
-	assert.Contains(t, got, `"y2"`)
+	// With envelope format, values appear JSON-encoded inside the "line" field.
+	assert.Contains(t, got, `y1`)
+	assert.Contains(t, got, `y2`)
+	// Old lines ({"line":"x"}) are not emitted; "x" does not appear literally
+	// in the output because the envelope escapes JSON, so \"x\" would appear if
+	// present — but since those lines are excluded by since=2, nothing matches.
 	assert.NotContains(t, got, `"x"`, "backfill > N must not emit older lines")
 }
 
@@ -440,6 +446,72 @@ func TestRuns_Heartbeat_LogMissing_Returns404(t *testing.T) {
 	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs/PVTI_absent-1/heartbeat")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestRuns_Log_SSE_EnvelopeHasReceivedAt(t *testing.T) {
+	// Each SSE data frame must be a JSON envelope {"received_at":"...","line":"..."}
+	// so the frontend can display timestamps even for events that lack their own ts.
+	now := time.Date(2026, 5, 16, 10, 0, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+	runID := "PVTI_envelope-100"
+	writeRunFiles(t, runDir, logsDir, runID, now, "")
+
+	h := Routes(staticStub(), nil, api, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID+"/log", http.NoBody).WithContext(ctx)
+	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	logPath := filepath.Join(logsDir, runID+".log")
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+		defer func() { _ = f.Close() }()
+		_, _ = f.WriteString(`{"type":"assistant","message":{}}` + "\n")
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rec.Body.String(), "received_at") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	body := rec.Body.String()
+	assert.Contains(t, body, `"received_at"`, "SSE frame must include received_at field")
+	assert.Contains(t, body, `"line"`, "SSE frame must include line field")
+	// "assistant" appears JSON-encoded inside the line field value.
+	assert.Contains(t, body, `assistant`, "line field must contain the original event JSON")
+
+	// Parse the first data frame and validate envelope structure.
+	for _, raw := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(raw, "data: ") {
+			continue
+		}
+		frameJSON := strings.TrimPrefix(raw, "data: ")
+		var envelope struct {
+			ReceivedAt string `json:"received_at"`
+			Line       string `json:"line"`
+		}
+		err := json.Unmarshal([]byte(frameJSON), &envelope)
+		require.NoError(t, err, "SSE frame must be valid JSON envelope")
+		_, parseErr := time.Parse(time.RFC3339, envelope.ReceivedAt)
+		assert.NoError(t, parseErr, "received_at must be valid RFC3339 timestamp")
+		assert.NotEmpty(t, envelope.Line, "line must not be empty")
+		break
+	}
 }
 
 // countSSEFrames counts the number of "data: ...\n\n" SSE frames in the

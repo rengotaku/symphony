@@ -68,17 +68,11 @@ export const historyRunsResponseSchema = z.object({
 
 export type HistoryRunsResponse = z.infer<typeof historyRunsResponseSchema>;
 
-export type LogEventKind =
-  | "heartbeat"
-  | "assistant"
-  | "user"
-  | "result"
-  | "message_start"
-  | "stream_event"
-  | "system"
-  | "rate_limit"
-  | "text"
-  | "unknown";
+// LogEventKind is a string alias that includes known values for documentation
+// purposes while remaining forward-compatible with new event types emitted by
+// the Claude SDK. Unknown types are passed through as-is rather than mapping
+// to "unknown", so new SDK event types show their real name in the UI.
+export type LogEventKind = string;
 
 export interface ParsedLogEvent {
   id: string;
@@ -103,6 +97,28 @@ function summarizeHeartbeat(record: Record<string, unknown>): string {
   return parts.join(" ");
 }
 
+function summarizeStreamEvent(record: Record<string, unknown>): string {
+  const event = record.event as Record<string, unknown> | undefined;
+  if (!event || typeof event !== "object") return "stream_event";
+  const eventType = String(event.type ?? "");
+  if (eventType === "content_block_delta") {
+    const delta = event.delta as Record<string, unknown> | undefined;
+    if (!delta) return "content_block_delta";
+    const deltaType = String(delta.type ?? "");
+    if (deltaType === "text_delta" && typeof delta.text === "string") {
+      return `text_delta: ${shortText(delta.text, 80)}`;
+    }
+    if (deltaType === "input_json_delta" && typeof delta.partial_json === "string") {
+      return `tool_input_delta: ${shortText(delta.partial_json, 80)}`;
+    }
+    if (deltaType === "thinking_delta" && typeof delta.thinking === "string") {
+      return `thinking_delta: ${shortText(delta.thinking, 80)}`;
+    }
+    return deltaType ? `content_block_delta: ${deltaType}` : "content_block_delta";
+  }
+  return eventType ? `stream_event: ${eventType}` : "stream_event";
+}
+
 function summarizeClaudeEvent(record: Record<string, unknown>): string {
   const type = String(record.type ?? "");
   if (type === "assistant" || type === "user") {
@@ -115,9 +131,34 @@ function summarizeClaudeEvent(record: Record<string, unknown>): string {
           return shortText(block.text, 160);
         }
         if (blockType === "tool_use" && typeof block.name === "string") {
-          return `tool_use: ${block.name}`;
+          const name = block.name;
+          const input = block.input as Record<string, unknown> | undefined;
+          if (input && typeof input === "object" && Object.keys(input).length > 0) {
+            if (name === "Read" && typeof input.file_path === "string") {
+              return `tool_use: Read ${shortText(input.file_path, 120)}`;
+            }
+            if (name === "Bash" && typeof input.command === "string") {
+              return `tool_use: Bash ${shortText(input.command, 120)}`;
+            }
+            return `tool_use: ${name} ${shortText(JSON.stringify(input), 120)}`;
+          }
+          return `tool_use: ${name}`;
         }
         if (blockType === "tool_result") {
+          const content = block.content;
+          if (typeof content === "string") {
+            return `tool_result: ${shortText(content, 120)}`;
+          }
+          if (Array.isArray(content)) {
+            for (const c of content) {
+              if (typeof c === "object" && c !== null) {
+                const cr = c as Record<string, unknown>;
+                if (cr.type === "text" && typeof cr.text === "string") {
+                  return `tool_result: ${shortText(cr.text, 120)}`;
+                }
+              }
+            }
+          }
           return "tool_result";
         }
         if (blockType === "thinking" && typeof block.thinking === "string") {
@@ -135,7 +176,7 @@ function summarizeClaudeEvent(record: Record<string, unknown>): string {
     return "message_start";
   }
   if (type === "stream_event") {
-    return "stream_event";
+    return summarizeStreamEvent(record);
   }
   if (type === "system") {
     const subtype = typeof record.subtype === "string" ? record.subtype : "";
@@ -162,7 +203,9 @@ function kindFromRecord(record: Record<string, unknown>): LogEventKind {
     case "rate_limit_event":
       return "rate_limit";
     default:
-      return "unknown";
+      // Forward-compatible: return the actual type string so new SDK event
+      // types show their real name instead of falling back to "?".
+      return type;
   }
 }
 
@@ -175,11 +218,37 @@ export function parseLogLine(raw: string): ParsedLogEvent | null {
   const id = `${Date.now()}-${parseSeq}`;
   if (trimmed.startsWith("{")) {
     try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      const kind = kindFromRecord(parsed);
-      const ts = typeof parsed.ts === "string" ? parsed.ts : undefined;
+      const outer = JSON.parse(trimmed) as Record<string, unknown>;
+
+      // SSE envelope format: {"received_at":"...","line":"<raw JSONL>"}
+      // The server wraps each line to supply a wall-clock timestamp without
+      // modifying the on-disk JSONL schema.
+      if (typeof outer.received_at === "string" && typeof outer.line === "string") {
+        const receivedAt = outer.received_at;
+        const lineStr = outer.line;
+        if (lineStr.trim().startsWith("{")) {
+          try {
+            const parsed = JSON.parse(lineStr) as Record<string, unknown>;
+            const kind = kindFromRecord(parsed);
+            // Prefer the event's own ts (e.g. heartbeat has one); fall back to received_at.
+            const ts = typeof parsed.ts === "string" ? parsed.ts : receivedAt;
+            const summary =
+              kind === "heartbeat" ? summarizeHeartbeat(parsed) : summarizeClaudeEvent(parsed);
+            return { id, raw: lineStr, kind, ts, summary };
+          } catch {
+            // Inner line is not valid JSON; treat as plain text with received_at timestamp.
+            return { id, raw: lineStr, kind: "text", ts: receivedAt, summary: shortText(lineStr, 200) };
+          }
+        }
+        // Non-JSON inner line.
+        return { id, raw: lineStr, kind: "text", ts: receivedAt, summary: shortText(lineStr, 200) };
+      }
+
+      // Non-envelope JSON: parse directly (backward compatibility).
+      const kind = kindFromRecord(outer);
+      const ts = typeof outer.ts === "string" ? outer.ts : undefined;
       const summary =
-        kind === "heartbeat" ? summarizeHeartbeat(parsed) : summarizeClaudeEvent(parsed);
+        kind === "heartbeat" ? summarizeHeartbeat(outer) : summarizeClaudeEvent(outer);
       return { id, raw: trimmed, kind, ts, summary };
     } catch {
       // fall through to text handling
