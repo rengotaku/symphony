@@ -26,6 +26,21 @@ import (
 // keeping them in sync is part of the #76 spec.
 const codingInstallTokenMinTTL = 10 * time.Minute
 
+// NoPRCreatedPrepend is prepended to the prompt when the previous run failed
+// with cause "no_pr_created" and this is a retry (attempt >= 2). Exported so
+// tests can assert against the exact string without duplicating it.
+const NoPRCreatedPrepend = "前回の run では commit 忘れまたは PR 未作成で失敗しています。必ず `git commit` の後に `gh pr create` を実行してください。\n\n"
+
+// RunOptions configures optional per-run behaviour on top of the fixed
+// stream-json / sandbox pipeline.
+type RunOptions struct {
+	// Attempt is the 1-based attempt number. Zero is treated as 1 (first run).
+	Attempt int
+	// PrevCause is the cause of the immediately preceding run (empty if first run).
+	// Used to decide whether to prepend the no_pr_created reminder.
+	PrevCause string
+}
+
 // installTokenSource is the slice of bot.InstallationTokenSource the coding
 // flow actually consumes. Defining a local interface (rather than importing
 // the bot package) avoids the import cycle that would form if internal/bot
@@ -87,15 +102,19 @@ func (r *Runner) WithSessionLookup(s SessionLookup) *Runner {
 //  1. Classify issue type (skip / feat / fix / docs)
 //  2. Create worktree via `wt tree add`
 //  3. Fetch issue context (comments + related issues/PRs) into a temp file
-//  4. Render prompt from WORKFLOW.md
+//  4. Render prompt from WORKFLOW.md (with no_pr_created prepend when applicable)
 //  5. Start a per-item tinyproxy on an ephemeral port (isolated deny log)
 //  6. Run `claude -p` inside a bubblewrap sandbox with 30 min timeout
 //  7. Find and validate PR base (must be main, DL18)
 //  8. Post failure comment if run failed (DL10), including any proxy-denied FQDNs
 //
 // On failure the worktree is intentionally preserved (DL10).
-func (r *Runner) Run(ctx context.Context, item projects.Item) error {
-	slog.InfoContext(ctx, "runner start", "id", item.ID, "title", item.Title)
+func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) error {
+	attempt := opts.Attempt
+	if attempt <= 0 {
+		attempt = 1
+	}
+	slog.InfoContext(ctx, "runner start", "id", item.ID, "title", item.Title, "attempt", attempt)
 
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 
@@ -180,6 +199,11 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 	if err != nil {
 		r.postPreClaudeFailureComment(ctx, item, "prompt_render", err)
 		return fmt.Errorf("render prompt: %w", err)
+	}
+
+	// Prepend commit reminder when retrying after a no_pr_created failure.
+	if opts.PrevCause == string(killCauseNoPR) && attempt >= 2 {
+		prompt = NoPRCreatedPrepend + prompt
 	}
 
 	// 5. Start per-item tinyproxy. Ephemeral port + isolated log file so each
@@ -292,7 +316,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 	if runErr != nil {
 		slog.ErrorContext(ctx, "claude failed", "id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", logPath)
 		r.postFailureComment(ctx, item, res.exitCode, res.cause, res.rateLimitWaits, res.modifiedFiles)
-		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", worktreePath, runErr)
+		r.recordRun(ctx, item, taskType, res, attempt, startedAt, finishedAt, "", worktreePath, runErr)
 		return runErr
 	}
 
@@ -304,7 +328,9 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		noPRErr := fmt.Errorf("no PR created after run")
 		slog.ErrorContext(ctx, "no PR found after run", "id", item.ID)
 		r.postFailureComment(ctx, item, 1, killCauseNoPR, res.rateLimitWaits, res.modifiedFiles)
-		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", worktreePath, noPRErr)
+		noPRRes := res
+		noPRRes.cause = killCauseNoPR
+		r.recordRun(ctx, item, taskType, noPRRes, attempt, startedAt, finishedAt, "", worktreePath, noPRErr)
 		return noPRErr
 	}
 
@@ -312,7 +338,9 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		closePR(ctx, prURL)
 		slog.ErrorContext(ctx, "invalid PR base, closed PR", "url", prURL, "error", validateErr)
 		r.postFailureComment(ctx, item, 1, killCauseRuntime, res.rateLimitWaits, res.modifiedFiles)
-		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, worktreePath, validateErr)
+		rtRes := res
+		rtRes.cause = killCauseRuntime
+		r.recordRun(ctx, item, taskType, rtRes, attempt, startedAt, finishedAt, prURL, worktreePath, validateErr)
 		return validateErr
 	}
 	slog.InfoContext(ctx, "PR created", "url", prURL)
@@ -325,7 +353,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 			"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。")
 	}
 
-	r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, worktreePath, nil)
+	r.recordRun(ctx, item, taskType, res, attempt, startedAt, finishedAt, prURL, worktreePath, nil)
 	slog.InfoContext(ctx, "runner finished", "id", item.ID, "pr", prURL)
 	return nil
 }
@@ -367,6 +395,7 @@ func (r *Runner) recordRun(
 	item projects.Item,
 	taskType workflow.TaskType,
 	res claudeOutput,
+	attempt int,
 	startedAt, finishedAt time.Time,
 	prURL string,
 	worktreePath string,
@@ -381,18 +410,35 @@ func (r *Runner) recordRun(
 		status = "Failed"
 	}
 
+	// Derive RateLimitResetAt from the last rejected rate-limit event.
+	var rateLimitResetAt int64
+	if res.cause == killCauseRateLimitExceeded {
+		for _, w := range res.rateLimitWaits {
+			if w.Status == "rejected" && w.ResetsAt.Unix() > rateLimitResetAt {
+				rateLimitResetAt = w.ResetsAt.Unix()
+			}
+		}
+	}
+
+	if attempt <= 0 {
+		attempt = 1
+	}
 	rec := metrics.RunRecord{
-		ItemID:       item.ID,
-		IssueURL:     item.URL,
-		Repo:         item.NameWithOwner,
-		IssueKind:    string(taskType),
-		Model:        claudeModel,
-		RawResponse:  res.rawResponse,
-		ExitCode:     res.exitCode,
-		Status:       status,
-		StartedAt:    startedAt,
-		FinishedAt:   finishedAt,
-		WorktreePath: worktreePath,
+		ItemID:           item.ID,
+		IssueURL:         item.URL,
+		Repo:             item.NameWithOwner,
+		IssueKind:        string(taskType),
+		Model:            claudeModel,
+		RawResponse:      res.rawResponse,
+		ExitCode:         res.exitCode,
+		Status:           status,
+		StartedAt:        startedAt,
+		FinishedAt:       finishedAt,
+		WorktreePath:     worktreePath,
+		Cause:            string(res.cause),
+		Attempt:          attempt,
+		IsRetry:          attempt > 1,
+		RateLimitResetAt: rateLimitResetAt,
 	}
 
 	if err := r.recorder.Record(ctx, rec); err != nil {

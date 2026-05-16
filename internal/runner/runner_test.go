@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -9,6 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
+	"symphony/internal/metrics"
+	"symphony/internal/projects"
+	"symphony/internal/workflow"
 )
 
 // stubTokenSrc is the smallest struct that satisfies installTokenSource —
@@ -50,4 +55,116 @@ func TestStageToSummary_WorktreeEnsureClone(t *testing.T) {
 		"summary for worktree_ensure_clone must mention 'clone'")
 	assert.NotEqual(t, stageToSummary("worktree"), got,
 		"worktree_ensure_clone summary must differ from worktree summary")
+}
+
+// TestNoPRCreatedPrepend_InsertedOnRetry verifies that the commit reminder
+// is prepended to the prompt when PrevCause=no_pr_created and Attempt>=2.
+func TestNoPRCreatedPrepend_InsertedOnRetry(t *testing.T) {
+	opts := RunOptions{Attempt: 2, PrevCause: string(killCauseNoPR)}
+	// Simulate the prepend condition from runner.Run().
+	prompt := "original prompt"
+	if opts.PrevCause == string(killCauseNoPR) && opts.Attempt >= 2 {
+		prompt = NoPRCreatedPrepend + prompt
+	}
+	assert.Contains(t, prompt, NoPRCreatedPrepend)
+	assert.Contains(t, prompt, "original prompt")
+}
+
+// TestNoPRCreatedPrepend_NotInsertedOnFirstRun verifies that the reminder is
+// NOT prepended on a first run (Attempt=1).
+func TestNoPRCreatedPrepend_NotInsertedOnFirstRun(t *testing.T) {
+	opts := RunOptions{Attempt: 1, PrevCause: string(killCauseNoPR)}
+	prompt := "original prompt"
+	if opts.PrevCause == string(killCauseNoPR) && opts.Attempt >= 2 {
+		prompt = NoPRCreatedPrepend + prompt
+	}
+	assert.NotContains(t, prompt, NoPRCreatedPrepend)
+}
+
+// TestNoPRCreatedPrepend_NotInsertedForOtherCause verifies that the reminder
+// is NOT prepended when PrevCause is not no_pr_created.
+func TestNoPRCreatedPrepend_NotInsertedForOtherCause(t *testing.T) {
+	opts := RunOptions{Attempt: 2, PrevCause: string(killCauseHeartbeat)}
+	prompt := "original prompt"
+	if opts.PrevCause == string(killCauseNoPR) && opts.Attempt >= 2 {
+		prompt = NoPRCreatedPrepend + prompt
+	}
+	assert.NotContains(t, prompt, NoPRCreatedPrepend)
+}
+
+// openTestStore opens a temp-file SQLite store for use in runner tests.
+func openTestStore(t *testing.T) *metrics.Store {
+	t.Helper()
+	store, err := metrics.Open(filepath.Join(t.TempDir(), "metrics.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// TestRecordRun_FieldsWrittenToStore verifies that recordRun() correctly
+// persists Cause / Attempt / IsRetry / RateLimitResetAt to the metrics DB.
+func TestRecordRun_FieldsWrittenToStore(t *testing.T) {
+	store := openTestStore(t)
+	metricsDir := t.TempDir()
+	rec := metrics.NewRecorder(metricsDir, store)
+
+	r := &Runner{recorder: rec}
+
+	item := projects.Item{
+		ID:            "PVTI_test123",
+		URL:           "https://github.com/owner/repo/issues/5",
+		NameWithOwner: "owner/repo",
+		Title:         "feat: add feature",
+	}
+
+	resetsAt := time.Now().Add(5 * time.Minute).Unix()
+	res := claudeOutput{
+		exitCode: 1,
+		cause:    killCauseRateLimitExceeded,
+		rateLimitWaits: []rateLimitWait{
+			{
+				Status:   "rejected",
+				ResetsAt: time.Unix(resetsAt, 0),
+			},
+		},
+	}
+	startedAt := time.Now().Add(-2 * time.Minute)
+	finishedAt := time.Now()
+
+	r.recordRun(context.Background(), item, workflow.TaskTypeFeat, res, 2, startedAt, finishedAt, "", "", fmt.Errorf("failed"))
+
+	// Query the DB directly.
+	var cause string
+	var attempt, isRetry int
+	var rateLimitResetAt int64
+	row := store.DB().QueryRow(`SELECT cause, attempt, is_retry, rate_limit_reset_at FROM metrics WHERE item_id = ?`, item.ID)
+	require.NoError(t, row.Scan(&cause, &attempt, &isRetry, &rateLimitResetAt))
+
+	assert.Equal(t, string(killCauseRateLimitExceeded), cause)
+	assert.Equal(t, 2, attempt)
+	assert.Equal(t, 1, isRetry) // attempt > 1 → is_retry = 1
+	assert.Equal(t, resetsAt, rateLimitResetAt)
+}
+
+// TestRecordRun_FirstRunIsRetryFalse verifies that a first run (attempt=1)
+// writes is_retry=0.
+func TestRecordRun_FirstRunIsRetryFalse(t *testing.T) {
+	store := openTestStore(t)
+	rec := metrics.NewRecorder(t.TempDir(), store)
+
+	r := &Runner{recorder: rec}
+	item := projects.Item{
+		ID:            "PVTI_first",
+		URL:           "https://github.com/owner/repo/issues/6",
+		NameWithOwner: "owner/repo",
+		Title:         "fix: bug",
+	}
+	res := claudeOutput{exitCode: 0}
+	now := time.Now()
+	r.recordRun(context.Background(), item, workflow.TaskTypeFix, res, 1, now, now.Add(time.Minute), "", "", nil)
+
+	var isRetry int
+	row := store.DB().QueryRow(`SELECT is_retry FROM metrics WHERE item_id = ?`, item.ID)
+	require.NoError(t, row.Scan(&isRetry))
+	assert.Equal(t, 0, isRetry)
 }

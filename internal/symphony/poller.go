@@ -10,6 +10,8 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/projects"
+	"symphony/internal/runner"
+	"symphony/internal/runner/retry"
 )
 
 // ProjectClient abstracts GitHub Projects v2 operations for testability.
@@ -20,20 +22,28 @@ type ProjectClient interface {
 
 // Poller polls GitHub Projects v2 and dispatches ready items to the runner.
 type Poller struct {
-	client ProjectClient
-	runner Runner
-	state  *State
-	cfg    *config.Config
-	wg     sync.WaitGroup
+	client    ProjectClient
+	runner    Runner
+	state     *State
+	cfg       *config.Config
+	wg        sync.WaitGroup
+	scheduler *retry.Scheduler // nil means retry polling is disabled
 }
 
-func NewPoller(client ProjectClient, runner Runner, state *State, cfg *config.Config) *Poller {
+func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config) *Poller {
 	return &Poller{
 		client: client,
-		runner: runner,
+		runner: r,
 		state:  state,
 		cfg:    cfg,
 	}
+}
+
+// WithScheduler wires the retry scheduler so the poller also processes Failed
+// items and re-queues eligible ones as Ready.
+func (p *Poller) WithScheduler(s *retry.Scheduler) *Poller {
+	p.scheduler = s
+	return p
 }
 
 // Run starts the polling loop and blocks until ctx is cancelled.
@@ -66,6 +76,13 @@ func (p *Poller) Run(ctx context.Context) error {
 // poll fetches Ready items and dispatches any not yet in-progress.
 // Decision Log 20: max concurrent = 1.
 func (p *Poller) poll(ctx context.Context) error {
+	// Re-queue Failed items that are eligible for auto retry.
+	if p.scheduler != nil {
+		if err := p.processFailedForRetry(ctx); err != nil {
+			slog.ErrorContext(ctx, "retry re-queue error", "error", err)
+		}
+	}
+
 	items, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusReady)
 	if err != nil {
 		return fmt.Errorf("fetch ready items: %w", err)
@@ -88,20 +105,63 @@ func (p *Poller) poll(ctx context.Context) error {
 			continue
 		}
 
+		opts := p.resolveRunOptions(ctx, item.ID)
 		p.wg.Add(1)
-		go p.runItem(ctx, item)
+		go p.runItem(ctx, item, opts)
 	}
 	return nil
+}
+
+// processFailedForRetry fetches Failed items and transitions eligible ones to Ready.
+func (p *Poller) processFailedForRetry(ctx context.Context) error {
+	failedItems, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusFailed)
+	if err != nil {
+		return fmt.Errorf("fetch failed items: %w", err)
+	}
+
+	now := time.Now()
+	for _, item := range failedItems {
+		decision, err := p.scheduler.DecideRetry(ctx, item.ID, now)
+		if err != nil {
+			slog.ErrorContext(ctx, "retry decision error", "item", item.ID, "error", err)
+			continue
+		}
+		if !decision.ShouldRetry {
+			slog.DebugContext(ctx, "retry denied", "item", item.ID, "reason", decision.DenyReason)
+			continue
+		}
+		if now.Before(decision.NextRetryAt) {
+			slog.DebugContext(ctx, "retry not yet due", "item", item.ID,
+				"nextRetryAt", decision.NextRetryAt.Format(time.RFC3339))
+			continue
+		}
+		slog.InfoContext(ctx, "re-queuing failed item for auto retry",
+			"item", item.ID, "cause", decision.PrevCause, "nextAttempt", decision.NextAttempt)
+		if updateErr := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusReady); updateErr != nil {
+			slog.ErrorContext(ctx, "failed to re-queue item", "item", item.ID, "error", updateErr)
+		}
+	}
+	return nil
+}
+
+// resolveRunOptions computes RunOptions for the next execution of itemID.
+// Falls back to first-run defaults if the scheduler is not wired or lookup fails.
+func (p *Poller) resolveRunOptions(ctx context.Context, itemID string) runner.RunOptions {
+	if p.scheduler == nil {
+		return runner.RunOptions{Attempt: 1}
+	}
+	prevCause, nextAttempt := p.scheduler.NextRunOptions(ctx, itemID)
+	return runner.RunOptions{Attempt: nextAttempt, PrevCause: prevCause}
 }
 
 // runItem executes the runner for one item, updating GitHub status on completion.
 // A 30-second shutdown context ensures the final status write lands even after the
 // main context is cancelled.
-func (p *Poller) runItem(ctx context.Context, item projects.Item) {
+func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.RunOptions) {
 	defer p.wg.Done()
 	defer p.state.Release(item.ID)
 
-	runErr := p.runner.Run(ctx, item)
+	runErr := p.runner.Run(ctx, item, opts)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -121,7 +181,7 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item) {
 }
 
 // Once fetches Ready items and optionally processes them. With dryRun=true it only lists.
-func Once(ctx context.Context, client ProjectClient, cfg *config.Config, runner Runner, dryRun bool) ([]projects.Item, error) {
+func Once(ctx context.Context, client ProjectClient, cfg *config.Config, r Runner, dryRun bool) ([]projects.Item, error) {
 	items, err := client.FetchItems(ctx, cfg.ProjectID, config.StatusReady)
 	if err != nil {
 		return nil, fmt.Errorf("fetch ready items: %w", err)
@@ -138,7 +198,7 @@ func Once(ctx context.Context, client ProjectClient, cfg *config.Config, runner 
 		return items, fmt.Errorf("update status: %w", err)
 	}
 
-	runErr := runner.Run(ctx, item)
+	runErr := r.Run(ctx, item, runner.RunOptions{Attempt: 1})
 	if runErr != nil {
 		updateErr := client.UpdateStatus(ctx, cfg.ProjectID, item.ID, cfg.StatusFieldID, config.StatusFailed)
 		return items, errors.Join(fmt.Errorf("runner: %w", runErr), updateErr)

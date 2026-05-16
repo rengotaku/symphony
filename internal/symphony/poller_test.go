@@ -3,6 +3,7 @@ package symphony
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,12 +11,16 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
+	"symphony/internal/metrics"
 	"symphony/internal/projects"
+	"symphony/internal/runner"
+	"symphony/internal/runner/retry"
 )
 
 // mockClient implements ProjectClient for testing.
 type mockClient struct {
 	items         []projects.Item
+	failedItems   []projects.Item
 	updateHistory []updateCall
 	fetchErr      error
 	updateErr     error
@@ -26,8 +31,17 @@ type updateCall struct {
 	optionID string
 }
 
-func (m *mockClient) FetchItems(_ context.Context, _ string, _ ...string) ([]projects.Item, error) {
-	return m.items, m.fetchErr
+func (m *mockClient) FetchItems(_ context.Context, _ string, filterIDs ...string) ([]projects.Item, error) {
+	if m.fetchErr != nil {
+		return nil, m.fetchErr
+	}
+	// Return failed items when StatusFailed is requested, ready items otherwise.
+	for _, id := range filterIDs {
+		if id == config.StatusFailed {
+			return m.failedItems, nil
+		}
+	}
+	return m.items, nil
 }
 
 func (m *mockClient) UpdateStatus(_ context.Context, _, itemID, _, optionID string) error {
@@ -35,14 +49,19 @@ func (m *mockClient) UpdateStatus(_ context.Context, _, itemID, _, optionID stri
 	return m.updateErr
 }
 
-// mockRunner records Run calls.
+// mockRunner records Run calls including the RunOptions.
 type mockRunner struct {
-	called []string
-	err    error
+	calls []runCall
+	err   error
 }
 
-func (r *mockRunner) Run(_ context.Context, item projects.Item) error {
-	r.called = append(r.called, item.ID)
+type runCall struct {
+	itemID  string
+	attempt int
+}
+
+func (r *mockRunner) Run(_ context.Context, item projects.Item, opts runner.RunOptions) error {
+	r.calls = append(r.calls, runCall{itemID: item.ID, attempt: opts.Attempt})
 	return r.err
 }
 
@@ -55,6 +74,33 @@ func testConfig() *config.Config {
 	}
 }
 
+func openTestStore(t *testing.T) *metrics.Store {
+	t.Helper()
+	store, err := metrics.Open(filepath.Join(t.TempDir(), "metrics.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func insertFailedRun(t *testing.T, store *metrics.Store, itemID, cause string, attempt int) {
+	t.Helper()
+	row := metrics.Row{
+		ItemID:     itemID,
+		IssueURL:   "https://github.com/owner/repo/issues/1",
+		Repo:       "owner/repo",
+		IssueKind:  "feat",
+		Model:      "claude-sonnet-4-6",
+		ExitCode:   1,
+		Status:     "Failed",
+		StartedAt:  time.Now().Add(-time.Hour).Format(time.RFC3339),
+		FinishedAt: time.Now().Add(-time.Hour + time.Minute).Format(time.RFC3339),
+		Cause:      cause,
+		Attempt:    attempt,
+		IsRetry:    attempt > 1,
+	}
+	require.NoError(t, store.Insert(context.Background(), row))
+}
+
 func TestOnce_DryRun_ListsItems(t *testing.T) {
 	client := &mockClient{
 		items: []projects.Item{
@@ -62,14 +108,14 @@ func TestOnce_DryRun_ListsItems(t *testing.T) {
 			{ID: "item2", URL: "https://github.com/owner2/repo2/issues/2", Title: "Add feature"},
 		},
 	}
-	runner := &mockRunner{}
+	r := &mockRunner{}
 
-	items, err := Once(context.Background(), client, testConfig(), runner, true)
+	items, err := Once(context.Background(), client, testConfig(), r, true)
 
 	require.NoError(t, err)
 	assert.Len(t, items, 2)
 	assert.Empty(t, client.updateHistory, "dry-run must not update status")
-	assert.Empty(t, runner.called, "dry-run must not invoke runner")
+	assert.Empty(t, r.calls, "dry-run must not invoke runner")
 }
 
 func TestOnce_ProcessesFirstItem(t *testing.T) {
@@ -78,23 +124,25 @@ func TestOnce_ProcessesFirstItem(t *testing.T) {
 			{ID: "item1", URL: "https://github.com/owner/repo/issues/1", Title: "Fix bug"},
 		},
 	}
-	runner := &mockRunner{}
+	r := &mockRunner{}
 
-	items, err := Once(context.Background(), client, testConfig(), runner, false)
+	items, err := Once(context.Background(), client, testConfig(), r, false)
 
 	require.NoError(t, err)
 	assert.Len(t, items, 1)
 	require.Len(t, client.updateHistory, 2)
 	assert.Equal(t, config.StatusInProgress, client.updateHistory[0].optionID)
 	assert.Equal(t, config.StatusInReview, client.updateHistory[1].optionID)
-	assert.Equal(t, []string{"item1"}, runner.called)
+	require.Len(t, r.calls, 1)
+	assert.Equal(t, "item1", r.calls[0].itemID)
+	assert.Equal(t, 1, r.calls[0].attempt)
 }
 
 func TestOnce_NoItems(t *testing.T) {
 	client := &mockClient{items: []projects.Item{}}
-	runner := &mockRunner{}
+	r := &mockRunner{}
 
-	items, err := Once(context.Background(), client, testConfig(), runner, false)
+	items, err := Once(context.Background(), client, testConfig(), r, false)
 
 	require.NoError(t, err)
 	assert.Empty(t, items)
@@ -107,9 +155,9 @@ func TestOnce_RunnerFailure_SetsStatusFailed(t *testing.T) {
 			{ID: "item1", URL: "https://github.com/owner/repo/issues/1", Title: "Broken task"},
 		},
 	}
-	runner := &mockRunner{err: errors.New("claude crashed")}
+	r := &mockRunner{err: errors.New("claude crashed")}
 
-	_, err := Once(context.Background(), client, testConfig(), runner, false)
+	_, err := Once(context.Background(), client, testConfig(), r, false)
 
 	assert.Error(t, err)
 	require.Len(t, client.updateHistory, 2)
@@ -125,9 +173,9 @@ func TestPoller_MultiRepoItems(t *testing.T) {
 			{ID: "item2", URL: "https://github.com/owner/repo-b/issues/20", NameWithOwner: "owner/repo-b", Number: 20, Title: "task-b"},
 		},
 	}
-	runner := &mockRunner{}
+	r := &mockRunner{}
 
-	items, err := Once(context.Background(), client, testConfig(), runner, true)
+	items, err := Once(context.Background(), client, testConfig(), r, true)
 
 	require.NoError(t, err)
 	assert.Len(t, items, 2)
@@ -150,10 +198,10 @@ func TestPoller_MaxConcurrency(t *testing.T) {
 	}
 
 	blockCh := make(chan struct{})
-	runner := &blockingRunner{dispatched: dispatched, blockCh: blockCh}
+	r := &blockingRunner{dispatched: dispatched, blockCh: blockCh}
 	state := NewState()
 	cfg := testConfig()
-	poller := NewPoller(client, runner, state, cfg)
+	poller := NewPoller(client, r, state, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -183,8 +231,126 @@ type blockingRunner struct {
 	blockCh    <-chan struct{}
 }
 
-func (r *blockingRunner) Run(_ context.Context, item projects.Item) error {
+func (r *blockingRunner) Run(_ context.Context, item projects.Item, _ runner.RunOptions) error {
 	r.dispatched <- item.ID
 	<-r.blockCh
 	return nil
+}
+
+// TestPoller_Retry_AutoCause_ReQueues verifies that a Failed item with an auto
+// cause (heartbeat_killed) is transitioned to Ready on the next poll cycle.
+func TestPoller_Retry_AutoCause_ReQueues(t *testing.T) {
+	store := openTestStore(t)
+	insertFailedRun(t, store, "item-auto", "heartbeat_killed", 1)
+
+	sched := retry.NewScheduler(store, config.RunnerRetry{
+		MaxAttempts:  2,
+		WindowSecs:   86400,
+		MaxPerWindow: 4,
+	})
+
+	client := &mockClient{
+		failedItems: []projects.Item{
+			{ID: "item-auto", URL: "https://github.com/owner/repo/issues/1", Title: "task"},
+		},
+	}
+	r := &mockRunner{}
+	poller := NewPoller(client, r, NewState(), testConfig()).WithScheduler(sched)
+
+	err := poller.processFailedForRetry(context.Background())
+	require.NoError(t, err)
+
+	// Should have re-queued (transitioned to Ready).
+	require.Len(t, client.updateHistory, 1)
+	assert.Equal(t, "item-auto", client.updateHistory[0].itemID)
+	assert.Equal(t, config.StatusReady, client.updateHistory[0].optionID)
+}
+
+// TestPoller_Retry_MentionCause_NoReQueue verifies that a Failed item with a
+// mention cause (no_pr_created) is NOT automatically re-queued.
+func TestPoller_Retry_MentionCause_NoReQueue(t *testing.T) {
+	store := openTestStore(t)
+	insertFailedRun(t, store, "item-mention", "no_pr_created", 1)
+
+	sched := retry.NewScheduler(store, config.RunnerRetry{
+		MaxAttempts:  2,
+		WindowSecs:   86400,
+		MaxPerWindow: 4,
+	})
+
+	client := &mockClient{
+		failedItems: []projects.Item{
+			{ID: "item-mention", URL: "https://github.com/owner/repo/issues/2", Title: "task"},
+		},
+	}
+	poller := NewPoller(client, &mockRunner{}, NewState(), testConfig()).WithScheduler(sched)
+
+	err := poller.processFailedForRetry(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, client.updateHistory, "mention cause must not be auto re-queued")
+}
+
+// TestPoller_Retry_NextRetryAt_NotYetDue verifies that a Failed item whose
+// NextRetryAt is in the future is NOT re-queued on this poll cycle.
+func TestPoller_Retry_NextRetryAt_NotYetDue(t *testing.T) {
+	store := openTestStore(t)
+
+	// Insert a rate_limit_exceeded run whose ResetsAt is 10 minutes in the future.
+	resetsAt := time.Now().Add(10 * time.Minute).Unix()
+	row := metrics.Row{
+		ItemID:           "item-rl",
+		IssueURL:         "https://github.com/owner/repo/issues/3",
+		Repo:             "owner/repo",
+		IssueKind:        "feat",
+		Model:            "claude-sonnet-4-6",
+		ExitCode:         1,
+		Status:           "Failed",
+		StartedAt:        time.Now().Add(-time.Hour).Format(time.RFC3339),
+		FinishedAt:       time.Now().Add(-time.Hour + time.Minute).Format(time.RFC3339),
+		Cause:            "rate_limit_exceeded",
+		Attempt:          1,
+		RateLimitResetAt: resetsAt,
+	}
+	require.NoError(t, store.Insert(context.Background(), row))
+
+	sched := retry.NewScheduler(store, config.RunnerRetry{
+		MaxAttempts:  2,
+		WindowSecs:   86400,
+		MaxPerWindow: 4,
+	})
+
+	client := &mockClient{
+		failedItems: []projects.Item{
+			{ID: "item-rl", URL: "https://github.com/owner/repo/issues/3", Title: "task"},
+		},
+	}
+	poller := NewPoller(client, &mockRunner{}, NewState(), testConfig()).WithScheduler(sched)
+
+	err := poller.processFailedForRetry(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, client.updateHistory, "item should not be re-queued before NextRetryAt")
+}
+
+// TestPoller_Retry_CapExceeded_NoReQueue verifies that a Failed item that has
+// exhausted max_attempts is NOT re-queued.
+func TestPoller_Retry_CapExceeded_NoReQueue(t *testing.T) {
+	store := openTestStore(t)
+	insertFailedRun(t, store, "item-cap", "heartbeat_killed", 2) // already at max_attempts=2
+
+	sched := retry.NewScheduler(store, config.RunnerRetry{
+		MaxAttempts:  2,
+		WindowSecs:   86400,
+		MaxPerWindow: 4,
+	})
+
+	client := &mockClient{
+		failedItems: []projects.Item{
+			{ID: "item-cap", URL: "https://github.com/owner/repo/issues/4", Title: "task"},
+		},
+	}
+	poller := NewPoller(client, &mockRunner{}, NewState(), testConfig()).WithScheduler(sched)
+
+	err := poller.processFailedForRetry(context.Background())
+	require.NoError(t, err)
+	assert.Empty(t, client.updateHistory, "capped item must not be re-queued")
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite" // SQLite ドライバ登録
 )
@@ -28,7 +29,11 @@ CREATE TABLE IF NOT EXISTS metrics (
     status TEXT NOT NULL,
     started_at TEXT NOT NULL,
     finished_at TEXT NOT NULL,
-    worktree_path TEXT NOT NULL DEFAULT ''
+    worktree_path TEXT NOT NULL DEFAULT '',
+    cause TEXT NOT NULL DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 1,
+    is_retry INTEGER NOT NULL DEFAULT 0,
+    rate_limit_reset_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_repo ON metrics(repo);
 CREATE INDEX IF NOT EXISTS idx_metrics_started_at ON metrics(started_at);
@@ -78,11 +83,15 @@ CREATE TABLE IF NOT EXISTS bot_quota (
 );
 `
 
-// metricsAlters migrates existing metrics tables that predate the worktree_path
-// column added in #92. SQLite's "duplicate column name" error is swallowed so
-// the migration is idempotent on already-upgraded databases.
+// metricsAlters migrates existing metrics tables. SQLite's "duplicate column
+// name" error is swallowed so each migration is idempotent on already-upgraded
+// databases.
 var metricsAlters = []string{
 	`ALTER TABLE metrics ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE metrics ADD COLUMN cause TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE metrics ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1`,
+	`ALTER TABLE metrics ADD COLUMN is_retry INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE metrics ADD COLUMN rate_limit_reset_at INTEGER NOT NULL DEFAULT 0`,
 }
 
 // botThreadsAlters migrates existing DBs that were created before columns
@@ -105,21 +114,25 @@ var botThreadsAlters = []string{
 
 // Row は metrics テーブルへの挿入データ。
 type Row struct {
-	ItemID       string
-	IssueURL     string
-	Repo         string
-	IssueKind    string
-	Model        string
-	InputTokens  int64
-	OutputTokens int64
-	CacheRead    int64
-	CacheWrite   int64
-	DurationSec  int64
-	ExitCode     int
-	Status       string
-	StartedAt    string
-	FinishedAt   string
-	WorktreePath string
+	ItemID           string
+	IssueURL         string
+	Repo             string
+	IssueKind        string
+	Model            string
+	InputTokens      int64
+	OutputTokens     int64
+	CacheRead        int64
+	CacheWrite       int64
+	DurationSec      int64
+	ExitCode         int
+	Status           string
+	StartedAt        string
+	FinishedAt       string
+	WorktreePath     string
+	Cause            string
+	Attempt          int
+	IsRetry          bool
+	RateLimitResetAt int64
 }
 
 // Filter は集計クエリの絞り込み条件。
@@ -225,22 +238,55 @@ func (s *Store) DB() *sql.DB {
 
 // Insert は1行を metrics テーブルに追加する。
 func (s *Store) Insert(ctx context.Context, row Row) error {
+	isRetryInt := 0
+	if row.IsRetry {
+		isRetryInt = 1
+	}
 	const q = `
 INSERT INTO metrics
     (item_id, issue_url, repo, issue_kind, model,
      input_tokens, output_tokens, cache_read, cache_write,
-     duration_sec, exit_code, status, started_at, finished_at, worktree_path)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     duration_sec, exit_code, status, started_at, finished_at, worktree_path,
+     cause, attempt, is_retry, rate_limit_reset_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.db.ExecContext(ctx, q,
 		row.ItemID, row.IssueURL, row.Repo, row.IssueKind, row.Model,
 		row.InputTokens, row.OutputTokens, row.CacheRead, row.CacheWrite,
 		row.DurationSec, row.ExitCode, row.Status, row.StartedAt, row.FinishedAt,
 		row.WorktreePath,
+		row.Cause, row.Attempt, isRetryInt, row.RateLimitResetAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert metrics row: %w", err)
 	}
 	return nil
+}
+
+// LastRunForItem は指定 item の最新 run の cause / attempt / rate_limit_reset_at /
+// finished_at を返す。レコードがなければゼロ値と nil error を返す。
+func (s *Store) LastRunForItem(ctx context.Context, itemID string) (cause string, attempt int, rateLimitResetAt int64, finishedAt time.Time, err error) {
+	const q = `SELECT cause, attempt, rate_limit_reset_at, finished_at FROM metrics WHERE item_id = ? ORDER BY started_at DESC LIMIT 1`
+	row := s.db.QueryRowContext(ctx, q, itemID)
+	var finishedAtStr string
+	err = row.Scan(&cause, &attempt, &rateLimitResetAt, &finishedAtStr)
+	if err == sql.ErrNoRows {
+		return "", 0, 0, time.Time{}, nil
+	}
+	if err != nil {
+		return
+	}
+	finishedAt, _ = time.Parse(time.RFC3339, finishedAtStr)
+	return
+}
+
+// CountRunsInWindow は指定 item の since 以降の run 数を返す。
+func (s *Store) CountRunsInWindow(ctx context.Context, itemID string, since time.Time) (int, error) {
+	const q = `SELECT COUNT(*) FROM metrics WHERE item_id = ? AND started_at >= ?`
+	var n int
+	if err := s.db.QueryRowContext(ctx, q, itemID, since.Format(time.RFC3339)).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count runs in window: %w", err)
+	}
+	return n, nil
 }
 
 // whereClause は Filter から WHERE 句とバインド引数を生成する。
