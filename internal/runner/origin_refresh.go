@@ -50,4 +50,3 @@ func RefreshMainOriginToken(ctx context.Context, workspaceDir, owner, repo, toke
 	}
 	return nil
 }
-
