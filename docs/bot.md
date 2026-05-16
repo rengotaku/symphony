@@ -155,7 +155,8 @@ Each Issue has exactly one worktree on disk, shared across both the bot
 (Project v2 dispatch). The directory is named
 `<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>` and is created on
 first contact with the Issue — whichever path (bot or flow) runs first
-calls `wt tree add --issue <url>`; subsequent runs reuse it.
+calls `worktree.AddIssueWorktree` (in-process; see #102 below);
+subsequent runs reuse it.
 
 The two execution paths cooperate on a single Claude conversation:
 
@@ -179,9 +180,9 @@ context.
 
 | Mode      | Worktree path                                         | Worktree resolution             |
 |-----------|-------------------------------------------------------|---------------------------------|
-| Issue Ops | `<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>`    | Glob the workspace first; on miss, `wt tree add --issue <issue url>` (NOT idempotent — never call twice for the same Issue). Branch is `feat/issue-<N>-<hash>` cut off `main` HEAD. |
+| Issue Ops | `<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>`    | Glob the workspace first; on miss, `worktree.AddIssueWorktree` (in-process, NOT idempotent — never call twice for the same Issue). Branch is `feat/issue-<N>-<hash>` cut off `main` HEAD. |
 | PR Ops    | `<workspace>/<repo>/<repo>--feat-issue-<N>-*`         | Same worktree as Issue Ops. The bot does NOT spawn a parallel worktree for an in-flight PR (#19 やってはいけないこと #1). When several `feat-issue-<N>-*` worktrees exist (e.g. a stale closed PR's tree is still on disk), the most-recently-modified one wins. |
-| Flow run  | `<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>`    | Same path. The flow runner calls the same `runner.AddWorktree` shared with the bot. |
+| Flow run  | `<workspace>/<repo>/<repo>--feat-issue-<N>-<hash>`    | Same path. The flow runner calls the same `worktree.AddIssueWorktree` shared with the bot. |
 
 A status transition (`Backlog → In Review`) no longer bypasses the
 cache: the worktree is the same on both sides of the transition. The
@@ -354,6 +355,26 @@ The installation token is **never persisted** (no SQLite row, no on-disk
 cache). Runs that outlive the freshly-minted token's TTL rely on the
 snapshot at sandbox launch — the 10-minute floor is the only freshness
 guarantee, no mid-run refresh.
+
+### Worktree create / fetch (#102)
+
+Worktree clone and the `/codereset` `git fetch origin <base>` step
+both run inside the daemon process via the `internal/worktree`
+package. The installation token rides as
+`http.extraHeader: Authorization: Basic <b64(x-access-token:<token>)>`
+sourced from a per-call temporary git config file (mode 0600,
+`defer os.Remove`). The temp file is wired in via
+`GIT_CONFIG_GLOBAL=<tmp>` plus `GIT_CONFIG_SYSTEM=/dev/null` so neither
+the host's user config nor system config can interfere with the
+auth header. The `origin` remote URL is the clean
+`https://github.com/<owner>/<repo>.git` — the token is **never**
+written into the remote URL or persisted to disk. SSH-origin
+deployments are unaffected because the package only touches
+`https://github.com/...` URLs; an SSH `origin` keeps its existing
+key-based auth path. The standalone `wt` binary is still usable for
+manual operations (`wt tree add`, `wt tree list`) — symphony just no
+longer shells out to it. The interim #101 token-bake step
+(`origin_refresh.go`) was removed in #102.
 
 > **#30 follow-up:** PR Ops also needs the streaming watchdog from the
 > coding runner (`internal/runner/claude.go`) to tolerate long Edit/Bash

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
+	"symphony/internal/worktree"
 )
 
 // fakeWorktreeStore reuses the SessionStore fake's surface; the
@@ -18,36 +19,37 @@ import (
 func newFakeWorktreeStore() *fakeSessionStore { return newFakeSessionStore() }
 
 // TestWorktreeManager_BacklogCreatesNewWorktreeOnce verifies the #89
-// "1 issue = 1 worktree" contract: the first Backlog resolution shells out
-// to wt (under the feat/issue-N-<hash> convention shared with the flow
-// runner), and subsequent calls return the cached path without re-invoking
-// wt — `wt tree add` is not idempotent, so a second call would otherwise
-// produce a duplicate `feat/issue-N-<another-hash>` directory.
+// "1 issue = 1 worktree" contract: the first Backlog resolution invokes
+// the WorktreeAdder (which, after #102, is internal/worktree.AddIssueWorktree
+// in production — not the wt binary), and subsequent calls return the
+// cached path without re-invoking the adder. AddIssueWorktree is not
+// idempotent, so a second call would otherwise produce a duplicate
+// `feat/issue-N-<another-hash>` directory.
 func TestWorktreeManager_BacklogCreatesNewWorktreeOnce(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 	addCalls := 0
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, issueURL, home string) (string, string, error) {
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(_ context.Context, opts worktree.AddOptions) (string, string, error) {
 		addCalls++
-		assert.Equal(t, "https://github.com/owner/myrepo/issues/1", issueURL)
-		assert.Equal(t, tmp, home)
-		// Simulate wt's output by creating the worktree dir under the
-		// unified feat/issue-N-<hash> naming.
+		assert.Equal(t, "https://github.com/owner/myrepo/issues/1", opts.IssueURL)
+		assert.Equal(t, workspaceDir, opts.WorkspaceDir)
+		assert.Equal(t, "install-token-xyz", opts.Token, "manager must forward the dispatcher's installation token")
 		branch := "feat/issue-1-deadbeef"
-		path := filepath.Join(tmp, "Workspace", "myrepo", "myrepo--"+sanitize(branch))
+		path := filepath.Join(workspaceDir, "myrepo", "myrepo--"+sanitize(branch))
 		require.NoError(t, os.MkdirAll(path, 0o700))
 		return path, branch, nil
 	})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 1}
-	got1, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	got1, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "install-token-xyz")
 	require.NoError(t, err)
 
-	got2, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	got2, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "install-token-xyz")
 	require.NoError(t, err)
 
 	assert.Equal(t, got1, got2, "second call must return cached path")
-	assert.Equal(t, 1, addCalls, "wt must be invoked exactly once")
+	assert.Equal(t, 1, addCalls, "adder must be invoked exactly once")
 	assert.Contains(t, got1, "myrepo--feat-issue-1-", "naming convention violated: %q", got1)
 
 	saved := store.state[key.String()]
@@ -58,41 +60,43 @@ func TestWorktreeManager_BacklogCreatesNewWorktreeOnce(t *testing.T) {
 // TestWorktreeManager_BacklogReusesExistingWorktree verifies the glob-first
 // behavior under #89: if symphony's flow runner (or an earlier bot mention)
 // already created `<repo>--feat-issue-<N>-*`, a fresh Backlog mention must
-// reuse it instead of asking wt to create yet another worktree.
+// reuse it instead of asking the adder to create yet another worktree.
 func TestWorktreeManager_BacklogReusesExistingWorktree(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
-	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	repoDir := filepath.Join(workspaceDir, "myrepo")
 	existing := filepath.Join(repoDir, "myrepo--feat-issue-3-cafebabe")
 	require.NoError(t, os.MkdirAll(existing, 0o700))
 
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string) (string, string, error) {
-		t.Fatalf("must NOT shell out to wt when a feat/issue-<N>-* worktree already exists")
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
+		t.Fatalf("must NOT call the adder when a feat/issue-<N>-* worktree already exists")
 		return "", "", nil
 	})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 3}
-	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
 	require.NoError(t, err)
 	assert.Equal(t, existing, got)
 }
 
 func TestWorktreeManager_InReviewReusesSymphonyWorktree(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 
 	// Pre-create a symphony-style worktree so the manager finds it.
-	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	repoDir := filepath.Join(workspaceDir, "myrepo")
 	wt := filepath.Join(repoDir, "myrepo--feat-issue-2-deadbeef")
 	require.NoError(t, os.MkdirAll(wt, 0o700))
 
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string) (string, string, error) {
-		t.Fatalf("In Review must NOT shell out to wt; would have created a duplicate worktree")
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
+		t.Fatalf("In Review must NOT call the adder; would have created a duplicate worktree")
 		return "", "", nil
 	})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 2}
-	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 99)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 99, "")
 	require.NoError(t, err)
 	assert.Equal(t, wt, got)
 
@@ -103,8 +107,9 @@ func TestWorktreeManager_InReviewReusesSymphonyWorktree(t *testing.T) {
 
 func TestWorktreeManager_InReviewPicksMostRecentMatch(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
-	repoDir := filepath.Join(tmp, "Workspace", "r")
+	repoDir := filepath.Join(workspaceDir, "r")
 	older := filepath.Join(repoDir, "r--feat-issue-5-aaaa1111")
 	newer := filepath.Join(repoDir, "r--feat-issue-5-bbbb2222")
 	require.NoError(t, os.MkdirAll(older, 0o700))
@@ -113,31 +118,34 @@ func TestWorktreeManager_InReviewPicksMostRecentMatch(t *testing.T) {
 	past := time.Now().Add(-1 * time.Hour)
 	require.NoError(t, os.Chtimes(older, past, past))
 
-	mgr := NewWorktreeManager(store, tmp)
-	got, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 5}, config.StatusInReview, 0)
+	mgr := NewWorktreeManager(store, workspaceDir)
+	got, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 5}, config.StatusInReview, 0, "")
 	require.NoError(t, err)
 	assert.Equal(t, newer, got, "newer worktree must win on mtime tie-break")
 }
 
 func TestWorktreeManager_InReviewMissingWorktreeIsError(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
-	mgr := NewWorktreeManager(store, tmp)
-	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 999}, config.StatusInReview, 0)
+	mgr := NewWorktreeManager(store, workspaceDir)
+	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 999}, config.StatusInReview, 0, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no symphony worktree")
 }
 
 func TestWorktreeManager_RejectsOtherStatuses(t *testing.T) {
 	tmp := t.TempDir()
-	mgr := NewWorktreeManager(newFakeWorktreeStore(), tmp)
-	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 1}, "Done", 0)
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	mgr := NewWorktreeManager(newFakeWorktreeStore(), workspaceDir)
+	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 1}, "Done", 0, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported status")
 }
 
 func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 	key := ThreadKey{NameWithOwner: "o/r", Number: 3}
 	store.state[key.String()] = ThreadState{
@@ -147,14 +155,14 @@ func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
 	}
 
 	addCalls := 0
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(_ context.Context, _, _ string) (string, string, error) {
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
 		addCalls++
 		path := filepath.Join(tmp, "fresh-worktree")
 		require.NoError(t, os.MkdirAll(path, 0o700))
 		return path, "feat/issue-3-fa11ed00", nil
 	})
 
-	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
 	require.NoError(t, err)
 	assert.Equal(t, 1, addCalls, "missing dir must trigger re-creation")
 	assert.NotEqual(t, "/non/existent", got)
@@ -166,10 +174,11 @@ func TestWorktreeManager_StaleCacheTriggersRecreate(t *testing.T) {
 // the cache-hit fast path simply updates the row's Status / PRNumber.
 func TestWorktreeManager_StatusTransitionReusesSameWorktree(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 7}
 
-	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	repoDir := filepath.Join(workspaceDir, "myrepo")
 	shared := filepath.Join(repoDir, "myrepo--feat-issue-7-cafebabe")
 	require.NoError(t, os.MkdirAll(shared, 0o700))
 
@@ -179,12 +188,12 @@ func TestWorktreeManager_StatusTransitionReusesSameWorktree(t *testing.T) {
 		Status:       config.StatusBacklog,
 	}
 
-	mgr := NewWorktreeManager(store, tmp).WithWtAdder(func(context.Context, string, string) (string, string, error) {
-		t.Fatalf("status transition must NOT shell out to wt (unified worktree)")
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
+		t.Fatalf("status transition must NOT call the adder (unified worktree)")
 		return "", "", nil
 	})
 
-	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42, "")
 	require.NoError(t, err)
 	assert.Equal(t, shared, got, "status transition must keep the same worktree")
 	saved := store.state[key.String()]
@@ -199,10 +208,11 @@ func TestWorktreeManager_StatusTransitionReusesSameWorktree(t *testing.T) {
 // NOT clear the session_id.
 func TestWorktreeManager_StatusTransitionPreservesSessionID(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 8}
 
-	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	repoDir := filepath.Join(workspaceDir, "myrepo")
 	shared := filepath.Join(repoDir, "myrepo--feat-issue-8-cafebabe")
 	require.NoError(t, os.MkdirAll(shared, 0o700))
 
@@ -213,8 +223,8 @@ func TestWorktreeManager_StatusTransitionPreservesSessionID(t *testing.T) {
 		SessionID:    "shared-uuid",
 	}
 
-	mgr := NewWorktreeManager(store, tmp)
-	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42)
+	mgr := NewWorktreeManager(store, workspaceDir)
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42, "")
 	require.NoError(t, err)
 	assert.Equal(t, shared, got)
 
@@ -229,10 +239,11 @@ func TestWorktreeManager_StatusTransitionPreservesSessionID(t *testing.T) {
 // on every mention.
 func TestWorktreeManager_SamePathPreservesSessionID(t *testing.T) {
 	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 9}
 
-	repoDir := filepath.Join(tmp, "Workspace", "myrepo")
+	repoDir := filepath.Join(workspaceDir, "myrepo")
 	wt := filepath.Join(repoDir, "myrepo--feat-issue-9-cafebabe")
 	require.NoError(t, os.MkdirAll(wt, 0o700))
 	store.state[key.String()] = ThreadState{
@@ -242,8 +253,8 @@ func TestWorktreeManager_SamePathPreservesSessionID(t *testing.T) {
 		SessionID:    "stable-uuid",
 	}
 
-	mgr := NewWorktreeManager(store, tmp)
-	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0)
+	mgr := NewWorktreeManager(store, workspaceDir)
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
 	require.NoError(t, err)
 
 	saved := store.state[key.String()]
@@ -274,9 +285,9 @@ func TestEnsureClaudeProjectsDir_CreatesWith0700(t *testing.T) {
 	}
 }
 
-// sanitize is the test-side approximation of wt's branch→worktree-suffix
-// transformation. wt replaces '/' with '-' so `feat/issue-1-X` becomes
-// `feat-issue-1-X`.
+// sanitize is the test-side approximation of the worktree → suffix
+// transformation. internal/worktree replaces '/' with '-' so
+// `feat/issue-1-X` becomes `feat-issue-1-X`.
 func sanitize(branch string) string {
 	out := []byte(branch)
 	for i, b := range out {

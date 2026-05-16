@@ -16,6 +16,7 @@ import (
 	"symphony/internal/projects"
 	"symphony/internal/proxy"
 	"symphony/internal/workflow"
+	"symphony/internal/worktree"
 )
 
 // codingInstallTokenMinTTL is the freshness floor for GH_TOKEN injected into
@@ -108,30 +109,31 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		return nil
 	}
 
-	// #98 interim: refresh main worktree's origin URL with a fresh
-	// installation token BEFORE AddWorktree shells out to `wt tree add`,
-	// which internally runs `git -C <main> fetch origin`. Without this the
-	// 1h TTL token baked into the URL at daemon startup expires and the
-	// fetch dies with "Invalid username or token". Phase 1 (#98) replaces
-	// this helper with extraHeader injection via tmp gitconfig.
-	if owner != "" && repo != "" {
-		refreshToken, mintErr := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
-		if mintErr != nil {
-			r.postPreClaudeFailureComment(ctx, item, "install_token", mintErr)
-			return fmt.Errorf("mint installation token for worktree refresh: %w", mintErr)
-		}
-		if refreshErr := RefreshMainOriginToken(ctx, filepath.Join(r.home, "Workspace"), owner, repo, refreshToken); refreshErr != nil {
-			slog.WarnContext(ctx, "refresh main origin token failed (interim #98)", "owner", owner, "repo", repo, "error", refreshErr)
-		}
+	// 2. Create worktree via internal/worktree (#102). Mint the
+	// installation token first so it can be injected into the resolver's
+	// `git clone` / `git fetch` calls as an `http.extraHeader` written to
+	// a 0600 tmp gitconfig. The token never lands in argv (`ps aux`) nor
+	// in the on-disk `origin` URL, and the tmp file is removed by the
+	// time AddIssueWorktree returns.
+	//
+	// `install_token` and `worktree` are surfaced as separate fallback
+	// stages so an operator triaging a clone failure can tell a stale
+	// private key (mint) from a missing branch / network error (resolve).
+	worktreeToken, mintErr := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
+	if mintErr != nil {
+		r.postPreClaudeFailureComment(ctx, item, "install_token", mintErr)
+		return fmt.Errorf("mint installation token for worktree resolve: %w", mintErr)
 	}
-
-	// 2. Create worktree
-	worktreePath, branchName, err := AddWorktree(ctx, item.URL, r.home)
+	worktreePath, branchName, err := worktree.AddIssueWorktree(ctx, worktree.AddOptions{
+		IssueURL:     item.URL,
+		WorkspaceDir: r.cfg.ResolveWorkspaceDir(r.home),
+		Token:        worktreeToken,
+	})
 	if err != nil {
 		r.postPreClaudeFailureComment(ctx, item, "worktree", err)
 		return err
 	}
-	slog.InfoContext(ctx, "worktree created", "path", worktreePath, "branch", branchName)
+	slog.InfoContext(ctx, "worktree created", "path", worktreePath, "branch", branchName, "owner", owner, "repo", repo)
 
 	// Post startup comment so branch is traceable from the issue even on retry.
 	if branchName != "" {

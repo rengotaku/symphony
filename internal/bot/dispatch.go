@@ -29,8 +29,15 @@ type SessionResolver interface {
 
 // WorktreeResolver returns the on-disk path the dispatcher should chdir
 // into. Production wires (*WorktreeManager).GetOrCreate via DispatcherDeps.
+//
+// token is the GitHub App installation token minted by the dispatcher
+// immediately before this call, with at least 10 minutes of remaining
+// TTL so a long clone / fetch initiated inside the resolver does not race
+// the token's 1-hour expiry. Empty token means "fall back to ambient git
+// auth" (SSH origin, ~/.netrc); the resolver still succeeds in those
+// setups.
 type WorktreeResolver interface {
-	Resolve(ctx context.Context, key ThreadKey, status string) (string, error)
+	Resolve(ctx context.Context, key ThreadKey, status string, token string) (string, error)
 }
 
 // CommentPoster abstracts (*IssueResponseClient).Post for testing.
@@ -90,11 +97,15 @@ type GuardStore interface {
 //  1. Acquires a per-thread in-process mutex (#93) so concurrent mentions on
 //     the same thread are excluded without touching Project v2 Status.
 //  2. Resolves the per-thread session_id (new on first call, resume after).
-//  3. Resolves the per-thread worktree path (new for Backlog, the symphony
+//  3. Mints a GitHub App installation token (≥10m TTL) for the worktree
+//     resolver's clone/fetch — Backlog mentions may create a new worktree
+//     and need an HTTPS credential; In Review mentions still need it
+//     because the resolver may run `git fetch origin <base>` (#102).
+//  4. Resolves the per-thread worktree path (new for Backlog, the symphony
 //     PR worktree for In Review).
-//  4. Loads the issue body + recent comments.
-//  5. Renders the prompt and runs claude in the sandbox.
-//  6. Posts the assistant reply to the thread; on any failure posts a
+//  5. Loads the issue body + recent comments.
+//  6. Renders the prompt and runs claude in the sandbox.
+//  7. Posts the assistant reply to the thread; on any failure posts a
 //     fallback warning so the user is not left waiting silently.
 type Dispatcher struct {
 	sessions        SessionResolver
@@ -103,6 +114,7 @@ type Dispatcher struct {
 	poster          CommentPoster
 	reactor         MentionReactor
 	guard           GuardStore
+	tokenSource     InstallationTokenSource
 	throttles       map[QuotaMode]Throttle
 	costCaps        map[QuotaMode]CostCap
 	processingLocks sync.Map // map[string]*sync.Mutex keyed by ThreadKey.String()
@@ -129,6 +141,11 @@ type DispatcherDeps struct {
 	Poster    CommentPoster
 	Reactor   MentionReactor
 	Guard     GuardStore
+	// TokenSource supplies the GitHub App installation token the worktree
+	// resolver injects into its `git clone` / `git fetch` calls (#102).
+	// Nil is tolerated for tests that exercise the dispatcher without a
+	// real clone path; production wiring (cmd/daemon.go) always sets it.
+	TokenSource InstallationTokenSource
 	// Throttle / CostCap supply mode-agnostic caps applied to every mode.
 	// They are kept for back-compat with pre-#60 callers; pass per-mode
 	// overrides via Throttles / CostCaps which take precedence on the
@@ -149,18 +166,27 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:  deps.Sessions,
-		worktrees: deps.Worktrees,
-		runner:    deps.Runner,
-		poster:    deps.Poster,
-		reactor:   deps.Reactor,
-		guard:     deps.Guard,
-		throttles: throttles,
-		costCaps:  costCaps,
-		botName:   deps.BotName,
-		now:       time.Now,
+		sessions:    deps.Sessions,
+		worktrees:   deps.Worktrees,
+		runner:      deps.Runner,
+		poster:      deps.Poster,
+		reactor:     deps.Reactor,
+		guard:       deps.Guard,
+		tokenSource: deps.TokenSource,
+		throttles:   throttles,
+		costCaps:    costCaps,
+		botName:     deps.BotName,
+		now:         time.Now,
 	}
 }
+
+// botWorktreeTokenMinTTL is the freshness floor for the installation
+// token threaded into the worktree resolver. 10 minutes matches the bot
+// runner (#76 botInstallTokenMinTTL) and the coding flow
+// (codingInstallTokenMinTTL); a fresh clone of a large monorepo can
+// comfortably exceed several minutes, and 10m gives the token room to
+// outlive the worst case without forcing a mint on every call.
+const botWorktreeTokenMinTTL = 10 * time.Minute
 
 // buildThrottleMap broadcasts the mode-agnostic Throttle across every
 // QuotaMode, then layers any explicit per-mode overrides on top. An
@@ -279,12 +305,32 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// until reply lands. Best-effort — failures must not abort the run.
 	d.tryReact(ctx, ev)
 
+	// Mint the installation token BEFORE worktree resolve so the resolver
+	// can inject it into its `git clone` / `git fetch` calls via
+	// `http.extraHeader` (#102). The TokenSource is omitted in tests; in
+	// that case we hand the resolver an empty token and let it fall back
+	// to ambient git auth (SSH origin / ~/.netrc).
+	//
+	// Token mint failure is reported separately from worktree resolve so
+	// the fallback comment names the actual stage that failed — operator
+	// triage for an expired private key (mint) is very different from a
+	// missing default branch (resolve).
+	var installToken string
+	if d.tokenSource != nil {
+		tok, mintErr := d.tokenSource.InstallationTokenWithMinTTL(ctx, botWorktreeTokenMinTTL)
+		if mintErr != nil {
+			d.postFallback(ctx, ev, "installation token mint", mintErr)
+			return fmt.Errorf("installation token mint %s: %w", ev.Thread.String(), mintErr)
+		}
+		installToken = tok
+	}
+
 	// Worktree must resolve BEFORE session acquire so the session can be
 	// keyed on the resolved cwd. The session_id is the JSONL filename under
 	// ~/.claude/projects/<encoded-cwd>/; if the cwd has changed since the
 	// previous turn (Backlog → In Review transition rotates the worktree),
 	// resuming the old UUID would fail (#40 re-open).
-	worktreePath, err := d.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID)
+	worktreePath, err := d.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID, installToken)
 	if err != nil {
 		d.postFallback(ctx, ev, "worktree resolve", err)
 		return fmt.Errorf("worktree resolve %s: %w", ev.Thread.String(), err)
@@ -678,6 +724,6 @@ type worktreeResolver struct {
 	mgr *WorktreeManager
 }
 
-func (w *worktreeResolver) Resolve(ctx context.Context, key ThreadKey, status string) (string, error) {
-	return w.mgr.GetOrCreate(ctx, key, status, 0)
+func (w *worktreeResolver) Resolve(ctx context.Context, key ThreadKey, status, token string) (string, error) {
+	return w.mgr.GetOrCreate(ctx, key, status, 0, token)
 }

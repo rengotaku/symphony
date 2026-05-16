@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -170,24 +169,26 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	)
 
 	poster := bot.NewIssueResponseClient(hc)
-	// #98 interim: wire a TokenMinter into WorktreeManager so each
-	// `wt tree add` invocation is preceded by an installation token
-	// refresh on the main worktree's origin URL. Removed in Phase 1.
-	worktreeMinter := func(ctx context.Context) (string, error) {
-		return tokenSource.InstallationTokenWithMinTTL(ctx, 10*time.Minute)
-	}
+	// #102: WorktreeManager owns the in-process worktree lifecycle. The
+	// installation token is minted by the dispatcher just before
+	// Resolve() so it has at least 10 minutes of remaining TTL when the
+	// resolver runs `git clone` / `git fetch` with extraHeader injection.
+	// SYMPHONY_WORKSPACE_DIR / [workspace] dir flows through cfg here so
+	// non-default workspace roots are honored everywhere.
+	workspaceDir := cfg.ResolveWorkspaceDir(home)
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
-		Sessions:  bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
-		Worktrees: bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, home).WithTokenMinter(worktreeMinter)),
-		Runner:    bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
-		Poster:    poster,
-		Reactor:   poster,
-		Guard:     threads,
-		Throttle:  bot.ThrottleFromConfig(cfg),
-		CostCap:   bot.CostCapFromConfig(cfg),
-		Throttles: bot.ThrottlesByMode(cfg),
-		CostCaps:  bot.CostCapsByMode(cfg),
-		BotName:   cfg.BotName,
+		Sessions:    bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
+		Worktrees:   bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, workspaceDir)),
+		Runner:      bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
+		Poster:      poster,
+		Reactor:     poster,
+		Guard:       threads,
+		TokenSource: tokenSource,
+		Throttle:    bot.ThrottleFromConfig(cfg),
+		CostCap:     bot.CostCapFromConfig(cfg),
+		Throttles:   bot.ThrottlesByMode(cfg),
+		CostCaps:    bot.CostCapsByMode(cfg),
+		BotName:     cfg.BotName,
 	})
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
