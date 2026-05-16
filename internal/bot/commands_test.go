@@ -100,7 +100,7 @@ func coderesetEvent() MentionEvent {
 		IssueTitle:         "Test issue",
 		ItemStatusOptionID: config.StatusBacklog,
 		ProjectItemID:      "PVTI_test_item",
-		Command:            "codereset",
+		SlashCmd:           "codereset",
 	}
 }
 

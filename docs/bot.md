@@ -72,6 +72,40 @@ in `~/.config/symphony/config.toml`. Setting an alias to the empty string
 removes it (the corresponding `@symphony:<alias>` mention will then be
 rejected like any unknown suffix).
 
+### Retry commands (#119)
+
+Mentions on **Failed** items accept two additional suffix variants after the
+model alias. Unlike slash commands these _require_ the `:<model>` form:
+
+| Mention | Effect |
+|---------|--------|
+| `@symphony:opus retry` | Request retry — accepted for `auto` and `mention` class failure causes. |
+| `@symphony:opus retry:force` | Force retry — accepted for **all** failure causes including `infra`. |
+| `@symphony:opus retry extra text` | Accepted — trailing text after the command token is ignored. |
+| `@symphony retry` | **Not matched** — model alias is required for retry. |
+
+On rejection the bot adds a 😕 reaction to the mention comment (same signal
+as the short-burst cooldown). On acceptance it adds 👀 and flips the item
+status **Failed → Ready** so the flow runner picks it up on the next poll.
+
+#### Cause × command policy
+
+| Failure cause | `retry` | `retry:force` |
+|---------------|---------|---------------|
+| `heartbeat_killed`, `rate_limit_exceeded`, `context_fetch` (auto) | ✅ | ✅ |
+| `timeout`, `no_pr_created`, `worktree`, `worktree_ensure_clone` (mention) | ✅ | ✅ |
+| `runtime_error`, `prompt_render`, `oauth_refresh`, `install_token`, `proxy`, `setup_log_dir` (infra) | 😕 | ✅ |
+| unknown cause | 😕 (treated as infra) | ✅ |
+
+#### Cooldown and quota
+
+Retry mentions share the `qa` throttle bucket with regular Q&A mentions. A
+successful retry records a turn in that bucket so a rapid second retry within
+the 60 s cooldown window is silently dropped with 😕. The per-item attempt cap
+and sliding-window cap from #117 are also applied; once they are exhausted
+`retry:force` cannot bypass them — those limits are designed to prevent a
+runaway retry loop regardless of the force flag.
+
 ### Slash commands (#78)
 
 The optional ` /<command>` suffix routes the mention to a dedicated

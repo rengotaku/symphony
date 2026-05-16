@@ -120,6 +120,10 @@ type Dispatcher struct {
 	processingLocks sync.Map // map[string]*sync.Mutex keyed by ThreadKey.String()
 	botName         string
 	now             func() time.Time
+	// #119 retry dependencies (optional — nil disables retry routing).
+	retryStore     RetryStore
+	retryScheduler RetryScheduler
+	statusFlipper  StatusFlipper
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -155,6 +159,11 @@ type DispatcherDeps struct {
 	Throttles map[QuotaMode]Throttle
 	CostCaps  map[QuotaMode]CostCap
 	BotName   string
+	// #119: retry dependencies. All three must be non-nil to enable the
+	// retry dispatch path; nil disables it so legacy callers keep working.
+	RetryStore     RetryStore
+	RetryScheduler RetryScheduler
+	StatusFlipper  StatusFlipper
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -166,17 +175,20 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:    deps.Sessions,
-		worktrees:   deps.Worktrees,
-		runner:      deps.Runner,
-		poster:      deps.Poster,
-		reactor:     deps.Reactor,
-		guard:       deps.Guard,
-		tokenSource: deps.TokenSource,
-		throttles:   throttles,
-		costCaps:    costCaps,
-		botName:     deps.BotName,
-		now:         time.Now,
+		sessions:       deps.Sessions,
+		worktrees:      deps.Worktrees,
+		runner:         deps.Runner,
+		poster:         deps.Poster,
+		reactor:        deps.Reactor,
+		guard:          deps.Guard,
+		tokenSource:    deps.TokenSource,
+		throttles:      throttles,
+		costCaps:       costCaps,
+		botName:        deps.BotName,
+		now:            time.Now,
+		retryStore:     deps.RetryStore,
+		retryScheduler: deps.RetryScheduler,
+		statusFlipper:  deps.StatusFlipper,
 	}
 }
 
@@ -278,8 +290,16 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// ないこと #1) and it does NOT participate in guard / cost-cap /
 	// session machinery (DoD: 回数制限なし). Route before the Q&A
 	// pipeline so codereset stays a pure side effect.
-	if ev.Command == "codereset" {
+	if ev.SlashCmd == "codereset" {
 		return d.handleCodereset(ctx, ev)
+	}
+
+	// #119: retry-command early-route. `retry` / `retry:force` flip the
+	// item status Failed → Ready. This MUST run before quotaModeFromStatus
+	// because StatusFailed is not a mapped quota mode and would cause a
+	// hard error below. Cooldown uses the QuotaModeQA bucket.
+	if ev.Command == CommandRetry || ev.Command == CommandRetryForce {
+		return d.handleRetry(ctx, ev)
 	}
 
 	// #77: mode/role dispatch is gone — Streaming (vs simple wall-clock)

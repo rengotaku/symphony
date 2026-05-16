@@ -12,9 +12,28 @@ import (
 	"time"
 )
 
+// CommandKind identifies the retry/query variant parsed from a mention suffix.
+// The zero value CommandQuery is the default — callers that do not need the
+// distinction can ignore this field. Using a typed int (not string) keeps the
+// dispatch switch exhaustive and typo-safe (#119 やってはいけないこと).
+type CommandKind int
+
+const (
+	// CommandQuery is the default: the mention is a Q&A request or slash
+	// command. All mentions that are not retry variants map here.
+	CommandQuery CommandKind = iota
+	// CommandRetry identifies an `@<alias>:<model> retry` suffix. The
+	// dispatcher applies it when the last failure cause is in the
+	// mention-required or auto policy class.
+	CommandRetry
+	// CommandRetryForce identifies `@<alias>:<model> retry:force`. It
+	// additionally accepts infra-failure causes that CommandRetry rejects.
+	CommandRetryForce
+)
+
 // KnownSlashCommands is the set of `/<command>` words accepted as the
 // second token of a mention's first line, per #78. A mention whose first
-// line is `@<alias> /<command>` is parsed into Command=<command> and
+// line is `@<alias> /<command>` is parsed into SlashCmd=<command> and
 // dispatched to the dedicated command handler (NOT the Q&A run). Unknown
 // commands are silent-dropped — same rationale as the unknown-model-suffix
 // rule (#55): a typo'd command should surface as silence so the author
@@ -25,36 +44,36 @@ var KnownSlashCommands = map[string]bool{
 
 // ParseMention is the structured form of the #29 first-line-only trigger
 // rule, extended by #55 to recognize an optional `:<model-alias>` suffix
-// that selects which Claude model handles the run and by #78 to recognize
-// an optional ` /<command>` suffix that routes the mention to a dedicated
-// host-side command handler instead of the Q&A run.
+// that selects which Claude model handles the run, by #78 to recognize an
+// optional ` /<command>` suffix that routes the mention to a dedicated
+// host-side command handler, and by #119 to recognize ` retry` /
+// ` retry:force` suffixes after the model alias that trigger the retry
+// dispatch path.
 //
 // The comment's first line (trimmed, with trailing CR stripped) must match
 // exactly one of:
 //
-//   - `@<alias>`                  → matched=true, modelAlias="", command=""
-//   - `@<alias>:<model-alias>`    → matched=true, modelAlias=<model-alias>, command=""
-//     where <model-alias> appears in validModelAliases.
-//   - `@<alias> /<command>`       → matched=true, modelAlias="", command=<command>
+//   - `@<alias>`                          → matched=true, modelAlias="", slashCmd="", cmd=CommandQuery
+//   - `@<alias>:<model-alias>`            → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandQuery
+//   - `@<alias>:<model-alias> retry`      → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandRetry
+//     (trailing text after "retry" is ignored per #119 spec)
+//   - `@<alias>:<model-alias> retry:force` → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandRetryForce
+//     (trailing text after "retry:force" is ignored per #119 spec)
+//   - `@<alias> /<command>`               → matched=true, modelAlias="", slashCmd=<command>, cmd=CommandQuery
 //     where <command> appears in KnownSlashCommands.
 //
-// Any other shape — extra text on the first line, alias on a later line,
-// partial match, missing "@", `@<alias>:` with empty suffix,
-// `@<alias>:<unknown>`, or `@<alias> /<unknown>` — returns matched=false.
-// Unknown suffix / command rejection is on purpose: silently falling back
-// to a default would burn billing on the wrong model or misroute a
-// typo'd command to Q&A. With this rule the bot stays silent on
-// `@symphony:opsu` or `@symphony /codresete`, which lets the typist
-// notice and retry.
+// Any other shape returns matched=false. Unknown suffix / command rejection is
+// on purpose: silently falling back would burn billing on the wrong model or
+// misroute a typo'd command to Q&A.
 //
 // aliases are bare names ("symphony", "s") or legacy "@symphony" forms;
 // both are accepted because the matcher always strips a leading "@".
 // validModelAliases is the set of suffix strings that count as valid —
 // production passes cfg.BotModelAliases(); legacy callers that don't care
 // about model selection pass nil, which makes any `:<suffix>` rejected.
-func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias, command string) {
+func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias, slashCmd string, cmd CommandKind) {
 	if len(aliases) == 0 {
-		return false, "", ""
+		return false, "", "", CommandQuery
 	}
 	firstLine, _, _ := strings.Cut(s, "\n")
 	firstLine = strings.TrimSpace(firstLine)
@@ -67,18 +86,18 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 		}
 		bare := "@" + alias
 		if firstLine == bare {
-			return true, "", ""
+			return true, "", "", CommandQuery
 		}
 		// `@<alias> /<command>` form (#78). The separator MUST be a
 		// single space; tab / multiple spaces / no space are all
 		// rejected to keep the first-line-strict rule consistent with
 		// the `:<model>` form.
-		if cmd, ok := matchCommandSuffix(firstLine, bare); ok {
-			if KnownSlashCommands[cmd] {
-				return true, "", cmd
+		if scmd, ok := matchCommandSuffix(firstLine, bare); ok {
+			if KnownSlashCommands[scmd] {
+				return true, "", scmd, CommandQuery
 			}
 			// Unknown command — silent-drop, do NOT fall through to Q&A.
-			return false, "", ""
+			return false, "", "", CommandQuery
 		}
 		// Only accept `@<alias>:<suffix>` when the prefix is exactly
 		// "@<alias>:" — no whitespace, no extra punctuation between the
@@ -94,20 +113,36 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 			// `@<alias>:` with no model-alias is rejected. We refuse to
 			// guess (default? error?) so the comment author is forced to
 			// either drop the colon or write a real suffix.
-			return false, "", ""
+			return false, "", "", CommandQuery
 		}
 		for _, m := range validModelAliases {
 			if suffix == m {
-				return true, m, ""
+				return true, m, "", CommandQuery
+			}
+			// `@<alias>:<model> retry` / `@<alias>:<model> retry:force` (#119).
+			// Trailing text after the command token is allowed (spec: "余剰文字
+			// → CommandRetry, 残りは無視"). retry:force must be checked first
+			// because it is a prefix of "retry".
+			if strings.HasPrefix(suffix, m+" ") {
+				rest := strings.TrimSpace(suffix[len(m):])
+				switch {
+				case rest == "retry:force" || strings.HasPrefix(rest, "retry:force "):
+					return true, m, "", CommandRetryForce
+				case rest == "retry" || strings.HasPrefix(rest, "retry "):
+					return true, m, "", CommandRetry
+				default:
+					// Unknown suffix after model alias — silent-drop.
+					return false, "", "", CommandQuery
+				}
 			}
 		}
 		// Suffix that is not in validModelAliases (typo or unconfigured
 		// model). Reject so the user notices the silence and fixes the
 		// suffix; falling back to a default would silently bill the
 		// wrong model.
-		return false, "", ""
+		return false, "", "", CommandQuery
 	}
-	return false, "", ""
+	return false, "", "", CommandQuery
 }
 
 // matchCommandSuffix reports whether firstLine is `<bare> /<cmd>` exactly
@@ -144,7 +179,7 @@ func matchCommandSuffix(firstLine, bare string) (string, bool) {
 // — i.e. behaviorally identical to pre-#55 ContainsMention, where
 // `@symphony:opus` would have failed the exact-match check anyway.
 func ContainsMention(s string, aliases []string) bool {
-	matched, _, _ := ParseMention(s, aliases, nil)
+	matched, _, _, _ := ParseMention(s, aliases, nil)
 	return matched
 }
 
@@ -299,13 +334,18 @@ type MentionEvent struct {
 	// user-specified value and the actually-used value never diverge.
 	ModelAlias string
 
-	// Command is the optional `/<command>` token (e.g. "codereset")
+	// SlashCmd is the optional `/<command>` token (e.g. "codereset")
 	// parsed by ParseMention per #78. Empty means a regular Q&A
 	// mention; non-empty routes the event to the dispatcher's
 	// dedicated command handler instead of the claude run. Only values
 	// in KnownSlashCommands ever reach this field — unknown commands
 	// are silent-dropped at parse time.
-	Command string
+	SlashCmd string
+
+	// Command identifies whether this is a Q&A mention, a retry
+	// request, or a forced retry (#119). The zero value CommandQuery
+	// is backward-compatible with all pre-#119 producers.
+	Command CommandKind
 }
 
 // SourceKind enumerates the GitHub surface a mention came from. Issue and
@@ -371,7 +411,7 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 		if c.IsBot() {
 			continue
 		}
-		matched, modelAlias, command := ParseMention(c.Body, aliases, validModelAliases)
+		matched, modelAlias, slashCmd, cmd := ParseMention(c.Body, aliases, validModelAliases)
 		if !matched {
 			continue
 		}
@@ -392,7 +432,8 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 			Body:        c.Body,
 			CreatedAt:   c.CreatedAt,
 			ModelAlias:  modelAlias,
-			Command:     command,
+			SlashCmd:    slashCmd,
+			Command:     cmd,
 		})
 	}
 	return out
