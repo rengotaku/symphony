@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -132,10 +133,11 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 	assert.Contains(t, capturedPrompt, "standalone body")
 	assert.NotContains(t, capturedPrompt, "親 issue")
 
-	// Comment should be posted.
-	require.Len(t, poster.posts, 1)
-	assert.Contains(t, poster.posts[0].body, firstThingCommentHeader)
-	assert.Contains(t, poster.posts[0].body, "確認項目A")
+	// Progress comment + result comment should both be posted.
+	require.Len(t, poster.posts, 2)
+	assert.Contains(t, poster.posts[0].body, "🔄 First thing 自動検証を開始しました")
+	assert.Contains(t, poster.posts[1].body, firstThingCommentHeader)
+	assert.Contains(t, poster.posts[1].body, "確認項目A")
 
 	// Metrics should be recorded.
 	require.Len(t, store.rows, 1)
@@ -213,9 +215,10 @@ func TestFirstThingRunner_SubIssue_IncludesParentAndSiblings(t *testing.T) {
 	assert.Contains(t, capturedPrompt, "## 親 issue: owner/repo#5")
 	assert.NotContains(t, capturedPrompt, "完了済み兄弟 sub-issue (1/1): owner/repo#5")
 
-	// Comment posted.
-	require.Len(t, poster.posts, 1)
-	assert.Contains(t, poster.posts[0].body, firstThingCommentHeader)
+	// Progress comment + result comment should both be posted.
+	require.Len(t, poster.posts, 2)
+	assert.Contains(t, poster.posts[0].body, "🔄 First thing 自動検証を開始しました")
+	assert.Contains(t, poster.posts[1].body, firstThingCommentHeader)
 }
 
 // TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage verifies that an
@@ -243,8 +246,9 @@ func TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage(t *testing.T) {
 	}
 
 	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
-	require.Len(t, poster.posts, 1)
-	assert.Contains(t, poster.posts[0].body, "不明点は検出されませんでした")
+	require.Len(t, poster.posts, 2)
+	assert.Contains(t, poster.posts[0].body, "🔄 First thing 自動検証を開始しました")
+	assert.Contains(t, poster.posts[1].body, "不明点は検出されませんでした")
 }
 
 // TestFirstThingRunner_RunError_PostsErrorComment verifies that a Claude
@@ -274,9 +278,10 @@ func TestFirstThingRunner_RunError_PostsErrorComment(t *testing.T) {
 	err := r.Dispatch(context.Background(), ftTestItem())
 	require.Error(t, err)
 
-	require.Len(t, poster.posts, 1)
-	assert.Contains(t, poster.posts[0].body, "⚠️ First thing 検証中にエラー")
-	assert.Contains(t, poster.posts[0].body, "cause: claude crashed")
+	require.Len(t, poster.posts, 2)
+	assert.Contains(t, poster.posts[0].body, "🔄 First thing 自動検証を開始しました")
+	assert.Contains(t, poster.posts[1].body, "⚠️ First thing 検証中にエラー")
+	assert.Contains(t, poster.posts[1].body, "cause: claude crashed")
 
 	// Error run is still recorded in metrics so the cap fires on re-flip.
 	require.Len(t, store.rows, 1)
@@ -316,6 +321,72 @@ func TestParseGHIssueURL(t *testing.T) {
 			assert.Equal(t, tc.repo, repo)
 		})
 	}
+}
+
+// TestFirstThingRunner_SessionID_IsUUID verifies that the session ID passed
+// to runFn is a valid UUID (Claude CLI rejects non-UUID session IDs).
+func TestFirstThingRunner_SessionID_IsUUID(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	var capturedSessionID string
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	r := &FirstThingRunner{
+		cfg:    ftTestConfig(),
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc:     &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:  store,
+		poster: poster,
+		tokenSource: stubTokenSource("tok"),
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			capturedSessionID = opts.SessionID
+			return runner.BotRunResult{Reply: "ok"}, nil
+		},
+	}
+
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+
+	_, err := uuid.Parse(capturedSessionID)
+	assert.NoError(t, err, "sessionID must be a valid UUID, got: %q", capturedSessionID)
+}
+
+// TestFirstThingRunner_ProgressComment_OrderedBeforeResult verifies that the
+// progress comment is posted before the verification result comment.
+func TestFirstThingRunner_ProgressComment_OrderedBeforeResult(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	r := &FirstThingRunner{
+		cfg:    ftTestConfig(),
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc:     &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:  store,
+		poster: poster,
+		tokenSource: stubTokenSource("tok"),
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "検証結果"}, nil
+		},
+	}
+
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+
+	require.Len(t, poster.posts, 2, "expected progress comment + result comment")
+	assert.Contains(t, poster.posts[0].body, "🔄 First thing 自動検証を開始しました",
+		"first post must be progress comment")
+	assert.Contains(t, poster.posts[1].body, firstThingCommentHeader,
+		"second post must be result comment")
+	assert.Contains(t, poster.posts[1].body, "検証結果")
 }
 
 // testServerRedirectTransport rewrites requests to api.github.com to the
