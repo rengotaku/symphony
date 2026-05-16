@@ -259,6 +259,20 @@ the cooldown is a "shut the bot up briefly after the last reply"
 knob, and the flow runner is driven by explicit Project moves rather
 than chatter, so the same gate would mostly fire spuriously there.
 
+### Mention received feedback (#46, updated #109)
+
+When a mention is accepted for dispatch, the bot immediately adds a 👀
+(`eyes`) reaction to the mention comment so the user knows the bot
+received the mention before the Q&A reply arrives. The reaction covers
+all three surfaces: Issue conversation, PR conversation, and PR
+review-line.
+
+> **History**: #46 introduced the 👀 reaction for PR surfaces only,
+> reasoning that Issue replies arrive quickly enough to serve as their
+> own feedback signal. In practice (#96), users found Issue mentions
+> also appeared unacknowledged during the run, so #109 extended the
+> 👀 reaction to Issue conversation threads as well.
+
 ### Cooldown skip feedback (#87)
 
 A mention arriving inside the short-burst cooldown window is silently
@@ -268,10 +282,9 @@ reply should not pile up extra noise). Without any feedback the user
 can't tell whether the bot saw the mention at all, so on every cooldown
 skip the dispatcher adds a 😕 (`confused`) reaction to the mention
 comment. The reaction lands on Issue threads, PR conversation, and PR
-review-line surfaces alike — unlike the 👀 mention reaction (#46) which
-is PR-only, cooldown silent-drops happen on Issue threads too and
-Project Status does NOT transition on a gated skip, so Issue threads
-also need a visible signal.
+review-line surfaces alike — cooldown silent-drops happen on all
+surfaces and Project Status does NOT transition on a gated skip, so
+every surface needs a visible signal.
 
 The reaction is best-effort: a failure to POST the reaction (5xx,
 missing `reactions:write` scope, ...) is logged at WARN and the silent

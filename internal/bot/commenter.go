@@ -139,23 +139,19 @@ func (c *IssueResponseClient) PostReviewReply(ctx context.Context, pr ThreadKey,
 }
 
 // AddMentionReaction posts a 👀 (eyes) reaction to the mention comment so
-// the user sees "拾われた / 処理中" on the PR page itself without waiting
-// for the bot's reply. #46: PR threads are otherwise silent until the Q&A
-// run completes, and there is no other visual signal that the mention was
-// received.
-//
-// Issue conversation mentions are skipped — the reply comment itself is
-// sufficient feedback there; adding 👀 to issues would create reaction
-// noise on a surface where the bot reply arrives quickly anyway. Only PR
-// conversation (issues/comments) and PR review-line (pulls/comments) get
-// the reaction.
+// the user sees "拾われた / 処理中" before the bot's reply arrives. Covers
+// all mention surfaces: PR conversation (issues/comments), PR review-line
+// (pulls/comments), and Issue conversation (issues/comments). Uses
+// allowIssueConversation=true — the same policy as AddCooldownReaction —
+// so the user gets visual feedback on every surface (#109, #46 policy
+// change).
 //
 // Best-effort by design: caller logs warnings on failure but does NOT
 // abort dispatch. A missing reaction is cosmetic; failing the run because
 // GitHub returned 5xx on the reaction endpoint would be a regression on
 // the silent-mention problem this is solving.
 func (c *IssueResponseClient) AddMentionReaction(ctx context.Context, ev MentionEvent) error {
-	endpoint, source, ok := c.reactionEndpoint(ev, false)
+	endpoint, source, ok := c.reactionEndpoint(ev, true)
 	if !ok {
 		return nil
 	}
@@ -191,10 +187,16 @@ func (c *IssueResponseClient) AddCooldownReaction(ctx context.Context, ev Mentio
 }
 
 // reactionEndpoint resolves the GitHub Reactions endpoint for a mention
-// event. allowIssueConversation toggles the #46-era PR-only restriction:
-// AddMentionReaction passes false (Issue threads have other feedback
-// already), AddCooldownReaction passes true (cooldown silently drops the
-// reply on all surfaces, so all surfaces need a reaction).
+// event. allowIssueConversation gates SourceKindIssueConversation: both
+// AddMentionReaction and AddCooldownReaction now pass true so all mention
+// surfaces receive a reaction. The boolean is retained for callsite
+// clarity and future flexibility (e.g. temporarily restricting back to
+// PR-only requires changing only the caller, not the switch).
+//
+// History: #46 introduced 👀 for PR surfaces only; AddMentionReaction
+// passed false here, skipping Issue conversation. #109 reversed that
+// decision — Issue mentions now also get 👀 so the user has immediate
+// feedback on every surface.
 //
 // Returns ok=false when the event lacks a comment id or resolved source —
 // in those cases the caller must no-op.

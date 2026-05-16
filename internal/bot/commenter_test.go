@@ -143,12 +143,18 @@ func TestIssueResponseClient_AddMentionReaction_PRReviewLine(t *testing.T) {
 	assert.Equal(t, "/repos/owner/repo/pulls/comments/777/reactions", capturedPath)
 }
 
-// TestIssueResponseClient_AddMentionReaction_IssueConversation_NoOp keeps
-// reactions out of Issue threads (#46 scope): the Project Status arc
-// already conveys "received / processing / done" there.
-func TestIssueResponseClient_AddMentionReaction_IssueConversation_NoOp(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
-		t.Fatal("Issue-conversation mentions must NOT trigger reaction POST")
+// TestIssueResponseClient_AddMentionReaction_IssueConversation verifies that
+// Issue-conversation mentions now also receive a 👀 reaction (#109, #46
+// policy change). The endpoint is /repos/.../issues/comments/{id}/reactions
+// with content=eyes — identical to the PR-conversation path.
+func TestIssueResponseClient_AddMentionReaction_IssueConversation(t *testing.T) {
+	var capturedPath, capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		buf, _ := io.ReadAll(r.Body)
+		capturedBody = string(buf)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":99,"content":"eyes"}`)
 	}))
 	defer srv.Close()
 
@@ -160,6 +166,11 @@ func TestIssueResponseClient_AddMentionReaction_IssueConversation_NoOp(t *testin
 		CommentID:  333,
 	}
 	require.NoError(t, c.AddMentionReaction(context.Background(), ev))
+
+	assert.Equal(t, "/repos/owner/repo/issues/comments/333/reactions", capturedPath)
+	var got map[string]string
+	require.NoError(t, json.Unmarshal([]byte(capturedBody), &got))
+	assert.Equal(t, "eyes", got["content"])
 }
 
 // TestIssueResponseClient_AddMentionReaction_TreatsAlreadyReactedAsSuccess
