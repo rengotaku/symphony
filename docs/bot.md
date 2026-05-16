@@ -215,6 +215,14 @@ session. The /compact subprocess is capped at 5 minutes (or
 `SYMPHONY_RUNNER_CLAUDE_TIMEOUT`, whichever is smaller) so a hung
 preflight cannot eat the main run's clock budget.
 
+### Daemon-startup self-heal (#111)
+
+Claude stores its transcript at `~/.claude/projects/<encoded-cwd>/<session_id>.jsonl`, where `<encoded-cwd>` is the worktree path with `/` replaced by `-`. If the worktree base is renamed (e.g. a refactor moves `~/Workspace/<repo>/...` to `~/.symphony/<repo>/...` as in #102) the physical JSONL stays at the old encoded dir while `bot_threads.worktree_path` is updated to the new path, and `claude --resume <uuid>` at the new cwd fails with `No conversation found with session ID`.
+
+The daemon walks `bot_threads` once at startup (before any poller starts) and clears `session_id` on rows whose `<ClaudeProjectsDir(home, worktree_path)>/<session_id>.jsonl` is missing — the next mention on that thread mints a fresh UUID instead of resuming a stale one. The pass is best-effort: SQLite or filesystem errors log WARN and the daemon still boots. A 0-byte JSONL counts as present (a claude session that has just started has not flushed yet) — only `os.IsNotExist` triggers invalidation.
+
+The pass does not migrate the JSONL itself; session continuity across a base rename is intentionally not preserved (see #111 for the trade-off — continuity recovery was deferred as a low-ROI follow-up because base renames are a rare event).
+
 ## Concurrency
 
 When the dispatcher accepts a mention it acquires a **per-thread in-process

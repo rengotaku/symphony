@@ -126,6 +126,67 @@ ON CONFLICT(thread_key) DO UPDATE SET
 	return nil
 }
 
+// ListSessionRows returns every row with a non-empty session_id. The result
+// carries only the fields the self-heal pass needs (ThreadKey / SessionID /
+// WorktreePath) so callers can `os.Stat` the per-thread JSONL without
+// pulling cursor columns.
+//
+// Rows that have never minted a session (empty session_id) are skipped at the
+// SQL level because the daemon self-heal only invalidates stale UUIDs;
+// uninvolved rows must not be visited so a future migration that drops
+// columns from bot_threads cannot accidentally Scan into a removed field.
+func (s *ThreadStore) ListSessionRows(ctx context.Context) ([]ThreadState, error) {
+	const q = `SELECT thread_key, session_id, worktree_path
+              FROM bot_threads WHERE session_id != ''`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list bot_threads sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ThreadState
+	for rows.Next() {
+		var (
+			threadKey string
+			st        ThreadState
+		)
+		if err := rows.Scan(&threadKey, &st.SessionID, &st.WorktreePath); err != nil {
+			return nil, fmt.Errorf("scan bot_threads session row: %w", err)
+		}
+		key, err := parseThreadKey(threadKey)
+		if err != nil {
+			return nil, fmt.Errorf("parse thread_key %q: %w", threadKey, err)
+		}
+		st.ThreadKey = key
+		out = append(out, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate bot_threads sessions: %w", err)
+	}
+	return out, nil
+}
+
+// ClearSession sets session_id to the empty string for one thread without disturbing the
+// cursor or worktree columns. Used by the daemon-startup self-heal pass when
+// a row's session_id points at a JSONL that no longer exists at the cwd
+// claude would compute from worktree_path. The next mention then mints a
+// fresh UUID via SessionManager instead of failing the `--resume`.
+//
+// updated_at is bumped so the audit trail records the heal. A miss (no row
+// with that key) is treated as a no-op — the row could have been deleted
+// between our SELECT and this UPDATE in a hypothetical concurrent admin
+// edit, and re-erroring on a benign race would surface noise in the WARN
+// log.
+func (s *ThreadStore) ClearSession(ctx context.Context, key ThreadKey) error {
+	const q = `UPDATE bot_threads
+              SET session_id = '',
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE thread_key = ?`
+	if _, err := s.db.ExecContext(ctx, q, key.String()); err != nil {
+		return fmt.Errorf("clear bot_threads session: %w", err)
+	}
+	return nil
+}
+
 // UpsertSession persists the per-thread Claude session binding (session_id,
 // worktree_path, status, pr_number). The row is created if absent so the
 // dispatch path does not depend on the comment poller having seen the
