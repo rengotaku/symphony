@@ -75,6 +75,11 @@ type FirstThingRunner struct {
 	poster      CommentPoster
 	tokenSource InstallationTokenSource
 
+	// newSessionID mints a fresh UUID for each verification run.
+	// Matches the same injectable pattern used by SessionManager.newID.
+	// In production it is uuid.NewString; tests may override for determinism.
+	newSessionID func() string
+
 	// runFn allows tests to inject a fake runner.RunBot.
 	runFn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
 }
@@ -90,13 +95,14 @@ func NewFirstThingRunner(
 ) *FirstThingRunner {
 	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
 	return &FirstThingRunner{
-		cfg:         cfg,
-		home:        home,
-		logDir:      filepath.Join(home, ".config", "symphony", "logs", "first-thing"),
-		hc:          hc,
-		store:       store,
-		poster:      poster,
-		tokenSource: tokenSource,
+		cfg:          cfg,
+		home:         home,
+		logDir:       filepath.Join(home, ".config", "symphony", "logs", "first-thing"),
+		hc:           hc,
+		store:        store,
+		poster:       poster,
+		tokenSource:  tokenSource,
+		newSessionID: uuid.NewString,
 	}
 }
 
@@ -223,7 +229,7 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 	}
 
 	// Fresh session UUID per run — verification runs never resume past sessions.
-	sessionID := uuid.New().String()
+	sessionID := r.newSessionID()
 	logPath := filepath.Join(r.logDir, fmt.Sprintf("ft-%s-%d.log",
 		safeFilename(item.Thread.String()), time.Now().Unix()))
 

@@ -117,9 +117,10 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
-		store:       store,
-		poster:      poster,
-		tokenSource: stubTokenSource("install-token"),
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("install-token"),
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
 			return runner.BotRunResult{Reply: "(1) 確認項目A\n(2) 確認項目B"}, nil
@@ -193,9 +194,10 @@ func TestFirstThingRunner_SubIssue_IncludesParentAndSiblings(t *testing.T) {
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
-		store:       store,
-		poster:      poster,
-		tokenSource: stubTokenSource("install-token"),
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("install-token"),
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
 			return runner.BotRunResult{Reply: "(1) 確認事項"}, nil
@@ -233,13 +235,14 @@ func TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:         ftTestConfig(),
-		home:        t.TempDir(),
-		logDir:      t.TempDir(),
-		hc:          &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:       store,
-		poster:      poster,
-		tokenSource: stubTokenSource("tok"),
+		cfg:          ftTestConfig(),
+		home:         t.TempDir(),
+		logDir:       t.TempDir(),
+		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: ""}, nil
 		},
@@ -263,13 +266,14 @@ func TestFirstThingRunner_RunError_PostsErrorComment(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:         ftTestConfig(),
-		home:        t.TempDir(),
-		logDir:      t.TempDir(),
-		hc:          &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:       store,
-		poster:      poster,
-		tokenSource: stubTokenSource("tok"),
+		cfg:          ftTestConfig(),
+		home:         t.TempDir(),
+		logDir:       t.TempDir(),
+		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{}, fmt.Errorf("claude crashed")
 		},
@@ -336,13 +340,14 @@ func TestFirstThingRunner_SessionID_IsUUID(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:    ftTestConfig(),
-		home:   t.TempDir(),
-		logDir: t.TempDir(),
-		hc:     &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:  store,
-		poster: poster,
-		tokenSource: stubTokenSource("tok"),
+		cfg:          ftTestConfig(),
+		home:         t.TempDir(),
+		logDir:       t.TempDir(),
+		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedSessionID = opts.SessionID
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -367,13 +372,14 @@ func TestFirstThingRunner_ProgressComment_OrderedBeforeResult(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:    ftTestConfig(),
-		home:   t.TempDir(),
-		logDir: t.TempDir(),
-		hc:     &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:  store,
-		poster: poster,
-		tokenSource: stubTokenSource("tok"),
+		cfg:          ftTestConfig(),
+		home:         t.TempDir(),
+		logDir:       t.TempDir(),
+		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: "検証結果"}, nil
 		},
