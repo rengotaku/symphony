@@ -12,12 +12,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  addWorktree,
-  cloneWorktree,
-  listWorktrees,
-  removeWorktree,
-} from "@/api";
+import { addWorktree, cloneWorktree, listWorktrees, removeWorktree } from "@/api";
 import type { WorktreeRow } from "@/schemas";
 
 const QUERY_KEY = ["worktrees"];
@@ -97,11 +92,7 @@ export function WorktreesPage() {
               <span className="break-all">
                 {query.error instanceof Error ? query.error.message : "Unknown error"}
               </span>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => query.refetch()}
-              >
+              <Button size="sm" variant="outline" onClick={() => query.refetch()}>
                 Retry
               </Button>
             </AlertDescription>
@@ -146,8 +137,7 @@ export function WorktreesPage() {
                         variant="destructive"
                         disabled={
                           wt.branch === "main" ||
-                          (removeMutation.isPending &&
-                            pendingDelete?.path === wt.path)
+                          (removeMutation.isPending && pendingDelete?.path === wt.path)
                         }
                         onClick={() => setPendingDelete(wt)}
                       >
@@ -226,11 +216,7 @@ function CloneForm({ onResult, onError }: FormCallbacks) {
           {busy ? "Cloning…" : "Clone"}
         </Button>
         {busy ? (
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => controller?.abort()}
-          >
+          <Button type="button" variant="outline" onClick={() => controller?.abort()}>
             Cancel
           </Button>
         ) : null}
@@ -282,11 +268,7 @@ function AddForm({ onResult, onError }: FormCallbacks) {
           {busy ? "Adding…" : "Add"}
         </Button>
         {busy ? (
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => controller?.abort()}
-          >
+          <Button type="button" variant="outline" onClick={() => controller?.abort()}>
             Cancel
           </Button>
         ) : null}

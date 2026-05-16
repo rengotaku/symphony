@@ -362,7 +362,8 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 
 	debugPath := opts.LogPath + ".debug.txt"
 	sres := runClaudeStreamingLoop(cmd, stdoutPipe, runnerCfg, logFile, streamingLoopOptions{
-		debugPath: debugPath,
+		debugPath:       debugPath,
+		eventsJSONLPath: opts.EventsLogPath,
 	})
 	runErr := cmd.Wait()
 

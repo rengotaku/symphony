@@ -186,7 +186,13 @@ type RunnerConfig struct {
 	// a bot mention created the session before the flow runner picked up
 	// the issue under the unified 1-issue-1-worktree model.
 	CompactThresholdTokens int64 `env:"SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS,default=120000"`
-	Retry                  RunnerRetry
+	// CompactGrace is the watchdog grace period added when a PreCompact hook
+	// event is detected in the events.jsonl. While compact is running the
+	// stdout stream goes silent, which would otherwise trigger a heartbeat
+	// kill. The grace window is capped at the ClaudeTimeout hard deadline.
+	// Override via SYMPHONY_RUNNER_COMPACT_GRACE or [runner].compact_grace.
+	CompactGrace time.Duration `env:"SYMPHONY_RUNNER_COMPACT_GRACE,default=5m"`
+	Retry        RunnerRetry
 }
 
 // tomlFile represents the optional ~/.config/symphony/config.toml structure.
@@ -208,6 +214,7 @@ type tomlFile struct {
 		ContextCommentBodyMaxChars int    `toml:"context_comment_body_max_chars"`
 		ContextRelatedBodyMaxChars int    `toml:"context_related_body_max_chars"`
 		CompactThresholdTokens     int64  `toml:"compact_threshold_tokens"`
+		CompactGrace               string `toml:"compact_grace"`
 		Retry                      struct {
 			MaxAttempts  int `toml:"max_attempts"`
 			WindowSecs   int `toml:"window_secs"`
@@ -324,6 +331,7 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_COMMENT_BODY_MAX_CHARS", tf.Runner.ContextCommentBodyMaxChars, &cfg.Runner.ContextCommentBodyMaxChars)
 	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_RELATED_BODY_MAX_CHARS", tf.Runner.ContextRelatedBodyMaxChars, &cfg.Runner.ContextRelatedBodyMaxChars)
 	applyTomlInt64("SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS", tf.Runner.CompactThresholdTokens, &cfg.Runner.CompactThresholdTokens)
+	applyTomlDuration("SYMPHONY_RUNNER_COMPACT_GRACE", tf.Runner.CompactGrace, &cfg.Runner.CompactGrace)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_ATTEMPTS", tf.Runner.Retry.MaxAttempts, &cfg.Runner.Retry.MaxAttempts)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_WINDOW_SECS", tf.Runner.Retry.WindowSecs, &cfg.Runner.Retry.WindowSecs)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_PER_WINDOW", tf.Runner.Retry.MaxPerWindow, &cfg.Runner.Retry.MaxPerWindow)

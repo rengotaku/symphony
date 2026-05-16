@@ -41,7 +41,7 @@ export interface HistoryListParams {
 }
 
 export async function listHistoryRuns(
-  params: HistoryListParams = {},
+  params: HistoryListParams = {}
 ): Promise<HistoryRunsResponse> {
   const search = new URLSearchParams();
   if (params.kind && params.kind !== "all") search.set("kind", params.kind);
@@ -62,9 +62,7 @@ export async function getHistoryLog(id: string): Promise<string> {
 }
 
 export async function getHistoryEvents(id: string): Promise<string> {
-  return apiClient
-    .get(`api/runs/history/${encodeURIComponent(id)}/events`)
-    .text();
+  return apiClient.get(`api/runs/history/${encodeURIComponent(id)}/events`).text();
 }
 
 export type { HistoryRun };

@@ -22,10 +22,7 @@ const baseRow: MetricRow = {
   worktree_path: "/home/u/Workspace/symphony/symphony--feat-issue-9-abc123",
 };
 
-function renderTable(
-  rows: MetricRow[],
-  activeRunMap?: Map<string, string>
-) {
+function renderTable(rows: MetricRow[], activeRunMap?: Map<string, string>) {
   return render(
     <MemoryRouter>
       <MetricsTable rows={rows} activeRunMap={activeRunMap} />

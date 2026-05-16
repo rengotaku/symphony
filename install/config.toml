@@ -27,6 +27,12 @@ rate_limit_max_wait = "10m"
 # CI が走り始める直後に idle kill されないようにするため。
 ci_push_grace = "10m"
 
+# main run 中に Claude が /compact を実行するとき（context 長超過での自動実行 /
+# human からの slash command 投入）、stdout stream が数十秒〜数分間止まる。
+# この間に watchdog が idle kill しないよう PreCompact hook 検出時に付与するグレース期間。
+# ClaudeTimeout で必ず頭打ちされる。
+compact_grace = "5m"
+
 # Stop hook が draft 化に転換するまでの CI リトライ上限回数。
 # pending/failure で block した回数がこの値に達したら PR を draft 化して stop を許可する。
 stop_max_attempts = 3

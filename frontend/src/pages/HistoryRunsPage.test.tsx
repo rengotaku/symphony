@@ -70,10 +70,7 @@ describe("HistoryRunsPage", () => {
     expect(screen.getByTitle(/implementation run/i)).toHaveTextContent("impl");
     expect(screen.getByTitle(/@symphony Q&A/i)).toHaveTextContent("QA");
     const links = screen.getAllByRole("link", { name: /View logs/i });
-    expect(links[0]).toHaveAttribute(
-      "href",
-      "/runs/history/PVTI_old-1778000000"
-    );
+    expect(links[0]).toHaveAttribute("href", "/runs/history/PVTI_old-1778000000");
   });
 
   it("syncs the kind filter to the URL query and re-requests with kind=bot", async () => {
@@ -112,15 +109,10 @@ describe("HistoryRunsPage", () => {
   it("renders an error alert when the history list fails", async () => {
     server.use(
       http.get(`${API_BASE}/api/runs/history`, () =>
-        HttpResponse.json(
-          { error: { code: "BOOM", message: "kaboom" } },
-          { status: 500 }
-        )
+        HttpResponse.json({ error: { code: "BOOM", message: "kaboom" } }, { status: 500 })
       )
     );
     renderPage();
-    expect(
-      await screen.findByText(/Failed to load history/i)
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Failed to load history/i)).toBeInTheDocument();
   });
 });

@@ -7,11 +7,7 @@ export {
 } from "./useMetrics";
 export { useActiveRuns, useRunHeartbeat } from "./useActiveRuns";
 export { useRunLogStream } from "./useRunLogStream";
-export {
-  useHistoryRuns,
-  useHistoryLog,
-  useHistoryEvents,
-} from "./useHistoryRuns";
+export { useHistoryRuns, useHistoryLog, useHistoryEvents } from "./useHistoryRuns";
 export type {
   StreamStatus,
   RunLogStreamState,

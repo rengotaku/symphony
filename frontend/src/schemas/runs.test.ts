@@ -307,9 +307,19 @@ describe("hook events", () => {
   });
 
   it("does not return 'unknown' for any hook event", () => {
-    const hooks = ["InstructionsLoaded", "PreToolUse", "PostToolUse", "Stop", "PreCompact", "Notification", "SessionStart"];
+    const hooks = [
+      "InstructionsLoaded",
+      "PreToolUse",
+      "PostToolUse",
+      "Stop",
+      "PreCompact",
+      "Notification",
+      "SessionStart",
+    ];
     for (const hook of hooks) {
-      const ev = parseLogLine(JSON.stringify({ ts: "2026-05-16T12:00:00Z", hook, data: {} }));
+      const ev = parseLogLine(
+        JSON.stringify({ ts: "2026-05-16T12:00:00Z", hook, data: {} })
+      );
       expect(ev?.kind).toBe("hook");
       expect(ev?.summary).not.toBe("unknown");
     }

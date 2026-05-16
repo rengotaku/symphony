@@ -48,9 +48,7 @@ describe("WorktreesPage", () => {
     );
     renderPage();
     await waitFor(() =>
-      expect(
-        screen.getByText(/worktree がまだありません/i)
-      ).toBeInTheDocument()
+      expect(screen.getByText(/worktree がまだありません/i)).toBeInTheDocument()
     );
   });
 
@@ -76,9 +74,7 @@ describe("WorktreesPage", () => {
     await user.click(screen.getByRole("button", { name: /^Clone$/ }));
 
     await waitFor(() => expect(cloneCalled).toBe(true));
-    expect(
-      await screen.findByText(/Cloned owner\/new-repo/)
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Cloned owner\/new-repo/)).toBeInTheDocument();
   });
 
   it("submits the add form with an issue URL", async () => {
@@ -108,9 +104,7 @@ describe("WorktreesPage", () => {
     await user.click(screen.getByRole("button", { name: /^Add$/ }));
 
     await waitFor(() => expect(addCalled).toBe(true));
-    expect(
-      await screen.findByText(/Added feat\/issue-77-xyz/)
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Added feat\/issue-77-xyz/)).toBeInTheDocument();
   });
 
   it("confirms before deleting a worktree", async () => {
@@ -155,10 +149,7 @@ describe("WorktreesPage", () => {
     renderPage();
     await screen.findByText("feat/issue-9-abc123");
 
-    await user.type(
-      screen.getByLabelText(/Repository \(owner\/repo/i),
-      "owner/repo"
-    );
+    await user.type(screen.getByLabelText(/Repository \(owner\/repo/i), "owner/repo");
     await user.click(screen.getByRole("button", { name: /^Clone$/ }));
     expect(await screen.findByText(/clone in progress/i)).toBeInTheDocument();
   });

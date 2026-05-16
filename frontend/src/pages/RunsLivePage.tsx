@@ -75,7 +75,11 @@ export function RunsLivePage() {
                           ? "inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
                           : "inline-flex rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300"
                       }
-                      title={run.kind === "bot" ? "@symphony Q&A run (bot mention)" : "implementation run (Project v2 dispatch)"}
+                      title={
+                        run.kind === "bot"
+                          ? "@symphony Q&A run (bot mention)"
+                          : "implementation run (Project v2 dispatch)"
+                      }
                     >
                       {run.kind === "bot" ? "QA" : "impl"}
                     </span>

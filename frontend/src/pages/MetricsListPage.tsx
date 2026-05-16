@@ -111,10 +111,13 @@ export function MetricsListPage() {
           <h1 className="text-2xl font-semibold tracking-tight">History runs</h1>
           <p className="mt-1 text-xs text-muted-foreground">
             Flow runs (metrics DB).{" "}
-            <Link to="/runs/history" className="text-primary underline-offset-2 hover:underline">
+            <Link
+              to="/runs/history"
+              className="text-primary underline-offset-2 hover:underline"
+            >
               Logs
-            </Link>
-            {" "}には bot run を含む全件ログがあります。
+            </Link>{" "}
+            には bot run を含む全件ログがあります。
           </p>
         </div>
       </header>

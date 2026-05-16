@@ -30,6 +30,10 @@ export const heartbeatSchema = z.object({
   last_tool: z.string().optional().default(""),
   api: z.number().default(0),
   phase: z.string(),
+  // RFC3339 when push grace (ci_push_grace) is active; empty otherwise (#89)
+  ci_grace: z.string().optional().default(""),
+  // RFC3339 when compact grace is active (PreCompact detected); empty otherwise (#127)
+  compact_grace: z.string().optional().default(""),
 });
 
 export type Heartbeat = z.infer<typeof heartbeatSchema>;
@@ -268,15 +272,29 @@ export function parseLogLine(raw: string): ParsedLogEvent | null {
             // Prefer the event's own ts (e.g. heartbeat has one); fall back to received_at.
             const ts = typeof parsed.ts === "string" ? parsed.ts : receivedAt;
             const summary =
-              kind === "heartbeat" ? summarizeHeartbeat(parsed) : summarizeClaudeEvent(parsed);
+              kind === "heartbeat"
+                ? summarizeHeartbeat(parsed)
+                : summarizeClaudeEvent(parsed);
             return { id, raw: lineStr, kind, ts, summary };
           } catch {
             // Inner line is not valid JSON; treat as plain text with received_at timestamp.
-            return { id, raw: lineStr, kind: "text", ts: receivedAt, summary: shortText(lineStr, 200) };
+            return {
+              id,
+              raw: lineStr,
+              kind: "text",
+              ts: receivedAt,
+              summary: shortText(lineStr, 200),
+            };
           }
         }
         // Non-JSON inner line.
-        return { id, raw: lineStr, kind: "text", ts: receivedAt, summary: shortText(lineStr, 200) };
+        return {
+          id,
+          raw: lineStr,
+          kind: "text",
+          ts: receivedAt,
+          summary: shortText(lineStr, 200),
+        };
       }
 
       // Non-envelope JSON: parse directly (backward compatibility).

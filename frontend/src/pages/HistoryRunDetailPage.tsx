@@ -37,11 +37,11 @@ export function HistoryRunDetailPage() {
 
   const parsedLog = useMemo<ParsedLogEvent[]>(
     () => (logQuery.data ? parseAllLines(logQuery.data) : []),
-    [logQuery.data],
+    [logQuery.data]
   );
   const parsedEvents = useMemo<ParsedLogEvent[]>(
     () => (eventsQuery.data ? parseAllLines(eventsQuery.data) : []),
-    [eventsQuery.data],
+    [eventsQuery.data]
   );
 
   const setTab = (next: Tab) => {
@@ -67,7 +67,10 @@ export function HistoryRunDetailPage() {
     <div className="space-y-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <Link to="/runs/history" className="text-xs text-muted-foreground hover:underline">
+          <Link
+            to="/runs/history"
+            className="text-xs text-muted-foreground hover:underline"
+          >
             ← History runs
           </Link>
           <h1 className="font-mono text-xl font-semibold tracking-tight">{id}</h1>
@@ -88,7 +91,9 @@ export function HistoryRunDetailPage() {
         <LogPanel
           loading={logQuery.isPending}
           error={logQuery.error}
-          notFound={logQuery.isError && /404|not found|NOT_FOUND/i.test(String(logQuery.error))}
+          notFound={
+            logQuery.isError && /404|not found|NOT_FOUND/i.test(String(logQuery.error))
+          }
           raw={logQuery.data}
           parsed={parsedLog}
           rawOnly
@@ -98,7 +103,8 @@ export function HistoryRunDetailPage() {
           loading={eventsQuery.isPending}
           error={eventsQuery.error}
           notFound={
-            eventsQuery.isError && /404|not found|NOT_FOUND/i.test(String(eventsQuery.error))
+            eventsQuery.isError &&
+            /404|not found|NOT_FOUND/i.test(String(eventsQuery.error))
           }
           raw={eventsQuery.data}
           parsed={parsedEvents}
