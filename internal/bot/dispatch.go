@@ -693,7 +693,7 @@ func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage st
 	if d.poster == nil {
 		return
 	}
-	if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatFallback()); err != nil {
+	if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatFallback(stage)); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: fallback post failed",
 			"thread", ev.Thread.String(), "error", err)
 	}

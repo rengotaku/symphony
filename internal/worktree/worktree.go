@@ -368,6 +368,118 @@ func parseWorktreeList(out string) []Info {
 	return infos
 }
 
+// isValidHash returns true when s is exactly 8 lowercase hexadecimal chars,
+// matching the crypto/rand 4-byte output of randomHash.
+func isValidHash(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// findRemoteBranchByPrefix queries `git ls-remote origin` for the first
+// remote branch whose short name begins with prefix. Returns the short
+// branch name (e.g. "feat/issue-229-abcd1234") or an error if none is
+// found. The token, when non-empty, is injected via writeTempGitConfig so
+// it never appears on the command line.
+func findRemoteBranchByPrefix(ctx context.Context, mainDir, prefix, token string) (string, error) {
+	refPattern := "refs/heads/" + prefix + "*"
+
+	var buf bytes.Buffer
+	var cmd *exec.Cmd
+	if token != "" {
+		cfgPath, cleanup, cfgErr := writeTempGitConfig(token)
+		if cfgErr != nil {
+			return "", fmt.Errorf("prepare credentials: %w", cfgErr)
+		}
+		defer cleanup()
+		cmd = exec.CommandContext(ctx, "git", "-C", mainDir, "ls-remote", "origin", refPattern)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL="+cfgPath,
+			"GIT_CONFIG_SYSTEM=/dev/null",
+		)
+	} else {
+		cmd = exec.CommandContext(ctx, "git", "-C", mainDir, "ls-remote", "origin", refPattern)
+	}
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("ls-remote %s: %w\n%s", refPattern, err, buf.String())
+	}
+
+	// Output format: "<sha>\trefs/heads/<branch>\n"
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		ref := strings.TrimSpace(parts[1])
+		branch := strings.TrimPrefix(ref, "refs/heads/")
+		if branch != ref && strings.HasPrefix(branch, prefix) {
+			return branch, nil
+		}
+	}
+	return "", fmt.Errorf("no remote branch matching %q found", prefix+"*")
+}
+
+// RecreateIssueWorktree restores a missing worktree for issueNumber by
+// locating the first remote branch matching `feat/issue-<N>-<hash>` via
+// git ls-remote and running `git worktree add`. Called by the bot's In
+// Review path when the local worktree directory was externally deleted.
+//
+// Requires that `<WorkspaceDir>/<repo>/main` already exists. Returns an
+// error when main is absent, no remote branch with the symphony naming
+// convention is found, the hash portion is not 8 lowercase hex chars, or
+// the worktree add fails.
+func RecreateIssueWorktree(ctx context.Context, repo string, issueNumber int, opts AddOptions) (worktreePath, branch string, err error) {
+	if opts.WorkspaceDir == "" {
+		return "", "", errors.New("worktree: WorkspaceDir is required")
+	}
+	mainDir := filepath.Join(opts.WorkspaceDir, repo, "main")
+	if !isGitDir(mainDir) {
+		return "", "", fmt.Errorf("main worktree not found at %s", mainDir)
+	}
+
+	prefix := fmt.Sprintf("feat/issue-%d-", issueNumber)
+	branch, err = findRemoteBranchByPrefix(ctx, mainDir, prefix, opts.Token)
+	if err != nil {
+		return "", "", err
+	}
+
+	hash := strings.TrimPrefix(branch, prefix)
+	if !isValidHash(hash) {
+		return "", "", fmt.Errorf("remote branch %q has non-symphony hash %q (expected 8 lowercase hex chars)", branch, hash)
+	}
+
+	if err := fetchOrigin(ctx, mainDir, branch, opts.Token); err != nil {
+		return "", "", fmt.Errorf("fetch %s: %w", branch, err)
+	}
+
+	worktreePath = filepath.Join(opts.WorkspaceDir, repo,
+		fmt.Sprintf("%s--feat-issue-%d-%s", repo, issueNumber, hash))
+
+	// `git worktree add <path> <branch>` with DWIM: if the local branch
+	// already exists it is checked out; if only origin/<branch> exists git
+	// auto-creates a local tracking branch.
+	if err := runGit(ctx, mainDir, nil, "worktree", "add", worktreePath, branch); err != nil {
+		return "", "", fmt.Errorf("worktree add: %w", err)
+	}
+
+	if err := symlinkClaude(worktreePath); err != nil {
+		return "", "", fmt.Errorf("symlink .claude: %w", err)
+	}
+
+	return worktreePath, branch, nil
+}
+
 // sanitizeErr scrubs any accidental occurrence of token from err's
 // message. Defensive: runGit currently only embeds the buffered stdout,
 // stderr and argv into the error — none of which carry the token when

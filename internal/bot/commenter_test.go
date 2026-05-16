@@ -73,9 +73,26 @@ func TestIssueResponseClient_RefusesToPostLeakyBody(t *testing.T) {
 }
 
 func TestFormatFallback_NonEmptyAndNoLeak(t *testing.T) {
-	body := FormatFallback()
+	body := FormatFallback("worktree resolve")
 	assert.NotEmpty(t, strings.TrimSpace(body))
 	require.NoError(t, AssertNoLeak(body))
+}
+
+func TestFormatFallback_ContainsStage(t *testing.T) {
+	body := FormatFallback("claude run")
+	assert.Contains(t, body, "claude run")
+}
+
+func TestFormatFallback_WorktreeResolve_ContainsHint(t *testing.T) {
+	body := FormatFallback("worktree resolve")
+	assert.Contains(t, body, "worktree resolve")
+	assert.Contains(t, body, "git worktree add")
+}
+
+func TestFormatFallback_GenericStage_NoWorktreeHint(t *testing.T) {
+	body := FormatFallback("session acquire")
+	assert.Contains(t, body, "session acquire")
+	assert.NotContains(t, body, "git worktree add")
 }
 
 func TestAssertNoLeak_TokenNameAlone_Passes(t *testing.T) {
@@ -356,6 +373,44 @@ func TestIssueResponseClient_AddCooldownReaction_NoOpWithoutCommentID(t *testing
 		CommentID:  0,
 	}
 	require.NoError(t, c.AddCooldownReaction(context.Background(), ev))
+}
+
+// TestIssueResponseClient_PostReviewReply_PostsToCorrectEndpoint verifies
+// that PostReviewReply hits /repos/.../pulls/{N}/comments/{id}/replies
+// so the reply lands inside the diff thread rather than the PR conversation.
+func TestIssueResponseClient_PostReviewReply_PostsToCorrectEndpoint(t *testing.T) {
+	var capturedPath, capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedPath = r.URL.Path
+		buf, _ := io.ReadAll(r.Body)
+		capturedBody = string(buf)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":42}`)
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	require.NoError(t, c.PostReviewReply(context.Background(), pr, 9999, "reply body"))
+
+	assert.Equal(t, "/repos/owner/repo/pulls/7/comments/9999/replies", capturedPath)
+	var got map[string]string
+	require.NoError(t, json.Unmarshal([]byte(capturedBody), &got))
+	assert.Equal(t, "reply body", got["body"])
+}
+
+// TestIssueResponseClient_PostReviewReply_RejectsZeroID verifies that a
+// zero in_reply_to id is rejected before any HTTP call is made.
+func TestIssueResponseClient_PostReviewReply_RejectsZeroID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		t.Fatal("server must not be hit with zero in_reply_to id")
+	}))
+	defer srv.Close()
+
+	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
+	err := c.PostReviewReply(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 1}, 0, "body")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "in_reply_to id required")
 }
 
 func TestAssertNoLeak_TokenWithValue_Blocks(t *testing.T) {
