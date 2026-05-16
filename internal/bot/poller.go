@@ -145,20 +145,23 @@ func (p *Poller) WithFirstThingDispatcher(d FirstThingDispatcher) *Poller {
 	return p
 }
 
-// Poll fetches the current Backlog, In Review, Failed, and First thing items.
+// Poll fetches the current Backlog, In Review, Failed, First thing, and
+// Discussion items.
 //
 // Per parent #12 Decision Log #2 the bot scope is limited to those statuses,
 // so Poll passes all option IDs to the GraphQL layer rather than fetching
 // everything and post-filtering. First thing items (#124) are included so the
-// poller can dispatch verification runs; they are excluded from the comment-
-// polling scope in tick() so mentions on those issues are not routed to the
-// mention dispatcher. Items whose content has no repo/number coordinates
+// poller can dispatch verification runs while also routing @-mentions to the
+// mention dispatcher. Discussion items (#136) are Backlog-equivalent: they
+// participate in comment polling and worktree Q&A with no additional
+// special handling. Items whose content has no repo/number coordinates
 // (DraftIssue or unexpected schema rows) are dropped defensively.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID,
-		config.StatusBacklog, config.StatusInReview, config.StatusFailed, p.cfg.StatusFirstThingID)
+		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
+		p.cfg.StatusFirstThingID, p.cfg.StatusDiscussionID)
 	if err != nil {
-		return nil, fmt.Errorf("fetch backlog/in-review/failed/first-thing items: %w", err)
+		return nil, fmt.Errorf("fetch backlog/in-review/failed/first-thing/discussion items: %w", err)
 	}
 
 	out := make([]Item, 0, len(raw))
@@ -217,21 +220,21 @@ func (p *Poller) tick(ctx context.Context) error {
 	}
 	slog.DebugContext(ctx, "bot poll fetched items", "count", len(items))
 
-	// Separate First thing items from the rest before building the comment scope.
-	// First thing items are in "waiting" mode — mentions on those issues must
-	// not reach the mention dispatcher, and the verification runner is a
-	// separate path that does not participate in the quote/throttle machinery.
-	firstThingItems, commentItems := partitionFirstThing(items, p.cfg.StatusFirstThingID)
-	p.processFirstThingItems(ctx, firstThingItems)
+	// Dispatch First thing verification for items awaiting initial analysis.
+	// First thing items are also included in the comment polling scope below so
+	// @-mentions on those issues reach the mention dispatcher — the automatic
+	// verification and human-driven Q&A are parallel paths sharing the same
+	// worktree. Discussion items are fully equivalent to Backlog for Q&A.
+	p.processFirstThingItems(ctx, filterFirstThing(items, p.cfg.StatusFirstThingID))
 
 	if !p.commentPollingEnabled() {
-		for _, it := range commentItems {
+		for _, it := range items {
 			slog.DebugContext(ctx, "bot item", "thread", it.Thread.String(), "status", it.StatusOptionID, "url", it.URL)
 		}
 		return nil
 	}
 
-	scope, repos := buildScope(commentItems)
+	scope, repos := buildScope(items)
 	for _, repo := range repos {
 		p.pollRepo(ctx, repo, scope)
 		if p.prReviewComments != nil {
@@ -241,17 +244,18 @@ func (p *Poller) tick(ctx context.Context) error {
 	return nil
 }
 
-// partitionFirstThing splits items into two groups: those whose status matches
-// firstThingID (First thing items) and all others (comment-polling scope).
-func partitionFirstThing(items []Item, firstThingID string) (firstThing, others []Item) {
+// filterFirstThing returns the subset of items whose status matches firstThingID.
+// Unlike the former partitionFirstThing, this does not exclude First thing items
+// from the comment scope — callers include all items in buildScope and only pass
+// the filtered slice to processFirstThingItems for the initial verification.
+func filterFirstThing(items []Item, firstThingID string) []Item {
+	var ft []Item
 	for _, it := range items {
 		if it.StatusOptionID == firstThingID {
-			firstThing = append(firstThing, it)
-		} else {
-			others = append(others, it)
+			ft = append(ft, it)
 		}
 	}
-	return firstThing, others
+	return ft
 }
 
 // processFirstThingItems dispatches First thing verification for each item
@@ -275,10 +279,10 @@ func (p *Poller) commentPollingEnabled() bool {
 	return p.repos != nil && p.comments != nil && p.sink != nil
 }
 
-// buildScope groups in-scope (Backlog / In Review) items by ThreadKey and
-// returns both a thread→Item lookup and the distinct, deterministic list of
-// repositories to poll. The deterministic order keeps log output and test
-// expectations stable across runs.
+// buildScope groups in-scope (Backlog / In Review / First thing / Discussion)
+// items by ThreadKey and returns both a thread→Item lookup and the distinct,
+// deterministic list of repositories to poll. The deterministic order keeps
+// log output and test expectations stable across runs.
 func buildScope(items []Item) (scope map[ThreadKey]Item, repos []string) {
 	scope = make(map[ThreadKey]Item, len(items))
 	seen := make(map[string]bool)

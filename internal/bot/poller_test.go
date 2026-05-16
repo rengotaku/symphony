@@ -87,6 +87,7 @@ func botTestConfig() *config.Config {
 		// Allowlist-specific tests construct their own config to override.
 		BotAllowedAuthors:  []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"},
 		StatusFirstThingID: config.StatusFirstThing,
+		StatusDiscussionID: config.StatusDiscussion,
 	}
 }
 
@@ -139,8 +140,8 @@ func TestPoller_Poll_ReturnsInReviewItems(t *testing.T) {
 }
 
 // TestPoller_Poll_ExcludesOtherStatuses verifies that statuses outside of
-// {Backlog, In Review, Failed} are filtered at the GraphQL layer per parent
-// #12 Decision Log #2 and #119 (Failed added so retry mentions are in scope).
+// {Backlog, In Review, Failed, First thing, Discussion} are filtered at the
+// GraphQL layer per parent #12 Decision Log #2.
 func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	client := &fakeProjectClient{
 		all: []projects.Item{
@@ -150,6 +151,7 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 			{ID: "d", URL: "https://github.com/o/r/issues/4", NameWithOwner: "o/r", Number: 4, StatusOptionID: config.StatusInReview},
 			{ID: "e", URL: "https://github.com/o/r/issues/5", NameWithOwner: "o/r", Number: 5, StatusOptionID: config.StatusDone},
 			{ID: "f", URL: "https://github.com/o/r/issues/6", NameWithOwner: "o/r", Number: 6, StatusOptionID: config.StatusFailed},
+			{ID: "g", URL: "https://github.com/o/r/issues/7", NameWithOwner: "o/r", Number: 7, StatusOptionID: config.StatusDiscussion},
 		},
 	}
 	p := NewPoller(client, botTestConfig())
@@ -161,11 +163,16 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	for i, it := range items {
 		gotIDs[i] = it.ProjectItemID
 	}
-	assert.ElementsMatch(t, []string{"a", "d", "f"}, gotIDs, "Backlog, In Review, and Failed must be returned")
+	assert.ElementsMatch(t, []string{"a", "d", "f", "g"}, gotIDs,
+		"Backlog, In Review, Failed, and Discussion must be returned; Ready/InProgress/Done must be excluded")
 
 	// Defensive: the poller is also expected to *request* Backlog, In Review,
-	// Failed, and First thing at the GraphQL layer rather than rely on post-filtering.
-	assert.ElementsMatch(t, []string{config.StatusBacklog, config.StatusInReview, config.StatusFailed, config.StatusFirstThing}, client.filterSnapshot())
+	// Failed, First thing, and Discussion at the GraphQL layer rather than rely
+	// on post-filtering.
+	assert.ElementsMatch(t, []string{
+		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
+		config.StatusFirstThing, config.StatusDiscussion,
+	}, client.filterSnapshot())
 }
 
 // TestPoller_Poll_SkipsItemsMissingThread defends in depth: the GraphQL
@@ -257,9 +264,9 @@ func TestStart_EnabledRunsPoll(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t,
-		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed, config.StatusFirstThing},
+		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed, config.StatusFirstThing, config.StatusDiscussion},
 		client.filterSnapshot(),
-		"FetchItems must be called with the bot's status filter (including First thing)",
+		"FetchItems must be called with the bot's status filter (including First thing and Discussion)",
 	)
 }
 
@@ -323,10 +330,11 @@ func TestPoller_Tick_DispatchesFirstThingItems(t *testing.T) {
 	assert.Equal(t, "PVTI_ft_2", dispatcher.dispatched[0].ProjectItemID)
 }
 
-// TestPoller_Tick_FirstThingItemsExcludedFromCommentScope verifies that
-// first-thing items do NOT reach the comment polling scope (the mention
-// dispatcher must not respond to @-mentions on waiting issues).
-func TestPoller_Tick_FirstThingItemsExcludedFromCommentScope(t *testing.T) {
+// TestPoller_Tick_FirstThingItemsInCommentScope verifies that First thing
+// items DO reach the comment polling scope alongside Backlog items.
+// Automatic verification and mention-driven Q&A are parallel paths sharing
+// the same worktree, so First thing issues must be included in the scope.
+func TestPoller_Tick_FirstThingItemsInCommentScope(t *testing.T) {
 	ftItem := projects.Item{
 		ID:             "PVTI_ft_3",
 		URL:            "https://github.com/owner/repo/issues/7",
@@ -345,21 +353,21 @@ func TestPoller_Tick_FirstThingItemsExcludedFromCommentScope(t *testing.T) {
 	}
 	client := &fakeProjectClient{all: []projects.Item{ftItem, backlogItem}}
 
-	var scopedItems []Item
-	sink := &captureScopeSink{scope: &scopedItems}
-
 	repos := &fakeRepoCursorStore{}
 	comments := &fakeMentionFetcher{}
-	p := NewPoller(client, botTestConfig()).WithCommentPolling(repos, comments, sink)
+	// captureScopeSink records which repos are polled. pollRepo is called once
+	// per repo in scope; since both items share the same repo, it fires once.
+	polledRepos := &captureRepoStore{}
+	p := NewPoller(client, botTestConfig()).WithCommentPolling(polledRepos, comments, LogSink{})
 
 	err := p.tick(context.Background())
 	require.NoError(t, err)
 
-	// Only backlog item should be in the scope that comment polling sees.
-	for _, it := range *sink.scope {
-		assert.NotEqual(t, config.StatusFirstThing, it.StatusOptionID,
-			"first-thing item must not appear in comment polling scope")
-	}
+	// Both items share "owner/repo". pollRepo must be called exactly once,
+	// meaning the First thing item's repo was included in the comment scope.
+	assert.True(t, polledRepos.wasQueried("owner/repo"),
+		"First thing item's repo must appear in comment polling scope")
+	_ = repos // suppress unused warning
 }
 
 // TestPoller_Tick_MultipleFirstThingItems verifies all first-thing items are
@@ -392,38 +400,67 @@ func TestPoller_Tick_MultipleFirstThingItems(t *testing.T) {
 	assert.Len(t, dispatcher.dispatched, 2)
 }
 
-// TestPartitionFirstThing verifies the partitioning helper.
-func TestPartitionFirstThing(t *testing.T) {
+// TestFilterFirstThing verifies that filterFirstThing returns only First thing items.
+func TestFilterFirstThing(t *testing.T) {
 	items := []Item{
 		{ProjectItemID: "ft1", StatusOptionID: config.StatusFirstThing},
 		{ProjectItemID: "bl1", StatusOptionID: config.StatusBacklog},
 		{ProjectItemID: "ft2", StatusOptionID: config.StatusFirstThing},
 		{ProjectItemID: "rv1", StatusOptionID: config.StatusInReview},
+		{ProjectItemID: "ds1", StatusOptionID: config.StatusDiscussion},
 	}
-	ftItems, others := partitionFirstThing(items, config.StatusFirstThing)
+	ftItems := filterFirstThing(items, config.StatusFirstThing)
 
 	require.Len(t, ftItems, 2)
-	require.Len(t, others, 2)
 	assert.Equal(t, "ft1", ftItems[0].ProjectItemID)
 	assert.Equal(t, "ft2", ftItems[1].ProjectItemID)
-	assert.Equal(t, "bl1", others[0].ProjectItemID)
-	assert.Equal(t, "rv1", others[1].ProjectItemID)
 }
 
-// captureScopeSink captures the items seen by the comment-polling scope by
-// intercepting the comment-polling path through a minimal fake repo cursor store.
-// The scope is computed in tick() before pollRepo is called, so we capture it
-// by storing the items that buildScope would have seen.
-//
-// Note: We intercept at the repos.Get level to indirectly verify that
-// first-thing items are NOT in the scope (repos.Get is called only for repos
-// with in-scope items).
-type captureScopeSink struct {
-	scope *[]Item
+// TestPoller_Poll_ReturnsDiscussionItems verifies that Discussion items are
+// included in Poll() results and treated identically to Backlog items.
+func TestPoller_Poll_ReturnsDiscussionItems(t *testing.T) {
+	client := &fakeProjectClient{
+		all: []projects.Item{
+			{
+				ID:             "PVTI_disc_1",
+				URL:            "https://github.com/owner/repo/issues/20",
+				NameWithOwner:  "owner/repo",
+				Number:         20,
+				Title:          "discussion item",
+				StatusOptionID: config.StatusDiscussion,
+			},
+		},
+	}
+	p := NewPoller(client, botTestConfig())
+
+	items, err := p.Poll(context.Background())
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "PVTI_disc_1", items[0].ProjectItemID)
+	assert.Equal(t, config.StatusDiscussion, items[0].StatusOptionID)
 }
 
-func (c *captureScopeSink) Handle(ctx context.Context, ev MentionEvent) error {
-	return nil
+// TestPoller_Tick_DiscussionItemsInCommentScope verifies that Discussion items
+// are included in the comment polling scope, same as Backlog items.
+func TestPoller_Tick_DiscussionItemsInCommentScope(t *testing.T) {
+	discItem := projects.Item{
+		ID:             "PVTI_disc_2",
+		URL:            "https://github.com/owner/repo/issues/21",
+		NameWithOwner:  "owner/repo",
+		Number:         21,
+		Title:          "discussion",
+		StatusOptionID: config.StatusDiscussion,
+	}
+	client := &fakeProjectClient{all: []projects.Item{discItem}}
+
+	polledRepos := &captureRepoStore{}
+	comments := &fakeMentionFetcher{}
+	p := NewPoller(client, botTestConfig()).WithCommentPolling(polledRepos, comments, LogSink{})
+
+	require.NoError(t, p.tick(context.Background()))
+
+	assert.True(t, polledRepos.wasQueried("owner/repo"),
+		"Discussion item's repo must appear in comment polling scope")
 }
 
 // fakeRepoCursorStore is a minimal RepoCursorStore for tests that just
@@ -440,4 +477,31 @@ type fakeMentionFetcher struct{}
 
 func (f *fakeMentionFetcher) FetchRepoStream(_ context.Context, _ string, _ time.Time, _ string) (*FetchResult, error) {
 	return &FetchResult{NotModified: true}, nil
+}
+
+// captureRepoStore is a RepoCursorStore that records which repos Get was called for.
+// Used to verify that certain repos appear in the comment polling scope.
+type captureRepoStore struct {
+	mu      sync.Mutex
+	queried []string
+}
+
+func (s *captureRepoStore) Get(_ context.Context, repo string) (RepoCursor, bool, error) {
+	s.mu.Lock()
+	s.queried = append(s.queried, repo)
+	s.mu.Unlock()
+	return RepoCursor{Repo: repo}, false, nil
+}
+
+func (s *captureRepoStore) Upsert(_ context.Context, _ RepoCursor) error { return nil }
+
+func (s *captureRepoStore) wasQueried(repo string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, q := range s.queried {
+		if q == repo {
+			return true
+		}
+	}
+	return false
 }

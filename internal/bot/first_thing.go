@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -63,7 +62,8 @@ type FirstThingStore interface {
 // FirstThingRunner implements FirstThingDispatcher. It:
 //  1. Checks the one-run-per-item cap via the metrics store.
 //  2. Fetches parent issue + closed sibling sub-issues from GitHub REST API.
-//  3. Runs Claude in QA (non-streaming) mode via runner.RunBot.
+//  3. Runs Claude in QA (non-streaming) mode via runner.RunBot using the
+//     same bot worktree as mention-driven Q&A (via WorktreeResolver).
 //  4. Posts the result comment to the issue.
 //  5. Records the run in the metrics table.
 type FirstThingRunner struct {
@@ -74,6 +74,12 @@ type FirstThingRunner struct {
 	store       FirstThingStore
 	poster      CommentPoster
 	tokenSource InstallationTokenSource
+	// worktrees resolves (and creates) the bot worktree for this issue.
+	// Using the same WorktreeResolver as the mention dispatcher ensures the
+	// verification run and subsequent @-mention Q&A share one worktree and
+	// one Claude session — the standalone ~/.config/symphony/first-thing/
+	// directory is no longer used.
+	worktrees WorktreeResolver
 
 	// newSessionID mints a fresh UUID for each verification run.
 	// Matches the same injectable pattern used by SessionManager.newID.
@@ -86,12 +92,15 @@ type FirstThingRunner struct {
 
 // NewFirstThingRunner creates a FirstThingRunner that uses the classic token
 // for GitHub REST reads and the App installation token for Claude's sandbox.
+// worktrees must be the same WorktreeResolver used by the mention dispatcher
+// so verification runs and subsequent @-mention Q&A share one worktree.
 func NewFirstThingRunner(
 	cfg *config.Config,
 	home string,
 	store FirstThingStore,
 	poster CommentPoster,
 	tokenSource InstallationTokenSource,
+	worktrees WorktreeResolver,
 ) *FirstThingRunner {
 	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
 	return &FirstThingRunner{
@@ -102,6 +111,7 @@ func NewFirstThingRunner(
 		store:        store,
 		poster:       poster,
 		tokenSource:  tokenSource,
+		worktrees:    worktrees,
 		newSessionID: uuid.NewString,
 	}
 }
@@ -204,23 +214,23 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 
 	prompt := runner.BuildFirstThingPrompt(input)
 
-	// Prepare a stable per-item workspace directory. Claude session JSONL files
-	// accumulate here but remain small (analysis-only runs).
-	workDir := filepath.Join(r.home, ".config", "symphony", "first-thing", safeFilename(item.Thread.String()))
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		return r.postError(ctx, item, fmt.Errorf("mkdir work dir: %w", err))
-	}
-	projectsDir, err := EnsureClaudeProjectsDir(r.home, workDir)
-	if err != nil {
-		return r.postError(ctx, item, fmt.Errorf("ensure projects dir: %w", err))
-	}
-
 	if r.tokenSource == nil {
 		return r.postError(ctx, item, fmt.Errorf("no installation token source configured"))
 	}
 	installToken, mintErr := r.tokenSource.InstallationTokenWithMinTTL(ctx, 10*time.Minute)
 	if mintErr != nil {
 		return r.postError(ctx, item, fmt.Errorf("mint installation token: %w", mintErr))
+	}
+
+	// Resolve the shared bot worktree so that the verification run and any
+	// subsequent @-mention Q&A sessions share the same cwd and Claude session.
+	workDir, resolveErr := r.worktrees.Resolve(ctx, item.Thread, config.StatusFirstThing, installToken)
+	if resolveErr != nil {
+		return r.postError(ctx, item, fmt.Errorf("get worktree: %w", resolveErr))
+	}
+	projectsDir, err := EnsureClaudeProjectsDir(r.home, workDir)
+	if err != nil {
+		return r.postError(ctx, item, fmt.Errorf("ensure projects dir: %w", err))
 	}
 
 	// Fresh session UUID per run — verification runs never resume past sessions.
