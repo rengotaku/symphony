@@ -75,8 +75,8 @@ func ftTestItem() Item {
 	}
 }
 
-// TestFirstThingRunner_AlreadyRan verifies that a second flip posts a warning
-// comment and skips the Claude run.
+// TestFirstThingRunner_AlreadyRan verifies that when the item has already been
+// verified, Dispatch skips silently (no comment posted, no Claude run).
 func TestFirstThingRunner_AlreadyRan(t *testing.T) {
 	store := &fakeFirstThingStore{hasRun: true}
 	poster := &fakePosterFT{}
@@ -89,8 +89,9 @@ func TestFirstThingRunner_AlreadyRan(t *testing.T) {
 	err := r.Dispatch(context.Background(), ftTestItem())
 	require.NoError(t, err)
 
-	require.Len(t, poster.posts, 1)
-	assert.Contains(t, poster.posts[0].body, "既に First thing 検証は実施済みです")
+	// No comment should be posted — silent skip prevents repeated warning spam
+	// when the poller dispatches every tick while the item stays in First thing.
+	assert.Empty(t, poster.posts, "already-ran items must not post any comment")
 }
 
 // TestFirstThingRunner_StandaloneIssue_PromptHasNoParent verifies that a
