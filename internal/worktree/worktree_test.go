@@ -336,10 +336,10 @@ func TestIsValidHash(t *testing.T) {
 		{"00000000", true},
 		{"ffffffff", true},
 		{"deadbeef", true},
-		{"ABCD1234", false},   // uppercase rejected
-		{"abcd123", false},    // too short
-		{"abcd12345", false},  // too long
-		{"abcd123g", false},   // non-hex char
+		{"ABCD1234", false},  // uppercase rejected
+		{"abcd123", false},   // too short
+		{"abcd12345", false}, // too long
+		{"abcd123g", false},  // non-hex char
 		{"", false},
 	}
 	for _, tc := range cases {
