@@ -29,7 +29,11 @@ var rootCmd = &cobra.Command{
 		// version does not need config; logs reads its own state; web runs
 		// without GitHub credentials and loads its own [web] config inside
 		// the subcommand (see internal/config.LoadWeb).
-		if cmd.Name() == "version" || cmd.Name() == "logs" || cmd.Name() == "web" || cmd.Name() == "proxy-stats" {
+		// clone/tree subcommands (#99) only need the workspace dir and
+		// resolve their token via socket/flag/env — forcing GH_CLASSIC_TOKEN
+		// on first-time users who just want to clone would be a papercut.
+		switch cmd.Name() {
+		case "version", "logs", "web", "proxy-stats", "clone", "add", "list", "rm", "tree":
 			return nil
 		}
 		c, err := config.Load(cmd.Context())
@@ -63,6 +67,8 @@ func init() {
 	rootCmd.AddCommand(logsCmd())
 	rootCmd.AddCommand(webCmd())
 	rootCmd.AddCommand(proxyStatsCmd())
+	rootCmd.AddCommand(cloneCmd())
+	rootCmd.AddCommand(treeCmd())
 }
 
 // Execute runs the root command with a background context.
