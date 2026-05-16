@@ -201,6 +201,41 @@ func (s *Store) GetMetric(ctx context.Context, itemID string) (ListRow, error) {
 	return r, nil
 }
 
+// BulkLookupWorktreePaths returns a map of item_id → most-recent worktree_path
+// for the given ids. IDs absent from the DB or with an empty worktree_path are
+// silently omitted. A single IN(...) query is used so callers avoid N+1
+// lookups on a history page of 50–200 runs.
+func (s *Store) BulkLookupWorktreePaths(ctx context.Context, itemIDs []string) (map[string]string, error) {
+	if len(itemIDs) == 0 {
+		return map[string]string{}, nil
+	}
+	placeholders := strings.Repeat("?,", len(itemIDs))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, len(itemIDs))
+	for i, id := range itemIDs {
+		args[i] = id
+	}
+	q := `SELECT item_id, worktree_path FROM metrics WHERE item_id IN (` + placeholders +
+		`) AND worktree_path != '' ORDER BY started_at DESC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("bulk lookup worktree paths: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]string, len(itemIDs))
+	for rows.Next() {
+		var itemID, wtPath string
+		if err := rows.Scan(&itemID, &wtPath); err != nil {
+			return nil, fmt.Errorf("scan bulk lookup row: %w", err)
+		}
+		if _, exists := out[itemID]; !exists {
+			out[itemID] = wtPath
+		}
+	}
+	return out, rows.Err()
+}
+
 func aggregateBy(ctx context.Context, s *Store, keyExpr string, f AggregateFilter) ([]TokenAgg, error) {
 	where, args := aggWhere(f)
 	q := fmt.Sprintf(`

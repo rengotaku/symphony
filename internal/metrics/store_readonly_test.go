@@ -236,6 +236,85 @@ func TestAggregateByModel_AndRepo(t *testing.T) {
 	}
 }
 
+func TestBulkLookupWorktreePaths_Hit(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	r1 := sampleRow("PVTI_aaa", "owner/repo", "feat", "success", 0, 100, 50)
+	r1.WorktreePath = "/home/u/.symphony/symphony/symphony--feat-issue-9-abc123"
+	r1.StartedAt = "2026-05-01T10:00:00Z"
+	r2 := sampleRow("PVTI_bbb", "owner/repo", "feat", "success", 0, 100, 50)
+	r2.WorktreePath = "/home/u/.symphony/symphony/symphony--feat-issue-10-def456"
+	r2.StartedAt = "2026-05-01T11:00:00Z"
+	seedRows(t, s, []Row{r1, r2})
+
+	got, err := s.BulkLookupWorktreePaths(ctx, []string{"PVTI_aaa", "PVTI_bbb", "PVTI_notexist"})
+	if err != nil {
+		t.Fatalf("BulkLookupWorktreePaths: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len=%d, want 2", len(got))
+	}
+	if got["PVTI_aaa"] != r1.WorktreePath {
+		t.Errorf("PVTI_aaa = %q, want %q", got["PVTI_aaa"], r1.WorktreePath)
+	}
+	if got["PVTI_bbb"] != r2.WorktreePath {
+		t.Errorf("PVTI_bbb = %q, want %q", got["PVTI_bbb"], r2.WorktreePath)
+	}
+	if _, ok := got["PVTI_notexist"]; ok {
+		t.Error("PVTI_notexist should be absent from result")
+	}
+}
+
+func TestBulkLookupWorktreePaths_ReturnsLatestPerItem(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	old := sampleRow("PVTI_aaa", "owner/repo", "feat", "success", 0, 100, 50)
+	old.WorktreePath = "/home/u/.symphony/symphony/old-worktree"
+	old.StartedAt = "2026-05-01T09:00:00Z"
+	newer := sampleRow("PVTI_aaa", "owner/repo", "feat", "success", 0, 100, 50)
+	newer.WorktreePath = "/home/u/.symphony/symphony/symphony--feat-issue-9-abc123"
+	newer.StartedAt = "2026-05-01T10:00:00Z"
+	seedRows(t, s, []Row{old, newer})
+
+	got, err := s.BulkLookupWorktreePaths(ctx, []string{"PVTI_aaa"})
+	if err != nil {
+		t.Fatalf("BulkLookupWorktreePaths: %v", err)
+	}
+	if got["PVTI_aaa"] != newer.WorktreePath {
+		t.Errorf("got %q, want most-recent %q", got["PVTI_aaa"], newer.WorktreePath)
+	}
+}
+
+func TestBulkLookupWorktreePaths_SkipsEmptyPath(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	r := sampleRow("PVTI_empty", "owner/repo", "feat", "success", 0, 100, 50)
+	r.WorktreePath = "" // explicitly empty
+	seedRows(t, s, []Row{r})
+
+	got, err := s.BulkLookupWorktreePaths(ctx, []string{"PVTI_empty"})
+	if err != nil {
+		t.Fatalf("BulkLookupWorktreePaths: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("expected empty map for row with empty worktree_path, got %v", got)
+	}
+}
+
+func TestBulkLookupWorktreePaths_EmptyInput(t *testing.T) {
+	s := openMemoryStore(t)
+	got, err := s.BulkLookupWorktreePaths(context.Background(), []string{})
+	if err != nil {
+		t.Fatalf("BulkLookupWorktreePaths: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("expected empty map, got %v", got)
+	}
+}
+
 func TestAggregate_Empty(t *testing.T) {
 	s := openMemoryStore(t)
 	got, err := s.AggregateByDay(context.Background(), AggregateFilter{})

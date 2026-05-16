@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"symphony/internal/metrics"
 )
 
 // historySetup builds a RunsAPI rooted in t.TempDir() so the history
@@ -241,6 +243,129 @@ func TestHistory_Events_NotFound(t *testing.T) {
 	h := Routes(staticStub(), nil, api, nil)
 	rec := mustGET(t, h, "/api/runs/history/PVTI_missing-1/events")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestWorktreeBasename(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/home/u/.symphony/symphony/symphony--feat-issue-9-abc123", "symphony--feat-issue-9-abc123"},
+		{"/home/u/.symphony/symphony/symphony--feat-issue-9-abc123/", "symphony--feat-issue-9-abc123"},
+		{"symphony--feat-issue-9-abc123", "symphony--feat-issue-9-abc123"},
+		{"", ""},
+		{"/", ""},
+		{"\\\\host\\share\\worktree", "worktree"},
+		{"C:\\Users\\user\\worktrees\\repo--feat-1-abc", "repo--feat-1-abc"},
+	}
+	for _, c := range cases {
+		got := worktreeBasename(c.in)
+		if got != c.want {
+			t.Errorf("worktreeBasename(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestSourceFromID_WithWorktreePath(t *testing.T) {
+	cases := []struct {
+		id           string
+		kind         string
+		worktreePath string
+		want         string
+	}{
+		// flow + hit → basename
+		{"PVTI_aaa-1778444000", "flow", "/home/u/.symphony/symphony/symphony--feat-issue-9-abc123", "symphony--feat-issue-9-abc123"},
+		// flow + empty path → stem fallback
+		{"PVTI_aaa-1778444000", "flow", "", "PVTI_aaa"},
+		// flow + path without separator → path itself
+		{"PVTI_aaa-1778444000", "flow", "symphony--feat-issue-9-abc123", "symphony--feat-issue-9-abc123"},
+		// bot → owner/repo#num (worktreePath ignored)
+		{"rengotaku_symphony_42-1778444500", "bot", "/some/path", "rengotaku/symphony#42"},
+		// bot → stem when ambiguous
+		{"rengotaku_42-1778444500", "bot", "", "rengotaku_42"},
+	}
+	for _, c := range cases {
+		got := sourceFromID(c.id, c.kind, c.worktreePath)
+		if got != c.want {
+			t.Errorf("sourceFromID(%q, %q, %q) = %q, want %q", c.id, c.kind, c.worktreePath, got, c.want)
+		}
+	}
+}
+
+// openMemoryMetricsStore opens a metrics store backed by an in-memory SQLite DB.
+func openMemoryMetricsStore(t *testing.T) *metrics.Store {
+	t.Helper()
+	s, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// seedMetricsWorktreePath inserts a minimal metrics row for the given item_id
+// and worktree_path into s.
+func seedMetricsWorktreePath(t *testing.T, s *metrics.Store, itemID, worktreePath string) {
+	t.Helper()
+	err := s.Insert(t.Context(), metrics.Row{
+		ItemID:       itemID,
+		IssueURL:     "https://github.com/owner/repo/issues/1",
+		Repo:         "owner/repo",
+		IssueKind:    "feat",
+		Model:        "claude-sonnet-4-6",
+		Status:       "success",
+		StartedAt:    "2026-05-01T10:00:00Z",
+		FinishedAt:   "2026-05-01T10:01:00Z",
+		WorktreePath: worktreePath,
+	})
+	require.NoError(t, err)
+}
+
+func TestHistory_List_FlowSource_WorktreePath(t *testing.T) {
+	api, logsDir, _ := historySetup(t)
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	writeHistoryFlowLog(t, logsDir, "PVTI_xxx-1778444000", "log\n", t0)
+
+	ms := openMemoryMetricsStore(t)
+	seedMetricsWorktreePath(t, ms, "PVTI_xxx", "/home/u/.symphony/symphony/symphony--feat-issue-9-abc123")
+	api.Metrics = ms
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs/history")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rows := decode(t, rec)["data"].([]any)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "symphony--feat-issue-9-abc123", rows[0].(map[string]any)["source"])
+}
+
+func TestHistory_List_FlowSource_MetricsMiss(t *testing.T) {
+	api, logsDir, _ := historySetup(t)
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	writeHistoryFlowLog(t, logsDir, "PVTI_yyy-1778444000", "log\n", t0)
+
+	ms := openMemoryMetricsStore(t)
+	// seed a different item_id, so PVTI_yyy has no match
+	seedMetricsWorktreePath(t, ms, "PVTI_other", "/home/u/.symphony/symphony/symphony--feat-issue-9-abc123")
+	api.Metrics = ms
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs/history")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rows := decode(t, rec)["data"].([]any)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "PVTI_yyy", rows[0].(map[string]any)["source"], "should fall back to stem when no metrics row")
+}
+
+func TestHistory_List_FlowSource_MetricsNil(t *testing.T) {
+	api, logsDir, _ := historySetup(t)
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	writeHistoryFlowLog(t, logsDir, "PVTI_zzz-1778444000", "log\n", t0)
+	// api.Metrics stays nil
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs/history")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rows := decode(t, rec)["data"].([]any)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "PVTI_zzz", rows[0].(map[string]any)["source"], "nil metrics should fall back to stem")
 }
 
 // jsonInt is a tiny helper used only by the pagination test; keeps

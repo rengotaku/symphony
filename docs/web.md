@@ -149,6 +149,14 @@ Each row: `{id, kind, source, started_at, ended_at, log_size_bytes, has_events}`
 `started_at` is derived from the `<...>-<unix>` suffix in the filename;
 `ended_at` is the file's mtime. Rows are sorted by `started_at` DESC.
 
+**`source` field semantics:**
+- **bot runs** — `owner/repo#num` (derived from the filename stem, unchanged).
+- **flow runs** — worktree basename looked up from `metrics.db` via a single
+  `SELECT item_id, worktree_path FROM metrics WHERE item_id IN (...)` bulk
+  query (e.g. `symphony--feat-issue-9-abc123`). Lookup is best-effort:
+  when `metrics.db` does not exist, is unreachable, or has no matching row
+  for the run, the raw item-id stem (e.g. `PVTI_aaa`) is returned instead.
+
 #### `GET /api/runs/history/{id}/log`
 
 Returns `text/plain` body of the matching `.log` file. The `id` is
