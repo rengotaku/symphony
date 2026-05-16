@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -53,7 +54,18 @@ type WorktreeManager struct {
 	home         string
 	workspaceDir string // typically <home>/Workspace
 	addWorktree  WtAdder
+	// tokenMinter is an interim wiring (#98) for refreshing the main
+	// worktree's origin URL with a fresh installation token right before
+	// `wt tree add` shells out to `git -C <main> fetch origin`. nil means
+	// "skip refresh" — tests omit it; production wires it from the same
+	// InstallationTokenSource the bot run uses. Removed in Phase 1 (#98).
+	tokenMinter TokenMinter
 }
+
+// TokenMinter is the interim (#98) hook for minting a fresh GitHub App
+// installation token to stamp into the main worktree's origin URL before
+// `wt tree add` fetches. Phase 1 removes this in favor of extraHeader.
+type TokenMinter func(ctx context.Context) (string, error)
 
 // NewWorktreeManager builds a manager rooted at <home>/Workspace. Callers
 // pass the host's $HOME so tests can substitute a t.TempDir() and avoid
@@ -71,6 +83,14 @@ func NewWorktreeManager(store WorktreeStore, home string) *WorktreeManager {
 // invoking the real `wt` binary.
 func (m *WorktreeManager) WithWtAdder(fn WtAdder) *WorktreeManager {
 	m.addWorktree = fn
+	return m
+}
+
+// WithTokenMinter wires the interim (#98) hook that refreshes the main
+// worktree's origin URL with a fresh installation token before each
+// `wt tree add`. Nil/omitted minter disables the refresh (test path).
+func (m *WorktreeManager) WithTokenMinter(fn TokenMinter) *WorktreeManager {
+	m.tokenMinter = fn
 	return m
 }
 
@@ -129,6 +149,22 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		if p, findErr := m.findExistingWorktree(repo, key.Number); findErr == nil {
 			path = p
 			break
+		}
+		// #98 interim: refresh main worktree's origin URL with a fresh
+		// installation token so wt's internal `git fetch origin` does not
+		// fail with an expired token. SSH-origin setups are skipped inside
+		// the helper. Best-effort: refresh errors are logged but do not
+		// abort — let wt's own error surface if the URL is truly broken.
+		if m.tokenMinter != nil {
+			owner, _, _ := strings.Cut(key.NameWithOwner, "/")
+			if owner != "" && repo != "" {
+				if token, mintErr := m.tokenMinter(ctx); mintErr != nil {
+					return "", fmt.Errorf("worktree: mint installation token: %w", mintErr)
+				} else if refreshErr := runner.RefreshMainOriginToken(ctx, m.workspaceDir, owner, repo, token); refreshErr != nil {
+					slog.WarnContext(ctx, "refresh main origin token failed (interim #98)",
+						"owner", owner, "repo", repo, "error", refreshErr)
+				}
+			}
 		}
 		issueURL := buildIssueURL(key)
 		p, _, addErr := m.addWorktree(ctx, issueURL, m.home)
