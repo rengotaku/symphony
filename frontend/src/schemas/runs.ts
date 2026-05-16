@@ -12,6 +12,9 @@ export const activeRunSchema = z.object({
   started_at: z.string(),
   log_file: z.string(),
   log_modified_at: z.string(),
+  // attempt is 1-based; 1 for the first run, 2+ for retries (#121).
+  // Older daemons do not emit this field; default to 1.
+  attempt: z.number().int().min(1).default(1),
 });
 
 export type ActiveRun = z.infer<typeof activeRunSchema>;
@@ -49,8 +52,13 @@ export type HeartbeatResponse = z.infer<typeof heartbeatResponseSchema>;
 // the live view uses, so the SPA can share the kind-badge styles.
 export const historyRunSchema = z.object({
   id: z.string(),
+  // item_id is the decoded itemID without the _attempt-N suffix (#121).
+  // Older daemons do not emit this field; fall back to empty string.
+  item_id: z.string().default(""),
   kind: z.string(),
   source: z.string(),
+  // attempt is 1-based; 1 for the first run, 2+ for retries (#121).
+  attempt: z.number().int().min(1).default(1),
   started_at: z.string().default(""),
   ended_at: z.string().default(""),
   log_size_bytes: z.number(),

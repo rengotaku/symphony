@@ -84,7 +84,17 @@ export function RunsLivePage() {
                       {run.kind === "bot" ? "QA" : "impl"}
                     </span>
                   </TableCell>
-                  <TableCell className="font-mono text-xs">{run.run_id}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {run.run_id}
+                    {run.attempt >= 2 ? (
+                      <span
+                        className="ml-1 inline-flex rounded-md border border-violet-500/40 bg-violet-500/10 px-1 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+                        aria-label={`attempt ${run.attempt}`}
+                      >
+                        attempt {run.attempt}
+                      </span>
+                    ) : null}
+                  </TableCell>
                   <TableCell className="whitespace-nowrap">{run.item_id}</TableCell>
                   <TableCell
                     className="whitespace-nowrap"

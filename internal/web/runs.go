@@ -60,6 +60,44 @@ const (
 // it rejects path separators and dotfile traversal.
 var runIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
+// attemptSuffixRe matches the `_attempt-N` portion at the end of a run-ID
+// base (after the trailing -<unix> timestamp has been stripped). The `$`
+// anchor prevents false-positive matches when the repo/branch name itself
+// contains the word "attempt".
+var attemptSuffixRe = regexp.MustCompile(`_attempt-(\d+)$`)
+
+// MakeRunID returns the log-file stem for a given itemID and attempt number.
+// attempt <= 1 returns itemID unchanged (backward compatible with legacy logs).
+// attempt >= 2 appends "_attempt-N" so retried runs are distinguishable.
+func MakeRunID(itemID string, attempt int) string {
+	if attempt <= 1 {
+		return itemID
+	}
+	return itemID + "_attempt-" + strconv.Itoa(attempt)
+}
+
+// parseRunID extracts the itemID and attempt number from a full run-ID
+// (which includes the trailing -<unix> timestamp segment). Extraction is
+// two-stage so the attempt suffix and the timestamp are always peeled in
+// the correct order:
+//  1. Strip the trailing -<unix> timestamp to isolate the "base" portion.
+//  2. If the base ends with _attempt-N, strip it and return (itemID, N).
+//     If no suffix is found, return (base, 1) — the legacy / first-run case.
+func parseRunID(runID string) (itemID string, attempt int) {
+	base := runID
+	idx := strings.LastIndex(runID, "-")
+	if idx > 0 && allDigits(runID[idx+1:]) {
+		base = runID[:idx]
+	}
+	if m := attemptSuffixRe.FindStringSubmatch(base); m != nil {
+		n, err := strconv.Atoi(m[1])
+		if err == nil && n >= 1 {
+			return base[:len(base)-len(m[0])], n
+		}
+	}
+	return base, 1
+}
+
 func (a *RunsAPI) register(r *gin.Engine) {
 	g := r.Group("/api/runs")
 	g.GET("", a.list)
@@ -82,6 +120,8 @@ type ActiveRun struct {
 	StartedAt     string `json:"started_at"`
 	LogFile       string `json:"log_file"`
 	LogModifiedAt string `json:"log_modified_at"`
+	// Attempt is 1-based; 1 for the first run, 2+ for retries (#121).
+	Attempt int `json:"attempt"`
 }
 
 // runSidecar mirrors internal/proxy/manager.go's runSidecar. Duplicated
@@ -191,14 +231,16 @@ func (a *RunsAPI) scanActiveRuns() ([]ActiveRun, error) {
 		if st.ModTime().Before(cutoff) {
 			continue
 		}
+		itemID, attempt := parseRunID(runID)
 		seen[runID] = struct{}{}
 		runs = append(runs, ActiveRun{
 			RunID:         runID,
-			ItemID:        itemIDFromRunID(runID),
+			ItemID:        itemID,
 			Kind:          kind,
 			StartedAt:     startedAtFromRunID(runID),
 			LogFile:       logPath,
 			LogModifiedAt: st.ModTime().UTC().Format(time.RFC3339),
+			Attempt:       attempt,
 		})
 	}
 
@@ -208,17 +250,11 @@ func (a *RunsAPI) scanActiveRuns() ([]ActiveRun, error) {
 	return runs, nil
 }
 
-// itemIDFromRunID strips the trailing "-<unix-timestamp>" segment off a
-// run_id so callers can group multiple runs of the same item.
+// itemIDFromRunID strips the trailing "-<unix-timestamp>" and "_attempt-N"
+// segments off a run_id so callers can group multiple runs of the same item.
 func itemIDFromRunID(runID string) string {
-	idx := strings.LastIndex(runID, "-")
-	if idx <= 0 {
-		return runID
-	}
-	if !allDigits(runID[idx+1:]) {
-		return runID
-	}
-	return runID[:idx]
+	id, _ := parseRunID(runID)
+	return id
 }
 
 // startedAtFromRunID returns the RFC3339 form of the trailing unix

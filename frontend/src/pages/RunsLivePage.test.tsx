@@ -100,4 +100,34 @@ describe("RunsLivePage", () => {
     renderPage();
     expect(await screen.findByText(/Failed to load active runs/i)).toBeInTheDocument();
   });
+
+  it("shows attempt badge for retried runs (attempt >= 2)", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              run_id: "PVTI_abc_attempt-2-1778444770",
+              item_id: "PVTI_abc",
+              kind: "flow",
+              started_at: "2026-05-13T07:26:10Z",
+              log_file: "/home/u/.config/symphony/logs/PVTI_abc_attempt-2-1778444770.log",
+              log_modified_at: "2026-05-13T07:29:40Z",
+              attempt: 2,
+            },
+          ],
+        })
+      )
+    );
+    renderPage();
+    const badge = await screen.findByLabelText("attempt 2");
+    expect(badge).toBeInTheDocument();
+    expect(badge).toHaveTextContent("attempt 2");
+  });
+
+  it("does not show attempt badge for attempt=1 (first run)", async () => {
+    renderPage();
+    await screen.findByText("PVTI_abc-1778444770");
+    expect(screen.queryByLabelText(/attempt \d/i)).not.toBeInTheDocument();
+  });
 });

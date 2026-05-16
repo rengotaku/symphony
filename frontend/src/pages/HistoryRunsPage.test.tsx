@@ -115,4 +115,59 @@ describe("HistoryRunsPage", () => {
     renderPage();
     expect(await screen.findByText(/Failed to load history/i)).toBeInTheDocument();
   });
+
+  it("shows attempt badge for rows with attempt >= 2, no badge for attempt=1", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs/history`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              id: "PVTI_abc_attempt-2-1778000100",
+              item_id: "PVTI_abc",
+              kind: "flow",
+              source: "PVTI_abc",
+              attempt: 2,
+              started_at: "2026-05-01T00:01:40Z",
+              ended_at: "2026-05-01T00:02:00Z",
+              log_size_bytes: 100,
+              has_events: false,
+            },
+            {
+              id: "PVTI_abc-1778000000",
+              item_id: "PVTI_abc",
+              kind: "flow",
+              source: "PVTI_abc",
+              attempt: 1,
+              started_at: "2026-05-01T00:00:00Z",
+              ended_at: "2026-05-01T00:01:00Z",
+              log_size_bytes: 50,
+              has_events: false,
+            },
+          ],
+          meta: { total: 2, limit: 200, offset: 0 },
+        })
+      )
+    );
+    renderPage();
+    // attempt=2 row shows badge with aria-label "attempt 2"
+    const badge = await screen.findByLabelText("attempt 2");
+    expect(badge).toBeInTheDocument();
+    expect(badge).toHaveTextContent("2");
+    // attempt=1 row has no badge
+    expect(screen.queryByLabelText("attempt 1")).not.toBeInTheDocument();
+  });
+
+  it("sends group_by=item to the history API", async () => {
+    let capturedGroupBy = "";
+    server.use(
+      http.get(`${API_BASE}/api/runs/history`, ({ request }) => {
+        const url = new URL(request.url);
+        capturedGroupBy = url.searchParams.get("group_by") ?? "";
+        return HttpResponse.json({ data: [], meta: { total: 0, limit: 200, offset: 0 } });
+      })
+    );
+    renderPage();
+    await screen.findByRole("heading", { level: 1 });
+    await waitFor(() => expect(capturedGroupBy).toBe("item"));
+  });
 });

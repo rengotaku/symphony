@@ -39,4 +39,18 @@ describe("RunLivePage", () => {
     renderPage();
     await screen.findByTestId("connection-status-badge");
   });
+
+  it("shows attempt badge in header when runId contains _attempt-N (N >= 2)", async () => {
+    renderPage("PVTI_abc_attempt-2-1778444770");
+    await screen.findByText("PVTI_abc_attempt-2-1778444770");
+    const badge = screen.getByLabelText("attempt 2");
+    expect(badge).toBeInTheDocument();
+    expect(badge).toHaveTextContent("attempt 2");
+  });
+
+  it("does not show attempt badge for attempt-1 runs (no _attempt-N suffix)", async () => {
+    renderPage("PVTI_abc-1778444770");
+    await screen.findByText("PVTI_abc-1778444770");
+    expect(screen.queryByLabelText(/attempt \d/i)).not.toBeInTheDocument();
+  });
 });

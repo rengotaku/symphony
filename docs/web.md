@@ -126,6 +126,21 @@ All token fields are SUM across the group. Ordered by `key` ASC.
 
 `meta = {groupBy, from, to}`.
 
+### Run ID format and attempt suffix (#121)
+
+Flow run log files use the stem `<itemID>-<unix>` as their run-ID. When a run
+is a retry (attempt ≥ 2) the runner appends `_attempt-N` to the itemID part:
+
+```
+attempt 1:  <itemID>-<unix>           (no suffix — backward compatible)
+attempt 2:  <itemID>_attempt-2-<unix>
+attempt 3:  <itemID>_attempt-3-<unix>
+```
+
+The `MakeRunID(itemID, attempt)` helper (internal/web/runs.go) generates the
+base stem. `parseRunID(runID)` performs the reverse two-stage extraction:
+first strips the trailing `-<unix>` timestamp, then strips `_attempt-N`.
+
 ### History API (#86)
 
 `/api/runs/history*` does not touch `metrics.db`. It enumerates files
@@ -135,19 +150,34 @@ directly under `~/.config/symphony/logs/` (flow runs) and
 
 #### `GET /api/runs/history`
 
-| Param   | Type    | Notes                                                                          |
-|---------|---------|--------------------------------------------------------------------------------|
-| `kind`  | enum    | `flow` / `bot` / `all` (default `all`).                                        |
-| `repo`  | string  | Substring match on the derived `source` (`owner/name#num`) for bot runs.       |
-| `q`     | string  | Substring match on `id` or `source`.                                           |
-| `from`  | RFC3339 | Inclusive lower bound on the run's start time (parsed from the filename).      |
-| `to`    | RFC3339 | Exclusive upper bound.                                                         |
-| `limit` | int     | Default `200`.                                                                 |
-| `offset`| int     | Default `0`.                                                                   |
+| Param      | Type    | Notes                                                                          |
+|------------|---------|--------------------------------------------------------------------------------|
+| `kind`     | enum    | `flow` / `bot` / `all` (default `all`).                                        |
+| `repo`     | string  | Substring match on the derived `source` (`owner/name#num`) for bot runs.       |
+| `q`        | string  | Substring match on `id` or `source`.                                           |
+| `from`     | RFC3339 | Inclusive lower bound on the run's start time (parsed from the filename).      |
+| `to`       | RFC3339 | Exclusive upper bound.                                                         |
+| `limit`    | int     | Default `200`.                                                                 |
+| `offset`   | int     | Default `0`.                                                                   |
+| `group_by` | string  | `item` — re-sorts filtered results by `(itemID ASC, startedAt DESC)` to cluster retries. Default (absent): `startedAt DESC` globally. |
 
-Each row: `{id, kind, source, started_at, ended_at, log_size_bytes, has_events}`.
-`started_at` is derived from the `<...>-<unix>` suffix in the filename;
-`ended_at` is the file's mtime. Rows are sorted by `started_at` DESC.
+Each row: `{id, item_id, kind, source, attempt, started_at, ended_at, log_size_bytes, has_events}`.
+
+- `item_id` — the decoded itemID without the `_attempt-N` suffix (additive field, #121).
+- `attempt` — 1-based attempt number; 1 for the first run, 2+ for retries (additive field, #121).
+- `started_at` is derived from the `<...>-<unix>` suffix in the filename;
+  `ended_at` is the file's mtime.
+- Default sort: `started_at` DESC (newest first globally).
+- With `?group_by=item`: `(item_id ASC, started_at DESC)` — same-itemID rows are clustered with newest attempt first.
+
+The `attempt` and `item_id` fields are additive — existing clients that do not
+read them continue to work unchanged.
+
+**History UI display:**
+
+The history list page shows an `Attempt` column. Rows with `attempt ≥ 2` show a
+violet badge displaying the attempt number. Rows with the same `item_id` are
+visually grouped by alternating background shading.
 
 **`source` field semantics:**
 - **bot runs** — `owner/repo#num` (derived from the filename stem, unchanged).
