@@ -15,6 +15,7 @@ export const metricRowSchema = z.object({
   status: z.string(),
   started_at: z.string(),
   finished_at: z.string(),
+  worktree_path: z.string().default(""),
 });
 
 export type MetricRow = z.infer<typeof metricRowSchema>;

@@ -33,11 +33,56 @@ function renderListPage(initialEntries: string[] = ["/"]) {
 }
 
 describe("MetricsListPage", () => {
+  it("renders h1 as 'History runs'", async () => {
+    renderListPage();
+    await screen.findByText("#9");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("History runs");
+  });
+
   it("renders metrics rows from /api/metrics", async () => {
     renderListPage();
     expect(await screen.findByText("#9")).toBeInTheDocument();
     expect(screen.getByText("#8")).toBeInTheDocument();
     expect(screen.getByText("12,345")).toBeInTheDocument();
+  });
+
+  it("renders Worktree column with path suffix", async () => {
+    renderListPage();
+    await screen.findByText("#9");
+    expect(screen.getByText("symphony--feat-issue-9-abc123")).toBeInTheDocument();
+  });
+
+  it("shows Live badge on rows matching active runs", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              run_id: "PVTI_1-1778000000",
+              item_id: "PVTI_1",
+              kind: "flow",
+              started_at: "2026-05-12T10:00:00Z",
+              log_file: "/tmp/PVTI_1-1778000000.log",
+              log_modified_at: "2026-05-12T10:05:00Z",
+            },
+          ],
+        })
+      )
+    );
+    renderListPage();
+    const badge = await screen.findByRole("link", { name: /Live →/i });
+    expect(badge).toHaveAttribute("href", "/runs/live/PVTI_1-1778000000");
+  });
+
+  it("does not show Live badge when no active runs match", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs`, () =>
+        HttpResponse.json({ data: [] })
+      )
+    );
+    renderListPage();
+    await screen.findByText("#9");
+    expect(screen.queryByRole("link", { name: /Live →/i })).not.toBeInTheDocument();
   });
 
   it("shows empty state when no rows are returned", async () => {

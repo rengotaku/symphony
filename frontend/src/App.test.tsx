@@ -5,7 +5,7 @@ import App from "./App";
 describe("App", () => {
   it("renders the runs page title by default", async () => {
     render(<App />);
-    expect(await screen.findByText("Run history")).toBeInTheDocument();
+    expect(await screen.findByText("History runs")).toBeInTheDocument();
   });
 
   it("shows the Runs navigation link", () => {

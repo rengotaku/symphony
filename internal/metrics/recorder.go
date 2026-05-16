@@ -28,16 +28,17 @@ func NewRecorder(metricsDir string, store *Store) *Recorder {
 
 // RunRecord は1回の claude 実行結果を表す。
 type RunRecord struct {
-	ItemID      string
-	IssueURL    string
-	Repo        string
-	IssueKind   string
-	Model       string
-	RawResponse []byte
-	ExitCode    int
-	Status      string
-	StartedAt   time.Time
-	FinishedAt  time.Time
+	ItemID       string
+	IssueURL     string
+	Repo         string
+	IssueKind    string
+	Model        string
+	RawResponse  []byte
+	ExitCode     int
+	Status       string
+	StartedAt    time.Time
+	FinishedAt   time.Time
+	WorktreePath string
 }
 
 // Record はSQLite 行を追加してから、フル JSON を <metricsDir>/<item-id>-<unix-ts>.json に保存する。
@@ -66,6 +67,7 @@ func (r *Recorder) Record(ctx context.Context, rec RunRecord) error {
 		Status:       rec.Status,
 		StartedAt:    rec.StartedAt.Format(time.RFC3339),
 		FinishedAt:   rec.FinishedAt.Format(time.RFC3339),
+		WorktreePath: rec.WorktreePath,
 	}
 
 	if err := r.store.Insert(ctx, row); err != nil {

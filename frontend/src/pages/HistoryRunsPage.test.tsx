@@ -25,7 +25,18 @@ function renderPage(initial = "/runs/history") {
 }
 
 describe("HistoryRunsPage", () => {
-  it("renders history rows with kind badges and a link to the detail page", async () => {
+  it("renders h1 as 'Logs'", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs/history`, () =>
+        HttpResponse.json({ data: [], meta: { total: 0, limit: 200, offset: 0 } })
+      )
+    );
+    renderPage();
+    await screen.findByRole("heading", { level: 1 });
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Logs");
+  });
+
+  it("renders history rows with kind badges and a 'View logs' link", async () => {
     server.use(
       http.get(`${API_BASE}/api/runs/history`, () =>
         HttpResponse.json({
@@ -58,7 +69,7 @@ describe("HistoryRunsPage", () => {
     expect(screen.getByText("rengotaku_symphony_42-1778000100")).toBeInTheDocument();
     expect(screen.getByTitle(/implementation run/i)).toHaveTextContent("impl");
     expect(screen.getByTitle(/@symphony Q&A/i)).toHaveTextContent("QA");
-    const links = screen.getAllByRole("link", { name: /Open/i });
+    const links = screen.getAllByRole("link", { name: /View logs/i });
     expect(links[0]).toHaveAttribute(
       "href",
       "/runs/history/PVTI_old-1778000000"

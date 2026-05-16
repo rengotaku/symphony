@@ -1,11 +1,11 @@
 import { useMemo } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { MetricsFilters, type MetricsFiltersValue } from "@/components/MetricsFilters";
 import { MetricsTable } from "@/components/MetricsTable";
 import { Pagination } from "@/components/Pagination";
-import { useMetricsFacets, useMetricsList } from "@/hooks";
+import { useMetricsFacets, useMetricsList, useActiveRuns } from "@/hooks";
 
 const DEFAULT_LIMIT = 50;
 const PAGE_SIZE_OPTIONS = [20, 50, 100];
@@ -53,6 +53,15 @@ export function MetricsListPage() {
 
   const listQuery = useMetricsList(listParams);
   const facetsQuery = useMetricsFacets();
+  const activeRunsQuery = useActiveRuns();
+
+  const activeRunMap = useMemo<Map<string, string>>(() => {
+    const map = new Map<string, string>();
+    for (const run of activeRunsQuery.data ?? []) {
+      map.set(run.item_id, run.run_id);
+    }
+    return map;
+  }, [activeRunsQuery.data]);
 
   const updateParams = (next: Record<string, string>, resetOffset = true) => {
     setSearchParams((current) => {
@@ -98,7 +107,16 @@ export function MetricsListPage() {
   return (
     <div className="space-y-6">
       <header className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold tracking-tight">Run history</h1>
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">History runs</h1>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Flow runs (metrics DB).{" "}
+            <Link to="/runs/history" className="text-primary underline-offset-2 hover:underline">
+              Logs
+            </Link>
+            {" "}には bot run を含む全件ログがあります。
+          </p>
+        </div>
       </header>
 
       <MetricsFilters
@@ -143,7 +161,7 @@ export function MetricsListPage() {
         </p>
       ) : (
         <>
-          <MetricsTable rows={listQuery.data.data} />
+          <MetricsTable rows={listQuery.data.data} activeRunMap={activeRunMap} />
           <Pagination
             limit={limit}
             offset={offset}

@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS metrics (
     exit_code INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     started_at TEXT NOT NULL,
-    finished_at TEXT NOT NULL
+    finished_at TEXT NOT NULL,
+    worktree_path TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_metrics_repo ON metrics(repo);
 CREATE INDEX IF NOT EXISTS idx_metrics_started_at ON metrics(started_at);
@@ -77,6 +78,13 @@ CREATE TABLE IF NOT EXISTS bot_quota (
 );
 `
 
+// metricsAlters migrates existing metrics tables that predate the worktree_path
+// column added in #92. SQLite's "duplicate column name" error is swallowed so
+// the migration is idempotent on already-upgraded databases.
+var metricsAlters = []string{
+	`ALTER TABLE metrics ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''`,
+}
+
 // botThreadsAlters migrates existing DBs that were created before columns
 // added in #19 (session_id…pr_number) and #21 (turns_in_window…cost_cap_notified_at).
 // SQLite predates ADD COLUMN IF NOT EXISTS in many shipped versions, so each
@@ -111,6 +119,7 @@ type Row struct {
 	Status       string
 	StartedAt    string
 	FinishedAt   string
+	WorktreePath string
 }
 
 // Filter は集計クエリの絞り込み条件。
@@ -177,6 +186,12 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	for _, stmt := range metricsAlters {
+		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
+			_ = db.Close()
+			return nil, fmt.Errorf("alter metrics: %w", err)
+		}
+	}
 	for _, stmt := range botThreadsAlters {
 		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
 			_ = db.Close()
@@ -214,12 +229,13 @@ func (s *Store) Insert(ctx context.Context, row Row) error {
 INSERT INTO metrics
     (item_id, issue_url, repo, issue_kind, model,
      input_tokens, output_tokens, cache_read, cache_write,
-     duration_sec, exit_code, status, started_at, finished_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     duration_sec, exit_code, status, started_at, finished_at, worktree_path)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.db.ExecContext(ctx, q,
 		row.ItemID, row.IssueURL, row.Repo, row.IssueKind, row.Model,
 		row.InputTokens, row.OutputTokens, row.CacheRead, row.CacheWrite,
 		row.DurationSec, row.ExitCode, row.Status, row.StartedAt, row.FinishedAt,
+		row.WorktreePath,
 	)
 	if err != nil {
 		return fmt.Errorf("insert metrics row: %w", err)

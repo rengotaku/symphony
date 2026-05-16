@@ -264,7 +264,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 	if runErr != nil {
 		slog.ErrorContext(ctx, "claude failed", "id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", logPath)
 		r.postFailureComment(ctx, item, res.exitCode, res.cause, res.rateLimitWaits, res.modifiedFiles)
-		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", runErr)
+		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", worktreePath, runErr)
 		return runErr
 	}
 
@@ -276,7 +276,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		noPRErr := fmt.Errorf("no PR created after run")
 		slog.ErrorContext(ctx, "no PR found after run", "id", item.ID)
 		r.postFailureComment(ctx, item, 1, killCauseNoPR, res.rateLimitWaits, res.modifiedFiles)
-		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", noPRErr)
+		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, "", worktreePath, noPRErr)
 		return noPRErr
 	}
 
@@ -284,7 +284,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 		closePR(ctx, prURL)
 		slog.ErrorContext(ctx, "invalid PR base, closed PR", "url", prURL, "error", validateErr)
 		r.postFailureComment(ctx, item, 1, killCauseRuntime, res.rateLimitWaits, res.modifiedFiles)
-		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, validateErr)
+		r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, worktreePath, validateErr)
 		return validateErr
 	}
 	slog.InfoContext(ctx, "PR created", "url", prURL)
@@ -297,7 +297,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item) error {
 			"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。")
 	}
 
-	r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, nil)
+	r.recordRun(ctx, item, taskType, res, startedAt, finishedAt, prURL, worktreePath, nil)
 	slog.InfoContext(ctx, "runner finished", "id", item.ID, "pr", prURL)
 	return nil
 }
@@ -341,6 +341,7 @@ func (r *Runner) recordRun(
 	res claudeOutput,
 	startedAt, finishedAt time.Time,
 	prURL string,
+	worktreePath string,
 	runErr error,
 ) {
 	if r.recorder == nil {
@@ -353,16 +354,17 @@ func (r *Runner) recordRun(
 	}
 
 	rec := metrics.RunRecord{
-		ItemID:      item.ID,
-		IssueURL:    item.URL,
-		Repo:        item.NameWithOwner,
-		IssueKind:   string(taskType),
-		Model:       claudeModel,
-		RawResponse: res.rawResponse,
-		ExitCode:    res.exitCode,
-		Status:      status,
-		StartedAt:   startedAt,
-		FinishedAt:  finishedAt,
+		ItemID:       item.ID,
+		IssueURL:     item.URL,
+		Repo:         item.NameWithOwner,
+		IssueKind:    string(taskType),
+		Model:        claudeModel,
+		RawResponse:  res.rawResponse,
+		ExitCode:     res.exitCode,
+		Status:       status,
+		StartedAt:    startedAt,
+		FinishedAt:   finishedAt,
+		WorktreePath: worktreePath,
 	}
 
 	if err := r.recorder.Record(ctx, rec); err != nil {

@@ -67,6 +67,7 @@ type ListRow struct {
 	Status       string
 	StartedAt    string
 	FinishedAt   string
+	WorktreePath string
 }
 
 // AggregateFilter holds query parameters for the `/api/metrics/aggregate`
@@ -131,7 +132,7 @@ func aggWhere(f AggregateFilter) (where string, args []any) {
 
 const listSelectCols = `item_id, issue_url, repo, issue_kind, model,
     input_tokens, output_tokens, cache_read, cache_write,
-    duration_sec, exit_code, status, started_at, finished_at`
+    duration_sec, exit_code, status, started_at, finished_at, worktree_path`
 
 // ListMetrics returns rows matching f, ordered by started_at DESC.
 // Limit ≤ 0 is treated as no limit; callers must clamp in the HTTP layer.
@@ -159,6 +160,7 @@ func (s *Store) ListMetrics(ctx context.Context, f ListFilter) ([]ListRow, error
 			&r.ItemID, &r.IssueURL, &r.Repo, &r.IssueKind, &r.Model,
 			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite,
 			&r.DurationSec, &r.ExitCode, &r.Status, &r.StartedAt, &r.FinishedAt,
+			&r.WorktreePath,
 		); err != nil {
 			return nil, fmt.Errorf("scan list row: %w", err)
 		}
@@ -192,6 +194,7 @@ func (s *Store) GetMetric(ctx context.Context, itemID string) (ListRow, error) {
 		&r.ItemID, &r.IssueURL, &r.Repo, &r.IssueKind, &r.Model,
 		&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite,
 		&r.DurationSec, &r.ExitCode, &r.Status, &r.StartedAt, &r.FinishedAt,
+		&r.WorktreePath,
 	); err != nil {
 		return ListRow{}, err
 	}
