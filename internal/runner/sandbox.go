@@ -438,13 +438,15 @@ func isWithinDir(path, dir string) bool {
 
 // claudeProjectsDirFor returns the absolute host path of Claude's per-cwd
 // session directory for the given worktree, following Claude Code's
-// convention of replacing each '/' in the cwd with '-' under
+// convention of replacing each '/' AND each '.' in the cwd with '-' under
 // ~/.claude/projects/. This is the path the sandbox rw-binds so
 // `claude -p --resume <uuid>` can read the JSONL transcript across runs.
 // Kept in lower-case (unexported) so the bot package's same-shape
 // ClaudeProjectsDir helper remains the single public API.
+//
+// '.' replacement is required for ~/.symphony/... worktrees: see issue #114.
 func claudeProjectsDirFor(home, worktreePath string) string {
-	encoded := strings.ReplaceAll(worktreePath, "/", "-")
+	encoded := strings.ReplaceAll(strings.ReplaceAll(worktreePath, "/", "-"), ".", "-")
 	return filepath.Join(home, ".claude", "projects", encoded)
 }
 

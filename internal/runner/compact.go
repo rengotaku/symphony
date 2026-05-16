@@ -150,9 +150,9 @@ func totalInputTokens(input, cacheRead, cacheCreate int64) int64 {
 
 // transcriptFilePath returns the absolute path of the JSONL file Claude
 // writes for the given (worktreePath, sessionID) pair. Mirrors
-// ClaudeProjectsDir's encoding (replace '/' with '-').
+// ClaudeProjectsDir's encoding (replace '/' AND '.' with '-'). See #114.
 func transcriptFilePath(home, worktreePath, sessionID string) string {
-	encoded := strings.ReplaceAll(worktreePath, "/", "-")
+	encoded := strings.ReplaceAll(strings.ReplaceAll(worktreePath, "/", "-"), ".", "-")
 	return filepath.Join(home, ".claude", "projects", encoded, sessionID+".jsonl")
 }
 

@@ -341,6 +341,16 @@ func TestClaudeProjectsDir_FollowsClaudeConvention(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+// Regression for issue #114: worktree base containing '.' (e.g. ~/.symphony/...)
+// must encode '.' → '-' the same way claude itself does, otherwise the dir
+// the bot pre-creates and the dir claude actually writes to diverge and
+// JSONL writes are swallowed by sandbox tmpfs.
+func TestClaudeProjectsDir_ReplacesDots(t *testing.T) {
+	got := ClaudeProjectsDir("/home/u", "/home/u/.symphony/repo/repo--feat-issue-1-abc")
+	want := "/home/u/.claude/projects/-home-u--symphony-repo-repo--feat-issue-1-abc"
+	assert.Equal(t, want, got)
+}
+
 func TestEnsureClaudeProjectsDir_CreatesWith0700(t *testing.T) {
 	tmp := t.TempDir()
 	dir, err := EnsureClaudeProjectsDir(tmp, "/somewhere/wt-x")
