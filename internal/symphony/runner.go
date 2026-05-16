@@ -5,10 +5,11 @@ import (
 	"context"
 
 	"symphony/internal/projects"
+	"symphony/internal/runner"
 )
 
 // Runner executes the work for a single Project item.
-// The concrete implementation (bubblewrap + claude -p) lives in a separate sub-issue.
+// The concrete implementation (bubblewrap + claude -p) lives in internal/runner.
 type Runner interface {
-	Run(ctx context.Context, item projects.Item) error
+	Run(ctx context.Context, item projects.Item, opts runner.RunOptions) error
 }

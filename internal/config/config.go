@@ -143,6 +143,18 @@ type SandboxConfig struct {
 	MiseTrustedConfigPaths []string
 }
 
+// RunnerRetry holds auto-retry policy configuration for the runner.
+// Defaults match the spec in #117; override via SYMPHONY_RUNNER_RETRY_*
+// env vars or the [runner.retry] section of ~/.config/symphony/config.toml.
+type RunnerRetry struct {
+	// MaxAttempts is the maximum number of attempts per item (1 = no retry).
+	MaxAttempts int `env:"SYMPHONY_RUNNER_RETRY_MAX_ATTEMPTS,default=2"`
+	// WindowSecs is the sliding window duration in seconds for MaxPerWindow.
+	WindowSecs int `env:"SYMPHONY_RUNNER_RETRY_WINDOW_SECS,default=86400"`
+	// MaxPerWindow caps the total number of attempts within WindowSecs.
+	MaxPerWindow int `env:"SYMPHONY_RUNNER_RETRY_MAX_PER_WINDOW,default=4"`
+}
+
 // RunnerConfig holds heartbeat / timeout thresholds for claude execution.
 // Defaults match the legacy hard-coded values; override via SYMPHONY_RUNNER_*
 // env vars or the [runner] section of ~/.config/symphony/config.toml.
@@ -166,6 +178,7 @@ type RunnerConfig struct {
 	// a bot mention created the session before the flow runner picked up
 	// the issue under the unified 1-issue-1-worktree model.
 	CompactThresholdTokens int64 `env:"SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS,default=120000"`
+	Retry                  RunnerRetry
 }
 
 // tomlFile represents the optional ~/.config/symphony/config.toml structure.
@@ -187,6 +200,11 @@ type tomlFile struct {
 		ContextCommentBodyMaxChars int    `toml:"context_comment_body_max_chars"`
 		ContextRelatedBodyMaxChars int    `toml:"context_related_body_max_chars"`
 		CompactThresholdTokens     int64  `toml:"compact_threshold_tokens"`
+		Retry                      struct {
+			MaxAttempts  int `toml:"max_attempts"`
+			WindowSecs   int `toml:"window_secs"`
+			MaxPerWindow int `toml:"max_per_window"`
+		} `toml:"retry"`
 	} `toml:"runner"`
 	Sandbox struct {
 		CacheDirs              []string `toml:"cache_dirs"`
@@ -298,6 +316,9 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_COMMENT_BODY_MAX_CHARS", tf.Runner.ContextCommentBodyMaxChars, &cfg.Runner.ContextCommentBodyMaxChars)
 	applyTomlInt("SYMPHONY_RUNNER_CONTEXT_RELATED_BODY_MAX_CHARS", tf.Runner.ContextRelatedBodyMaxChars, &cfg.Runner.ContextRelatedBodyMaxChars)
 	applyTomlInt64("SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS", tf.Runner.CompactThresholdTokens, &cfg.Runner.CompactThresholdTokens)
+	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_ATTEMPTS", tf.Runner.Retry.MaxAttempts, &cfg.Runner.Retry.MaxAttempts)
+	applyTomlInt("SYMPHONY_RUNNER_RETRY_WINDOW_SECS", tf.Runner.Retry.WindowSecs, &cfg.Runner.Retry.WindowSecs)
+	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_PER_WINDOW", tf.Runner.Retry.MaxPerWindow, &cfg.Runner.Retry.MaxPerWindow)
 
 	if len(tf.Sandbox.CacheDirs) > 0 {
 		cfg.Sandbox.CacheDirs = tf.Sandbox.CacheDirs

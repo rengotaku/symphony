@@ -28,17 +28,21 @@ func NewRecorder(metricsDir string, store *Store) *Recorder {
 
 // RunRecord は1回の claude 実行結果を表す。
 type RunRecord struct {
-	ItemID       string
-	IssueURL     string
-	Repo         string
-	IssueKind    string
-	Model        string
-	RawResponse  []byte
-	ExitCode     int
-	Status       string
-	StartedAt    time.Time
-	FinishedAt   time.Time
-	WorktreePath string
+	ItemID           string
+	IssueURL         string
+	Repo             string
+	IssueKind        string
+	Model            string
+	RawResponse      []byte
+	ExitCode         int
+	Status           string
+	StartedAt        time.Time
+	FinishedAt       time.Time
+	WorktreePath     string
+	Cause            string // killCause value or pre-claude stage name
+	Attempt          int    // 1-based; 1 for first run, 2 for first retry, etc.
+	IsRetry          bool   // Attempt > 1
+	RateLimitResetAt int64  // Unix seconds; non-zero only for rate_limit_exceeded cause
 }
 
 // Record はSQLite 行を追加してから、フル JSON を <metricsDir>/<item-id>-<unix-ts>.json に保存する。
@@ -52,22 +56,30 @@ func (r *Recorder) Record(ctx context.Context, rec RunRecord) error {
 	usage := ParseUsage(rec.RawResponse)
 	durationSec := int64(rec.FinishedAt.Sub(rec.StartedAt).Seconds())
 
+	attempt := rec.Attempt
+	if attempt <= 0 {
+		attempt = 1
+	}
 	row := Row{
-		ItemID:       rec.ItemID,
-		IssueURL:     rec.IssueURL,
-		Repo:         rec.Repo,
-		IssueKind:    rec.IssueKind,
-		Model:        rec.Model,
-		InputTokens:  usage.InputTokens,
-		OutputTokens: usage.OutputTokens,
-		CacheRead:    usage.CacheReadInputTokens,
-		CacheWrite:   usage.CacheCreationInputTokens,
-		DurationSec:  durationSec,
-		ExitCode:     rec.ExitCode,
-		Status:       rec.Status,
-		StartedAt:    rec.StartedAt.Format(time.RFC3339),
-		FinishedAt:   rec.FinishedAt.Format(time.RFC3339),
-		WorktreePath: rec.WorktreePath,
+		ItemID:           rec.ItemID,
+		IssueURL:         rec.IssueURL,
+		Repo:             rec.Repo,
+		IssueKind:        rec.IssueKind,
+		Model:            rec.Model,
+		InputTokens:      usage.InputTokens,
+		OutputTokens:     usage.OutputTokens,
+		CacheRead:        usage.CacheReadInputTokens,
+		CacheWrite:       usage.CacheCreationInputTokens,
+		DurationSec:      durationSec,
+		ExitCode:         rec.ExitCode,
+		Status:           rec.Status,
+		StartedAt:        rec.StartedAt.Format(time.RFC3339),
+		FinishedAt:       rec.FinishedAt.Format(time.RFC3339),
+		WorktreePath:     rec.WorktreePath,
+		Cause:            rec.Cause,
+		Attempt:          attempt,
+		IsRetry:          rec.IsRetry,
+		RateLimitResetAt: rec.RateLimitResetAt,
 	}
 
 	if err := r.store.Insert(ctx, row); err != nil {
