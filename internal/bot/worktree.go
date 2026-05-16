@@ -37,6 +37,13 @@ type WorktreeStore interface {
 // translation.
 type WorktreeAdder func(ctx context.Context, opts worktree.AddOptions) (worktreePath, branchName string, err error)
 
+// EnsureMainFunc ensures that `<WorkspaceDir>/<repo>/main` exists,
+// cloning from GitHub when absent. Called in the Backlog path before
+// the WorktreeAdder so a clone failure is reported as a distinct
+// "worktree ensure clone" stage rather than being conflated with the
+// worktree-add step. Tests inject a fake to avoid filesystem/git effects.
+type EnsureMainFunc func(ctx context.Context, owner, repo string, opts worktree.AddOptions) error
+
 // WorktreeManager owns the lifecycle of bot-side worktrees under the
 // unified #89 convention (1 issue = 1 worktree):
 //   - Backlog mention: glob `<workspace>/<repo>/<repo>--feat-issue-<N>-*`;
@@ -52,6 +59,7 @@ type WorktreeManager struct {
 	store        WorktreeStore
 	workspaceDir string // <home>/Workspace by default, overridable via cfg.WorkspaceDir
 	addWorktree  WorktreeAdder
+	ensureMain   EnsureMainFunc
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -62,6 +70,7 @@ func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManag
 		store:        store,
 		workspaceDir: workspaceDir,
 		addWorktree:  defaultWorktreeAdd,
+		ensureMain:   defaultEnsureMain,
 	}
 }
 
@@ -69,6 +78,13 @@ func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManag
 // invoking the real `git` binary.
 func (m *WorktreeManager) WithWorktreeAdder(fn WorktreeAdder) *WorktreeManager {
 	m.addWorktree = fn
+	return m
+}
+
+// WithEnsureMain overrides the main-worktree ensurer. Used in tests to
+// inject a fake that avoids filesystem and git side-effects.
+func (m *WorktreeManager) WithEnsureMain(fn EnsureMainFunc) *WorktreeManager {
+	m.ensureMain = fn
 	return m
 }
 
@@ -134,6 +150,17 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		if p, findErr := m.findExistingWorktree(repo, key.Number); findErr == nil {
 			path = p
 			break
+		}
+		// Ensure the main worktree exists before creating the issue worktree.
+		// This is reported as a separate "worktree ensure clone" stage so an
+		// operator can distinguish a clone failure (network/credentials) from
+		// a worktree-add failure (branch conflict, disk space).
+		owner, _, _ := strings.Cut(key.NameWithOwner, "/")
+		if ensureErr := m.ensureMain(ctx, owner, repo, worktree.AddOptions{
+			WorkspaceDir: m.workspaceDir,
+			Token:        token,
+		}); ensureErr != nil {
+			return "", fmt.Errorf("worktree ensure clone: %w", ensureErr)
 		}
 		issueURL := buildIssueURL(key)
 		p, _, addErr := m.addWorktree(ctx, worktree.AddOptions{
@@ -232,6 +259,11 @@ func repoFromNameWithOwner(nwo string) string {
 // worktree package.
 func defaultWorktreeAdd(ctx context.Context, opts worktree.AddOptions) (worktreePath, branch string, err error) {
 	return worktree.AddIssueWorktree(ctx, opts)
+}
+
+// defaultEnsureMain delegates to internal/worktree.EnsureMain.
+func defaultEnsureMain(ctx context.Context, owner, repo string, opts worktree.AddOptions) error {
+	return worktree.EnsureMain(ctx, owner, repo, opts)
 }
 
 // dirExists is a small helper so the manager does not depend on runner's

@@ -39,3 +39,15 @@ func TestNewRunner_AcceptsTokenSource(t *testing.T) {
 	require.NotNil(t, r)
 	assert.NotNil(t, r.tokenSrc)
 }
+
+// TestStageToSummary_WorktreeEnsureClone verifies that the
+// "worktree_ensure_clone" stage has a human-readable summary that
+// distinguishes a clone failure from a worktree-add failure. This is the
+// operator-facing triage signal from #106 DoD.
+func TestStageToSummary_WorktreeEnsureClone(t *testing.T) {
+	got := stageToSummary("worktree_ensure_clone")
+	assert.Contains(t, got, "clone",
+		"summary for worktree_ensure_clone must mention 'clone'")
+	assert.NotEqual(t, stageToSummary("worktree"), got,
+		"worktree_ensure_clone summary must differ from worktree summary")
+}

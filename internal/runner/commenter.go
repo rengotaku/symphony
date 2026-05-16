@@ -160,6 +160,8 @@ func formatPreClaudeFailureComment(stage, summary string) string {
 // for inclusion in a public GitHub comment.
 func stageToSummary(stage string) string {
 	switch stage {
+	case "worktree_ensure_clone":
+		return "main worktree の clone に失敗しました (リポジトリ URL / 認証情報を確認してください)"
 	case "worktree":
 		return "worktree 作成に失敗しました"
 	case "context_fetch":
