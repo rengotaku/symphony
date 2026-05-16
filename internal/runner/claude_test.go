@@ -421,21 +421,21 @@ func equalStringSlices(a, b []string) bool {
 }
 
 func TestFormatFailureComment_causeHeartbeat(t *testing.T) {
-	body := formatFailureComment(137, killCauseHeartbeat, nil, 0)
+	body := formatFailureComment(137, killCauseHeartbeat, nil, 0, 1, 2, 0)
 	if !strings.Contains(body, "heartbeat_killed") {
 		t.Errorf("expected heartbeat_killed in comment, got:\n%s", body)
 	}
 }
 
 func TestFormatFailureComment_causeTimeout(t *testing.T) {
-	body := formatFailureComment(124, killCauseTimeout, nil, 0)
+	body := formatFailureComment(124, killCauseTimeout, nil, 0, 1, 2, 0)
 	if !strings.Contains(body, "timeout") {
 		t.Errorf("expected timeout in comment, got:\n%s", body)
 	}
 }
 
 func TestFormatFailureComment_causeRateLimitExceeded(t *testing.T) {
-	body := formatFailureComment(1, killCauseRateLimitExceeded, nil, 0)
+	body := formatFailureComment(1, killCauseRateLimitExceeded, nil, 0, 1, 2, 0)
 	if !strings.Contains(body, "rate_limit_exceeded") {
 		t.Errorf("expected rate_limit_exceeded in comment, got:\n%s", body)
 	}
