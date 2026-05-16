@@ -446,6 +446,65 @@ func TestStore_HasFirstThingRun_OtherKindDoesNotTrigger(t *testing.T) {
 	}
 }
 
+// TestStore_HasFirstThingRun_FalseForErrorStatus verifies that an error row
+// does not trigger the cap — re-flip after failure must allow re-verification.
+func TestStore_HasFirstThingRun_FalseForErrorStatus(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	row := sampleRow("item-ft-err", "owner/repo", "first_thing", "error", 1, 500, 200)
+	if err := s.Insert(ctx, row); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ran, err := s.HasFirstThingRun(ctx, "item-ft-err")
+	if err != nil {
+		t.Fatalf("HasFirstThingRun: %v", err)
+	}
+	if ran {
+		t.Error("expected false for error-status row, got true (re-flip after failure must allow re-verification)")
+	}
+}
+
+// TestStore_HasFirstThingRun_TrueOnlyAfterSuccess verifies that the cap fires
+// when a success row exists even if a prior error row also exists.
+func TestStore_HasFirstThingRun_TrueOnlyAfterSuccess(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	errRow := sampleRow("item-ft-mixed", "owner/repo", "first_thing", "error", 1, 500, 200)
+	errRow.StartedAt = "2025-05-04T10:00:00+09:00"
+	errRow.FinishedAt = "2025-05-04T10:01:00+09:00"
+	if err := s.Insert(ctx, errRow); err != nil {
+		t.Fatalf("Insert error row: %v", err)
+	}
+
+	// Before success: cap must not fire.
+	ran, err := s.HasFirstThingRun(ctx, "item-ft-mixed")
+	if err != nil {
+		t.Fatalf("HasFirstThingRun after error: %v", err)
+	}
+	if ran {
+		t.Error("expected false after only error row, got true")
+	}
+
+	successRow := sampleRow("item-ft-mixed", "owner/repo", "first_thing", "success", 0, 600, 300)
+	successRow.StartedAt = "2025-05-04T11:00:00+09:00"
+	successRow.FinishedAt = "2025-05-04T11:01:00+09:00"
+	if err := s.Insert(ctx, successRow); err != nil {
+		t.Fatalf("Insert success row: %v", err)
+	}
+
+	// After success: cap must fire.
+	ran, err = s.HasFirstThingRun(ctx, "item-ft-mixed")
+	if err != nil {
+		t.Fatalf("HasFirstThingRun after success: %v", err)
+	}
+	if !ran {
+		t.Error("expected true after success row, got false")
+	}
+}
+
 // TestStore_HasFirstThingRun_IsolatedByItemID verifies that a first_thing run
 // for one item does not affect another item's cap.
 func TestStore_HasFirstThingRun_IsolatedByItemID(t *testing.T) {

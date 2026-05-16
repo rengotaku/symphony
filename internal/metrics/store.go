@@ -436,7 +436,7 @@ func (s *Store) ItemIDForIssueNumber(ctx context.Context, issueNumber string) (s
 // been recorded for the given itemID. Used to enforce the one-run-per-item cap
 // so a re-flip of Backlog → First thing does not spawn a second Claude run.
 func (s *Store) HasFirstThingRun(ctx context.Context, itemID string) (bool, error) {
-	const q = `SELECT 1 FROM metrics WHERE item_id = ? AND issue_kind = 'first_thing' LIMIT 1`
+	const q = `SELECT 1 FROM metrics WHERE item_id = ? AND issue_kind = 'first_thing' AND status = 'success' LIMIT 1`
 	var x int
 	err := s.db.QueryRowContext(ctx, q, itemID).Scan(&x)
 	if err == sql.ErrNoRows {
