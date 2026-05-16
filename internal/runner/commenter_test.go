@@ -26,7 +26,7 @@ func TestFormatStartComment(t *testing.T) {
 }
 
 func TestFormatFailureComment(t *testing.T) {
-	body := formatFailureComment(137, killCauseRuntime, nil, 0)
+	body := formatFailureComment(137, killCauseRuntime, nil, 0, 1, 2, 0)
 
 	if !strings.Contains(body, "Exit code: `137`") {
 		t.Errorf("expected exit code in comment, got:\n%s", body)
@@ -61,7 +61,7 @@ func TestFormatFailureComment_includesRateLimitWaits(t *testing.T) {
 			WaitSec:       300,
 		},
 	}
-	body := formatFailureComment(1, killCauseRuntime, waits, 0)
+	body := formatFailureComment(1, killCauseRuntime, waits, 0, 1, 2, 0)
 	if !strings.Contains(body, "### Rate Limit 待機") {
 		t.Errorf("expected rate limit section, got:\n%s", body)
 	}

@@ -172,14 +172,14 @@ func TestCountModifiedFiles_cleanDir(t *testing.T) {
 }
 
 func TestFormatFailureComment_includesModifiedFiles(t *testing.T) {
-	body := formatFailureComment(1, killCauseHeartbeat, nil, 3)
+	body := formatFailureComment(1, killCauseHeartbeat, nil, 3, 1, 2, 0)
 	if !strings.Contains(body, "Files modified: `3`") {
 		t.Errorf("expected Files modified: 3 in body, got:\n%s", body)
 	}
 }
 
 func TestFormatFailureComment_modifiedFilesZero(t *testing.T) {
-	body := formatFailureComment(137, killCauseHeartbeat, nil, 0)
+	body := formatFailureComment(137, killCauseHeartbeat, nil, 0, 1, 2, 0)
 	if !strings.Contains(body, "Files modified: `0`") {
 		t.Errorf("expected Files modified: 0 in body, got:\n%s", body)
 	}

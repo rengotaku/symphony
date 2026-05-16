@@ -79,15 +79,27 @@ func formatStartComment(branchName string) string {
 
 // formatFailureComment assembles the comment body for a failed run (DL10).
 // modifiedFiles is the git diff --stat count at the time of failure (0 = no code changes).
-func formatFailureComment(exitCode int, cause killCause, rateLimitWaits []rateLimitWait, modifiedFiles int) string {
+// attempt is 1-based; the N/M attempt line appears only when attempt >= 2.
+// rateLimitResetAt is the Unix timestamp of the rate limit reset (0 if unavailable).
+func formatFailureComment(exitCode int, cause killCause, rateLimitWaits []rateLimitWait, modifiedFiles, attempt, maxAttempts int, rateLimitResetAt int64) string {
 	causeStr := string(cause)
 	if causeStr == "" {
 		causeStr = string(killCauseRuntime)
 	}
 	body := fmt.Sprintf("## Symphony runner failed\n\n- Exit code: `%d`\n- Cause: `%s`\n- Files modified: `%d`",
 		exitCode, causeStr, modifiedFiles)
+	if attempt >= 2 {
+		if maxAttempts > 0 {
+			body += fmt.Sprintf("\n- Attempt: `%d/%d`", attempt, maxAttempts)
+		} else {
+			body += fmt.Sprintf("\n- Attempt: `%d`", attempt)
+		}
+	}
 	if section := formatRateLimitSection(rateLimitWaits); section != "" {
 		body += "\n\n" + section
+	}
+	if guidance := formatRetryGuidance(string(cause), attempt, maxAttempts, rateLimitResetAt); guidance != "" {
+		body += "\n\n---\n\n" + guidance
 	}
 	return body
 }
@@ -179,6 +191,17 @@ func stageToSummary(stage string) string {
 	default:
 		return stage + " で失敗しました"
 	}
+}
+
+// formatPreClaudeFailureCommentWithGuidance appends cause-based retry guidance to the
+// pre-claude failure comment. It calls formatPreClaudeFailureComment for the base body
+// and then appends the relevant guidance section.
+func formatPreClaudeFailureCommentWithGuidance(stage, summary string, attempt, maxAttempts int) string {
+	body := formatPreClaudeFailureComment(stage, summary)
+	if guidance := formatRetryGuidance(stage, attempt, maxAttempts, 0); guidance != "" {
+		body += "\n\n---\n\n" + guidance
+	}
+	return body
 }
 
 // formatWarningComment assembles a non-fatal warning comment body posted when the PR
