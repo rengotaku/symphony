@@ -105,10 +105,16 @@ type Config struct {
 	// without the "[bot]" suffix. Used as the bot's identity in the system
 	// prompt so the model addresses itself by the right name. Required when
 	// BotEnabled=true (validated at daemon startup).
-	BotName   string `env:"SYMPHONY_BOT_NAME"`
-	Runner    RunnerConfig
-	Sandbox   SandboxConfig
-	GithubApp GithubAppConfig
+	BotName string `env:"SYMPHONY_BOT_NAME"`
+	// WorkspaceDir is the on-disk root under which the worktree subsystem
+	// (#98 Phase 1) places `<repo>/main` and per-issue worktrees. Defaults
+	// to `<home>/Workspace`; override via `SYMPHONY_WORKSPACE_DIR` or the
+	// top-level `workspace.dir` key in `~/.config/symphony/config.toml`.
+	// Empty means "fall back to $HOME/Workspace at runtime".
+	WorkspaceDir string `env:"SYMPHONY_WORKSPACE_DIR"`
+	Runner       RunnerConfig
+	Sandbox      SandboxConfig
+	GithubApp    GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -223,6 +229,9 @@ type tomlFile struct {
 		WriteTimeout    string `toml:"write_timeout"`
 		IdleTimeout     string `toml:"idle_timeout"`
 	} `toml:"web"`
+	Workspace struct {
+		Dir string `toml:"dir"`
+	} `toml:"workspace"`
 }
 
 // DefaultBotModels returns the built-in alias → full Claude model ID map
@@ -336,8 +345,20 @@ func Load(ctx context.Context) (*Config, error) {
 		cfg.BotModels[k] = v
 	}
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
+	applyTomlString("SYMPHONY_WORKSPACE_DIR", tf.Workspace.Dir, &cfg.WorkspaceDir)
 
 	return &cfg, nil
+}
+
+// ResolveWorkspaceDir returns the configured WorkspaceDir or, when unset,
+// `<home>/Workspace`. Used by the runner and bot to anchor the
+// internal/worktree subsystem so test paths and production paths agree on
+// a single fallback rule.
+func (c *Config) ResolveWorkspaceDir(home string) string {
+	if c.WorkspaceDir != "" {
+		return c.WorkspaceDir
+	}
+	return filepath.Join(home, "Workspace")
 }
 
 // applyTomlDuration writes the toml-sourced duration to target only when the

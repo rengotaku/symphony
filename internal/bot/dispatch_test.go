@@ -38,13 +38,15 @@ func (f *fakeSessionResolver) Acquire(_ context.Context, _ ThreadKey, worktreePa
 }
 
 type fakeWorktreeResolver struct {
-	path  string
-	err   error
-	calls []string
+	path   string
+	err    error
+	calls  []string
+	tokens []string
 }
 
-func (f *fakeWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, status string) (string, error) {
+func (f *fakeWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, status, token string) (string, error) {
 	f.calls = append(f.calls, status)
+	f.tokens = append(f.tokens, token)
 	return f.path, f.err
 }
 
@@ -328,7 +330,7 @@ type orderingWorktreeResolver struct {
 	record func()
 }
 
-func (r *orderingWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, _ string) (string, error) {
+func (r *orderingWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, _, _ string) (string, error) {
 	r.record()
 	return r.path, nil
 }

@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+
+	"symphony/internal/worktree"
 )
 
 // gitExecutor runs `git <args...>` in workdir and returns combined stdout+
@@ -38,6 +40,13 @@ func defaultGitExec(ctx context.Context, workdir string, args ...string) (string
 // dependency slot in the dispatcher struct.
 var gitExec gitExecutor = defaultGitExec
 
+// worktreeFetch is the package-level seam for the auth-bearing fetch step
+// of `/codereset`. Production routes through internal/worktree so the
+// installation token rides as an `http.extraHeader` (#102). Tests swap a
+// fake to assert the dispatcher minted a token and passed the right
+// repoDir / branch without shelling out.
+var worktreeFetch = worktree.Fetch
+
 // handleCodereset executes `/codereset` per #78: resolve the worktree for
 // the thread, fetch the resolved base branch from origin, hard-reset the
 // working tree to that ref, then nuke everything `git clean -fdx` finds.
@@ -61,7 +70,23 @@ func (d *Dispatcher) handleCodereset(ctx context.Context, ev MentionEvent) error
 		return errors.New("dispatcher: missing dependencies for codereset (worktrees/poster)")
 	}
 
-	worktreePath, err := d.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID)
+	// Mint the installation token up-front: codereset's `git fetch origin`
+	// runs from the per-issue worktree which inherits its origin URL from
+	// the clean HTTPS URL the worktree subsystem set at clone time (#102 —
+	// no token baked into the URL). The token must therefore ride as an
+	// `http.extraHeader` for the fetch step. TokenSource omitted in tests
+	// degrades to ambient git auth.
+	var fetchToken string
+	if d.tokenSource != nil {
+		tok, mintErr := d.tokenSource.InstallationTokenWithMinTTL(ctx, botWorktreeTokenMinTTL)
+		if mintErr != nil {
+			d.postCoderesetFailure(ctx, ev, "", "installation token mint", mintErr, "")
+			return fmt.Errorf("codereset install token mint %s: %w", ev.Thread.String(), mintErr)
+		}
+		fetchToken = tok
+	}
+
+	worktreePath, err := d.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID, fetchToken)
 	if err != nil {
 		d.postCoderesetFailure(ctx, ev, "", "worktree resolve", err, "")
 		return fmt.Errorf("codereset worktree resolve %s: %w", ev.Thread.String(), err)
@@ -73,8 +98,8 @@ func (d *Dispatcher) handleCodereset(ctx context.Context, ev MentionEvent) error
 		return fmt.Errorf("codereset base resolve %s: %w", ev.Thread.String(), err)
 	}
 
-	if out, err := gitExec(ctx, worktreePath, "fetch", "origin", base); err != nil {
-		d.postCoderesetFailure(ctx, ev, worktreePath, fmt.Sprintf("git fetch origin %s", base), err, out)
+	if err := worktreeFetch(ctx, worktreePath, base, fetchToken); err != nil {
+		d.postCoderesetFailure(ctx, ev, worktreePath, fmt.Sprintf("git fetch origin %s", base), err, err.Error())
 		return fmt.Errorf("codereset fetch %s: %w", ev.Thread.String(), err)
 	}
 

@@ -20,6 +20,31 @@ type gitCall struct {
 	Args    []string
 }
 
+// fetchCall records one invocation of the worktreeFetch seam — the
+// codereset path uses internal/worktree (extraHeader-injected token) for
+// the auth-bearing `git fetch origin <base>` instead of gitExec (#102).
+type fetchCall struct {
+	RepoDir string
+	Branch  string
+	Token   string
+}
+
+// withFakeFetch swaps the package-level worktreeFetch with a closure that
+// records each call and returns the supplied error (or nil). Tests assert
+// against the returned *fetchCall slice — by-pointer so the slice grows
+// as fetches happen during d.Handle.
+func withFakeFetch(t *testing.T, err error) *[]fetchCall {
+	t.Helper()
+	calls := &[]fetchCall{}
+	orig := worktreeFetch
+	worktreeFetch = func(_ context.Context, repoDir, branch, token string) error {
+		*calls = append(*calls, fetchCall{RepoDir: repoDir, Branch: branch, Token: token})
+		return err
+	}
+	t.Cleanup(func() { worktreeFetch = orig })
+	return calls
+}
+
 // fakeGitExec is a sequencing fake: each Run() call advances to the next
 // entry in `results`. If the expected number of calls is exceeded, t.Fatal
 // fires so a buggy handler that double-calls a step does not silently pass.
@@ -86,11 +111,11 @@ func coderesetEvent() MentionEvent {
 func TestDispatcher_Codereset_HappyPath(t *testing.T) {
 	fg := newFakeGit(t,
 		gitResult{out: "origin/main\n"}, // symbolic-ref
-		gitResult{out: ""},              // fetch
 		gitResult{out: ""},              // reset --hard
 		gitResult{out: ""},              // clean
 	)
 	withFakeGit(t, fg)
+	fetches := withFakeFetch(t, nil)
 
 	wt := &fakeWorktreeResolver{path: "/tmp/wt-codereset"}
 	poster := &fakePoster{}
@@ -103,13 +128,15 @@ func TestDispatcher_Codereset_HappyPath(t *testing.T) {
 
 	require.NoError(t, d.Handle(context.Background(), coderesetEvent()))
 
-	require.Len(t, fg.calls, 4, "expected exactly 4 git calls")
+	require.Len(t, fg.calls, 3, "expected exactly 3 git calls (fetch is routed through worktreeFetch)")
 	assert.Equal(t, []string{"symbolic-ref", "refs/remotes/origin/HEAD", "--short"}, fg.calls[0].Args)
 	assert.Equal(t, "/tmp/wt-codereset", fg.calls[0].Workdir)
-	assert.Equal(t, []string{"fetch", "origin", "main"}, fg.calls[1].Args)
-	assert.Equal(t, "/tmp/wt-codereset", fg.calls[1].Workdir)
-	assert.Equal(t, []string{"reset", "--hard", "origin/main"}, fg.calls[2].Args)
-	assert.Equal(t, []string{"clean", "-fdx"}, fg.calls[3].Args)
+	assert.Equal(t, []string{"reset", "--hard", "origin/main"}, fg.calls[1].Args)
+	assert.Equal(t, []string{"clean", "-fdx"}, fg.calls[2].Args)
+
+	require.Len(t, *fetches, 1, "expected exactly one worktreeFetch call")
+	assert.Equal(t, "/tmp/wt-codereset", (*fetches)[0].RepoDir)
+	assert.Equal(t, "main", (*fetches)[0].Branch)
 
 	require.Len(t, poster.posts, 1, "expected one success post")
 	body := poster.posts[0]
@@ -127,11 +154,11 @@ func TestDispatcher_Codereset_HappyPath(t *testing.T) {
 func TestDispatcher_Codereset_MasterDefault(t *testing.T) {
 	fg := newFakeGit(t,
 		gitResult{out: "origin/master\n"}, // symbolic-ref → master
-		gitResult{},
-		gitResult{},
-		gitResult{},
+		gitResult{},                       // reset
+		gitResult{},                       // clean
 	)
 	withFakeGit(t, fg)
+	fetches := withFakeFetch(t, nil)
 
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
 	poster := &fakePoster{}
@@ -141,9 +168,10 @@ func TestDispatcher_Codereset_MasterDefault(t *testing.T) {
 
 	require.NoError(t, d.Handle(context.Background(), coderesetEvent()))
 
-	require.Len(t, fg.calls, 4)
-	assert.Equal(t, []string{"fetch", "origin", "master"}, fg.calls[1].Args)
-	assert.Equal(t, []string{"reset", "--hard", "origin/master"}, fg.calls[2].Args)
+	require.Len(t, fg.calls, 3)
+	require.Len(t, *fetches, 1)
+	assert.Equal(t, "master", (*fetches)[0].Branch)
+	assert.Equal(t, []string{"reset", "--hard", "origin/master"}, fg.calls[1].Args)
 	require.Len(t, poster.posts, 1)
 	assert.Contains(t, poster.posts[0], "origin/master")
 }
@@ -154,9 +182,9 @@ func TestDispatcher_Codereset_MasterDefault(t *testing.T) {
 func TestDispatcher_Codereset_FetchFails(t *testing.T) {
 	fg := newFakeGit(t,
 		gitResult{out: "origin/main\n"},
-		gitResult{out: "fatal: unable to access remote", err: errors.New("exit status 128")},
 	)
 	withFakeGit(t, fg)
+	fetches := withFakeFetch(t, errors.New("fatal: unable to access remote"))
 
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
 	poster := &fakePoster{}
@@ -168,12 +196,13 @@ func TestDispatcher_Codereset_FetchFails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "codereset fetch")
 
-	require.Len(t, fg.calls, 2, "must stop after fetch failure (no reset / clean)")
+	require.Len(t, fg.calls, 1, "only symbolic-ref runs through gitExec before fetch")
+	require.Len(t, *fetches, 1, "worktreeFetch must have been attempted")
 	require.Len(t, poster.posts, 1)
 	body := poster.posts[0]
 	assert.Contains(t, body, "失敗", "failure post must say 失敗")
 	assert.Contains(t, body, "fetch", "failure post must name the failed stage")
-	assert.Contains(t, body, "fatal: unable to access remote", "failure post must include git output")
+	assert.Contains(t, body, "fatal: unable to access remote", "failure post must include the fetch error text")
 }
 
 // TestDispatcher_Codereset_ResetFails verifies reset-stage failures are
@@ -181,10 +210,10 @@ func TestDispatcher_Codereset_FetchFails(t *testing.T) {
 func TestDispatcher_Codereset_ResetFails(t *testing.T) {
 	fg := newFakeGit(t,
 		gitResult{out: "origin/main\n"},
-		gitResult{}, // fetch ok
 		gitResult{out: "fatal: ambiguous ref", err: errors.New("exit status 128")},
 	)
 	withFakeGit(t, fg)
+	withFakeFetch(t, nil)
 
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
 	poster := &fakePoster{}
@@ -194,7 +223,7 @@ func TestDispatcher_Codereset_ResetFails(t *testing.T) {
 
 	err := d.Handle(context.Background(), coderesetEvent())
 	require.Error(t, err)
-	require.Len(t, fg.calls, 3, "must stop after reset failure (no clean)")
+	require.Len(t, fg.calls, 2, "must stop after reset failure (symbolic-ref + reset)")
 	require.Len(t, poster.posts, 1)
 	assert.Contains(t, poster.posts[0], "reset --hard")
 }
@@ -246,11 +275,11 @@ func TestDispatcher_Codereset_WorktreeResolveFails(t *testing.T) {
 func TestDispatcher_Codereset_DoesNotRunClaude(t *testing.T) {
 	fg := newFakeGit(t,
 		gitResult{out: "origin/main\n"},
-		gitResult{},
-		gitResult{},
-		gitResult{},
+		gitResult{}, // reset
+		gitResult{}, // clean
 	)
 	withFakeGit(t, fg)
+	withFakeFetch(t, nil)
 
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
 	run := &fakeRunner{}
