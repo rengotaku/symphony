@@ -18,8 +18,8 @@ comments on each item. A comment fires the bot when:
 5. The author is on the **author allowlist** (#75 — see below). Anyone
    off the list is silently dropped before any rate-limit-consuming
    lookup runs.
-6. No other mention is currently `Processing` for the same item (#29
-   exclusive lock).
+6. No other mention is currently being processed for the same item by
+   the daemon (in-process mutex guard, #93).
 
 ### Author allowlist (#75)
 
@@ -106,8 +106,8 @@ discarded state, retrieve it from `git reflog` on the host.
 ### Surfaces (#37)
 
 The bot listens on three GitHub comment surfaces. All three resolve back
-to the same Project v2 item — the **parent Issue** — so the Processing
-lock, worktree reuse, and per-thread caps stay keyed on the work item
+to the same Project v2 item — the **parent Issue** — so the in-process
+mutex, worktree reuse, and per-thread caps stay keyed on the work item
 regardless of where the user mentioned from.
 
 | Surface | Source | State key | How resolved |
@@ -142,12 +142,11 @@ item to the right column and mention.
 | PR Ops      | `In Review`    | Modify code in the worktree, `git commit`, `git push` to the PR branch, edit the PR body via `gh pr edit`. Since #37 the role also accepts Issue Ops on the **parent Issue** (edit title/body, create sub-issues, adjust labels) so a PR reviewer can keep the tracking issue in sync without leaving the PR thread. Every parent-Issue edit must be summarized as a comment on the PR thread. **Cannot** open / close / merge PRs, **cannot** close the parent Issue, **cannot** force-push. |
 | Q&A         | both           | Read context (issue body, recent comments, files in the worktree) and reply with text. No state changes. Always available regardless of mode — the model decides whether the user is asking a question or requesting an operation. |
 
-Any other Status (`Ready`, `In Progress`, `Done`, `Failed`, `Processing`) is
-**not** a trigger — the poller does not even fetch comments for items in
-those columns. The dispatcher additionally early-aborts if it ever receives
-an event with an unsupported or empty Status (#30 やってはいけないこと #4):
-defaulting to a mode would risk pushing PR Ops actions to a Backlog item or
-vice versa.
+Any other Status (`Ready`, `In Progress`, `Done`, `Failed`) is **not** a
+trigger — the poller does not even fetch comments for items in those columns.
+The dispatcher additionally early-aborts if it ever receives an event with an
+unsupported or empty Status (#30 やってはいけないこと #4): defaulting to a mode
+would risk pushing PR Ops actions to a Backlog item or vice versa.
 
 ## Worktree resolution (#89 — 1 issue = 1 worktree)
 
@@ -213,16 +212,18 @@ preflight cannot eat the main run's clock budget.
 
 ## Concurrency
 
-When the dispatcher accepts a mention it transitions the item's Status to
-`Processing` (the option ID is set via `SYMPHONY_BOT_PROJECT_STATUS_PROCESSING`).
-The poller's Status filter excludes `Processing`, so any further mention on
-the same item naturally **waits one polling tick** until the run finishes
-and Status is restored. There is no in-process mention queue — back-pressure
-is the polling interval itself.
+When the dispatcher accepts a mention it acquires a **per-thread in-process
+mutex** (#93). A concurrent second mention on the same thread — for example a
+rapid double-post — fails the `TryLock` and is silently dropped with a 😕
+reaction so the user sees that the bot acknowledged the mention. There is no
+in-process mention queue; back-pressure is the polling interval itself.
 
-The Status restore runs even on panic / timeout (Go `defer` with
-`context.Background`), so a stuck run cannot leave the item in `Processing`
-permanently.
+The mutex is held for the duration of the entire dispatch (worktree resolve,
+session acquire, claude run, reply post) and released via `defer` so a
+crashed or timed-out run never leaves the mutex permanently locked. The guard
+is in-process only — sufficient for the current single-daemon deployment. A
+future multi-daemon (blue-green / HA) setup would require a persistent
+exclusive lock (e.g. a `bot_threads.is_processing` DB column).
 
 ## Cost / turn caps
 

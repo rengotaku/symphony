@@ -140,12 +140,13 @@ func (c *IssueResponseClient) PostReviewReply(ctx context.Context, pr ThreadKey,
 
 // AddMentionReaction posts a 👀 (eyes) reaction to the mention comment so
 // the user sees "拾われた / 処理中" on the PR page itself without waiting
-// for the bot's reply. #46: PR comments do not transition Project Status,
-// so the PR thread is otherwise silent until the Q&A run completes.
+// for the bot's reply. #46: PR threads are otherwise silent until the Q&A
+// run completes, and there is no other visual signal that the mention was
+// received.
 //
-// Issue conversation mentions are skipped: the parent Issue's Project
-// Status already shows Backlog → Processing → In Review and adds reaction
-// noise on a surface that already has visible feedback. Only PR
+// Issue conversation mentions are skipped — the reply comment itself is
+// sufficient feedback there; adding 👀 to issues would create reaction
+// noise on a surface where the bot reply arrives quickly anyway. Only PR
 // conversation (issues/comments) and PR review-line (pulls/comments) get
 // the reaction.
 //
@@ -162,17 +163,17 @@ func (c *IssueResponseClient) AddMentionReaction(ctx context.Context, ev Mention
 }
 
 // AddCooldownReaction posts a 😕 (confused) reaction to a mention that the
-// dispatcher silently dropped because of the per-thread cooldown (#87). The
-// dispatcher does not post a reply comment on cooldown skip (the
-// silent-drop is intentional — bursty re-mentions should not pile up extra
-// noise), so without this reaction the user can't tell whether the bot saw
-// the mention at all.
+// dispatcher silently dropped because of the per-thread cooldown (#87) or
+// because the in-process mutex was already held by a concurrent mention on
+// the same thread (#93). The dispatcher does not post a reply comment on
+// these silent-drop paths (intentional — bursty re-mentions should not pile
+// up extra noise), so without this reaction the user can't tell whether the
+// bot saw the mention at all.
 //
 // Unlike AddMentionReaction, this fires for every comment-bearing source
-// kind including Issue conversation: cooldown skips happen there too, and
-// the parent Issue's Project Status does NOT transition on a cooldown skip
-// (acquireProcessing runs after the gate), so without a reaction the user
-// sees no feedback on Issue threads either.
+// kind including Issue conversation: cooldown and concurrent-processing drops
+// happen there too, and without a reaction the user sees no feedback on
+// Issue threads.
 //
 // GitHub's Reactions API is idempotent on (user, content, comment_id) so
 // repeated POSTs on the same comment (e.g. a 3-burst all inside the same

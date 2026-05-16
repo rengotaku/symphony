@@ -262,31 +262,31 @@ func TestDispatcher_Codereset_DoesNotRunClaude(t *testing.T) {
 	assert.Empty(t, run.inputs, "claude runner must not be invoked for /codereset")
 }
 
-// TestDispatcher_Codereset_ProcessingSkip verifies the Processing-lock
-// skip still applies to `/codereset` — a concurrent Q&A run on the same
-// thread must not be raced by a codereset wiping the worktree mid-flight.
+// TestDispatcher_Codereset_ProcessingSkip verifies the #93 in-process mutex
+// skip applies to `/codereset` — a concurrent Q&A run on the same thread
+// must not be raced by a codereset wiping the worktree mid-flight.
 func TestDispatcher_Codereset_ProcessingSkip(t *testing.T) {
 	fg := newFakeGit(t)
 	withFakeGit(t, fg)
 
 	poster := &fakePoster{}
 	d := NewDispatcher(DispatcherDeps{
-		Sessions:                &fakeSessionResolver{},
-		Worktrees:               &fakeWorktreeResolver{path: "/tmp/wt"},
-		Runner:                  &fakeRunner{},
-		Poster:                  poster,
-		ProjectStatus:           &fakeProjectStatusUpdater{},
-		ProjectID:               "PVT_proj",
-		StatusFieldID:           "PVTSSF_status",
-		ProjectStatusProcessing: "OPT_processing",
+		Sessions:  &fakeSessionResolver{},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    &fakeRunner{},
+		Poster:    poster,
 	})
 
 	ev := coderesetEvent()
-	ev.ItemStatusOptionID = "OPT_processing"
+
+	// Simulate another goroutine holding the lock for this thread.
+	mu := d.threadMutex(ev.Thread)
+	mu.Lock()
+	defer mu.Unlock()
 
 	require.NoError(t, d.Handle(context.Background(), ev))
-	assert.Empty(t, fg.calls, "Processing-locked thread must skip git operations")
-	assert.Empty(t, poster.posts, "Processing-locked thread must not post anything")
+	assert.Empty(t, fg.calls, "locked thread must skip git operations")
+	assert.Empty(t, poster.posts, "locked thread must not post anything")
 }
 
 // TestFormatCoderesetFailure_Truncation verifies the failure formatter
