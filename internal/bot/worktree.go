@@ -114,16 +114,18 @@ func (m *WorktreeManager) WithWorkspaceDir(dir string) *WorktreeManager {
 
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
-// Under #89's unification, Backlog and In Review threads share the same
-// `<repo>--feat-issue-<N>-<hash>` worktree. The manager always globs first
-// and only delegates to the WorktreeAdder on a Backlog miss — In Review
-// without an existing worktree is an error (the flow runner should have
-// created it by the time the issue is on the review lane).
+// Under #89's unification, Backlog, First thing, Discussion, and In Review
+// threads share the same `<repo>--feat-issue-<N>-<hash>` worktree. The
+// manager always globs first and only delegates to the WorktreeAdder on a
+// Backlog/First thing/Discussion miss — In Review without an existing
+// worktree is an error (the flow runner should have created it by the time
+// the issue is on the review lane).
 //
-// status must be one of config.StatusBacklog / config.StatusInReview;
-// other values are rejected so the bot poller cannot accidentally create
-// worktrees for items it should not be acting on. prNumber is recorded in
-// the row but is otherwise informational at this layer.
+// status must be one of config.StatusBacklog / config.StatusFirstThing /
+// config.StatusDiscussion / config.StatusInReview; other values are rejected
+// so the bot poller cannot accidentally create worktrees for items it should
+// not be acting on. prNumber is recorded in the row but is otherwise
+// informational at this layer.
 //
 // token is the GitHub App installation token; the dispatcher mints it with
 // at least 10 minutes of remaining TTL before calling Resolve so a long
@@ -159,11 +161,11 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 
 	var path string
 	switch status {
-	case config.StatusBacklog:
-		// Try to reuse an existing worktree before invoking the adder; the
-		// underlying internal/worktree implementation creates a fresh
-		// `feat/issue-<N>-<hash>` directory on every call and is therefore
-		// not idempotent (matching wt's pre-#102 contract).
+	case config.StatusBacklog, config.StatusFirstThing, config.StatusDiscussion:
+		// First thing and Discussion use the same create-on-demand path as
+		// Backlog: reuse an existing worktree when present, otherwise
+		// EnsureMain + AddWorktree. All three statuses share one worktree so
+		// the bot session persists across status transitions.
 		if p, findErr := m.findExistingWorktree(repo, key.Number); findErr == nil {
 			path = p
 			break
@@ -207,7 +209,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		}
 		path = p
 	default:
-		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / In Review)", status)
+		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / First thing / Discussion / In Review)", status)
 	}
 
 	// Invalidate session_id only on actual path rotation. With unified

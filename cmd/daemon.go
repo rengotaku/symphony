@@ -238,10 +238,15 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// resolver runs `git clone` / `git fetch` with extraHeader injection.
 	// SYMPHONY_WORKSPACE_DIR / [workspace] dir flows through cfg here so
 	// non-default workspace roots are honored everywhere.
+	// The same WorktreeManager is shared between the mention dispatcher and
+	// the First thing runner so both paths resolve to the same on-disk
+	// worktree and Claude session (#136).
 	workspaceDir := cfg.ResolveWorkspaceDir(home)
+	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir)
+	worktreeResolver := bot.NewWorktreeResolver(worktreeMgr)
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
 		Sessions:    bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
-		Worktrees:   bot.NewWorktreeResolver(bot.NewWorktreeManager(threads, workspaceDir)),
+		Worktrees:   worktreeResolver,
 		Runner:      bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
 		Poster:      poster,
 		Reactor:     poster,
@@ -259,11 +264,12 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// opt-in via WithPRDirectMentions so legacy tests stay on the #31 path.
 	prResolver := bot.NewPRParentResolver(botProjects)
 
-	// #124: First thing verification runner. Uses the classic token for GitHub
-	// REST reads (parent/sibling fetch) and the App installation token for the
-	// Claude sandbox. The metrics store records one row per item so re-flips
-	// are capped at one verification run.
-	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource)
+	// #124/#136: First thing verification runner. Uses the classic token for
+	// GitHub REST reads (parent/sibling fetch) and the App installation token
+	// for the Claude sandbox. The metrics store records one row per item so
+	// re-flips are capped at one verification run. The shared worktreeResolver
+	// ensures verification and subsequent @-mention Q&A use the same worktree.
+	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource, worktreeResolver)
 	started, done := bot.StartFull(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner)
 	if !started {
 		return nil, nil

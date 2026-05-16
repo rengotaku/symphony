@@ -18,6 +18,16 @@ import (
 	"symphony/internal/runner"
 )
 
+// fakeWorktreeResolverFT implements WorktreeResolver for FirstThing tests.
+type fakeWorktreeResolverFT struct {
+	path string
+	err  error
+}
+
+func (f *fakeWorktreeResolverFT) Resolve(_ context.Context, _ ThreadKey, _, _ string) (string, error) {
+	return f.path, f.err
+}
+
 // fakeFirstThingStore implements FirstThingStore for tests.
 type fakeFirstThingStore struct {
 	hasRun    bool
@@ -81,9 +91,10 @@ func TestFirstThingRunner_AlreadyRan(t *testing.T) {
 	store := &fakeFirstThingStore{hasRun: true}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:    ftTestConfig(),
-		store:  store,
-		poster: poster,
+		cfg:       ftTestConfig(),
+		store:     store,
+		poster:    poster,
+		worktrees: &fakeWorktreeResolverFT{path: t.TempDir()},
 	}
 
 	err := r.Dispatch(context.Background(), ftTestItem())
@@ -111,6 +122,7 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 	var capturedPrompt string
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
+	worktreeDir := t.TempDir()
 	r := &FirstThingRunner{
 		cfg:    ftTestConfig(),
 		home:   t.TempDir(),
@@ -121,6 +133,7 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 		store:        store,
 		poster:       poster,
 		tokenSource:  stubTokenSource("install-token"),
+		worktrees:    &fakeWorktreeResolverFT{path: worktreeDir},
 		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
@@ -198,6 +211,7 @@ func TestFirstThingRunner_SubIssue_IncludesParentAndSiblings(t *testing.T) {
 		store:        store,
 		poster:       poster,
 		tokenSource:  stubTokenSource("install-token"),
+		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
 		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
@@ -243,6 +257,7 @@ func TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage(t *testing.T) {
 		store:        store,
 		poster:       poster,
 		tokenSource:  stubTokenSource("tok"),
+		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
 		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: ""}, nil
@@ -274,6 +289,7 @@ func TestFirstThingRunner_RunError_PostsErrorComment(t *testing.T) {
 		store:        store,
 		poster:       poster,
 		tokenSource:  stubTokenSource("tok"),
+		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
 		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{}, fmt.Errorf("claude crashed")
@@ -348,6 +364,7 @@ func TestFirstThingRunner_SessionID_IsUUID(t *testing.T) {
 		store:        store,
 		poster:       poster,
 		tokenSource:  stubTokenSource("tok"),
+		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
 		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedSessionID = opts.SessionID
@@ -372,6 +389,7 @@ func TestFirstThingRunner_ProgressComment_OrderedBeforeResult(t *testing.T) {
 
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
+	worktreeDir := t.TempDir()
 	r := &FirstThingRunner{
 		cfg:          ftTestConfig(),
 		home:         t.TempDir(),
@@ -380,6 +398,7 @@ func TestFirstThingRunner_ProgressComment_OrderedBeforeResult(t *testing.T) {
 		store:        store,
 		poster:       poster,
 		tokenSource:  stubTokenSource("tok"),
+		worktrees:    &fakeWorktreeResolverFT{path: worktreeDir},
 		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: "検証結果"}, nil
@@ -394,6 +413,40 @@ func TestFirstThingRunner_ProgressComment_OrderedBeforeResult(t *testing.T) {
 	assert.Contains(t, poster.posts[1].body, firstThingCommentHeader,
 		"second post must be result comment")
 	assert.Contains(t, poster.posts[1].body, "検証結果")
+}
+
+// TestFirstThingRunner_UsesWorktreePath verifies that the WorktreeResolver is
+// called and its path is passed to the Claude runner as WorktreePath.
+func TestFirstThingRunner_UsesWorktreePath(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	wt := t.TempDir()
+	var capturedWorktreePath string
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	r := &FirstThingRunner{
+		cfg:          ftTestConfig(),
+		home:         t.TempDir(),
+		logDir:       t.TempDir(),
+		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		worktrees:    &fakeWorktreeResolverFT{path: wt},
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			capturedWorktreePath = opts.WorktreePath
+			return runner.BotRunResult{Reply: "ok"}, nil
+		},
+	}
+
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+	assert.Equal(t, wt, capturedWorktreePath,
+		"WorktreePath passed to runner must equal the path returned by WorktreeResolver")
 }
 
 // testServerRedirectTransport rewrites requests to api.github.com to the
