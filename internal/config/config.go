@@ -361,6 +361,28 @@ func (c *Config) ResolveWorkspaceDir(home string) string {
 	return filepath.Join(home, "Workspace")
 }
 
+// LoadWorkspaceDir resolves the workspace dir without requiring the rest
+// of Config (most importantly GH_CLASSIC_TOKEN) to be set — the standalone
+// CLI subcommands `symphony clone` / `symphony tree …` (#99 Phase 2) only
+// need the workspace root, not the full daemon config, so forcing the
+// classic PAT just to clone would be a needless papercut for first-time
+// users.
+//
+// Resolution order matches the full Load path:
+//
+//  1. SYMPHONY_WORKSPACE_DIR env
+//  2. [workspace] dir in ~/.config/symphony/config.toml
+//  3. <home>/Workspace
+func LoadWorkspaceDir(home string) string {
+	if w := os.Getenv("SYMPHONY_WORKSPACE_DIR"); w != "" {
+		return w
+	}
+	if tf, ok := loadTomlFile(); ok && tf.Workspace.Dir != "" {
+		return tf.Workspace.Dir
+	}
+	return filepath.Join(home, "Workspace")
+}
+
 // applyTomlDuration writes the toml-sourced duration to target only when the
 // corresponding env var is unset and the toml value parses as a positive
 // duration. Invalid or non-positive values are silently ignored so the env-

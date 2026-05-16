@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"symphony/internal/bot"
+	"symphony/internal/daemonsock"
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
 	"symphony/internal/runner"
@@ -81,14 +82,54 @@ func daemonCmd() *cobra.Command {
 				return err
 			}
 
+			// #99 Phase 2: expose installation token over Unix socket so
+			// `symphony clone` / `symphony tree ...` can mint a fresh token
+			// without the user wiring --token / SYMPHONY_GH_TOKEN by hand.
+			// The server is best-effort — a failure to listen logs and
+			// continues so a permissions issue on the socket dir does not
+			// take down the poller.
+			socketDone, err := startTokenSocket(ctx, cmd, tokenSource)
+			if err != nil {
+				slog.WarnContext(ctx, "token socket disabled", "err", err)
+			}
+
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.ProjectID, cfg.PollInterval)
 			runErr := poller.Run(ctx)
 			if botDone != nil {
 				<-botDone
 			}
+			if socketDone != nil {
+				<-socketDone
+			}
 			return runErr
 		},
 	}
+}
+
+// startTokenSocket spins up the daemon-side Unix socket server that hands
+// fresh installation tokens to local CLI callers (#99). Returns a channel
+// that closes once the server goroutine exits (ctx cancellation triggers
+// a graceful shutdown). When the socket cannot be created (path errors,
+// already in use) we return an error so the caller logs once and the
+// daemon keeps running without the convenience surface.
+func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.InstallationTokenSource) (<-chan struct{}, error) {
+	sockPath, err := daemonsock.DefaultSocketPath()
+	if err != nil {
+		return nil, fmt.Errorf("resolve socket path: %w", err)
+	}
+	srv, err := daemonsock.NewServer(sockPath, src)
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := srv.Serve(ctx); err != nil {
+			slog.WarnContext(ctx, "token socket serve ended with error", "err", err)
+		}
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony token socket listening at %s\n", sockPath)
+	return done, nil
 }
 
 // flowSessionLookup adapts *bot.ThreadStore onto runner.SessionLookup so
