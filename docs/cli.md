@@ -111,3 +111,8 @@ curl --unix-socket ~/.config/symphony/daemon.sock http://unix/token
 If `symphony daemon` is not running, `symphony clone` and `symphony tree
 add` fall back to `SYMPHONY_GH_TOKEN` / `--token` / ambient git auth —
 the socket is an optional convenience, not a hard dependency.
+
+The same socket is consumed by the web UI's `/api/worktrees*` handlers
+(#100) so the Worktrees page can clone, add, and remove worktrees with
+the same credential story as the CLI. Tokens are not accepted over
+HTTP — see `docs/web.md` for the API shape.

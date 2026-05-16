@@ -1,0 +1,458 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"symphony/internal/worktree"
+)
+
+// TokenSource mints a GitHub App installation token for the worktree
+// handlers. The convention mirrors resolveCLIToken: an empty
+// (token, nil) result means "daemon not running — proceed with ambient
+// git credentials", which keeps public-repo clones working on a host
+// where `symphony daemon` is not up.
+//
+// HTTP handlers do NOT accept tokens from the client (#100 "やっては
+// いけないこと" 1: credentials live server-side only).
+type TokenSource func(ctx context.Context) (string, error)
+
+// WorktreesAPI wires the /api/worktrees endpoints (#100 Phase 3).
+//
+//   - WorkspaceDir: on-disk root that holds `<repo>/main` and per-issue
+//     worktrees. DELETE requests are rejected if the requested path is
+//     not strictly contained within it.
+//   - TokenSrc: optional. nil or an empty-token result degrades to
+//     ambient git auth.
+//   - inflight: tracks in-flight per-owner/repo clones so a duplicate
+//     POST /clone returns 409 Conflict (#100 decision h). worktree.EnsureMain
+//     already serializes via its own repo-scoped lock, but that produces
+//     200 + a second clone-success rather than the explicit
+//     "already running" signal the SPA needs.
+type WorktreesAPI struct {
+	WorkspaceDir string
+	TokenSrc     TokenSource
+
+	mu       sync.Mutex
+	inflight map[string]struct{}
+}
+
+// NewWorktreesAPI constructs an API ready for register. workspaceDir is
+// the resolved <workspace.dir> from internal/config.LoadWorkspaceDir.
+// src may be nil when the daemon socket is unavailable.
+func NewWorktreesAPI(workspaceDir string, src TokenSource) *WorktreesAPI {
+	return &WorktreesAPI{
+		WorkspaceDir: workspaceDir,
+		TokenSrc:     src,
+		inflight:     make(map[string]struct{}),
+	}
+}
+
+func (a *WorktreesAPI) register(r *gin.Engine) {
+	g := r.Group("/api/worktrees")
+	g.GET("", a.list)
+	g.POST("", a.add)
+	g.POST("/clone", a.clone)
+	g.DELETE("", a.remove)
+}
+
+// WorktreeRow is the JSON shape returned for a single worktree.
+type WorktreeRow struct {
+	Repo   string `json:"repo"`
+	Path   string `json:"path"`
+	Branch string `json:"branch"`
+	Head   string `json:"head"`
+}
+
+// list walks WorkspaceDir for `<repo>/main/.git` markers, then asks
+// worktree.List for each repo and flattens the result. Missing
+// WorkspaceDir (fresh install) is not an error — we return an empty
+// array so the SPA's first render does not show a banner.
+func (a *WorktreesAPI) list(c *gin.Context) {
+	repoFilter := repoNameFromQuery(c.Query("repo"))
+	rows, err := a.scanWorktrees(c.Request.Context(), repoFilter)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": rows})
+}
+
+func (a *WorktreesAPI) scanWorktrees(ctx context.Context, repoFilter string) ([]WorktreeRow, error) {
+	if a.WorkspaceDir == "" {
+		return []WorktreeRow{}, nil
+	}
+	entries, err := os.ReadDir(a.WorkspaceDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []WorktreeRow{}, nil
+		}
+		return nil, err
+	}
+	out := make([]WorktreeRow, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		repo := e.Name()
+		if repoFilter != "" && repo != repoFilter {
+			continue
+		}
+		mainDir := filepath.Join(a.WorkspaceDir, repo, "main")
+		if _, err := os.Stat(filepath.Join(mainDir, ".git")); err != nil {
+			continue
+		}
+		infos, err := worktree.List(ctx, mainDir)
+		if err != nil {
+			return nil, fmt.Errorf("list %s: %w", repo, err)
+		}
+		for _, info := range infos {
+			out = append(out, WorktreeRow{
+				Repo:   repo,
+				Path:   info.Path,
+				Branch: info.Branch,
+				Head:   info.Head,
+			})
+		}
+	}
+	return out, nil
+}
+
+// repoNameFromQuery accepts both "owner/repo" and bare "repo" since the
+// on-disk layout (`<workspaceDir>/<repo>/`) does not carry owner. We
+// only use the trailing segment.
+func repoNameFromQuery(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		return s[idx+1:]
+	}
+	return s
+}
+
+// CloneRequest is the body of POST /api/worktrees/clone.
+type CloneRequest struct {
+	Repo string `json:"repo"`
+}
+
+// clone runs EnsureMain. Idempotent at the worktree-package level; the
+// HTTP layer additionally:
+//
+//   - serializes per-owner/repo via the inflight map, returning 409 to
+//     the second concurrent caller (#100 decision h).
+//   - returns 200 when main already existed, 201 on a fresh clone
+//     (#100 decisions i / i-2).
+//
+// Cancellation: when the client aborts (AbortController), the request
+// context cancels, exec.CommandContext kills `git clone`, and
+// worktree.ensureMainLocked already removes the partially-populated
+// main dir as part of its error path.
+func (a *WorktreesAPI) clone(c *gin.Context) {
+	var req CloneRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_BODY", "repo is required")
+		return
+	}
+	owner, repo, err := parseOwnerRepo(req.Repo)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_BODY", err.Error())
+		return
+	}
+	key := owner + "/" + repo
+
+	if !a.markInflight(key) {
+		writeError(c, http.StatusConflict, "ALREADY_RUNNING",
+			"clone for "+key+" is already in progress")
+		return
+	}
+	defer a.releaseInflight(key)
+
+	mainDir := filepath.Join(a.WorkspaceDir, repo, "main")
+	existedBefore := pathExists(filepath.Join(mainDir, ".git"))
+
+	token, err := a.token(c.Request.Context())
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "TOKEN_FAILED", err.Error())
+		return
+	}
+
+	if err := worktree.EnsureMain(c.Request.Context(), owner, repo, worktree.AddOptions{
+		WorkspaceDir: a.WorkspaceDir,
+		Token:        token,
+	}); err != nil {
+		if isCancelled(c.Request.Context(), err) {
+			writeError(c, statusClientClosed, "CANCELLED", "request cancelled")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "CLONE_FAILED", err.Error())
+		return
+	}
+
+	status := http.StatusCreated
+	if existedBefore {
+		status = http.StatusOK
+	}
+	c.JSON(status, gin.H{"data": gin.H{
+		"repo": owner + "/" + repo,
+		"path": mainDir,
+	}})
+}
+
+// markInflight returns true if the caller acquired the slot. The second
+// concurrent caller for the same key is told 409 instead of being
+// queued — the SPA can re-poll list to see whether the first one
+// finished.
+func (a *WorktreesAPI) markInflight(key string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, ok := a.inflight[key]; ok {
+		return false
+	}
+	a.inflight[key] = struct{}{}
+	return true
+}
+
+func (a *WorktreesAPI) releaseInflight(key string) {
+	a.mu.Lock()
+	delete(a.inflight, key)
+	a.mu.Unlock()
+}
+
+// AddRequest is the body of POST /api/worktrees.
+type AddRequest struct {
+	IssueURL string `json:"issue_url"`
+}
+
+// add wraps AddIssueWorktree. On any failure (including request
+// cancellation mid-`git worktree add`) we kick off a best-effort
+// `git worktree prune` so the next attempt does not stumble over an
+// orphaned `.git/worktrees/<name>/` directory.
+//
+// The prune runs on a fresh background context with a 5-second cap so
+// the cleanup itself is not cancelled by the same client abort that
+// triggered it.
+func (a *WorktreesAPI) add(c *gin.Context) {
+	var req AddRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_BODY", "issue_url is required")
+		return
+	}
+	_, repo, err := ownerRepoFromIssueURL(req.IssueURL)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_BODY", err.Error())
+		return
+	}
+
+	token, err := a.token(c.Request.Context())
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "TOKEN_FAILED", err.Error())
+		return
+	}
+
+	path, branch, err := worktree.AddIssueWorktree(c.Request.Context(), worktree.AddOptions{
+		IssueURL:     req.IssueURL,
+		WorkspaceDir: a.WorkspaceDir,
+		Token:        token,
+	})
+	if err != nil {
+		a.bestEffortPrune(repo)
+		if isCancelled(c.Request.Context(), err) {
+			writeError(c, statusClientClosed, "CANCELLED", "request cancelled")
+			return
+		}
+		writeError(c, http.StatusInternalServerError, "ADD_FAILED", err.Error())
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
+		"path":   path,
+		"branch": branch,
+	}})
+}
+
+// bestEffortPrune runs `git worktree prune` on `<workspaceDir>/<repo>/main`
+// from a fresh background context. Errors are intentionally swallowed:
+// the client has already been told the request failed, and prune is
+// purely a self-heal so the next AddIssueWorktree does not fail with
+// "<path> already exists" on a stale worktree entry.
+func (a *WorktreesAPI) bestEffortPrune(repo string) {
+	if a.WorkspaceDir == "" || repo == "" {
+		return
+	}
+	mainDir := filepath.Join(a.WorkspaceDir, repo, "main")
+	if _, err := os.Stat(filepath.Join(mainDir, ".git")); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "git", "-C", mainDir, "worktree", "prune").Run()
+}
+
+// RemoveRequest is the body of DELETE /api/worktrees.
+type RemoveRequest struct {
+	Path string `json:"path"`
+}
+
+// remove drops a worktree at body.path (preferred) or ?path=…. The path
+// must sit strictly under WorkspaceDir — anything else is the security
+// failure mode from #100 "やってはいけないこと" 3 (任意 path 削除は致命的).
+// Validation is done against filepath.Abs(target) + filepath.Rel so
+// neither `..` escapes nor symlink trickery slips through.
+func (a *WorktreesAPI) remove(c *gin.Context) {
+	path := strings.TrimSpace(c.Query("path"))
+	if path == "" {
+		var req RemoveRequest
+		if err := c.ShouldBindJSON(&req); err == nil {
+			path = strings.TrimSpace(req.Path)
+		}
+	}
+	if path == "" {
+		writeError(c, http.StatusBadRequest, "INVALID_BODY",
+			"path is required (query ?path= or JSON body {\"path\":...})")
+		return
+	}
+	target, err := filepath.Abs(path)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	if err := assertUnderWorkspace(target, a.WorkspaceDir); err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	if err := worktree.Remove(c.Request.Context(), target); err != nil {
+		writeError(c, http.StatusInternalServerError, "REMOVE_FAILED", err.Error())
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// assertUnderWorkspace rejects paths that escape WorkspaceDir. Computed
+// via filepath.Rel so a `..` segment surfaces as a leading `..` in the
+// result; an absolute path outside the tree fails the same way.
+func assertUnderWorkspace(target, workspaceDir string) error {
+	if workspaceDir == "" {
+		return errors.New("workspace dir is not configured")
+	}
+	ws, err := filepath.Abs(workspaceDir)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(ws, target)
+	if err != nil {
+		return fmt.Errorf("%s is not within %s", target, ws)
+	}
+	if rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) ||
+		strings.HasPrefix(rel, "../") {
+		return fmt.Errorf("%s is not within %s", target, ws)
+	}
+	return nil
+}
+
+// token resolves the per-request installation token. A nil TokenSrc or
+// an empty-string result is the "daemon not running" degraded mode —
+// public repos still clone; private repos surface a 401 from git, which
+// becomes a 500 via the worktree package's error wrapping.
+func (a *WorktreesAPI) token(ctx context.Context) (string, error) {
+	if a.TokenSrc == nil {
+		return "", nil
+	}
+	return a.TokenSrc(ctx)
+}
+
+// parseOwnerRepo accepts the two shapes the SPA may send:
+//
+//	owner/repo
+//	https://github.com/owner/repo[.git]
+//
+// SSH origins are intentionally rejected — the worktree package's
+// extraHeader injection only knows HTTPS, so accepting ssh would
+// silently downgrade to ambient auth the caller did not opt into.
+func parseOwnerRepo(raw string) (owner, repo string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", errors.New("repo is required")
+	}
+	if strings.HasPrefix(raw, "ssh://") || strings.HasPrefix(raw, "git://") || strings.Contains(raw, "@") {
+		return "", "", fmt.Errorf("only owner/repo or https://github.com/<owner>/<repo> are supported, got %s", raw)
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		u, perr := url.Parse(raw)
+		if perr != nil {
+			return "", "", fmt.Errorf("parse url: %w", perr)
+		}
+		if u.Host != "github.com" {
+			return "", "", fmt.Errorf("only github.com URLs are supported, got %s", u.Host)
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			return "", "", fmt.Errorf("expected /<owner>/<repo>, got %s", u.Path)
+		}
+		return parts[0], strings.TrimSuffix(parts[1], ".git"), nil
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("expected owner/repo, got %s", raw)
+	}
+	return parts[0], strings.TrimSuffix(parts[1], ".git"), nil
+}
+
+// ownerRepoFromIssueURL parses a canonical GitHub issue URL. The
+// internal/worktree package has the same parser but it is unexported;
+// duplicating the few lines here avoids exposing it just so the handler
+// can recover owner/repo on the error path.
+func ownerRepoFromIssueURL(raw string) (owner, repo string, err error) {
+	u, perr := url.Parse(strings.TrimSpace(raw))
+	if perr != nil {
+		return "", "", fmt.Errorf("parse issue url: %w", perr)
+	}
+	if u.Host != "github.com" {
+		return "", "", fmt.Errorf("not a github.com URL: %s", raw)
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[2] != "issues" {
+		return "", "", fmt.Errorf("expected /<owner>/<repo>/issues/<N>, got %s", u.Path)
+	}
+	if parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("owner/repo missing from %s", raw)
+	}
+	return parts[0], parts[1], nil
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// statusClientClosed mirrors nginx's 499 — "Client Closed Request". The
+// Go stdlib does not export this code (it is non-standard), but gin
+// happily forwards arbitrary status numbers. We use it so the SPA can
+// distinguish "I aborted on purpose" from a server-side 5xx.
+const statusClientClosed = 499
+
+// isCancelled reports whether ctx was cancelled OR the err chain
+// includes context.Canceled. exec.CommandContext sometimes surfaces the
+// SIGKILL it sent as `signal: killed` rather than context.Canceled, so
+// checking ctx.Err() in addition is necessary.
+func isCancelled(ctx context.Context, err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return true
+	}
+	return false
+}

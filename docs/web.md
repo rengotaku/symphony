@@ -65,6 +65,10 @@ See `install/config.toml` for the full `[web]` example.
 | `/api/runs/history`        | GET    | List of past run log files under `~/.config/symphony/logs/**`. Filters: `kind`, `repo`, `q`, `from`, `to`, `limit`, `offset`. |
 | `/api/runs/history/{id}/log`    | GET | `text/plain` body of `<id>.log`. Supports `Range: bytes=-N` for tail-N. |
 | `/api/runs/history/{id}/events` | GET | `text/plain` body of `<id>-events.jsonl` with secrets masked.        |
+| `/api/worktrees`           | GET    | List worktrees under `<workspace.dir>`. Optional `?repo=` filter.   |
+| `/api/worktrees`           | POST   | Add an issue worktree. Body: `{"issue_url": "https://github.com/owner/repo/issues/N"}`. `201 Created` on success. |
+| `/api/worktrees/clone`     | POST   | Clone a repo's `main` worktree. Body: `{"repo": "owner/repo"}` or `{"repo": "https://github.com/owner/repo"}`. `201 Created` on fresh clone, `200 OK` when main already existed, `409 Conflict` when a clone for the same repo is in flight. |
+| `/api/worktrees`           | DELETE | Remove a worktree. Body: `{"path": "<abs path under workspace.dir>"}` (or `?path=`). Paths outside `<workspace.dir>` are rejected (`400`). `204 No Content` on success. |
 | `/*` (any)                 | GET    | Embedded SPA. Unknown paths fall back to `index.html` for client-side routing on hard refresh. |
 
 SSE live log endpoints attach to the same gin engine in #8.
@@ -173,6 +177,7 @@ The embedded SPA exposes the following routes:
 | `/runs/history`       | **Logs** / Logs  | All past run log files (flow + bot). Backed by `GET /api/runs/history`. Polls every 30s. Use this view to see bot runs or when the metrics DB has no entry for a run. |
 | `/runs/history/:id`   | —                | Past run log viewer (#86). One-shot `GET /api/runs/history/:id/log` and `…/events`. No SSE. |
 | `/charts`             | Charts           | Token usage charts (#10). Backed by `GET /api/metrics/aggregate`. Independent filters.     |
+| `/worktrees`          | Worktrees        | List, clone, add, and remove worktrees (#100). Backed by `/api/worktrees*`. Clone / add forms support cancel via `AbortController`. |
 
 ### Role distinction: `/` (History runs) vs `/runs/history` (Logs)
 
@@ -220,6 +225,16 @@ The embedded SPA exposes the following routes:
 - **Chart type**: `Bar` (stacked) / `Line`. Only active for `groupBy=day` (category groupings always use bar). Persisted to `?type=`.
 
 Aggregations on `model` / `repo` are sorted by `input + output + cache` total descending and capped at the top 10 entries; the remainder collapses into a single `Other (N)` bar. `cache` is the sum of `cache_read + cache_write` returned by the API (client-side addition only — no re-aggregation).
+
+### `/worktrees` controls (#100)
+
+The page mirrors the `symphony clone` / `symphony tree` CLI flows in a UI form. All three actions return synchronously (no jobs, no SSE) per #100 decision (a):
+
+- **Clone repository**: text input + `Clone` button. Accepts `owner/repo` or `https://github.com/owner/repo[.git]`. While the request is in flight, a `Cancel` button is exposed — pressing it triggers `AbortController.abort()`, which cancels the request context server-side and kills the running `git clone` via `exec.CommandContext`. The backend's `worktree.ensureMainLocked` removes the half-populated main directory on cancellation so the slot is clean for the next attempt (#100 decisions e / e-1 / e-2).
+- **Add issue worktree**: text input + `Add` button. Same `Cancel` semantics as above. On any failure (including cancellation mid-`git worktree add`), the server runs a best-effort `git worktree prune` so a stale entry does not block the next attempt.
+- **Remove**: each row has a `Remove` button (disabled for the repo's `main` branch). Clicking opens a confirmation modal showing the branch and full path. The DELETE request sends `{"path": <abs path>}`; paths outside `<workspace.dir>` are rejected server-side with `400`.
+
+Credentials are never sent over HTTP — the server mints installation tokens from the daemon's local socket on each request, mirroring `symphony clone` (#100 "やってはいけないこと" 1). When the daemon is not running, the handler degrades to ambient git auth; public-repo clones still succeed.
 
 ### API base URL resolution (#71)
 

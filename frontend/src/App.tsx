@@ -9,6 +9,7 @@ import {
   MetricsDetailPage,
   RunLivePage,
   RunsLivePage,
+  WorktreesPage,
   NotFoundPage,
 } from "@/pages";
 
@@ -34,6 +35,7 @@ function App() {
             <Route path="runs/history/:id" element={<HistoryRunDetailPage />} />
             <Route path="runs/:itemId" element={<MetricsDetailPage />} />
             <Route path="charts" element={<ChartsPage />} />
+            <Route path="worktrees" element={<WorktreesPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

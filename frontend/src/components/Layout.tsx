@@ -28,6 +28,9 @@ export function Layout() {
             <NavLink to="/charts" className={navLinkClass}>
               Charts
             </NavLink>
+            <NavLink to="/worktrees" className={navLinkClass}>
+              Worktrees
+            </NavLink>
           </nav>
         </div>
       </header>

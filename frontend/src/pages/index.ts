@@ -5,4 +5,5 @@ export { RunsLivePage } from "./RunsLivePage";
 export { RunLivePage } from "./RunLivePage";
 export { HistoryRunsPage } from "./HistoryRunsPage";
 export { HistoryRunDetailPage } from "./HistoryRunDetailPage";
+export { WorktreesPage } from "./WorktreesPage";
 export { NotFoundPage } from "./NotFoundPage";
