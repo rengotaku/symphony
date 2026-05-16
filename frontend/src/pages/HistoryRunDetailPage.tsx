@@ -83,14 +83,15 @@ export function HistoryRunDetailPage() {
       </header>
 
       {tab === "log" ? (
+        // Log tab: always raw — the .log file is plain stderr text, not structured JSON.
+        // Forcing raw display prevents the EventTimeline from misclassifying plain-text lines.
         <LogPanel
           loading={logQuery.isPending}
           error={logQuery.error}
           notFound={logQuery.isError && /404|not found|NOT_FOUND/i.test(String(logQuery.error))}
           raw={logQuery.data}
           parsed={parsedLog}
-          parsedMode={parsedMode}
-          onToggle={() => setParsedMode((v) => !v)}
+          rawOnly
         />
       ) : (
         <LogPanel
@@ -116,8 +117,10 @@ interface LogPanelProps {
   notFound: boolean;
   raw: string | undefined;
   parsed: ParsedLogEvent[];
-  parsedMode: boolean;
-  onToggle: () => void;
+  /** When true, always shows raw text and hides the parsed/raw toggle button. */
+  rawOnly?: boolean;
+  parsedMode?: boolean;
+  onToggle?: () => void;
   emptyMessage?: string;
 }
 
@@ -127,7 +130,8 @@ function LogPanel({
   notFound,
   raw,
   parsed,
-  parsedMode,
+  rawOnly = false,
+  parsedMode = false,
   onToggle,
   emptyMessage = "ログがありません。",
 }: LogPanelProps) {
@@ -166,19 +170,22 @@ function LogPanel({
       </p>
     );
   }
+  const effectiveParsedMode = rawOnly ? false : parsedMode;
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between">
         <p className="text-xs text-muted-foreground">{parsed.length} 行</p>
-        <button
-          type="button"
-          onClick={onToggle}
-          className="rounded-md border border-input px-2 py-0.5 text-xs hover:bg-muted"
-        >
-          {parsedMode ? "Raw 表示" : "整形表示"}
-        </button>
+        {!rawOnly && (
+          <button
+            type="button"
+            onClick={onToggle}
+            className="rounded-md border border-input px-2 py-0.5 text-xs hover:bg-muted"
+          >
+            {parsedMode ? "Raw 表示" : "整形表示"}
+          </button>
+        )}
       </div>
-      {parsedMode ? (
+      {effectiveParsedMode ? (
         <EventTimeline events={parsed} emptyMessage={emptyMessage} />
       ) : (
         <pre

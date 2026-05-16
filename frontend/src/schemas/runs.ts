@@ -119,7 +119,41 @@ function summarizeStreamEvent(record: Record<string, unknown>): string {
   return eventType ? `stream_event: ${eventType}` : "stream_event";
 }
 
+function summarizeHookEvent(record: Record<string, unknown>): string {
+  const hook = typeof record.hook === "string" ? record.hook : "";
+  const data =
+    typeof record.data === "object" && record.data !== null
+      ? (record.data as Record<string, unknown>)
+      : {};
+
+  if (hook === "InstructionsLoaded") {
+    const filePath = typeof data.file_path === "string" ? data.file_path : "";
+    const memType = typeof data.memory_type === "string" ? data.memory_type : "";
+    const base = filePath ? (filePath.split("/").pop() ?? filePath) : "";
+    return `instructions: ${base}${memType ? ` [${memType}]` : ""}`;
+  }
+  if (hook === "PreToolUse") {
+    const toolName = typeof data.tool_name === "string" ? data.tool_name : "";
+    return `pre_tool: ${toolName}`;
+  }
+  if (hook === "PostToolUse") {
+    const toolName = typeof data.tool_name === "string" ? data.tool_name : "";
+    return `post_tool: ${toolName}`;
+  }
+  if (hook === "Stop") {
+    const reason = typeof data.stop_reason === "string" ? data.stop_reason : "";
+    return `stop${reason ? `: reason=${reason}` : ""}`;
+  }
+  // Other hooks (SessionStart, Notification, PreCompact, etc.): show hook name
+  const eventName =
+    typeof data.hook_event_name === "string" ? data.hook_event_name : hook;
+  return `hook: ${eventName}`;
+}
+
 function summarizeClaudeEvent(record: Record<string, unknown>): string {
+  if (typeof record.hook === "string") {
+    return summarizeHookEvent(record);
+  }
   const type = String(record.type ?? "");
   if (type === "assistant" || type === "user") {
     const message = record.message as Record<string, unknown> | undefined;
@@ -190,6 +224,7 @@ function summarizeClaudeEvent(record: Record<string, unknown>): string {
 
 function kindFromRecord(record: Record<string, unknown>): LogEventKind {
   if (record.kind === "heartbeat") return "heartbeat";
+  if (typeof record.hook === "string") return "hook";
   const type = record.type;
   if (typeof type !== "string") return "unknown";
   switch (type) {

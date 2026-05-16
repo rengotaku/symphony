@@ -18,6 +18,7 @@ const KIND_LABEL: Partial<Record<string, string>> = {
   system: "system",
   rate_limit: "rate_limit",
   text: "text",
+  hook: "hook",
 };
 
 // Known-kind CSS classes. Unknown kinds fall back to the default gray style.
@@ -31,6 +32,7 @@ const KIND_CLASS: Partial<Record<string, string>> = {
   system: "bg-purple-100 text-purple-800 ring-purple-600/20",
   rate_limit: "bg-red-100 text-red-800 ring-red-600/20",
   text: "bg-gray-100 text-gray-700 ring-gray-500/20",
+  hook: "bg-violet-100 text-violet-800 ring-violet-600/20",
 };
 
 const DEFAULT_KIND_CLASS = "bg-gray-100 text-gray-600 ring-gray-500/20";

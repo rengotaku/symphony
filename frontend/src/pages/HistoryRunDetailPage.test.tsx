@@ -25,30 +25,36 @@ function renderPage(id = "PVTI_old-1778000000") {
 }
 
 describe("HistoryRunDetailPage", () => {
-  it("renders parsed log lines from the log endpoint", async () => {
+  it("renders Log tab in raw mode without a toggle button", async () => {
     server.use(
       http.get(`${API_BASE}/api/runs/history/:id/log`, () =>
+        HttpResponse.text("[bot] stderr line\n")
+      )
+    );
+    renderPage();
+    expect(await screen.findByTestId("raw-log")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Raw 表示|整形表示/ })).not.toBeInTheDocument();
+  });
+
+  it("Events tab toggle switches between parsed and raw views", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs/history/:id/log`, () => HttpResponse.text("")),
+      http.get(`${API_BASE}/api/runs/history/:id/events`, () =>
         HttpResponse.text(
-          '{"kind":"heartbeat","phase":"writing","tools":3,"api":1,"last_tool":"Bash"}\n' +
-            '{"type":"assistant","message":{"content":[{"type":"text","text":"hello world"}]}}\n'
+          JSON.stringify({
+            ts: "2026-05-16T11:58:03Z",
+            hook: "PreToolUse",
+            data: { tool_name: "Read" },
+          }) + "\n"
         )
       )
     );
     renderPage();
-    expect(await screen.findByText(/2 行/)).toBeInTheDocument();
-    expect(screen.getByText("hello world")).toBeInTheDocument();
-  });
-
-  it("toggles between parsed and raw views", async () => {
-    server.use(
-      http.get(`${API_BASE}/api/runs/history/:id/log`, () =>
-        HttpResponse.text('{"type":"assistant","message":{"content":[{"type":"text","text":"abc"}]}}\n')
-      )
-    );
-    renderPage();
-    await screen.findByText("abc");
-    const button = screen.getByRole("button", { name: /Raw 表示/ });
-    await userEvent.click(button);
+    const eventsTab = await screen.findByRole("button", { name: /Events/ });
+    await userEvent.click(eventsTab);
+    await screen.findByRole("button", { name: /Raw 表示/ });
+    const toggleBtn = screen.getByRole("button", { name: /Raw 表示/ });
+    await userEvent.click(toggleBtn);
     expect(screen.getByTestId("raw-log")).toBeInTheDocument();
   });
 
@@ -56,17 +62,17 @@ describe("HistoryRunDetailPage", () => {
     let calledEvents = false;
     server.use(
       http.get(`${API_BASE}/api/runs/history/:id/log`, () =>
-        HttpResponse.text('{"type":"assistant","message":{"content":[{"type":"text","text":"log line"}]}}\n')
+        HttpResponse.text("[bot] some stderr\n")
       ),
       http.get(`${API_BASE}/api/runs/history/:id/events`, () => {
         calledEvents = true;
         return HttpResponse.text(
-          '{"hook":"PreToolUse","tool_name":"Bash","ts":"2026-05-01T00:00:00Z"}\n'
+          '{"hook":"PreToolUse","data":{"tool_name":"Bash"},"ts":"2026-05-01T00:00:00Z"}\n'
         );
       })
     );
     renderPage();
-    await screen.findByText("log line");
+    await screen.findByTestId("raw-log");
     const eventsTab = screen.getByRole("button", { name: /Events/ });
     await userEvent.click(eventsTab);
     await waitFor(() => expect(calledEvents).toBe(true));
@@ -83,6 +89,35 @@ describe("HistoryRunDetailPage", () => {
     );
     renderPage();
     expect(await screen.findByText(/Not found/i)).toBeInTheDocument();
+  });
+
+  it("renders hook events with hook kind badge in Events tab (not '?' or 'unknown')", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs/history/:id/log`, () => HttpResponse.text("")),
+      http.get(`${API_BASE}/api/runs/history/:id/events`, () =>
+        HttpResponse.text(
+          JSON.stringify({
+            ts: "2026-05-16T11:58:03.949Z",
+            hook: "InstructionsLoaded",
+            data: {
+              file_path: "/path/to/instructions.md",
+              memory_type: "User",
+              hook_event_name: "InstructionsLoaded",
+            },
+          }) + "\n"
+        )
+      )
+    );
+    renderPage();
+    const eventsTab = await screen.findByRole("button", { name: /Events/ });
+    await userEvent.click(eventsTab);
+    await waitFor(() => {
+      expect(screen.getByTestId("event-timeline")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("?")).not.toBeInTheDocument();
+    expect(screen.queryByText("unknown")).not.toBeInTheDocument();
+    // The summary should contain information about the hook
+    expect(screen.getByText(/instructions\.md/)).toBeInTheDocument();
   });
 
   it("renders the empty-events state when events.jsonl is missing for past runs", async () => {
