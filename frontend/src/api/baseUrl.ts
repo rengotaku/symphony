@@ -7,10 +7,7 @@
 //
 // SSR / SSG 対応で `window` が無い文脈に出ても落ちないよう、フォールバックは
 // この helper の内側に閉じ込める。
-export function resolveApiBaseUrl(
-  envBase: string | undefined,
-  origin: string
-): string {
+export function resolveApiBaseUrl(envBase: string | undefined, origin: string): string {
   if (envBase && envBase.length > 0) {
     return envBase;
   }

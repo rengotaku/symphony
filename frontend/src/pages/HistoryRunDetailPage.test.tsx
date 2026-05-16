@@ -33,7 +33,9 @@ describe("HistoryRunDetailPage", () => {
     );
     renderPage();
     expect(await screen.findByTestId("raw-log")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Raw 表示|整形表示/ })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Raw 表示|整形表示/ })
+    ).not.toBeInTheDocument();
   });
 
   it("Events tab toggle switches between parsed and raw views", async () => {

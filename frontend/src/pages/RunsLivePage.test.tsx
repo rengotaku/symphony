@@ -41,7 +41,8 @@ describe("RunsLivePage", () => {
               item_id: "rengotaku_symphony_42",
               kind: "bot",
               started_at: "2026-05-13T07:26:10Z",
-              log_file: "/home/u/.config/symphony/logs/bot/rengotaku_symphony_42-1778444770.log",
+              log_file:
+                "/home/u/.config/symphony/logs/bot/rengotaku_symphony_42-1778444770.log",
               log_modified_at: "2026-05-13T07:29:40Z",
             },
             {

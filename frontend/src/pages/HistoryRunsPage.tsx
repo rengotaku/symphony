@@ -72,8 +72,8 @@ export function HistoryRunsPage() {
         to: to || undefined,
         limit: 200,
       }),
-      [kind, repo, q, from, to],
-    ),
+      [kind, repo, q, from, to]
+    )
   );
 
   const updateParam = (next: Record<string, string>) => {
@@ -112,7 +112,11 @@ export function HistoryRunsPage() {
           <select
             className="h-9 w-full rounded-md border border-input bg-transparent px-2 text-sm"
             value={kind}
-            onChange={(event) => updateParam({ kind: event.target.value === "all" ? "" : event.target.value })}
+            onChange={(event) =>
+              updateParam({
+                kind: event.target.value === "all" ? "" : event.target.value,
+              })
+            }
           >
             <option value="all">All</option>
             <option value="flow">impl (flow)</option>
@@ -155,9 +159,7 @@ export function HistoryRunsPage() {
             />
             <button
               type="button"
-              onClick={() =>
-                setParams(new URLSearchParams(), { replace: true })
-              }
+              onClick={() => setParams(new URLSearchParams(), { replace: true })}
               className="h-9 shrink-0 rounded-md border border-input px-3 text-xs font-medium text-muted-foreground hover:bg-muted"
             >
               Reset
@@ -217,7 +219,11 @@ export function HistoryRunsPage() {
                           ? "inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
                           : "inline-flex rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300"
                       }
-                      title={run.kind === "bot" ? "@symphony Q&A (bot mention)" : "implementation run (Project v2 dispatch)"}
+                      title={
+                        run.kind === "bot"
+                          ? "@symphony Q&A (bot mention)"
+                          : "implementation run (Project v2 dispatch)"
+                      }
                     >
                       {run.kind === "bot" ? "QA" : "impl"}
                     </span>

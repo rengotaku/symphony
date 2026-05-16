@@ -75,11 +75,7 @@ describe("MetricsListPage", () => {
   });
 
   it("does not show Live badge when no active runs match", async () => {
-    server.use(
-      http.get(`${API_BASE}/api/runs`, () =>
-        HttpResponse.json({ data: [] })
-      )
-    );
+    server.use(http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: [] })));
     renderListPage();
     await screen.findByText("#9");
     expect(screen.queryByRole("link", { name: /Live →/i })).not.toBeInTheDocument();
@@ -101,10 +97,7 @@ describe("MetricsListPage", () => {
   it("shows error state when the API fails", async () => {
     server.use(
       http.get(`${API_BASE}/api/metrics`, () =>
-        HttpResponse.json(
-          { error: { code: "BOOM", message: "kaboom" } },
-          { status: 500 }
-        )
+        HttpResponse.json({ error: { code: "BOOM", message: "kaboom" } }, { status: 500 })
       )
     );
     renderListPage();

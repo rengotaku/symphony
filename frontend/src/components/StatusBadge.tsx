@@ -6,11 +6,7 @@ interface StatusBadgeProps {
 
 function classify(status: string): "success" | "failure" | "running" | "other" {
   const normalized = status.toLowerCase();
-  if (
-    normalized === "failed" ||
-    normalized === "failure" ||
-    normalized === "error"
-  ) {
+  if (normalized === "failed" || normalized === "failure" || normalized === "error") {
     return "failure";
   }
   if (

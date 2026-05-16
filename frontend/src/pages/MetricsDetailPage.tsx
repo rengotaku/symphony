@@ -91,10 +91,7 @@ function DetailContent({ detail }: { detail: MetricDetail }) {
             <Field label="Issue kind" value={detail.issue_kind || "—"} />
             <Field label="Model" value={detail.model || "—"} />
             <Field label="Exit code" value={String(detail.exit_code)} />
-            <Field
-              label="Duration"
-              value={formatDuration(detail.duration_sec)}
-            />
+            <Field label="Duration" value={formatDuration(detail.duration_sec)} />
             <Field
               label="Started"
               value={
@@ -157,9 +154,7 @@ function LogPath({ path }: { path: string | null }) {
 
   if (!path) {
     return (
-      <p className="text-sm text-muted-foreground">
-        No log file found for this run.
-      </p>
+      <p className="text-sm text-muted-foreground">No log file found for this run.</p>
     );
   }
 
