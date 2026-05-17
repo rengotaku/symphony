@@ -29,6 +29,7 @@ var causeTable = []Policy{
 	{Cause: "heartbeat_killed", Class: PolicyClassAuto, CooldownSecs: 45},
 	{Cause: "rate_limit_exceeded", Class: PolicyClassAuto, CooldownSecs: 60},
 	{Cause: "context_fetch", Class: PolicyClassAuto, CooldownSecs: 45},
+	{Cause: "claude_auth_401", Class: PolicyClassAuto, CooldownSecs: 5},
 	{Cause: "timeout", Class: PolicyClassMention, CooldownSecs: 0},
 	{Cause: "no_pr_created", Class: PolicyClassMention, CooldownSecs: 0},
 	{Cause: "worktree", Class: PolicyClassMention, CooldownSecs: 0},

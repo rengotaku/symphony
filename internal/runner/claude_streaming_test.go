@@ -140,10 +140,111 @@ func TestRunClaudeStreamingLoop_CompletesNormallyWhenResultReceived(t *testing.T
 
 	assert.False(t, sres.heartbeatKilled)
 	assert.False(t, sres.isError)
+	assert.False(t, sres.claudeAuth401)
 	require.NotEmpty(t, sres.rawResponse)
 
 	reply, in, out := parseBotJSONResponse(sres.rawResponse)
 	assert.Equal(t, "done", reply)
 	assert.Equal(t, int64(10), in)
 	assert.Equal(t, int64(5), out)
+}
+
+// TestRunClaudeStreamingLoop_401_SetsClaudeAuth401Flag verifies that a
+// type=result event with is_error=true and api_error_status=401 sets the
+// claudeAuth401 flag and captures the session_id for --resume retry (#158).
+func TestRunClaudeStreamingLoop_401_SetsClaudeAuth401Flag(t *testing.T) {
+	shortenKillGrace(t)
+
+	cfg := config.RunnerConfig{
+		ClaudeTimeout:          10 * time.Second,
+		IdleTimeout:            5 * time.Second,
+		ToolIdleTimeout:        15 * time.Second,
+		HeartbeatCheckInterval: 50 * time.Millisecond,
+		RateLimitMaxWait:       10 * time.Second,
+	}
+
+	payload := `{"type":"result","is_error":true,"api_error_status":401,"result":"Failed to authenticate. API Error: 401 Invalid authentication credentials","session_id":"sess-abc123","usage":{"input_tokens":201304,"output_tokens":10}}`
+	script := `printf '%s\n' '` + payload + `'`
+	cmd, pipe := streamingTestCmd(t, script)
+
+	sres := runClaudeStreamingLoop(cmd, pipe, cfg, io.Discard, streamingLoopOptions{})
+	_ = cmd.Wait()
+
+	assert.True(t, sres.claudeAuth401, "claudeAuth401 must be set when api_error_status=401")
+	assert.True(t, sres.isError, "isError must be set when is_error=true")
+	assert.Equal(t, "sess-abc123", sres.sessionID, "sessionID must be captured from result event")
+	require.NotEmpty(t, sres.rawResponse)
+}
+
+// TestFinalizeClaudeRun_401_ReturnsClaudeAuth401Cause verifies that
+// finalizeClaudeRun maps sres.claudeAuth401=true to killCauseClaudeAuth401
+// and preserves the session_id in the returned claudeOutput (#158).
+func TestFinalizeClaudeRun_401_ReturnsClaudeAuth401Cause(t *testing.T) {
+	cfg := testRunnerCfg()
+	sres := streamingLoopResult{
+		claudeAuth401: true,
+		sessionID:     "sess-xyz",
+		isError:       true,
+	}
+	// runErr can be nil (claude exited 0 but still reported an auth error)
+	// or non-nil; either way the 401 cause must take precedence.
+	out, err := finalizeClaudeRun(nil, sres, cfg, "")
+	require.Error(t, err)
+	assert.Equal(t, killCauseClaudeAuth401, out.cause)
+	assert.Equal(t, "sess-xyz", out.sessionID)
+	assert.Contains(t, err.Error(), "claude_auth_401")
+}
+
+// TestFinalizeClaudeRun_401_TakesPrecedenceOverRuntimeError verifies that
+// a 401 result is not misclassified as runtime_error even when runErr != nil.
+func TestFinalizeClaudeRun_401_TakesPrecedenceOverRuntimeError(t *testing.T) {
+	cfg := testRunnerCfg()
+	// Simulate: claude exited non-zero (runErr != nil) AND 401 in result event.
+	runErr := exec.Command("sh", "-c", "exit 1").Run()
+	require.Error(t, runErr)
+
+	sres := streamingLoopResult{claudeAuth401: true, isError: true, sessionID: "s1"}
+	out, err := finalizeClaudeRun(runErr, sres, cfg, "")
+	require.Error(t, err)
+	assert.Equal(t, killCauseClaudeAuth401, out.cause,
+		"401 must take precedence over runtime_error even when process exited non-zero")
+}
+
+// TestIs401Response verifies the JSON detector for the simple (non-streaming)
+// bot path and edge cases.
+func TestIs401Response(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  []byte
+		want bool
+	}{
+		{
+			"401 error",
+			[]byte(`{"is_error":true,"api_error_status":401,"result":"Failed to authenticate. API Error: 401 Invalid authentication credentials"}`),
+			true,
+		},
+		{
+			"non-401 error (403)",
+			[]byte(`{"is_error":true,"api_error_status":403,"result":"Forbidden"}`),
+			false,
+		},
+		{
+			"success (no error)",
+			[]byte(`{"is_error":false,"result":"hello","usage":{"input_tokens":10,"output_tokens":5}}`),
+			false,
+		},
+		{"empty", nil, false},
+		{"non-json", []byte("plain text"), false},
+		{
+			"401 but is_error false (should not match)",
+			[]byte(`{"is_error":false,"api_error_status":401}`),
+			false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := is401Response(tt.raw)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

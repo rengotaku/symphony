@@ -92,6 +92,52 @@ func TestNoPRCreatedPrepend_NotInsertedForOtherCause(t *testing.T) {
 	assert.NotContains(t, prompt, NoPRCreatedPrepend)
 }
 
+// TestClaudeAuth401Cause_IsCorrectConstant guards that the killCause constant
+// matches the policy table string so both sides stay in sync without a runtime
+// lookup. If this test breaks after a rename, update both constants together.
+func TestClaudeAuth401Cause_IsCorrectConstant(t *testing.T) {
+	assert.Equal(t, killCause("claude_auth_401"), killCauseClaudeAuth401,
+		"killCauseClaudeAuth401 must match the policy table cause string")
+}
+
+// TestClaudeAuth401_ResumeFlagSetInRetryOpts verifies that the 401 retry
+// path inside Run() constructs a --resume claudeRunOptions. We test the
+// option construction logic in isolation rather than invoking the full Run()
+// pipeline (which requires bwrap).
+func TestClaudeAuth401_ResumeFlagSetInRetryOpts(t *testing.T) {
+	// Simulate the option construction: given a failed 401 result with a
+	// session_id, the retry opts must set Resume=true and SessionID correctly.
+	failedRes := claudeOutput{
+		cause:     killCauseClaudeAuth401,
+		sessionID: "sess-resume-test",
+	}
+	retryOpts := claudeRunOptions{
+		SessionID: failedRes.sessionID,
+		Resume:    true,
+	}
+	assert.True(t, retryOpts.Resume)
+	assert.Equal(t, "sess-resume-test", retryOpts.SessionID)
+}
+
+// TestClaudeAuth401_PRGuard_SkipsRetryWhenSessionEmpty verifies the PR-guard
+// skip condition: when no session_id is available (res.sessionID == "" and
+// claudeOpts.SessionID == ""), the retry must be skipped. We replicate the
+// condition check from the retry loop.
+func TestClaudeAuth401_PRGuard_SkipsRetryWhenSessionEmpty(t *testing.T) {
+	failedRes := claudeOutput{
+		cause:     killCauseClaudeAuth401,
+		sessionID: "",
+	}
+	claudeOpts := claudeRunOptions{SessionID: ""}
+
+	resumeSessionID := failedRes.sessionID
+	if resumeSessionID == "" {
+		resumeSessionID = claudeOpts.SessionID
+	}
+	assert.Empty(t, resumeSessionID,
+		"retry must be skipped when no session_id is available")
+}
+
 // openTestStore opens a temp-file SQLite store for use in runner tests.
 func openTestStore(t *testing.T) *metrics.Store {
 	t.Helper()

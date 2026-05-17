@@ -143,6 +143,14 @@ var ErrBotRunTimeout = errors.New("bot claude run timed out")
 // posting the fallback comment.
 var ErrBotRunNoAction = errors.New("bot claude run produced no reply and no action")
 
+// ErrClaudeAuth401 signals that claude reported HTTP 401 in its type=result
+// event (is_error=true, api_error_status=401). This indicates a token refresh
+// race: another concurrent claude process refreshed ~/.claude/.credentials.json
+// and the in-memory token held by this process became invalid. The dispatcher
+// recovers by sleeping 5 s then issuing claude --resume <session_id> so the
+// new process re-reads the credentials file with the latest token.
+var ErrClaudeAuth401 = errors.New("claude auth 401: token refresh race")
+
 // RunBot executes one bot turn inside the bubblewrap sandbox and returns
 // the assistant's plain-text reply.
 //
@@ -298,6 +306,10 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 			res.NoAction = len(bytes.TrimSpace(data)) > 0
 		}
 	}
+	// 401 check before generic error handling: detect token refresh race.
+	if is401Response(raw) {
+		return res, fmt.Errorf("%w (session=%s)", ErrClaudeAuth401, opts.SessionID)
+	}
 	if exitCode == 124 {
 		return res, fmt.Errorf("%w (timeout=%s)", ErrBotRunTimeout, opts.Timeout)
 	}
@@ -419,6 +431,10 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 	if sres.rateLimitExceeded {
 		return res, fmt.Errorf("bot claude run: rate limit exceeded (threshold=%s)", runnerCfg.RateLimitMaxWait)
 	}
+	// 401 check before generic error handling: detect token refresh race.
+	if sres.claudeAuth401 {
+		return res, fmt.Errorf("%w (session=%s)", ErrClaudeAuth401, sres.sessionID)
+	}
 	if runErr != nil {
 		return res, fmt.Errorf("bot claude run: exit=%d: %w", exitCode, runErr)
 	}
@@ -506,6 +522,20 @@ func botProxyLogPath(botLogPath string) string {
 		ext = ".log"
 	}
 	return base + "-proxy" + ext
+}
+
+// is401Response returns true when raw is a claude stream-json or JSON-mode
+// result event that carries HTTP 401 (is_error=true, api_error_status=401).
+// Used by runBotSimple to surface ErrClaudeAuth401 from the JSON output path.
+func is401Response(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var env struct {
+		IsError        bool `json:"is_error"`
+		APIErrorStatus int  `json:"api_error_status"`
+	}
+	return json.Unmarshal(raw, &env) == nil && env.IsError && env.APIErrorStatus == 401
 }
 
 // writeBotContextFile materialises the prompt as a temp file so it can be
