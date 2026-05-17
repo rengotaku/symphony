@@ -1,3 +1,5 @@
+import { useRef } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { cn } from "@/lib/utils";
 import { formatAbsoluteTime } from "@/lib/format";
 import type { ParsedLogEvent } from "@/schemas";
@@ -7,7 +9,6 @@ interface EventTimelineProps {
   emptyMessage?: string;
 }
 
-// Known-kind label overrides. Unknown kinds fall back to the kind string itself.
 const KIND_LABEL: Partial<Record<string, string>> = {
   heartbeat: "heartbeat",
   assistant: "assistant",
@@ -21,7 +22,6 @@ const KIND_LABEL: Partial<Record<string, string>> = {
   hook: "hook",
 };
 
-// Known-kind CSS classes. Unknown kinds fall back to the default gray style.
 const KIND_CLASS: Partial<Record<string, string>> = {
   heartbeat: "bg-amber-100 text-amber-800 ring-amber-600/20",
   assistant: "bg-indigo-100 text-indigo-800 ring-indigo-600/20",
@@ -36,6 +36,66 @@ const KIND_CLASS: Partial<Record<string, string>> = {
 };
 
 const DEFAULT_KIND_CLASS = "bg-gray-100 text-gray-600 ring-gray-500/20";
+const VIRTUAL_SCROLL_THRESHOLD = 20;
+const ROW_HEIGHT = 32;
+
+function EventRow({ event }: { event: ParsedLogEvent }) {
+  return (
+    <div
+      className="flex items-start gap-2 rounded-sm px-2 py-1 hover:bg-muted/40"
+      data-kind={event.kind}
+    >
+      <span className="shrink-0 text-muted-foreground tabular-nums">
+        {event.ts ? formatAbsoluteTime(event.ts) : "—"}
+      </span>
+      <span
+        className={cn(
+          "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ring-1 ring-inset",
+          KIND_CLASS[event.kind] ?? DEFAULT_KIND_CLASS
+        )}
+      >
+        {KIND_LABEL[event.kind] ?? event.kind}
+      </span>
+      <span className="min-w-0 flex-1 truncate text-foreground">{event.summary}</span>
+    </div>
+  );
+}
+
+function VirtualEventTimeline({ events }: { events: ParsedLogEvent[] }) {
+  const parentRef = useRef<HTMLDivElement>(null);
+  const rowVirtualizer = useVirtualizer({
+    count: events.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 8,
+  });
+
+  return (
+    <div
+      ref={parentRef}
+      aria-label="Event timeline"
+      data-testid="event-timeline-virtual"
+      className="h-[28rem] overflow-y-auto rounded-md border bg-card p-2 font-mono text-xs"
+    >
+      <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}>
+        {rowVirtualizer.getVirtualItems().map((virtualRow) => (
+          <div
+            key={virtualRow.index}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              transform: `translateY(${virtualRow.start}px)`,
+            }}
+          >
+            <EventRow event={events[virtualRow.index]} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 export function EventTimeline({
   events,
@@ -51,6 +111,11 @@ export function EventTimeline({
       </div>
     );
   }
+
+  if (events.length >= VIRTUAL_SCROLL_THRESHOLD) {
+    return <VirtualEventTimeline events={events} />;
+  }
+
   return (
     <ol
       aria-label="Event timeline"
@@ -58,25 +123,8 @@ export function EventTimeline({
       className="max-h-[28rem] space-y-1 overflow-y-auto rounded-md border bg-card p-2 font-mono text-xs"
     >
       {events.map((event) => (
-        <li
-          key={event.id}
-          className="flex items-start gap-2 rounded-sm px-2 py-1 hover:bg-muted/40"
-          data-kind={event.kind}
-        >
-          <span className="shrink-0 text-muted-foreground tabular-nums">
-            {event.ts ? formatAbsoluteTime(event.ts) : "—"}
-          </span>
-          <span
-            className={cn(
-              "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ring-1 ring-inset",
-              KIND_CLASS[event.kind] ?? DEFAULT_KIND_CLASS
-            )}
-          >
-            {KIND_LABEL[event.kind] ?? event.kind}
-          </span>
-          <span className="min-w-0 flex-1 break-words text-foreground">
-            {event.summary}
-          </span>
+        <li key={event.id} className="hover:bg-muted/40">
+          <EventRow event={event} />
         </li>
       ))}
     </ol>

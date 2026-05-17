@@ -6,8 +6,16 @@ import { logger } from "@/lib/logger";
 
 export type StreamStatus = "connecting" | "open" | "reconnecting" | "error" | "closed";
 
+export interface PhaseSegment {
+  phase: string;
+  startedAt: string;
+  endedAt?: string;
+  durationSec: number;
+}
+
 export interface RunLogStreamState {
   events: ParsedLogEvent[];
+  phaseTransitions: PhaseSegment[];
   status: StreamStatus;
   attempt: number;
   errorMessage: string | null;
@@ -15,7 +23,7 @@ export interface RunLogStreamState {
 }
 
 export interface UseRunLogStreamOptions {
-  /** Number of events kept in memory. Default: 50. */
+  /** Number of events kept in memory. Default: 1000. */
   maxEvents?: number;
   /** Number of historical lines requested via ?since=. Default: 50. */
   backfill?: number;
@@ -30,7 +38,7 @@ export interface UseRunLogStreamOptions {
 }
 
 const DEFAULT_OPTIONS: Required<Omit<UseRunLogStreamOptions, "eventSourceFactory">> = {
-  maxEvents: 50,
+  maxEvents: 1000,
   backfill: 50,
   maxRetries: 5,
   baseBackoffMs: 1000,
@@ -41,6 +49,7 @@ interface InternalState {
   runId: string | undefined;
   restartTick: number;
   events: ParsedLogEvent[];
+  phaseTransitions: PhaseSegment[];
   status: StreamStatus;
   attempt: number;
   errorMessage: string | null;
@@ -48,10 +57,48 @@ interface InternalState {
 
 const INITIAL_STATE: Omit<InternalState, "runId" | "restartTick"> = {
   events: [],
+  phaseTransitions: [],
   status: "connecting",
   attempt: 0,
   errorMessage: null,
 };
+
+function secondsBetween(start: string, end: string): number {
+  return Math.max(0, (new Date(end).getTime() - new Date(start).getTime()) / 1000);
+}
+
+function buildPhaseTransitions(
+  prev: PhaseSegment[],
+  parsed: ParsedLogEvent
+): PhaseSegment[] {
+  if (parsed.kind !== "heartbeat" || !parsed.ts) return prev;
+
+  let phase: string;
+  try {
+    const record = JSON.parse(parsed.raw) as Record<string, unknown>;
+    if (typeof record.phase !== "string" || !record.phase) return prev;
+    phase = record.phase;
+  } catch {
+    return prev;
+  }
+
+  const last = prev[prev.length - 1];
+  if (!last || last.phase !== phase) {
+    const closed = last
+      ? {
+          ...last,
+          endedAt: parsed.ts,
+          durationSec: secondsBetween(last.startedAt, parsed.ts),
+        }
+      : null;
+    const opened: PhaseSegment = { phase, startedAt: parsed.ts, durationSec: 0 };
+    return closed ? [...prev.slice(0, -1), closed, opened] : [opened];
+  }
+  return [
+    ...prev.slice(0, -1),
+    { ...last, durationSec: secondsBetween(last.startedAt, parsed.ts) },
+  ];
+}
 
 export function useRunLogStream(
   runId: string | undefined,
@@ -145,7 +192,11 @@ export function useRunLogStream(
           if (nextEvents.length > opts.maxEvents) {
             nextEvents.splice(0, nextEvents.length - opts.maxEvents);
           }
-          return { ...prev, events: nextEvents };
+          const nextPhaseTransitions = buildPhaseTransitions(
+            prev.phaseTransitions,
+            parsed
+          );
+          return { ...prev, events: nextEvents, phaseTransitions: nextPhaseTransitions };
         });
       };
 
@@ -195,6 +246,7 @@ export function useRunLogStream(
 
   return {
     events: state.events,
+    phaseTransitions: state.phaseTransitions,
     status: state.status,
     attempt: state.attempt,
     errorMessage: state.errorMessage,

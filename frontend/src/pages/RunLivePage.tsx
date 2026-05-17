@@ -1,12 +1,14 @@
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { ConnectionStatusBadge, EventTimeline, HeartbeatPanel } from "@/components";
+import { PhaseTimeline } from "@/components/PhaseTimeline";
 import { useRunHeartbeat, useRunLogStream } from "@/hooks";
 
-// parseAttemptFromRunId extracts the attempt number from a run-ID that may
-// contain an `_attempt-N` suffix (e.g. "PVTI_abc_attempt-2-1778444770" → 2).
-// Returns 1 when no suffix is present (the first-run / legacy case).
+const DEFAULT_MAX_EVENTS = 1000;
+const MIN_MAX_EVENTS = 100;
+const MAX_MAX_EVENTS = 5000;
+
 function parseAttemptFromRunId(runId: string): number {
   const withoutTs = runId.replace(/-\d+$/, "");
   const m = withoutTs.match(/_attempt-(\d+)$/);
@@ -17,11 +19,21 @@ function parseAttemptFromRunId(runId: string): number {
   return 1;
 }
 
+function parseMaxEvents(raw: string | null): number {
+  if (!raw) return DEFAULT_MAX_EVENTS;
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_EVENTS;
+  if (n < MIN_MAX_EVENTS || n > MAX_MAX_EVENTS) return DEFAULT_MAX_EVENTS;
+  return n;
+}
+
 export function RunLivePage() {
   const { runId: rawRunId } = useParams<{ runId: string }>();
   const runId = rawRunId ? decodeURIComponent(rawRunId) : undefined;
+  const [searchParams] = useSearchParams();
+  const maxEvents = parseMaxEvents(searchParams.get("max_events"));
   const heartbeatQuery = useRunHeartbeat(runId);
-  const stream = useRunLogStream(runId);
+  const stream = useRunLogStream(runId, { maxEvents });
   const attempt = runId ? parseAttemptFromRunId(runId) : 1;
 
   if (!runId) {
@@ -81,6 +93,8 @@ export function RunLivePage() {
         loading={heartbeatQuery.isPending}
         errorMessage={heartbeatError}
       />
+
+      <PhaseTimeline segments={stream.phaseTransitions} />
 
       <section aria-label="Hook events timeline" className="space-y-2">
         <h2 className="text-sm font-semibold text-muted-foreground">

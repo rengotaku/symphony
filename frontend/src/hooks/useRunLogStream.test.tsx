@@ -14,6 +14,17 @@ function makeFactory() {
   return { factory, instances };
 }
 
+function heartbeatJson(phase: string, ts: string): string {
+  return JSON.stringify({
+    kind: "heartbeat",
+    ts,
+    elapsed_min: 1,
+    phase,
+    tools: 0,
+    api: 0,
+  });
+}
+
 describe("useRunLogStream", () => {
   it("opens an EventSource and parses incoming messages", async () => {
     const { factory, instances } = makeFactory();
@@ -58,6 +69,22 @@ describe("useRunLogStream", () => {
     });
     await waitFor(() => {
       expect(result.current.events.length).toBe(3);
+    });
+  });
+
+  it("default maxEvents is 1000", async () => {
+    const { factory, instances } = makeFactory();
+    const { result } = renderHook(() =>
+      useRunLogStream("PVTI_default-1", { eventSourceFactory: factory, maxEvents: 1000 })
+    );
+    act(() => {
+      instances[0].triggerOpen();
+      for (let i = 0; i < 1100; i += 1) {
+        instances[0].emit(JSON.stringify({ type: "assistant", seq: i }));
+      }
+    });
+    await waitFor(() => {
+      expect(result.current.events.length).toBe(1000);
     });
   });
 
@@ -119,5 +146,83 @@ describe("useRunLogStream", () => {
     instances[0].close = closeSpy;
     unmount();
     expect(closeSpy).toHaveBeenCalled();
+  });
+
+  describe("phaseTransitions", () => {
+    it("builds segments when phase changes across heartbeats", async () => {
+      const { factory, instances } = makeFactory();
+      const { result } = renderHook(() =>
+        useRunLogStream("PVTI_phase-1", { eventSourceFactory: factory })
+      );
+      act(() => {
+        instances[0].triggerOpen();
+        instances[0].emit(heartbeatJson("idle", "2026-05-13T07:00:00Z"));
+        instances[0].emit(heartbeatJson("thinking", "2026-05-13T07:00:10Z"));
+        instances[0].emit(heartbeatJson("writing", "2026-05-13T07:00:55Z"));
+      });
+      await waitFor(() => {
+        expect(result.current.phaseTransitions).toHaveLength(3);
+      });
+      const [s1, s2, s3] = result.current.phaseTransitions;
+      expect(s1.phase).toBe("idle");
+      expect(s1.endedAt).toBe("2026-05-13T07:00:10Z");
+      expect(s1.durationSec).toBe(10);
+      expect(s2.phase).toBe("thinking");
+      expect(s2.endedAt).toBe("2026-05-13T07:00:55Z");
+      expect(s2.durationSec).toBe(45);
+      expect(s3.phase).toBe("writing");
+      expect(s3.endedAt).toBeUndefined();
+      expect(s3.durationSec).toBe(0);
+    });
+
+    it("does not create a new segment when phase stays the same", async () => {
+      const { factory, instances } = makeFactory();
+      const { result } = renderHook(() =>
+        useRunLogStream("PVTI_phase-2", { eventSourceFactory: factory })
+      );
+      act(() => {
+        instances[0].triggerOpen();
+        instances[0].emit(heartbeatJson("thinking", "2026-05-13T07:00:00Z"));
+        instances[0].emit(heartbeatJson("thinking", "2026-05-13T07:00:05Z"));
+        instances[0].emit(heartbeatJson("thinking", "2026-05-13T07:00:30Z"));
+      });
+      await waitFor(() => {
+        expect(result.current.phaseTransitions).toHaveLength(1);
+      });
+      expect(result.current.phaseTransitions[0].durationSec).toBe(30);
+    });
+
+    it("skips heartbeat events with empty phase", async () => {
+      const { factory, instances } = makeFactory();
+      const { result } = renderHook(() =>
+        useRunLogStream("PVTI_phase-3", { eventSourceFactory: factory })
+      );
+      act(() => {
+        instances[0].triggerOpen();
+        instances[0].emit(
+          JSON.stringify({ kind: "heartbeat", ts: "2026-05-13T07:00:00Z", phase: "" })
+        );
+        instances[0].emit(heartbeatJson("idle", "2026-05-13T07:00:05Z"));
+      });
+      await waitFor(() => {
+        expect(result.current.phaseTransitions).toHaveLength(1);
+      });
+      expect(result.current.phaseTransitions[0].phase).toBe("idle");
+    });
+
+    it("records unknown phase strings as a segment (forward-compat)", async () => {
+      const { factory, instances } = makeFactory();
+      const { result } = renderHook(() =>
+        useRunLogStream("PVTI_phase-4", { eventSourceFactory: factory })
+      );
+      act(() => {
+        instances[0].triggerOpen();
+        instances[0].emit(heartbeatJson("custom_phase", "2026-05-13T07:00:00Z"));
+      });
+      await waitFor(() => {
+        expect(result.current.phaseTransitions).toHaveLength(1);
+      });
+      expect(result.current.phaseTransitions[0].phase).toBe("custom_phase");
+    });
   });
 });

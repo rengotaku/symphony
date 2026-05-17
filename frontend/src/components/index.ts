@@ -15,3 +15,4 @@ export { buildChartData } from "./TokenChart.helpers";
 export { ConnectionStatusBadge } from "./ConnectionStatusBadge";
 export { HeartbeatPanel } from "./HeartbeatPanel";
 export { EventTimeline } from "./EventTimeline";
+export { PhaseTimeline } from "./PhaseTimeline";
