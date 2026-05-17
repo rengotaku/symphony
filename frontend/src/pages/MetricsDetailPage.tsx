@@ -164,9 +164,7 @@ function Field({ label, value }: { label: string; value: React.ReactNode }) {
 function PastRunsCard({ itemId }: { itemId: string }) {
   const query = useItemRunsHistory(itemId);
 
-  const total = query.data
-    ? query.data.meta.impl_count + query.data.meta.qa_count
-    : 0;
+  const total = query.data ? query.data.meta.impl_count + query.data.meta.qa_count : 0;
 
   return (
     <Card className="md:col-span-2">

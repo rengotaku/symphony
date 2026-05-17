@@ -17,9 +17,7 @@ export function KindBadge({ kind, className }: KindBadgeProps) {
         .filter(Boolean)
         .join(" ")}
       title={
-        isBot
-          ? "@symphony Q&A (bot mention)"
-          : "implementation run (Project v2 dispatch)"
+        isBot ? "@symphony Q&A (bot mention)" : "implementation run (Project v2 dispatch)"
       }
     >
       {isBot ? "QA" : "impl"}
