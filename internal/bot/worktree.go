@@ -3,7 +3,9 @@ package bot
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,6 +13,17 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/worktree"
 )
+
+// WorktreeValidator returns true when path is a working dir whose
+// `.git` file/dir still resolves to a real gitdir (i.e. the
+// `main/.git/worktrees/<name>/` metadata is intact). Replaced in tests so
+// orphan detection logic can be exercised without shelling out to git.
+//
+// Issue #154 root cause: cache hit was guarded only by dirExists, so a
+// working dir whose metadata had been removed externally produced a path
+// that bwrap could not bind-mount, leaving the user with a "stage: claude
+// run" fallback. isValidWorktree fixes the guard.
+type WorktreeValidator func(path string) bool
 
 // WorktreeStore is the subset of *ThreadStore the WorktreeManager depends on.
 // Same rationale as SessionStore: lets unit tests skip the real DB without
@@ -69,6 +82,7 @@ type WorktreeManager struct {
 	addWorktree      WorktreeAdder
 	ensureMain       EnsureMainFunc
 	recreateWorktree WorktreeRecreator
+	validate         WorktreeValidator
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -81,7 +95,16 @@ func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManag
 		addWorktree:      defaultWorktreeAdd,
 		ensureMain:       defaultEnsureMain,
 		recreateWorktree: defaultWorktreeRecreate,
+		validate:         isValidWorktree,
 	}
+}
+
+// WithWorktreeValidator overrides the worktree validity check. Used in
+// tests to simulate orphan working dirs without actually setting up a real
+// .git/worktrees metadata structure.
+func (m *WorktreeManager) WithWorktreeValidator(fn WorktreeValidator) *WorktreeManager {
+	m.validate = fn
+	return m
 }
 
 // WithWorktreeAdder overrides the worktree creator. Used in tests to avoid
@@ -138,20 +161,57 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		return "", fmt.Errorf("worktree get: %w", err)
 	}
 
-	// Cached path still on disk → fast path. Status equality is no longer
-	// part of the cache key because Backlog and In Review now resolve to
-	// the same physical worktree (#89). PRNumber may shift on transitions;
-	// we backfill it lazily without invalidating the cache.
-	if st.WorktreePath != "" && dirExists(st.WorktreePath) {
-		needsUpdate := st.Status != status || st.PRNumber != prNumber
-		if needsUpdate {
-			st.Status = status
-			st.PRNumber = prNumber
-			if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
-				return "", fmt.Errorf("worktree upsert: %w", upErr)
+	threadTag := key.String()
+
+	// Cached path still on disk AND has valid git metadata → fast path.
+	// dirExists alone is not enough: working dirs can outlive their
+	// `main/.git/worktrees/<name>/` metadata (issue #154), in which case
+	// bwrap fails to bind-mount and the user sees only a fallback comment.
+	// On orphan we clear worktree_path + session_id so the resolver falls
+	// through to the glob / recreate path and a fresh `--resume` is not
+	// issued against a UUID whose JSONL lives at the soon-to-be-rotated cwd.
+	if st.WorktreePath != "" {
+		if m.validate(st.WorktreePath) {
+			slog.DebugContext(ctx, "worktree state",
+				"thread", threadTag,
+				"event", "worktree.cache_hit",
+				"path", st.WorktreePath,
+			)
+			needsUpdate := st.Status != status || st.PRNumber != prNumber
+			if needsUpdate {
+				st.Status = status
+				st.PRNumber = prNumber
+				if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
+					return "", fmt.Errorf("worktree upsert: %w", upErr)
+				}
 			}
+			return st.WorktreePath, nil
 		}
-		return st.WorktreePath, nil
+		slog.WarnContext(ctx, "worktree orphan detected, invalidating cache",
+			"thread", threadTag,
+			"event", "worktree.orphan_detected",
+			"path", st.WorktreePath,
+			"working_dir_exists", dirExists(st.WorktreePath),
+		)
+		clearedPath := st.WorktreePath
+		clearedSession := st.SessionID
+		st.WorktreePath = ""
+		st.SessionID = ""
+		if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
+			return "", fmt.Errorf("worktree invalidate: %w", upErr)
+		}
+		slog.InfoContext(ctx, "worktree cache invalidated",
+			"thread", threadTag,
+			"event", "worktree.invalidated",
+			"cleared_path", clearedPath,
+			"cleared_session", clearedSession != "",
+		)
+	} else {
+		slog.DebugContext(ctx, "worktree state",
+			"thread", threadTag,
+			"event", "worktree.cache_miss",
+			"reason", "no_cached_path",
+		)
 	}
 
 	repo := repoFromNameWithOwner(key.NameWithOwner)
@@ -235,6 +295,13 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 // directory under <workspace>/<repo>. When multiple matches exist (e.g. a
 // stale worktree from a closed earlier PR), the most-recently-modified one
 // wins — symphony's latest run is the one that should be reused.
+//
+// Orphan working dirs (those whose `main/.git/worktrees/<name>` metadata
+// has been removed) are filtered out via the validator so the caller never
+// receives a path that bwrap will fail to bind-mount (issue #154). When
+// every match is an orphan the caller sees the same "no symphony worktree"
+// error as when the glob hits zero, so Backlog falls through to
+// EnsureMain + AddWorktree and In Review falls through to the recreator.
 func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (string, error) {
 	dir := filepath.Join(m.workspaceDir, repo)
 	pattern := filepath.Join(dir, fmt.Sprintf("%s--feat-issue-%d-*", repo, issueNumber))
@@ -245,15 +312,15 @@ func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (st
 	if len(matches) == 0 {
 		return "", fmt.Errorf("no symphony worktree at %s (issue #%d not started yet?)", dir, issueNumber)
 	}
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
 	type entry struct {
 		path string
 		mod  int64
 	}
 	entries := make([]entry, 0, len(matches))
 	for _, p := range matches {
+		if !m.validate(p) {
+			continue
+		}
 		fi, err := os.Stat(p)
 		if err != nil {
 			continue
@@ -261,7 +328,10 @@ func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (st
 		entries = append(entries, entry{path: p, mod: fi.ModTime().UnixNano()})
 	}
 	if len(entries) == 0 {
-		return "", fmt.Errorf("matches gone after stat: %v", matches)
+		return "", fmt.Errorf("no symphony worktree at %s (issue #%d not started yet?): all %d match(es) were orphan", dir, issueNumber, len(matches))
+	}
+	if len(entries) == 1 {
+		return entries[0].path, nil
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].mod > entries[j].mod })
 	return entries[0].path, nil
@@ -310,6 +380,30 @@ func dirExists(path string) bool {
 	}
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()
+}
+
+// isValidWorktree returns true when path is a directory whose git linkage
+// is still intact (`.git` file resolves and `main/.git/worktrees/<name>/`
+// metadata exists). Implemented via `git rev-parse --git-dir` so we trust
+// git's own resolution rules rather than re-parsing `.git` headers.
+//
+// An empty path, a missing directory, or a non-zero `git rev-parse` exit
+// all map to false. The function is intentionally side-effect-free so it
+// can be called on the hot path of every dispatch without invalidating
+// rows behind the caller's back — callers (GetOrCreate, findExistingWorktree)
+// drive the invalidation themselves so the ordering of logs and writes is
+// explicit.
+func isValidWorktree(path string) bool {
+	if path == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	cmd := exec.Command("git", "-C", path, "rev-parse", "--git-dir")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd.Run() == nil
 }
 
 // ClaudeProjectsDir returns the absolute host path of Claude's per-cwd
