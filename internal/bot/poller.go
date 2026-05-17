@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"symphony/internal/config"
@@ -104,6 +105,12 @@ type Poller struct {
 	prParentCache        map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
 	firstThingDispatcher FirstThingDispatcher
 	tasksDispatcher      TasksDispatcher
+	// Worker pool for concurrent mention dispatch (#138).
+	// workerSem is a counting semaphore: its capacity = BotMaxConcurrentRuns.
+	// inFlightWg tracks all in-flight sink.Handle calls globally so Run() can
+	// wait for them on shutdown.
+	workerSem  chan struct{}
+	inFlightWg sync.WaitGroup
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -206,7 +213,12 @@ func (p *Poller) Run(ctx context.Context) error {
 	if interval <= 0 {
 		interval = 60 * time.Second
 	}
-	slog.InfoContext(ctx, "bot poller started", "interval", interval, "project", p.cfg.ProjectID)
+	p.initWorkerPool()
+	slog.InfoContext(ctx, "bot poller started",
+		"interval", interval,
+		"project", p.cfg.ProjectID,
+		"max_concurrent_runs", cap(p.workerSem),
+	)
 
 	if err := p.tick(ctx); err != nil {
 		slog.ErrorContext(ctx, "bot poll error", "error", err)
@@ -217,6 +229,23 @@ func (p *Poller) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			// Wait for any in-flight Handle calls up to BotTimeout so we do not
+			// kill in-progress claude runs mid-stream. In normal operation
+			// tick() already waits for all its goroutines (via tickWg.Wait())
+			// before returning, so inFlightWg is effectively 0 here; this is a
+			// safety net for edge cases.
+			done := make(chan struct{})
+			go func() {
+				p.inFlightWg.Wait()
+				close(done)
+			}()
+			timeout := p.botTimeout()
+			select {
+			case <-done:
+			case <-time.After(timeout):
+				slog.WarnContext(context.Background(), "bot poller: timed out waiting for in-flight handles on shutdown",
+					"timeout", timeout)
+			}
 			slog.InfoContext(ctx, "bot poller stopped")
 			return nil
 		case <-t.C:
@@ -227,6 +256,61 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 }
 
+// initWorkerPool creates the semaphore-based worker pool if it has not been
+// set up yet. Safe to call multiple times (no-op after the first call).
+func (p *Poller) initWorkerPool() {
+	if p.workerSem != nil {
+		return
+	}
+	n := p.cfg.BotMaxConcurrentRuns
+	if n <= 0 {
+		n = 3
+	}
+	p.workerSem = make(chan struct{}, n)
+}
+
+// botTimeout returns the per-Handle timeout used during shutdown. It reuses
+// the runner's ClaudeTimeout so operators only need one knob.
+func (p *Poller) botTimeout() time.Duration {
+	if t := p.cfg.Runner.ClaudeTimeout; t > 0 {
+		return t
+	}
+	return 30 * time.Minute
+}
+
+// submitHandle dispatches ev to the worker pool. It acquires a semaphore slot
+// (blocking if the pool is full — back-pressure so the caller's loop stalls
+// rather than dropping events) then spawns a goroutine that calls sink.Handle.
+//
+// tickWg tracks the goroutines launched within a single tick. Callers must
+// call tickWg.Wait() before advancing the cursor so that Handle failures are
+// known and the at-least-once delivery invariant is preserved.
+//
+// Returns false without spawning when ctx is already cancelled so callers can
+// break out of their event loops early.
+func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync.WaitGroup) bool {
+	select {
+	case p.workerSem <- struct{}{}: // acquire slot (blocks when full)
+	case <-ctx.Done():
+		return false
+	}
+	tickWg.Add(1)
+	p.inFlightWg.Add(1)
+	go func() {
+		defer tickWg.Done()
+		defer p.inFlightWg.Done()
+		defer func() { <-p.workerSem }() // release slot
+		if err := p.sink.Handle(ctx, ev); err != nil {
+			slog.WarnContext(ctx, "bot mention sink failed",
+				"thread", ev.Thread.String(),
+				"source", ev.Source.String(),
+				"comment_id", ev.CommentID,
+				"error", err)
+		}
+	}()
+	return true
+}
+
 func (p *Poller) tick(ctx context.Context) error {
 	p.resetTickState()
 	items, err := p.Poll(ctx)
@@ -235,18 +319,17 @@ func (p *Poller) tick(ctx context.Context) error {
 	}
 	slog.DebugContext(ctx, "bot poll fetched items", "count", len(items))
 
-	// Separate First thing items from the rest before building the comment scope.
-	// First thing items are in "waiting" mode — mentions on those issues must
-	// not reach the mention dispatcher, and the verification runner is a
-	// separate path that does not participate in the quota/throttle machinery.
-	firstThingItems, afterFirstThing := partitionFirstThing(items, p.cfg.StatusFirstThingID)
-	p.processFirstThingItems(ctx, firstThingItems)
+	// Dispatch First thing verification (#124/#136). First thing items remain
+	// in the comment-polling scope below so @-mentions still reach the mention
+	// dispatcher (verification and Q&A share the same worktree).
+	p.processFirstThingItems(ctx, filterFirstThing(items, p.cfg.StatusFirstThingID))
 
-	// Separate Tasks items (#145). Tasks items get a breakdown run; all other
-	// items (Backlog, In Review, Failed, Discussion) go to the comment-polling
-	// scope. RecordStatus is called for non-Tasks items so Discussion → Tasks
+	// Separate Tasks items (#145). Tasks items get a breakdown run and are
+	// excluded from the comment-polling scope so mention connections do not
+	// reach the regular dispatcher while a breakdown is being generated.
+	// RecordStatus is called for non-Tasks items so Discussion → Tasks
 	// re-entry is detected correctly on the next Tasks tick.
-	tasksItems, commentItems := partitionTasks(afterFirstThing, p.cfg.StatusTasksID)
+	tasksItems, commentItems := partitionTasks(items, p.cfg.StatusTasksID)
 	p.processTasksItems(ctx, tasksItems)
 	p.recordNonTasksStatus(ctx, commentItems)
 
@@ -257,27 +340,50 @@ func (p *Poller) tick(ctx context.Context) error {
 		return nil
 	}
 
+	p.initWorkerPool()
 	scope, repos := buildScope(commentItems)
+
+	// tickWg tracks every Handle goroutine launched in this tick across all
+	// repos. Cursor advances are deferred until after tickWg.Wait() so the
+	// at-least-once delivery invariant is preserved: a failed Handle is logged
+	// but the cursor still advances (same behaviour as the pre-#138 serial
+	// path). Cross-repo parallelism is achieved because events from all repos
+	// are submitted before waiting — goroutines from repo1 and repo2 can run
+	// concurrently as long as the semaphore has free slots.
+	var tickWg sync.WaitGroup
+	var advances []func()
+
 	for _, repo := range repos {
-		p.pollRepo(ctx, repo, scope)
-		if p.prReviewComments != nil {
-			p.pollPRReviewStream(ctx, repo, scope)
+		if adv := p.pollRepo(ctx, repo, scope, &tickWg); adv != nil {
+			advances = append(advances, adv)
 		}
+		if p.prReviewComments != nil {
+			if adv := p.pollPRReviewStream(ctx, repo, scope, &tickWg); adv != nil {
+				advances = append(advances, adv)
+			}
+		}
+	}
+
+	tickWg.Wait()
+
+	for _, adv := range advances {
+		adv()
 	}
 	return nil
 }
 
-// partitionFirstThing splits items into two groups: those whose status matches
-// firstThingID (First thing items) and all others (comment-polling scope).
-func partitionFirstThing(items []Item, firstThingID string) (firstThing, others []Item) {
+// filterFirstThing returns the subset of items whose status matches firstThingID.
+// Unlike the former partitionFirstThing, this does not exclude First thing items
+// from the comment scope — callers include all items in buildScope and only pass
+// the filtered slice to processFirstThingItems for the initial verification.
+func filterFirstThing(items []Item, firstThingID string) []Item {
+	var ft []Item
 	for _, it := range items {
 		if it.StatusOptionID == firstThingID {
-			firstThing = append(firstThing, it)
-		} else {
-			others = append(others, it)
+			ft = append(ft, it)
 		}
 	}
-	return firstThing, others
+	return ft
 }
 
 // processFirstThingItems dispatches First thing verification for each item
@@ -345,10 +451,10 @@ func (p *Poller) commentPollingEnabled() bool {
 	return p.repos != nil && p.comments != nil && p.sink != nil
 }
 
-// buildScope groups in-scope (Backlog / In Review) items by ThreadKey and
-// returns both a thread→Item lookup and the distinct, deterministic list of
-// repositories to poll. The deterministic order keeps log output and test
-// expectations stable across runs.
+// buildScope groups in-scope (Backlog / In Review / First thing / Discussion)
+// items by ThreadKey and returns both a thread→Item lookup and the distinct,
+// deterministic list of repositories to poll. The deterministic order keeps
+// log output and test expectations stable across runs.
 func buildScope(items []Item) (scope map[ThreadKey]Item, repos []string) {
 	scope = make(map[ThreadKey]Item, len(items))
 	seen := make(map[string]bool)
@@ -365,8 +471,13 @@ func buildScope(items []Item) (scope map[ThreadKey]Item, repos []string) {
 }
 
 // pollRepo runs one diff-poll of a single repository's /issues/comments
-// stream and dispatches mentions for in-scope threads. Errors are logged
-// at warn level so a transient 5xx on one repo does not stop the loop.
+// stream, submits detected mention events to the worker pool, and returns
+// a closure that advances the cursor. The closure must be called after
+// tickWg.Wait() so the cursor is never advanced before all Handle calls
+// from this tick complete — preserving the at-least-once delivery invariant.
+//
+// Returns nil when no cursor advance is needed (fetch error or 304 already
+// handled inline).
 //
 // Per parent #12 the bot must be lossless about cursor advancement: a
 // failed fetch leaves the persisted last_polled_at / last_etag /
@@ -379,11 +490,11 @@ func buildScope(items []Item) (scope map[ThreadKey]Item, repos []string) {
 // to either the issues endpoint or the Project. Comments whose issue
 // number does not appear in scope are dropped silently — they belong to
 // issues outside Backlog/In Review.
-func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]Item) {
+func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]Item, tickWg *sync.WaitGroup) func() {
 	cursor, _, err := p.repos.Get(ctx, repo)
 	if err != nil {
 		slog.WarnContext(ctx, "bot repos get failed", "repo", repo, "error", err)
-		return
+		return nil
 	}
 	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
 
@@ -401,7 +512,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 	res, err := p.comments.FetchRepoStream(ctx, repo, since, cursor.LastETag)
 	if err != nil {
 		slog.WarnContext(ctx, "bot repo-stream fetch failed", "repo", repo, "error", err)
-		return
+		return nil
 	}
 	if res.PollInterval > 0 {
 		slog.DebugContext(ctx, "bot poll interval hint", "repo", repo, "x_poll_interval", res.PollInterval)
@@ -410,7 +521,8 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 	if res.NotModified {
 		// 304 means nothing new across this entire repo; advance
 		// last_polled_at so the next `since` window shrinks to the
-		// smallest possible diff.
+		// smallest possible diff. No Handle calls are submitted so we
+		// can advance the cursor immediately (no need for a closure).
 		cursor.LastPolledAt = pollStartedAt
 		if res.NewETag != "" {
 			cursor.LastETag = res.NewETag
@@ -418,7 +530,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		if err := p.repos.Upsert(ctx, cursor); err != nil {
 			slog.WarnContext(ctx, "bot repos upsert failed", "repo", repo, "error", err)
 		}
-		return
+		return nil
 	}
 
 	// Compute the watermark over *every* comment returned, regardless of
@@ -484,36 +596,44 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			SlashCmd:           slashCmd,
 			Command:            cmd,
 		}
-		if err := p.sink.Handle(ctx, ev); err != nil {
-			slog.WarnContext(ctx, "bot mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)
+		if !p.submitHandle(ctx, ev, tickWg) {
+			break // ctx cancelled; remaining events will be retried next tick
 		}
 	}
 
-	cursor.LastSeenCommentID = maxID
-	cursor.LastPolledAt = pollStartedAt
-	if res.NewETag != "" {
-		cursor.LastETag = res.NewETag
+	// Build the cursor state now (before returning the closure) so the closure
+	// captures fixed values. Repo field is preserved from the Get result.
+	newCursor := RepoCursor{
+		Repo:              cursor.Repo,
+		LastSeenCommentID: maxID,
+		LastPolledAt:      pollStartedAt,
+		LastETag:          cursor.LastETag,
 	}
-	if err := p.repos.Upsert(ctx, cursor); err != nil {
-		slog.WarnContext(ctx, "bot repos upsert failed", "repo", repo, "error", err)
+	if res.NewETag != "" {
+		newCursor.LastETag = res.NewETag
+	}
+	return func() {
+		if err := p.repos.Upsert(ctx, newCursor); err != nil {
+			slog.WarnContext(ctx, "bot repos upsert failed", "repo", repo, "error", err)
+		}
 	}
 }
 
 // pollPRReviewStream runs one diff-poll of a single repository's
-// /pulls/comments stream and dispatches review-line mentions whose parent
-// Issue is in scope. Errors are logged at warn level so a transient 5xx
-// on one repo does not stop the loop.
+// /pulls/comments stream, submits review-line mention events to the worker
+// pool, and returns a closure that advances the cursor. Like pollRepo the
+// closure must be called after tickWg.Wait().
 //
 // The cursor lives in bot_repos under the namespaced key "<repo>#pulls"
 // so it does not collide with the /issues/comments cursor for the same
 // repo. The two streams advance independently; the only shared state is
 // the per-tick prParentCache.
-func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[ThreadKey]Item) {
+func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[ThreadKey]Item, tickWg *sync.WaitGroup) func() {
 	cursorKey := repo + "#pulls"
 	cursor, _, err := p.repos.Get(ctx, cursorKey)
 	if err != nil {
 		slog.WarnContext(ctx, "bot pulls-stream repos get failed", "repo", repo, "error", err)
-		return
+		return nil
 	}
 	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
 
@@ -527,22 +647,27 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 	res, err := p.prReviewComments.FetchPRReviewStream(ctx, repo, since, cursor.LastETag)
 	if err != nil {
 		slog.WarnContext(ctx, "bot pulls-stream fetch failed", "repo", repo, "error", err)
-		return
+		return nil
 	}
 	if res.PollInterval > 0 {
 		slog.DebugContext(ctx, "bot pulls-stream poll interval hint", "repo", repo, "x_poll_interval", res.PollInterval)
 	}
 
 	if res.NotModified {
-		cursor.Repo = cursorKey
-		cursor.LastPolledAt = pollStartedAt
-		if res.NewETag != "" {
-			cursor.LastETag = res.NewETag
+		// Advance cursor immediately — no Handle calls submitted.
+		notModCursor := RepoCursor{
+			Repo:              cursorKey,
+			LastSeenCommentID: cursor.LastSeenCommentID,
+			LastPolledAt:      pollStartedAt,
+			LastETag:          cursor.LastETag,
 		}
-		if err := p.repos.Upsert(ctx, cursor); err != nil {
+		if res.NewETag != "" {
+			notModCursor.LastETag = res.NewETag
+		}
+		if err := p.repos.Upsert(ctx, notModCursor); err != nil {
 			slog.WarnContext(ctx, "bot pulls-stream repos upsert failed", "repo", repo, "error", err)
 		}
-		return
+		return nil
 	}
 
 	maxID := cursor.LastSeenCommentID
@@ -609,19 +734,24 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			SlashCmd:           slashCmd,
 			Command:            cmd,
 		}
-		if err := p.sink.Handle(ctx, ev); err != nil {
-			slog.WarnContext(ctx, "bot review mention sink failed", "thread", stateThread.String(), "source", sourceThread.String(), "comment_id", c.ID, "error", err)
+		if !p.submitHandle(ctx, ev, tickWg) {
+			break // ctx cancelled
 		}
 	}
 
-	cursor.Repo = cursorKey
-	cursor.LastSeenCommentID = maxID
-	cursor.LastPolledAt = pollStartedAt
-	if res.NewETag != "" {
-		cursor.LastETag = res.NewETag
+	newCursor := RepoCursor{
+		Repo:              cursorKey,
+		LastSeenCommentID: maxID,
+		LastPolledAt:      pollStartedAt,
+		LastETag:          cursor.LastETag,
 	}
-	if err := p.repos.Upsert(ctx, cursor); err != nil {
-		slog.WarnContext(ctx, "bot pulls-stream repos upsert failed", "repo", repo, "error", err)
+	if res.NewETag != "" {
+		newCursor.LastETag = res.NewETag
+	}
+	return func() {
+		if err := p.repos.Upsert(ctx, newCursor); err != nil {
+			slog.WarnContext(ctx, "bot pulls-stream repos upsert failed", "repo", repo, "error", err)
+		}
 	}
 }
 

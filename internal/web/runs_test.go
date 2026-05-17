@@ -528,6 +528,96 @@ func countSSEFrames(body string) int {
 	return n
 }
 
+// TestMakeRunID_* verify the attempt-suffix helper.
+
+func TestMakeRunID_Attempt0_NoSuffix(t *testing.T) {
+	assert.Equal(t, "PVTI_abc", MakeRunID("PVTI_abc", 0))
+}
+
+func TestMakeRunID_Attempt1_NoSuffix(t *testing.T) {
+	assert.Equal(t, "PVTI_abc", MakeRunID("PVTI_abc", 1))
+}
+
+func TestMakeRunID_Attempt2_HasSuffix(t *testing.T) {
+	assert.Equal(t, "PVTI_abc_attempt-2", MakeRunID("PVTI_abc", 2))
+}
+
+func TestMakeRunID_Attempt3_HasSuffix(t *testing.T) {
+	assert.Equal(t, "PVTI_abc_attempt-3", MakeRunID("PVTI_abc", 3))
+}
+
+func TestMakeRunID_BotItem(t *testing.T) {
+	assert.Equal(t, "rengotaku_symphony_96", MakeRunID("rengotaku_symphony_96", 1))
+	assert.Equal(t, "rengotaku_symphony_96_attempt-2", MakeRunID("rengotaku_symphony_96", 2))
+}
+
+// TestParseRunID_* verify the two-stage extraction (unix-strip then attempt-strip).
+
+func TestParseRunID_NormalFormat_Attempt1(t *testing.T) {
+	id, att := parseRunID("PVTI_abc-1778444770")
+	assert.Equal(t, "PVTI_abc", id)
+	assert.Equal(t, 1, att)
+}
+
+func TestParseRunID_WithAttemptSuffix_Attempt2(t *testing.T) {
+	id, att := parseRunID("PVTI_abc_attempt-2-1778444770")
+	assert.Equal(t, "PVTI_abc", id)
+	assert.Equal(t, 2, att)
+}
+
+func TestParseRunID_WithAttemptSuffix_Attempt3(t *testing.T) {
+	id, att := parseRunID("PVTI_abc_attempt-3-1778444770")
+	assert.Equal(t, "PVTI_abc", id)
+	assert.Equal(t, 3, att)
+}
+
+func TestParseRunID_NoTimestamp(t *testing.T) {
+	id, att := parseRunID("PVTI_abc")
+	assert.Equal(t, "PVTI_abc", id)
+	assert.Equal(t, 1, att)
+}
+
+func TestParseRunID_BotItem_Attempt2(t *testing.T) {
+	id, att := parseRunID("rengotaku_symphony_96_attempt-2-1778444770")
+	assert.Equal(t, "rengotaku_symphony_96", id)
+	assert.Equal(t, 2, att)
+}
+
+func TestRuns_List_AttemptField_InResponse(t *testing.T) {
+	// Active runs with _attempt-N suffix must include attempt field in response.
+	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+
+	writeRunFiles(t, runDir, logsDir, "PVTI_abc_attempt-2-1778444770", now.Add(-30*time.Second), "")
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs")
+	require.Equal(t, http.StatusOK, rec.Code)
+	data := decode(t, rec)["data"].([]any)
+	require.Len(t, data, 1)
+	got := data[0].(map[string]any)
+	assert.Equal(t, "PVTI_abc_attempt-2-1778444770", got["run_id"])
+	assert.Equal(t, "PVTI_abc", got["item_id"])
+	assert.Equal(t, float64(2), got["attempt"])
+}
+
+func TestRuns_List_Attempt1_AttemptField_Is1(t *testing.T) {
+	// Legacy format (no suffix) must return attempt=1.
+	now := time.Date(2026, 5, 13, 7, 30, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+
+	writeRunFiles(t, runDir, logsDir, "PVTI_abc-1778444770", now.Add(-30*time.Second), "")
+
+	h := Routes(staticStub(), nil, api, nil)
+	rec := mustGET(t, h, "/api/runs")
+	require.Equal(t, http.StatusOK, rec.Code)
+	data := decode(t, rec)["data"].([]any)
+	require.Len(t, data, 1)
+	got := data[0].(map[string]any)
+	assert.Equal(t, "PVTI_abc", got["item_id"])
+	assert.Equal(t, float64(1), got["attempt"])
+}
+
 // roundtripHeartbeat is a sanity helper: round-trips an event JSON through
 // the API to confirm the wire shape matches what runner/claude.go emits.
 func TestRuns_Heartbeat_WireMatchesRunnerEmitFormat(t *testing.T) {

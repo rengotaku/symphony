@@ -38,6 +38,8 @@ export interface HistoryListParams {
   to?: string;
   limit?: number;
   offset?: number;
+  // groupBy="item" sorts by (itemID ASC, startedAt DESC) to cluster retries (#121).
+  groupBy?: string;
 }
 
 export async function listHistoryRuns(
@@ -51,6 +53,7 @@ export async function listHistoryRuns(
   if (params.to) search.set("to", params.to);
   if (params.limit != null) search.set("limit", String(params.limit));
   if (params.offset != null) search.set("offset", String(params.offset));
+  if (params.groupBy) search.set("group_by", params.groupBy);
   const qs = search.toString();
   const url = qs ? `api/runs/history?${qs}` : "api/runs/history";
   const json = await apiClient.get(url).json();

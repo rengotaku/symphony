@@ -21,6 +21,7 @@ type metricsStore interface {
 	ListMetrics(ctx context.Context, f metrics.ListFilter) ([]metrics.ListRow, error)
 	CountMetrics(ctx context.Context, f metrics.ListFilter) (int64, error)
 	GetMetric(ctx context.Context, itemID string) (metrics.ListRow, error)
+	ListMetricsByItem(ctx context.Context, itemID string, limit int) ([]metrics.ItemHistoryRow, error)
 	AggregateByDay(ctx context.Context, f metrics.AggregateFilter) ([]metrics.TokenAgg, error)
 	AggregateByModel(ctx context.Context, f metrics.AggregateFilter) ([]metrics.TokenAgg, error)
 	AggregateByRepo(ctx context.Context, f metrics.AggregateFilter) ([]metrics.TokenAgg, error)
@@ -48,6 +49,7 @@ func (a *MetricsAPI) register(r *gin.Engine) {
 	g.GET("", a.list)
 	g.GET("/aggregate", a.aggregate)
 	g.GET("/:item_id", a.detail)
+	g.GET("/:item_id/history", a.itemHistory)
 }
 
 // MetricRow is the JSON shape returned to clients. Mirrors the DB columns

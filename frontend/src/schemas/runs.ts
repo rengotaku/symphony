@@ -12,6 +12,9 @@ export const activeRunSchema = z.object({
   started_at: z.string(),
   log_file: z.string(),
   log_modified_at: z.string(),
+  // attempt is 1-based; 1 for the first run, 2+ for retries (#121).
+  // Older daemons do not emit this field; default to 1.
+  attempt: z.number().int().min(1).default(1),
 });
 
 export type ActiveRun = z.infer<typeof activeRunSchema>;
@@ -47,10 +50,41 @@ export type HeartbeatResponse = z.infer<typeof heartbeatResponseSchema>;
 // #86 history view: past run logs read from the host filesystem
 // without going through metrics.db. `kind` is the same flow/bot label
 // the live view uses, so the SPA can share the kind-badge styles.
+// #123 item history: past impl + QA runs for a single /runs/:itemId page.
+export const itemHistoryEntrySchema = z.object({
+  kind: z.enum(["impl", "qa"]),
+  run_id: z.string(),
+  started_at: z.string().default(""),
+  ended_at: z.string().default(""),
+  status: z.string().default(""),
+  cause: z.string().default(""),
+  duration_sec: z.number().default(0),
+  attempt: z.number().int().min(1).default(1),
+  source: z.string().default(""),
+});
+
+export type ItemHistoryEntry = z.infer<typeof itemHistoryEntrySchema>;
+
+export const itemHistoryResponseSchema = z.object({
+  data: z.array(itemHistoryEntrySchema),
+  meta: z.object({
+    impl_count: z.number(),
+    qa_count: z.number(),
+    truncated: z.boolean().default(false),
+  }),
+});
+
+export type ItemHistoryResponse = z.infer<typeof itemHistoryResponseSchema>;
+
 export const historyRunSchema = z.object({
   id: z.string(),
+  // item_id is the decoded itemID without the _attempt-N suffix (#121).
+  // Older daemons do not emit this field; fall back to empty string.
+  item_id: z.string().default(""),
   kind: z.string(),
   source: z.string(),
+  // attempt is 1-based; 1 for the first run, 2+ for retries (#121).
+  attempt: z.number().int().min(1).default(1),
   started_at: z.string().default(""),
   ended_at: z.string().default(""),
   log_size_bytes: z.number(),

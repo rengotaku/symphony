@@ -299,4 +299,12 @@ export const handlers = [
       data: { ...row, log_file: `~/.config/symphony/logs/${row.item_id}.log` },
     });
   }),
+
+  // #123 item history endpoint — returns empty by default; tests override per-scenario.
+  http.get(`${API_BASE}/api/metrics/:itemId/history`, () =>
+    HttpResponse.json({
+      data: [],
+      meta: { impl_count: 0, qa_count: 0, truncated: false },
+    })
+  ),
 ];

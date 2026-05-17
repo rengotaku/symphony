@@ -5,6 +5,15 @@ import { ArrowLeft, Copy, Check } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { KindBadge } from "@/components/KindBadge";
 import { StatusBadge } from "@/components/StatusBadge";
 import {
   formatAbsoluteTime,
@@ -12,8 +21,8 @@ import {
   formatRelativeTime,
   formatTokens,
 } from "@/lib/format";
-import { useMetric } from "@/hooks";
-import type { MetricDetail } from "@/schemas";
+import { useMetric, useItemRunsHistory } from "@/hooks";
+import type { MetricDetail, ItemHistoryEntry } from "@/schemas";
 
 export function MetricsDetailPage() {
   const { itemId } = useParams<{ itemId: string }>();
@@ -52,7 +61,10 @@ export function MetricsDetailPage() {
           Loading…
         </p>
       ) : (
-        <DetailContent detail={query.data} />
+        <>
+          <DetailContent detail={query.data} />
+          <PastRunsCard itemId={query.data.item_id} />
+        </>
       )}
     </div>
   );
@@ -146,6 +158,114 @@ function Field({ label, value }: { label: string; value: React.ReactNode }) {
       </dt>
       <dd className="break-all">{value}</dd>
     </div>
+  );
+}
+
+function PastRunsCard({ itemId }: { itemId: string }) {
+  const query = useItemRunsHistory(itemId);
+
+  const total = query.data
+    ? query.data.meta.impl_count + query.data.meta.qa_count
+    : 0;
+
+  return (
+    <Card className="md:col-span-2">
+      <CardHeader>
+        <CardTitle className="text-base font-medium">
+          Past runs{query.data ? ` (${total})` : ""}
+          {query.data?.meta.truncated && (
+            <span className="ml-2 text-xs font-normal text-muted-foreground">
+              — showing first 100; older runs not displayed
+            </span>
+          )}
+        </CardTitle>
+      </CardHeader>
+      <CardContent>
+        {query.isPending ? (
+          <p className="text-sm text-muted-foreground" role="status">
+            Loading…
+          </p>
+        ) : query.isError ? (
+          <p className="text-sm text-destructive">Failed to load past runs.</p>
+        ) : query.data.data.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No past runs yet.</p>
+        ) : (
+          <div className="overflow-x-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-16">Kind</TableHead>
+                  <TableHead>Run ID</TableHead>
+                  <TableHead>Source</TableHead>
+                  <TableHead className="w-20">Attempt</TableHead>
+                  <TableHead>Started</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Cause</TableHead>
+                  <TableHead>Duration</TableHead>
+                  <TableHead className="w-24" aria-label="actions" />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {query.data.data.map((entry) => (
+                  <PastRunRow key={entry.run_id} entry={entry} />
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function PastRunRow({ entry }: { entry: ItemHistoryEntry }) {
+  return (
+    <TableRow>
+      <TableCell>
+        <KindBadge kind={entry.kind} />
+      </TableCell>
+      <TableCell className="font-mono text-xs">{entry.run_id}</TableCell>
+      <TableCell className="whitespace-nowrap">{entry.source || "—"}</TableCell>
+      <TableCell>
+        {entry.attempt >= 2 ? (
+          <span
+            className="inline-flex rounded-md border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+            aria-label={`attempt ${entry.attempt}`}
+          >
+            {entry.attempt}
+          </span>
+        ) : null}
+      </TableCell>
+      <TableCell
+        className="whitespace-nowrap"
+        title={formatRelativeTime(entry.started_at)}
+      >
+        {entry.started_at ? formatAbsoluteTime(entry.started_at) : "—"}
+      </TableCell>
+      <TableCell>
+        {entry.status === "log only" ? (
+          <span className="inline-flex rounded-md border border-slate-400/40 bg-slate-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+            log only
+          </span>
+        ) : (
+          <StatusBadge status={entry.status} />
+        )}
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        {entry.cause || "—"}
+      </TableCell>
+      <TableCell className="whitespace-nowrap text-xs">
+        {entry.duration_sec > 0 ? formatDuration(entry.duration_sec) : "—"}
+      </TableCell>
+      <TableCell>
+        <Link
+          to={`/runs/history/${encodeURIComponent(entry.run_id)}`}
+          className="text-primary underline-offset-2 hover:underline"
+        >
+          View logs
+        </Link>
+      </TableCell>
+    </TableRow>
   );
 }
 

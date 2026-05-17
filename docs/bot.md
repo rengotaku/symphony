@@ -259,11 +259,54 @@ The pass does not migrate the JSONL itself; session continuity across a base ren
 
 ## Concurrency
 
+### Worker pool — parallel mention dispatch (#138)
+
+The bot poller dispatches `sink.Handle` calls through a **worker pool** bounded
+by `SYMPHONY_BOT_MAX_CONCURRENT_RUNS` (default **3**). This means up to 3
+mention events from different threads — including threads in different
+repositories — can be processed simultaneously within a single tick.
+
+| Setting | Env var | Default | Effect |
+|---------|---------|---------|--------|
+| `BotMaxConcurrentRuns` | `SYMPHONY_BOT_MAX_CONCURRENT_RUNS` | `3` | Maximum concurrent mention Handle calls per tick. Raise for higher throughput; lower if Claude API rate limits or SQLite write contention become a concern at scale. |
+| TOML | `[bot] max_concurrent_runs` | same | TOML equivalent; env wins when both are set. |
+
+**Back-pressure**: The pool uses a bounded semaphore (capacity =
+`BotMaxConcurrentRuns`). When all slots are occupied the submission loop
+blocks rather than dropping events — the poller stalls for a slot to free,
+while the tick's remaining repos queue up behind. Events are never silently
+dropped because of pool congestion; a full pool simply delays submission
+until capacity is available.
+
+**Cursor advance**: The repo cursor (`last_seen_comment_id`,
+`last_polled_at`, `last_etag`) is **not** advanced until all Handle calls
+from the current tick complete (`sync.WaitGroup` wait). This preserves
+at-least-once delivery: a transient Handle failure is logged, and the
+cursor advances past the comment regardless (same semantics as the
+pre-#138 serial path), but no Handle can lose a comment because the cursor
+raced ahead of it.
+
+**Log interleave**: Because multiple Handle calls run in parallel, `stdout`
+log lines from different mentions will be interleaved. Each log line carries
+structured fields (`comment_id`, `thread`, `session_id`, `started_at` /
+`finished_at` in `metrics`) so you can reconstruct per-mention timelines
+with `grep` or a log viewer.
+
+**Shutdown**: When the poller's context is cancelled, the submission loop
+stops accepting new events. Any Handle calls already in-flight continue
+running and are waited on for up to `SYMPHONY_RUNNER_CLAUDE_TIMEOUT`
+(default 30 minutes) before the poller exits. This avoids killing in-progress
+claude runs mid-stream.
+
+### Per-thread mutex
+
 When the dispatcher accepts a mention it acquires a **per-thread in-process
 mutex** (#93). A concurrent second mention on the same thread — for example a
 rapid double-post — fails the `TryLock` and is silently dropped with a 😕
-reaction so the user sees that the bot acknowledged the mention. There is no
-in-process mention queue; back-pressure is the polling interval itself.
+reaction so the user sees that the bot acknowledged the mention. The
+worker pool does **not** change this behaviour: two goroutines handling
+mentions on the **same** thread will still contend on the per-thread mutex
+and the second will be silent-dropped.
 
 The mutex is held for the duration of the entire dispatch (worktree resolve,
 session acquire, claude run, reply post) and released via `defer` so a

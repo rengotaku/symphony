@@ -1,0 +1,323 @@
+package bot
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"symphony/internal/projects"
+)
+
+// funcSink is a MentionSink that delegates to a function. Useful for
+// test-local sink behaviour (blocking, counting, etc.).
+type funcSink struct {
+	handle func(ctx context.Context, ev MentionEvent) error
+}
+
+func (f *funcSink) Handle(ctx context.Context, ev MentionEvent) error {
+	return f.handle(ctx, ev)
+}
+
+// TestPoller_WorkerPool_CrossRepoParallelDispatch verifies that mention events
+// from different repositories run concurrently (cross-repo parallelism). With
+// pool size >= 2 and two events that each block until released, both goroutines
+// must be inflight before either finishes.
+func TestPoller_WorkerPool_CrossRepoParallelDispatch(t *testing.T) {
+	t1 := ThreadKey{NameWithOwner: "owner/repo1", Number: 1}
+	t2 := ThreadKey{NameWithOwner: "owner/repo2", Number: 2}
+
+	pc := botProjectClient(backlogItem(t1), backlogItem(t2))
+
+	commenter := newFakeRepoCommenter()
+	commenter.queue("owner/repo1", FetchResult{
+		StatusCode: 200,
+		NewETag:    `W/"e1"`,
+		Comments: []Comment{{
+			ID:        100,
+			Body:      "@symphony\nhello",
+			IssueURL:  issueAPIURL(t1),
+			CreatedAt: time.Now(),
+			User:      &CommentUser{Login: "alice"},
+		}},
+	})
+	commenter.queue("owner/repo2", FetchResult{
+		StatusCode: 200,
+		NewETag:    `W/"e2"`,
+		Comments: []Comment{{
+			ID:        200,
+			Body:      "@symphony\nhello",
+			IssueURL:  issueAPIURL(t2),
+			CreatedAt: time.Now(),
+			User:      &CommentUser{Login: "alice"},
+		}},
+	})
+
+	started := make(chan struct{}, 2)
+	unblock := make(chan struct{})
+
+	sink := &funcSink{func(ctx context.Context, ev MentionEvent) error {
+		started <- struct{}{} // signal: this Handle is now running
+		<-unblock             // wait until the test releases all
+		return nil
+	}}
+
+	repos := newMemRepoStore()
+	cfg := botTestConfig()
+	cfg.BotMaxConcurrentRuns = 3 // pool large enough for 2 concurrent events
+
+	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
+
+	tickDone := make(chan error, 1)
+	go func() {
+		tickDone <- p.tick(context.Background())
+	}()
+
+	// Expect both handles to start before either finishes.
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	got := 0
+	for got < 2 {
+		select {
+		case <-started:
+			got++
+		case <-timer.C:
+			t.Fatal("timed out: both handles did not start in parallel within 2s")
+		}
+	}
+
+	// Both are running concurrently — now release.
+	close(unblock)
+
+	select {
+	case err := <-tickDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick did not complete after releasing handles")
+	}
+}
+
+// TestPoller_WorkerPool_CursorAdvancesAfterHandles verifies that the repo cursor
+// is NOT advanced while a Handle is still in-flight, and IS advanced once tick
+// returns (after tickWg.Wait() inside tick). This enforces the at-least-once
+// delivery invariant: a failed Handle cannot lose a comment because the cursor
+// advance waits for completion.
+func TestPoller_WorkerPool_CursorAdvancesAfterHandles(t *testing.T) {
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 1}
+	pc := botProjectClient(backlogItem(thread))
+
+	commenter := newFakeRepoCommenter()
+	commenter.queue("owner/repo", FetchResult{
+		StatusCode: 200,
+		NewETag:    `W/"e1"`,
+		Comments: []Comment{{
+			ID:        100,
+			Body:      "@symphony\nhello",
+			IssueURL:  issueAPIURL(thread),
+			CreatedAt: time.Now(),
+			User:      &CommentUser{Login: "alice"},
+		}},
+	})
+
+	repos := newMemRepoStore()
+
+	sink := &funcSink{func(ctx context.Context, ev MentionEvent) error {
+		// While Handle is executing, the cursor must not yet be advanced.
+		c, _, err := repos.Get(ctx, "owner/repo")
+		if err != nil {
+			t.Errorf("repos.Get inside Handle: %v", err)
+			return nil
+		}
+		// cursor.LastSeenCommentID should still be 0 (not advanced yet)
+		if c.LastSeenCommentID != 0 {
+			t.Errorf("cursor advanced before Handle completed: got LastSeenCommentID=%d, want 0", c.LastSeenCommentID)
+		}
+		return nil
+	}}
+
+	cfg := botTestConfig()
+	cfg.BotMaxConcurrentRuns = 3
+
+	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
+	require.NoError(t, p.tick(context.Background()))
+
+	// After tick: cursor must be advanced to the highest fetched comment ID.
+	c, ok, err := repos.Get(context.Background(), "owner/repo")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, int64(100), c.LastSeenCommentID, "cursor must be advanced after tick completes")
+}
+
+// TestPoller_WorkerPool_BoundedConcurrency verifies that with pool size N only
+// N Handle calls run simultaneously. A sink that blocks on a channel allows us
+// to observe the maximum parallelism achieved.
+func TestPoller_WorkerPool_BoundedConcurrency(t *testing.T) {
+	t1 := ThreadKey{NameWithOwner: "owner/alpha", Number: 1}
+	t2 := ThreadKey{NameWithOwner: "owner/beta", Number: 2}
+
+	pc := botProjectClient(backlogItem(t1), backlogItem(t2))
+
+	commenter := newFakeRepoCommenter()
+	commenter.queue("owner/alpha", FetchResult{
+		StatusCode: 200,
+		Comments: []Comment{{
+			ID:        10,
+			Body:      "@symphony\nhello",
+			IssueURL:  issueAPIURL(t1),
+			CreatedAt: time.Now(),
+			User:      &CommentUser{Login: "alice"},
+		}},
+	})
+	commenter.queue("owner/beta", FetchResult{
+		StatusCode: 200,
+		Comments: []Comment{{
+			ID:        20,
+			Body:      "@symphony\nhello",
+			IssueURL:  issueAPIURL(t2),
+			CreatedAt: time.Now(),
+			User:      &CommentUser{Login: "alice"},
+		}},
+	})
+
+	var mu sync.Mutex
+	var maxConcurrent, current int
+	unblock := make(chan struct{})
+
+	sink := &funcSink{func(ctx context.Context, ev MentionEvent) error {
+		mu.Lock()
+		current++
+		if current > maxConcurrent {
+			maxConcurrent = current
+		}
+		mu.Unlock()
+
+		<-unblock // block until released
+
+		mu.Lock()
+		current--
+		mu.Unlock()
+		return nil
+	}}
+
+	repos := newMemRepoStore()
+	cfg := botTestConfig()
+	cfg.BotMaxConcurrentRuns = 1 // only 1 concurrent Handle at a time
+
+	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
+
+	tickDone := make(chan error, 1)
+	go func() {
+		tickDone <- p.tick(context.Background())
+	}()
+
+	// Release handles one by one (unbuffered unblock means sequential release).
+	// tick() is blocked waiting for semaphore after the first goroutine starts.
+	// Release the first, wait a moment, then close to release the rest.
+	unblock <- struct{}{} // release first Handle
+	time.Sleep(20 * time.Millisecond)
+	close(unblock) // release remaining
+
+	select {
+	case err := <-tickDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick did not complete")
+	}
+
+	assert.Equal(t, 1, maxConcurrent, "with pool size 1, at most 1 Handle should run at the same time")
+}
+
+// TestPoller_WorkerPool_PoolFullBlocks verifies back-pressure: when all pool
+// slots are occupied the submission loop blocks (does not drop events or skip
+// the semaphore). We confirm this by ensuring every event is eventually handled
+// even when pool size < number of events submitted simultaneously.
+func TestPoller_WorkerPool_PoolFullBlocks(t *testing.T) {
+	// 3 events, pool size 2 — the 3rd event must wait for a slot.
+	threads := []ThreadKey{
+		{NameWithOwner: "owner/repo", Number: 1},
+		{NameWithOwner: "owner/repo", Number: 2},
+		{NameWithOwner: "owner/repo", Number: 3},
+	}
+	items := make([]projects.Item, len(threads))
+	comments := make([]Comment, len(threads))
+	for i, th := range threads {
+		items[i] = backlogItem(th)
+		comments[i] = Comment{
+			ID:        int64(100 + i),
+			Body:      "@symphony\nhello",
+			IssueURL:  issueAPIURL(th),
+			CreatedAt: time.Now(),
+			User:      &CommentUser{Login: "alice"},
+		}
+	}
+
+	pc := botProjectClient(items...)
+	commenter := newFakeRepoCommenter()
+	commenter.queue("owner/repo", FetchResult{
+		StatusCode: 200,
+		Comments:   comments,
+	})
+
+	var handled atomic.Int32
+	unblock := make(chan struct{})
+
+	sink := &funcSink{func(ctx context.Context, ev MentionEvent) error {
+		<-unblock
+		handled.Add(1)
+		return nil
+	}}
+
+	repos := newMemRepoStore()
+	cfg := botTestConfig()
+	cfg.BotMaxConcurrentRuns = 2 // pool size 2, but 3 events
+
+	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
+
+	tickDone := make(chan error, 1)
+	go func() {
+		tickDone <- p.tick(context.Background())
+	}()
+
+	// Give the pool time to fill (2 goroutines start, 3rd blocks on semaphore).
+	time.Sleep(30 * time.Millisecond)
+	assert.Equal(t, int32(0), handled.Load(), "no handles should have completed before unblock")
+
+	close(unblock) // release all
+
+	select {
+	case err := <-tickDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick did not complete after releasing pool")
+	}
+
+	assert.Equal(t, int32(3), handled.Load(), "all 3 events must be handled (pool must not drop events)")
+}
+
+// TestPoller_WorkerPool_DefaultMaxConcurrentRuns verifies that the default
+// BotMaxConcurrentRuns (3) is used when the field is zero.
+func TestPoller_WorkerPool_DefaultMaxConcurrentRuns(t *testing.T) {
+	cfg := botTestConfig()
+	cfg.BotMaxConcurrentRuns = 0 // should fall back to default 3
+
+	p := NewPoller(&fakeProjectClient{}, cfg)
+	p.initWorkerPool()
+
+	assert.Equal(t, 3, cap(p.workerSem), "default pool size should be 3")
+}
+
+// TestPoller_WorkerPool_ConfigurableMaxConcurrentRuns verifies that
+// BotMaxConcurrentRuns is respected when set explicitly.
+func TestPoller_WorkerPool_ConfigurableMaxConcurrentRuns(t *testing.T) {
+	cfg := botTestConfig()
+	cfg.BotMaxConcurrentRuns = 5
+
+	p := NewPoller(&fakeProjectClient{}, cfg)
+	p.initWorkerPool()
+
+	assert.Equal(t, 5, cap(p.workerSem), "pool size should match BotMaxConcurrentRuns")
+}

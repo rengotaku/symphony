@@ -42,7 +42,7 @@ func quotaModeFromStatus(statusOptionID string) (QuotaMode, error) {
 	switch statusOptionID {
 	case "":
 		return QuotaModeQA, nil
-	case config.StatusBacklog:
+	case config.StatusBacklog, config.StatusFirstThing, config.StatusDiscussion:
 		return QuotaModeIssueOps, nil
 	case config.StatusInReview:
 		return QuotaModePROps, nil
