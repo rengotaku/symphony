@@ -3,10 +3,12 @@ import {
   metricsListResponseSchema,
   metricDetailResponseSchema,
   aggregateResponseSchema,
+  itemHistoryResponseSchema,
   type MetricsListResponse,
   type MetricDetail,
   type AggregateResponse,
   type AggregateGroupBy,
+  type ItemHistoryResponse,
 } from "@/schemas";
 
 export interface MetricsListParams {
@@ -54,6 +56,14 @@ export async function listMetrics(
 export async function getMetric(itemId: string): Promise<MetricDetail> {
   const json = await apiClient.get(`api/metrics/${encodeURIComponent(itemId)}`).json();
   return metricDetailResponseSchema.parse(json).data;
+}
+
+// #123 item history: past impl + QA runs for /runs/:itemId detail page.
+export async function getItemRunsHistory(itemId: string): Promise<ItemHistoryResponse> {
+  const json = await apiClient
+    .get(`api/metrics/${encodeURIComponent(itemId)}/history`)
+    .json();
+  return itemHistoryResponseSchema.parse(json);
 }
 
 export async function aggregateMetrics(
