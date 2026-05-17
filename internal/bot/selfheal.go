@@ -73,6 +73,7 @@ func SelfHealSessions(ctx context.Context, store *ThreadStore, home string) (Sel
 		report.Invalidated++
 		slog.InfoContext(ctx, "self-heal invalidated stale session_id",
 			"thread", row.ThreadKey.String(),
+			"event", "bot.session.self_heal",
 		)
 	}
 	return report, nil
