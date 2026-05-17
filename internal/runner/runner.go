@@ -114,7 +114,14 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	if attempt <= 0 {
 		attempt = 1
 	}
-	slog.InfoContext(ctx, "runner start", "id", item.ID, "title", item.Title, "attempt", attempt)
+	threadTag := fmt.Sprintf("%s#%d", item.NameWithOwner, item.Number)
+	slog.InfoContext(ctx, "runner start",
+		"id", item.ID,
+		"thread", threadTag,
+		"event", "runner.start",
+		"title", item.Title,
+		"attempt", attempt,
+	)
 
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 
@@ -161,7 +168,14 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		r.postPreClaudeFailureComment(ctx, item, "worktree", err, attempt)
 		return err
 	}
-	slog.InfoContext(ctx, "worktree created", "path", worktreePath, "branch", branchName, "owner", owner, "repo", repo)
+	slog.InfoContext(ctx, "worktree created",
+		"thread", threadTag,
+		"event", "runner.worktree_created",
+		"path", worktreePath,
+		"branch", branchName,
+		"owner", owner,
+		"repo", repo,
+	)
 
 	// Post startup comment so branch is traceable from the issue even on retry.
 	if branchName != "" {
@@ -182,7 +196,11 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		r.postPreClaudeFailureComment(ctx, item, "context_fetch", fetchErr, attempt)
 		return fmt.Errorf("fetch issue context: %w", fetchErr)
 	}
-	slog.InfoContext(ctx, "issue context written", "path", contextFile)
+	slog.InfoContext(ctx, "issue context written",
+		"thread", threadTag,
+		"event", "runner.context_written",
+		"path", contextFile,
+	)
 	defer func() { _ = os.Remove(contextFile) }()
 
 	// 4. Render prompt

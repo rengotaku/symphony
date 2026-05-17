@@ -139,13 +139,14 @@ func (r *TasksRunner) Dispatch(ctx context.Context, item Item) error {
 	// Silent skip: item was already in Tasks on the previous tick.
 	if lastSeenStatus == r.cfg.StatusTasksID {
 		slog.InfoContext(ctx, "tasks: already in Tasks on previous tick, skipping",
-			"item", item.ProjectItemID, "thread", item.Thread.String())
+			"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.tasks.skip")
 		return nil
 	}
 
 	slog.InfoContext(ctx, "tasks: generating task breakdown",
 		"item", item.ProjectItemID,
 		"thread", item.Thread.String(),
+		"event", "bot.tasks.start",
 		"last_seen_status", lastSeenStatus,
 	)
 
@@ -172,10 +173,29 @@ func (r *TasksRunner) Dispatch(ctx context.Context, item Item) error {
 
 // RecordStatus implements TasksDispatcher for non-Tasks items. It updates
 // last_seen_status to the item's current status so Discussion → Tasks
-// transitions are detected on the next Tasks tick.
+// transitions are detected on the next Tasks tick. Issue #154: on an
+// actual status change (prev != current) emit a `status.transition` event
+// tagged with `thread=` so the per-issue timeline can be reconstructed
+// from `journalctl --output=json | jq` without joining against the
+// Projects v2 audit log.
 func (r *TasksRunner) RecordStatus(ctx context.Context, item Item) error {
+	prev, _, getErr := r.store.GetTasksState(ctx, item.Thread)
+	if getErr != nil {
+		slog.WarnContext(ctx, "tasks: previous last_seen_status fetch failed; skipping status.transition event",
+			"thread", item.Thread.String(),
+			"err", getErr,
+		)
+	}
 	if err := r.store.SetLastSeenStatus(ctx, item.Thread, item.StatusOptionID); err != nil {
 		return fmt.Errorf("tasks: record status: %w", err)
+	}
+	if getErr == nil && prev != "" && prev != item.StatusOptionID {
+		slog.InfoContext(ctx, "status transition observed",
+			"thread", item.Thread.String(),
+			"event", "status.transition",
+			"status_from", prev,
+			"status_to", item.StatusOptionID,
+		)
 	}
 	return nil
 }
@@ -291,6 +311,7 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 	slog.InfoContext(ctx, "tasks: breakdown complete",
 		"item", item.ProjectItemID,
 		"thread", item.Thread.String(),
+		"event", "bot.tasks.complete",
 		"comment_id", commentID,
 		"input_tokens", res.InputTokens,
 		"output_tokens", res.OutputTokens,

@@ -470,6 +470,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 
 	slog.InfoContext(ctx, "bot dispatch: replied",
 		"thread", ev.Thread.String(),
+		"event", "bot.dispatch.replied",
 		"quota_mode", string(quotaMode),
 		"streaming", streaming,
 		"model_alias", ev.ModelAlias,
@@ -767,7 +768,7 @@ func (d *Dispatcher) tryReactCooldown(ctx context.Context, ev MentionEvent) {
 // thread instead of the (silent) parent Issue.
 func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage string, cause error) {
 	slog.WarnContext(ctx, "bot dispatch: stage failed, posting fallback",
-		"thread", ev.Thread.String(), "stage", stage, "error", cause)
+		"thread", ev.Thread.String(), "event", "bot.dispatch.stage_failed", "stage", stage, "error", cause)
 	if d.poster == nil {
 		return
 	}

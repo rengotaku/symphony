@@ -3,14 +3,36 @@ package bot
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"symphony/internal/config"
 	"symphony/internal/worktree"
 )
+
+// defaultOrphanCommentCooldown caps orphan-detected issue comments at one
+// per thread per 24h so repeated mentions on a broken thread do not bury
+// the issue conversation in identical warnings. The cooldown is held in
+// process memory; a daemon restart resets it (acceptable because restarts
+// are rare and the first post-restart comment is still informative).
+const defaultOrphanCommentCooldown = 24 * time.Hour
+
+// WorktreeValidator returns true when path is a working dir whose
+// `.git` file/dir still resolves to a real gitdir (i.e. the
+// `main/.git/worktrees/<name>/` metadata is intact). Replaced in tests so
+// orphan detection logic can be exercised without shelling out to git.
+//
+// Issue #154 root cause: cache hit was guarded only by dirExists, so a
+// working dir whose metadata had been removed externally produced a path
+// that bwrap could not bind-mount, leaving the user with a "stage: claude
+// run" fallback. isValidWorktree fixes the guard.
+type WorktreeValidator func(path string) bool
 
 // WorktreeStore is the subset of *ThreadStore the WorktreeManager depends on.
 // Same rationale as SessionStore: lets unit tests skip the real DB without
@@ -69,6 +91,17 @@ type WorktreeManager struct {
 	addWorktree      WorktreeAdder
 	ensureMain       EnsureMainFunc
 	recreateWorktree WorktreeRecreator
+	validate         WorktreeValidator
+
+	// orphanPoster posts a one-line warning to the issue thread when an
+	// orphan worktree is detected so the user sees the regeneration in
+	// their GitHub notifications, not just in the Live UI. Optional —
+	// when nil (e.g. unit tests) the manager silently skips posting.
+	orphanPoster          CommentPoster
+	orphanCommentMu       sync.Mutex
+	lastOrphanComment     map[ThreadKey]time.Time
+	orphanCommentCooldown time.Duration
+	orphanClock           func() time.Time // overridable for tests
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -76,12 +109,24 @@ type WorktreeManager struct {
 // non-default `[workspace] dir = ...` config flows through to the bot.
 func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManager {
 	return &WorktreeManager{
-		store:            store,
-		workspaceDir:     workspaceDir,
-		addWorktree:      defaultWorktreeAdd,
-		ensureMain:       defaultEnsureMain,
-		recreateWorktree: defaultWorktreeRecreate,
+		store:                 store,
+		workspaceDir:          workspaceDir,
+		addWorktree:           defaultWorktreeAdd,
+		ensureMain:            defaultEnsureMain,
+		recreateWorktree:      defaultWorktreeRecreate,
+		validate:              isValidWorktree,
+		lastOrphanComment:     map[ThreadKey]time.Time{},
+		orphanCommentCooldown: defaultOrphanCommentCooldown,
+		orphanClock:           time.Now,
 	}
+}
+
+// WithWorktreeValidator overrides the worktree validity check. Used in
+// tests to simulate orphan working dirs without actually setting up a real
+// .git/worktrees metadata structure.
+func (m *WorktreeManager) WithWorktreeValidator(fn WorktreeValidator) *WorktreeManager {
+	m.validate = fn
+	return m
 }
 
 // WithWorktreeAdder overrides the worktree creator. Used in tests to avoid
@@ -112,6 +157,30 @@ func (m *WorktreeManager) WithWorkspaceDir(dir string) *WorktreeManager {
 	return m
 }
 
+// WithOrphanCommentPoster wires a CommentPoster used to surface
+// orphan-detected events to the issue thread. When unset the manager
+// still invalidates the cache and emits slog events, but does not post.
+func (m *WorktreeManager) WithOrphanCommentPoster(p CommentPoster) *WorktreeManager {
+	m.orphanPoster = p
+	return m
+}
+
+// WithOrphanCommentCooldown overrides the per-thread cooldown between
+// orphan comments. Tests use this to shrink the window to zero so
+// successive orphan events still produce comments.
+func (m *WorktreeManager) WithOrphanCommentCooldown(d time.Duration) *WorktreeManager {
+	m.orphanCommentCooldown = d
+	return m
+}
+
+// WithOrphanClock overrides the time source used by the orphan-comment
+// cooldown. Tests inject a deterministic clock so the cooldown can be
+// exercised without sleeping.
+func (m *WorktreeManager) WithOrphanClock(fn func() time.Time) *WorktreeManager {
+	m.orphanClock = fn
+	return m
+}
+
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
 // Under #89's unification, Backlog, First thing, Discussion, and In Review
@@ -138,20 +207,58 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		return "", fmt.Errorf("worktree get: %w", err)
 	}
 
-	// Cached path still on disk → fast path. Status equality is no longer
-	// part of the cache key because Backlog and In Review now resolve to
-	// the same physical worktree (#89). PRNumber may shift on transitions;
-	// we backfill it lazily without invalidating the cache.
-	if st.WorktreePath != "" && dirExists(st.WorktreePath) {
-		needsUpdate := st.Status != status || st.PRNumber != prNumber
-		if needsUpdate {
-			st.Status = status
-			st.PRNumber = prNumber
-			if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
-				return "", fmt.Errorf("worktree upsert: %w", upErr)
+	threadTag := key.String()
+
+	// Cached path still on disk AND has valid git metadata → fast path.
+	// dirExists alone is not enough: working dirs can outlive their
+	// `main/.git/worktrees/<name>/` metadata (issue #154), in which case
+	// bwrap fails to bind-mount and the user sees only a fallback comment.
+	// On orphan we clear worktree_path + session_id so the resolver falls
+	// through to the glob / recreate path and a fresh `--resume` is not
+	// issued against a UUID whose JSONL lives at the soon-to-be-rotated cwd.
+	if st.WorktreePath != "" {
+		if m.validate(st.WorktreePath) {
+			slog.DebugContext(ctx, "worktree state",
+				"thread", threadTag,
+				"event", "worktree.cache_hit",
+				"path", st.WorktreePath,
+			)
+			needsUpdate := st.Status != status || st.PRNumber != prNumber
+			if needsUpdate {
+				st.Status = status
+				st.PRNumber = prNumber
+				if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
+					return "", fmt.Errorf("worktree upsert: %w", upErr)
+				}
 			}
+			return st.WorktreePath, nil
 		}
-		return st.WorktreePath, nil
+		slog.WarnContext(ctx, "worktree orphan detected, invalidating cache",
+			"thread", threadTag,
+			"event", "worktree.orphan_detected",
+			"path", st.WorktreePath,
+			"working_dir_exists", dirExists(st.WorktreePath),
+		)
+		clearedPath := st.WorktreePath
+		clearedSession := st.SessionID
+		st.WorktreePath = ""
+		st.SessionID = ""
+		if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
+			return "", fmt.Errorf("worktree invalidate: %w", upErr)
+		}
+		slog.InfoContext(ctx, "worktree cache invalidated",
+			"thread", threadTag,
+			"event", "worktree.invalidated",
+			"cleared_path", clearedPath,
+			"cleared_session", clearedSession != "",
+		)
+		m.maybePostOrphanComment(ctx, key, clearedPath)
+	} else {
+		slog.DebugContext(ctx, "worktree state",
+			"thread", threadTag,
+			"event", "worktree.cache_miss",
+			"reason", "no_cached_path",
+		)
 	}
 
 	repo := repoFromNameWithOwner(key.NameWithOwner)
@@ -235,6 +342,13 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 // directory under <workspace>/<repo>. When multiple matches exist (e.g. a
 // stale worktree from a closed earlier PR), the most-recently-modified one
 // wins — symphony's latest run is the one that should be reused.
+//
+// Orphan working dirs (those whose `main/.git/worktrees/<name>` metadata
+// has been removed) are filtered out via the validator so the caller never
+// receives a path that bwrap will fail to bind-mount (issue #154). When
+// every match is an orphan the caller sees the same "no symphony worktree"
+// error as when the glob hits zero, so Backlog falls through to
+// EnsureMain + AddWorktree and In Review falls through to the recreator.
 func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (string, error) {
 	dir := filepath.Join(m.workspaceDir, repo)
 	pattern := filepath.Join(dir, fmt.Sprintf("%s--feat-issue-%d-*", repo, issueNumber))
@@ -245,15 +359,15 @@ func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (st
 	if len(matches) == 0 {
 		return "", fmt.Errorf("no symphony worktree at %s (issue #%d not started yet?)", dir, issueNumber)
 	}
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
 	type entry struct {
 		path string
 		mod  int64
 	}
 	entries := make([]entry, 0, len(matches))
 	for _, p := range matches {
+		if !m.validate(p) {
+			continue
+		}
 		fi, err := os.Stat(p)
 		if err != nil {
 			continue
@@ -261,7 +375,10 @@ func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (st
 		entries = append(entries, entry{path: p, mod: fi.ModTime().UnixNano()})
 	}
 	if len(entries) == 0 {
-		return "", fmt.Errorf("matches gone after stat: %v", matches)
+		return "", fmt.Errorf("no symphony worktree at %s (issue #%d not started yet?): all %d match(es) were orphan", dir, issueNumber, len(matches))
+	}
+	if len(entries) == 1 {
+		return entries[0].path, nil
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].mod > entries[j].mod })
 	return entries[0].path, nil
@@ -302,6 +419,57 @@ func defaultWorktreeRecreate(ctx context.Context, repo string, issueNumber int, 
 	return path, err
 }
 
+// maybePostOrphanComment best-effort posts a one-line warning to the
+// issue thread when an orphan worktree is detected. The post is gated by
+// a per-thread cooldown so a noisy thread cannot bury the conversation
+// in identical warnings; on cooldown hits the function still emits a
+// slog event so operators see that the comment was suppressed.
+//
+// All failures are non-fatal: a nil poster, a marshalling failure, or a
+// non-2xx response from GitHub all log WARN and return. The cache
+// invalidation has already been committed by the caller, so suppressing
+// the comment never blocks the worktree recreation.
+func (m *WorktreeManager) maybePostOrphanComment(ctx context.Context, key ThreadKey, clearedPath string) {
+	if m.orphanPoster == nil {
+		return
+	}
+	now := m.orphanClock()
+	m.orphanCommentMu.Lock()
+	last, seen := m.lastOrphanComment[key]
+	if seen && m.orphanCommentCooldown > 0 && now.Sub(last) < m.orphanCommentCooldown {
+		m.orphanCommentMu.Unlock()
+		slog.InfoContext(ctx, "orphan comment suppressed by cooldown",
+			"thread", key.String(),
+			"event", "worktree.orphan_comment_suppressed",
+			"since", now.Sub(last).String(),
+			"cooldown", m.orphanCommentCooldown.String(),
+		)
+		return
+	}
+	m.lastOrphanComment[key] = now
+	m.orphanCommentMu.Unlock()
+
+	body := fmt.Sprintf(
+		"⚠️ Worktree が消えていたため再生成します。\n"+
+			"- 旧パス: `%s`\n"+
+			"- セッション ID も破棄したので、この会話は新しい Claude セッションになります (`--resume` の整合性確保)。\n"+
+			"<sub>event: `worktree.orphan_detected` (#154)</sub>",
+		clearedPath,
+	)
+	if err := m.orphanPoster.Post(ctx, key, body); err != nil {
+		slog.WarnContext(ctx, "orphan comment post failed",
+			"thread", key.String(),
+			"event", "worktree.orphan_comment_failed",
+			"err", err,
+		)
+		return
+	}
+	slog.InfoContext(ctx, "orphan comment posted",
+		"thread", key.String(),
+		"event", "worktree.orphan_comment_posted",
+	)
+}
+
 // dirExists is a small helper so the manager does not depend on runner's
 // internals (and so tests can use t.TempDir()).
 func dirExists(path string) bool {
@@ -310,6 +478,30 @@ func dirExists(path string) bool {
 	}
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()
+}
+
+// isValidWorktree returns true when path is a directory whose git linkage
+// is still intact (`.git` file resolves and `main/.git/worktrees/<name>/`
+// metadata exists). Implemented via `git rev-parse --git-dir` so we trust
+// git's own resolution rules rather than re-parsing `.git` headers.
+//
+// An empty path, a missing directory, or a non-zero `git rev-parse` exit
+// all map to false. The function is intentionally side-effect-free so it
+// can be called on the hot path of every dispatch without invalidating
+// rows behind the caller's back — callers (GetOrCreate, findExistingWorktree)
+// drive the invalidation themselves so the ordering of logs and writes is
+// explicit.
+func isValidWorktree(path string) bool {
+	if path == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	cmd := exec.Command("git", "-C", path, "rev-parse", "--git-dir")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd.Run() == nil
 }
 
 // ClaudeProjectsDir returns the absolute host path of Claude's per-cwd

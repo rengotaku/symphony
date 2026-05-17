@@ -161,7 +161,7 @@ func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 	if ran {
 		slog.InfoContext(ctx, "first thing: already verified, skipping",
-			"item", item.ProjectItemID, "thread", item.Thread.String())
+			"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.first_thing.skip")
 		return nil
 	}
 
@@ -221,6 +221,7 @@ func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 	slog.DebugContext(ctx, "first thing: running verification",
 		"item", item.ProjectItemID,
 		"thread", item.Thread.String(),
+		"event", "bot.first_thing.start",
 		"has_parent", input.ParentIssue != nil,
 		"done_siblings", len(input.DoneSiblings),
 	)
@@ -394,6 +395,7 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 	slog.InfoContext(ctx, "first thing: verification complete",
 		"item", item.ProjectItemID,
 		"thread", item.Thread.String(),
+		"event", "bot.first_thing.complete",
 		"input_tokens", res.InputTokens,
 		"output_tokens", res.OutputTokens,
 	)
