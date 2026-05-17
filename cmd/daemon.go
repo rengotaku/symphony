@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -21,6 +22,13 @@ import (
 	"symphony/internal/runner/skillcache"
 	"symphony/internal/symphony"
 )
+
+// worktreeSnapshotInterval is how often the daemon-side
+// WorktreeSnapshotter walks workspaceDir and writes a JSONL line per
+// repo. Five minutes is the resolution issue #154's tasks comment
+// committed to as a baseline; tighter than that is more noise than
+// signal because the snapshotter only catches state, not events.
+const worktreeSnapshotInterval = 5 * time.Minute
 
 func daemonCmd() *cobra.Command {
 	return &cobra.Command{
@@ -115,6 +123,13 @@ func daemonCmd() *cobra.Command {
 				slog.WarnContext(ctx, "token socket disabled", "err", err)
 			}
 
+			// #154 Layer 0: snapshot every <workspace>/<repo> every 5 min
+			// to a JSONL so a future "when did this worktree go orphan?"
+			// query can be answered without inotify/fanotify/auditd. The
+			// goroutine is best-effort — a failure to mkdir the log dir
+			// logs WARN and the daemon keeps running without snapshots.
+			snapshotDone := startWorktreeSnapshotter(ctx, cmd, home, cfg.ResolveWorkspaceDir(home))
+
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.ProjectID, cfg.PollInterval)
 			runErr := poller.Run(ctx)
 			if botDone != nil {
@@ -123,9 +138,34 @@ func daemonCmd() *cobra.Command {
 			if socketDone != nil {
 				<-socketDone
 			}
+			if snapshotDone != nil {
+				<-snapshotDone
+			}
 			return runErr
 		},
 	}
+}
+
+// startWorktreeSnapshotter spins up the periodic snapshotter (#154 Layer
+// 0). It runs even when the bot is disabled because the flow runner
+// creates and mutates worktrees too, so the resulting JSONL must record
+// state regardless of which subsystem drives it. Returns a channel that
+// closes once the goroutine exits (ctx cancellation triggers shutdown).
+// On configuration failure (zero interval is not possible here, but
+// future overrides could break) the helper returns nil so daemon
+// shutdown does not block on a channel that never closes.
+func startWorktreeSnapshotter(ctx context.Context, cmd *cobra.Command, home, workspaceDir string) <-chan struct{} {
+	logFile := filepath.Join(home, ".config", "symphony", "logs", "worktree-snapshots.jsonl")
+	snap := bot.NewWorktreeSnapshotter(workspaceDir, logFile, worktreeSnapshotInterval)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := snap.Run(ctx); err != nil {
+			slog.WarnContext(ctx, "worktree snapshotter ended with error", "err", err)
+		}
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony worktree snapshotter started (interval=%s, log=%s)\n", worktreeSnapshotInterval, logFile)
+	return done
 }
 
 // startTokenSocket spins up the daemon-side Unix socket server that hands
