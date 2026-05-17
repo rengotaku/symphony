@@ -1,4 +1,4 @@
-.PHONY: install build build-frontend run genqlient lint lint-frontend test test-frontend test-cov test-cov-check check ci clean help install-sandbox sandbox-check
+.PHONY: install build build-frontend run genqlient lint lint-frontend format-check test test-frontend test-cov test-cov-check check ci clean help install-sandbox sandbox-check
 
 SANDBOX_SRC := sandbox
 SANDBOX_DST := $(HOME)/.config/symphony/sandbox
@@ -44,6 +44,10 @@ lint:
 lint-frontend:
 	cd $(FRONTEND_DIR) && npm run lint
 
+## format-check: Check frontend formatting with prettier
+format-check:
+	cd $(FRONTEND_DIR) && npm run format:check
+
 GO_PKGS := $(shell go list ./... | grep -v '$(FRONTEND_DIR)/')
 
 ## test: Run Go tests
@@ -69,8 +73,8 @@ test-cov-check: test-cov
 ## check: Run lint + test
 check: lint test
 
-## ci: Run lint + test with coverage threshold check
-ci: lint test-cov-check
+## ci: Run lint + test with coverage threshold check + frontend lint and format check
+ci: lint test-cov-check lint-frontend format-check
 
 ## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist} to ~/.config/symphony/sandbox/
 install-sandbox:
