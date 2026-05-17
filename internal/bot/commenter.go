@@ -264,6 +264,11 @@ func (c *IssueResponseClient) reactionEndpoint(ev MentionEvent, allowIssueConver
 	case SourceKindPRReviewLine:
 		return fmt.Sprintf("%s/repos/%s/pulls/comments/%d/reactions",
 			c.baseURL, source.NameWithOwner, ev.CommentID), source, true
+	case SourceKindPRReviewBody:
+		// Reaction on a review submission goes to the review-level reactions
+		// endpoint. source.Number is the PR number; ev.CommentID is the review ID.
+		return fmt.Sprintf("%s/repos/%s/pulls/%d/reviews/%d/reactions",
+			c.baseURL, source.NameWithOwner, source.Number, ev.CommentID), source, true
 	case SourceKindIssueConversation:
 		if !allowIssueConversation {
 			return "", ThreadKey{}, false

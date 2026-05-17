@@ -358,6 +358,11 @@ const (
 	SourceKindIssueConversation SourceKind = "issue_conversation"
 	SourceKindPRConversation    SourceKind = "pr_conversation"
 	SourceKindPRReviewLine      SourceKind = "pr_review_line"
+	// SourceKindPRReviewBody is a review submission body posted via
+	// /repos/{o}/{r}/pulls/{n}/reviews (the "Review changes" submit form in
+	// the GitHub UI). Reply goes to /issues/{n}/comments (PR conversation);
+	// reaction goes to /pulls/{n}/reviews/{review_id}/reactions.
+	SourceKindPRReviewBody SourceKind = "pr_review_body"
 )
 
 // ReviewLineContext carries the diff-anchored fields of a PR review-line

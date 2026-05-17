@@ -277,7 +277,10 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// uses last_seen_status in bot_threads; re-generation triggers on Discussion
 	// → Tasks status transition.
 	tasksRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource)
-	started, done := bot.StartWithTasksDispatcher(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner)
+	// #137: enable PR review submission body polling. The same CommentClient
+	// that drives /issues/comments and /pulls/comments also implements
+	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
+	started, done := bot.StartWithPRReviewBody(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments)
 	if !started {
 		return nil, nil
 	}
