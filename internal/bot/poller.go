@@ -91,6 +91,9 @@ type PRReviewCommenter interface {
 //
 // firstThingDispatcher is added by #124: when non-nil the poller dispatches
 // First thing verification runs for items whose Status is First thing.
+// tasksDispatcher is added by #145: when non-nil the poller dispatches Tasks
+// breakdown runs for items whose Status is Tasks, and records observed statuses
+// for non-Tasks items to enable Discussion → Tasks re-entry detection.
 type Poller struct {
 	client               ProjectClient
 	cfg                  *config.Config
@@ -101,6 +104,7 @@ type Poller struct {
 	prReviewComments     PRReviewCommenter
 	prParentCache        map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
 	firstThingDispatcher FirstThingDispatcher
+	tasksDispatcher      TasksDispatcher
 	// Worker pool for concurrent mention dispatch (#138).
 	// workerSem is a counting semaphore: its capacity = BotMaxConcurrentRuns.
 	// inFlightWg tracks all in-flight sink.Handle calls globally so Run() can
@@ -152,23 +156,34 @@ func (p *Poller) WithFirstThingDispatcher(d FirstThingDispatcher) *Poller {
 	return p
 }
 
-// Poll fetches the current Backlog, In Review, Failed, First thing, and
+// WithTasksDispatcher wires the Tasks breakdown runner (#145). When non-nil
+// the poller dispatches a breakdown run for every item in Tasks status and
+// records observed statuses for non-Tasks items to support re-entry detection.
+func (p *Poller) WithTasksDispatcher(d TasksDispatcher) *Poller {
+	p.tasksDispatcher = d
+	return p
+}
+
+// Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, and
 // Discussion items.
 //
 // Per parent #12 Decision Log #2 the bot scope is limited to those statuses,
 // so Poll passes all option IDs to the GraphQL layer rather than fetching
-// everything and post-filtering. First thing items (#124) are included so the
-// poller can dispatch verification runs while also routing @-mentions to the
-// mention dispatcher. Discussion items (#136) are Backlog-equivalent: they
-// participate in comment polling and worktree Q&A with no additional
-// special handling. Items whose content has no repo/number coordinates
-// (DraftIssue or unexpected schema rows) are dropped defensively.
+// everything and post-filtering. First thing items (#124) are dispatched for
+// verification and excluded from comment-polling scope. Tasks items (#145) are
+// dispatched for breakdown generation. Discussion items are fetched so their
+// observed status can be recorded for Discussion → Tasks re-entry detection;
+// they also participate in the comment-polling scope so clarification mentions
+// are dispatched. Items whose content has no repo/number coordinates (DraftIssue
+// or unexpected schema rows) are dropped defensively.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
-	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID,
+	filter := nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		p.cfg.StatusFirstThingID, p.cfg.StatusDiscussionID)
+		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
+	)
+	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, filter...)
 	if err != nil {
-		return nil, fmt.Errorf("fetch backlog/in-review/failed/first-thing/discussion items: %w", err)
+		return nil, fmt.Errorf("fetch items: %w", err)
 	}
 
 	out := make([]Item, 0, len(raw))
@@ -304,22 +319,29 @@ func (p *Poller) tick(ctx context.Context) error {
 	}
 	slog.DebugContext(ctx, "bot poll fetched items", "count", len(items))
 
-	// Dispatch First thing verification for items awaiting initial analysis.
-	// First thing items are also included in the comment polling scope below so
-	// @-mentions on those issues reach the mention dispatcher — the automatic
-	// verification and human-driven Q&A are parallel paths sharing the same
-	// worktree. Discussion items are fully equivalent to Backlog for Q&A.
+	// Dispatch First thing verification (#124/#136). First thing items remain
+	// in the comment-polling scope below so @-mentions still reach the mention
+	// dispatcher (verification and Q&A share the same worktree).
 	p.processFirstThingItems(ctx, filterFirstThing(items, p.cfg.StatusFirstThingID))
 
+	// Separate Tasks items (#145). Tasks items get a breakdown run and are
+	// excluded from the comment-polling scope so mention connections do not
+	// reach the regular dispatcher while a breakdown is being generated.
+	// RecordStatus is called for non-Tasks items so Discussion → Tasks
+	// re-entry is detected correctly on the next Tasks tick.
+	tasksItems, commentItems := partitionTasks(items, p.cfg.StatusTasksID)
+	p.processTasksItems(ctx, tasksItems)
+	p.recordNonTasksStatus(ctx, commentItems)
+
 	if !p.commentPollingEnabled() {
-		for _, it := range items {
+		for _, it := range commentItems {
 			slog.DebugContext(ctx, "bot item", "thread", it.Thread.String(), "status", it.StatusOptionID, "url", it.URL)
 		}
 		return nil
 	}
 
 	p.initWorkerPool()
-	scope, repos := buildScope(items)
+	scope, repos := buildScope(commentItems)
 
 	// tickWg tracks every Handle goroutine launched in this tick across all
 	// repos. Cursor advances are deferred until after tickWg.Wait() so the
@@ -376,6 +398,50 @@ func (p *Poller) processFirstThingItems(ctx context.Context, items []Item) {
 			"thread", it.Thread.String(), "item", it.ProjectItemID)
 		if err := p.firstThingDispatcher.Dispatch(ctx, it); err != nil {
 			slog.WarnContext(ctx, "bot poller: first thing dispatch failed",
+				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
+		}
+	}
+}
+
+// partitionTasks splits items into Tasks items and all others.
+func partitionTasks(items []Item, tasksID string) (tasks, others []Item) {
+	for _, it := range items {
+		if it.StatusOptionID == tasksID {
+			tasks = append(tasks, it)
+		} else {
+			others = append(others, it)
+		}
+	}
+	return tasks, others
+}
+
+// processTasksItems dispatches Tasks breakdown runs for each item in Tasks
+// status. Errors are logged at warn level so one failing item does not block
+// the rest.
+func (p *Poller) processTasksItems(ctx context.Context, items []Item) {
+	if p.tasksDispatcher == nil || len(items) == 0 {
+		return
+	}
+	for _, it := range items {
+		slog.InfoContext(ctx, "bot poller: dispatching tasks breakdown",
+			"thread", it.Thread.String(), "item", it.ProjectItemID)
+		if err := p.tasksDispatcher.Dispatch(ctx, it); err != nil {
+			slog.WarnContext(ctx, "bot poller: tasks dispatch failed",
+				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
+		}
+	}
+}
+
+// recordNonTasksStatus calls RecordStatus for every item NOT in Tasks status
+// so the Tasks runner can detect Discussion → Tasks re-entry on the next tick.
+// Errors are logged at warn level to avoid blocking comment polling.
+func (p *Poller) recordNonTasksStatus(ctx context.Context, items []Item) {
+	if p.tasksDispatcher == nil {
+		return
+	}
+	for _, it := range items {
+		if err := p.tasksDispatcher.RecordStatus(ctx, it); err != nil {
+			slog.WarnContext(ctx, "bot poller: tasks record status failed",
 				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
 		}
 	}
@@ -829,6 +895,14 @@ func StartWithCommentsAndPR(ctx context.Context, client ProjectClient, cfg *conf
 // non-nil the poller triggers a verification run for every item in First thing
 // status. Pass nil to keep the pre-#124 behaviour.
 func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher) (started bool, done <-chan struct{}) {
+	return StartWithTasksDispatcher(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, nil)
+}
+
+// StartWithTasksDispatcher is the full-featured variant of StartFull that also
+// wires the Tasks breakdown dispatcher (#145). When tasksDispatcher is non-nil
+// the poller generates task breakdowns for items in Tasks status and records
+// observed statuses for non-Tasks items to enable re-entry detection.
+func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -842,10 +916,25 @@ func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, re
 	if ftDispatcher != nil {
 		p.WithFirstThingDispatcher(ftDispatcher)
 	}
+	if tasksDispatcher != nil {
+		p.WithTasksDispatcher(tasksDispatcher)
+	}
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
 		_ = p.Run(ctx)
 	}()
 	return true, exited
+}
+
+// nonEmpty returns only the non-empty strings from vals. Used to build the
+// FetchItems filter so unconfigured optional status IDs don't pollute the query.
+func nonEmpty(vals ...string) []string {
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

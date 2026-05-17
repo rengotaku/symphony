@@ -1,0 +1,337 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/google/uuid"
+
+	"symphony/internal/config"
+	"symphony/internal/metrics"
+	"symphony/internal/runner"
+)
+
+// TasksDispatcher dispatches Tasks generation runs for Project v2 items and
+// records observed statuses for non-Tasks items so Discussion → Tasks
+// re-entry triggers re-generation (#145).
+type TasksDispatcher interface {
+	// Dispatch processes a Tasks-status item: generates a task breakdown
+	// comment on first/re-entry, or silent-skips on subsequent ticks.
+	Dispatch(ctx context.Context, item Item) error
+	// RecordStatus updates the observed status for a non-Tasks item so that
+	// a future Discussion → Tasks transition is correctly detected. Called
+	// by the poller for every item NOT in Tasks status.
+	RecordStatus(ctx context.Context, item Item) error
+}
+
+// tasksKind is the issue_kind value stored in the metrics table for Tasks runs.
+const tasksKind = "tasks"
+
+// tasksCommentHeader is the fixed prefix on every Tasks breakdown comment.
+const tasksCommentHeader = "📋 Tasks 自動生成"
+
+// TasksStore is the DB interface the Tasks runner needs for thread-level state.
+// An interface keeps the dependency injectable for tests.
+type TasksStore interface {
+	// GetTasksState returns last_seen_status and tasks_comment_id for a thread.
+	// Returns ("", 0, nil) when the row does not exist.
+	GetTasksState(ctx context.Context, key ThreadKey) (lastSeenStatus string, tasksCommentID int64, err error)
+	// SetLastSeenStatus updates only last_seen_status for a thread.
+	SetLastSeenStatus(ctx context.Context, key ThreadKey, status string) error
+	// SetTasksState updates both last_seen_status and tasks_comment_id.
+	SetTasksState(ctx context.Context, key ThreadKey, lastSeenStatus string, tasksCommentID int64) error
+}
+
+// TasksMetrics records one metrics row per Tasks run. Keeping it separate from
+// TasksStore lets the caller provide ThreadStore and metrics.Store independently.
+type TasksMetrics interface {
+	Insert(ctx context.Context, row metrics.Row) error
+}
+
+// TasksCommentPoster extends CommentPoster with PostGetID so the Tasks runner
+// can retrieve the GitHub comment ID for storage in bot_threads.
+type TasksCommentPoster interface {
+	CommentPoster
+	PostGetID(ctx context.Context, thread ThreadKey, body string) (int64, error)
+}
+
+// TasksStateReader is the subset of ThreadStore the Dispatcher uses to look
+// up tasks_comment_id for injecting the Tasks comment URL as
+// --append-system-prompt on In Progress mentions (#145).
+type TasksStateReader interface {
+	GetTasksCommentID(ctx context.Context, key ThreadKey) (int64, error)
+}
+
+// TasksRunner implements TasksDispatcher. It:
+//  1. Compares current status with last_seen_status to decide generate vs skip.
+//  2. Fetches the issue body from GitHub REST API.
+//  3. Runs Claude in QA (non-streaming) mode via runner.RunBot.
+//  4. Posts the result comment and stores the GitHub comment ID.
+//  5. Records the run in the metrics table.
+type TasksRunner struct {
+	cfg          *config.Config
+	home         string
+	logDir       string
+	hc           *http.Client
+	store        TasksStore
+	metricsStore TasksMetrics
+	poster       TasksCommentPoster
+	tokenSource  InstallationTokenSource
+
+	newSessionID func() string
+	runFn        func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
+}
+
+// NewTasksRunner creates a TasksRunner.
+func NewTasksRunner(
+	cfg *config.Config,
+	home string,
+	store TasksStore,
+	metricsStore TasksMetrics,
+	poster TasksCommentPoster,
+	tokenSource InstallationTokenSource,
+) *TasksRunner {
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	return &TasksRunner{
+		cfg:          cfg,
+		home:         home,
+		logDir:       filepath.Join(home, ".config", "symphony", "logs", "tasks"),
+		hc:           hc,
+		store:        store,
+		metricsStore: metricsStore,
+		poster:       poster,
+		tokenSource:  tokenSource,
+		newSessionID: uuid.NewString,
+	}
+}
+
+// WithRunFn overrides the underlying runner.RunBot call for tests.
+func (r *TasksRunner) WithRunFn(fn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)) *TasksRunner {
+	r.runFn = fn
+	return r
+}
+
+// Dispatch implements TasksDispatcher for Tasks-status items.
+//
+// Re-entry detection (#145 案 P): last_seen_status is compared with the
+// current Tasks status ID. When they match the item has been in Tasks since
+// the previous tick → silent skip. When they differ the item just entered
+// Tasks → generate. RecordStatus keeps last_seen_status current during
+// Discussion (and other non-Tasks) periods so Discussion → Tasks transitions
+// are correctly detected.
+func (r *TasksRunner) Dispatch(ctx context.Context, item Item) error {
+	owner, repo, ok := splitNameWithOwner(item.Thread.NameWithOwner)
+	if !ok {
+		return fmt.Errorf("tasks: invalid NameWithOwner %q", item.Thread.NameWithOwner)
+	}
+
+	lastSeenStatus, _, err := r.store.GetTasksState(ctx, item.Thread)
+	if err != nil {
+		return fmt.Errorf("tasks: get tasks state: %w", err)
+	}
+
+	// Silent skip: item was already in Tasks on the previous tick.
+	if lastSeenStatus == r.cfg.StatusTasksID {
+		slog.InfoContext(ctx, "tasks: already in Tasks on previous tick, skipping",
+			"item", item.ProjectItemID, "thread", item.Thread.String())
+		return nil
+	}
+
+	slog.InfoContext(ctx, "tasks: generating task breakdown",
+		"item", item.ProjectItemID,
+		"thread", item.Thread.String(),
+		"last_seen_status", lastSeenStatus,
+	)
+
+	issuePayload, err := r.fetchIssue(ctx, owner, repo, item.Thread.Number)
+	if err != nil {
+		slog.WarnContext(ctx, "tasks: issue fetch failed, using project item title",
+			"item", item.ProjectItemID, "error", err)
+		issuePayload = &ghIssuePayload{
+			Number: item.Thread.Number,
+			Title:  item.Title,
+		}
+	}
+
+	input := runner.TasksInput{
+		IssueOwner:  owner,
+		IssueRepo:   repo,
+		IssueNumber: item.Thread.Number,
+		IssueTitle:  item.Title,
+		IssueBody:   issuePayload.Body,
+	}
+
+	return r.runBreakdown(ctx, item, input)
+}
+
+// RecordStatus implements TasksDispatcher for non-Tasks items. It updates
+// last_seen_status to the item's current status so Discussion → Tasks
+// transitions are detected on the next Tasks tick.
+func (r *TasksRunner) RecordStatus(ctx context.Context, item Item) error {
+	if err := r.store.SetLastSeenStatus(ctx, item.Thread, item.StatusOptionID); err != nil {
+		return fmt.Errorf("tasks: record status: %w", err)
+	}
+	return nil
+}
+
+// runBreakdown executes Claude and posts the task breakdown comment.
+func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.TasksInput) error {
+	if r.runFn == nil {
+		r.runFn = runner.RunBot
+	}
+
+	owner, repo, _ := splitNameWithOwner(item.Thread.NameWithOwner)
+	issueURL := fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, item.Thread.Number)
+
+	prompt := runner.BuildTasksPrompt(input)
+
+	workDir := filepath.Join(r.home, ".config", "symphony", "tasks", safeFilename(item.Thread.String()))
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return r.postError(ctx, item, fmt.Errorf("mkdir work dir: %w", err))
+	}
+	projectsDir, err := EnsureClaudeProjectsDir(r.home, workDir)
+	if err != nil {
+		return r.postError(ctx, item, fmt.Errorf("ensure projects dir: %w", err))
+	}
+
+	if r.tokenSource == nil {
+		return r.postError(ctx, item, fmt.Errorf("no installation token source configured"))
+	}
+	installToken, mintErr := r.tokenSource.InstallationTokenWithMinTTL(ctx, 10*time.Minute)
+	if mintErr != nil {
+		return r.postError(ctx, item, fmt.Errorf("mint installation token: %w", mintErr))
+	}
+
+	sessionID := r.newSessionID()
+	logPath := filepath.Join(r.logDir, fmt.Sprintf("tasks-%s-%d.log",
+		safeFilename(item.Thread.String()), time.Now().Unix()))
+
+	const tasksModelAlias = "opus"
+	resolvedModel := runner.ResolveModel(r.cfg, tasksModelAlias)
+
+	progressMsg := fmt.Sprintf("🔄 Tasks 自動生成を開始しました (model: %s)。完了までしばらくお待ちください。", resolvedModel)
+	if progressErr := r.poster.Post(ctx, item.Thread, progressMsg); progressErr != nil {
+		slog.WarnContext(ctx, "tasks: progress comment post failed",
+			"item", item.ProjectItemID, "error", progressErr)
+	}
+
+	startedAt := time.Now()
+	res, runErr := r.runFn(ctx, runner.BotRunOptions{
+		Cfg:               r.cfg,
+		Home:              r.home,
+		WorktreePath:      workDir,
+		ClaudeProjectsDir: projectsDir,
+		SessionID:         sessionID,
+		Resume:            false,
+		Prompt:            prompt,
+		LogPath:           logPath,
+		Timeout:           DefaultBotTimeout,
+		InstallationToken: installToken,
+		ModelAlias:        tasksModelAlias,
+	})
+	finishedAt := time.Now()
+
+	status := "success"
+	if runErr != nil {
+		status = "error"
+	}
+	_ = r.metricsStore.Insert(ctx, metrics.Row{
+		ItemID:       item.ProjectItemID,
+		IssueURL:     issueURL,
+		Repo:         item.Thread.NameWithOwner,
+		IssueKind:    tasksKind,
+		Model:        resolvedModel,
+		InputTokens:  res.InputTokens,
+		OutputTokens: res.OutputTokens,
+		DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
+		ExitCode:     res.ExitCode,
+		Status:       status,
+		StartedAt:    startedAt.Format(time.RFC3339),
+		FinishedAt:   finishedAt.Format(time.RFC3339),
+		Attempt:      1,
+	})
+
+	if runErr != nil {
+		return r.postError(ctx, item, runErr)
+	}
+
+	if leakErr := AssertNoLeak(res.Reply); leakErr != nil {
+		slog.WarnContext(ctx, "tasks: reply failed leak guard",
+			"item", item.ProjectItemID, "error", leakErr)
+		return r.postError(ctx, item, leakErr)
+	}
+
+	var commentBody string
+	if res.Reply == "" {
+		commentBody = fmt.Sprintf("%s (model: %s)\n\nタスクリストを生成できませんでした。issue 本文を確認のうえ手動で作成してください。",
+			tasksCommentHeader, resolvedModel)
+	} else {
+		commentBody = fmt.Sprintf("%s (model: %s)\n\n%s",
+			tasksCommentHeader, resolvedModel, res.Reply)
+	}
+
+	commentID, postErr := r.poster.PostGetID(ctx, item.Thread, commentBody)
+	if postErr != nil {
+		slog.WarnContext(ctx, "tasks: comment post failed",
+			"item", item.ProjectItemID, "error", postErr)
+		return fmt.Errorf("post tasks comment: %w", postErr)
+	}
+
+	if storeErr := r.store.SetTasksState(ctx, item.Thread, r.cfg.StatusTasksID, commentID); storeErr != nil {
+		slog.WarnContext(ctx, "tasks: failed to store tasks state",
+			"item", item.ProjectItemID, "comment_id", commentID, "error", storeErr)
+	}
+
+	slog.InfoContext(ctx, "tasks: breakdown complete",
+		"item", item.ProjectItemID,
+		"thread", item.Thread.String(),
+		"comment_id", commentID,
+		"input_tokens", res.InputTokens,
+		"output_tokens", res.OutputTokens,
+	)
+	return nil
+}
+
+// postError posts an error comment to the issue and returns the original error.
+func (r *TasksRunner) postError(ctx context.Context, item Item, cause error) error {
+	body := fmt.Sprintf("⚠️ Tasks 生成中にエラー (cause: %s)。Status は Tasks のままです。手動で確認のうえ Ready に進めてください。", cause)
+	if postErr := r.poster.Post(ctx, item.Thread, body); postErr != nil {
+		slog.WarnContext(ctx, "tasks: error comment post failed",
+			"item", item.ProjectItemID, "error", postErr)
+	}
+	return cause
+}
+
+// fetchIssue retrieves title/body for one GitHub issue. Reuses the same HTTP
+// client and response type as FirstThingRunner.
+func (r *TasksRunner) fetchIssue(ctx context.Context, owner, repo string, number int) (*ghIssuePayload, error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := r.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch issue: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub API %d for %s/%s#%d", resp.StatusCode, owner, repo, number)
+	}
+
+	var payload ghIssuePayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode issue: %w", err)
+	}
+	return &payload, nil
+}

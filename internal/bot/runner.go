@@ -41,6 +41,11 @@ type BotRunInput struct {
 	// falls back to cfg.BotModels["sonnet"]. #55 keeps this propagation
 	// unidirectional: nothing on the bot/runner side rewrites the field.
 	ModelAlias string
+
+	// AppendSystemPrompt is passed as `--append-system-prompt` to claude when
+	// non-empty. The dispatcher populates this with the Tasks comment URL (#145)
+	// so In Progress runs have the task breakdown in their system context.
+	AppendSystemPrompt string
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
@@ -209,23 +214,24 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 	gitAuthorName, gitAuthorEmail := botGitIdentity(r.cfg.BotName)
 
 	res, err := r.runFn(ctx, runner.BotRunOptions{
-		Cfg:               r.cfg,
-		Home:              r.home,
-		WorktreePath:      in.WorktreePath,
-		ClaudeProjectsDir: projectsDir,
-		SessionID:         in.SessionID,
-		Resume:            in.IsResume,
-		Prompt:            in.Prompt,
-		LogPath:           logPath,
-		Timeout:           timeout,
-		Streaming:         in.Streaming,
-		ModelAlias:        in.ModelAlias,
-		ActionLogPath:     actionLogPath,
-		NoActionFlagPath:  noActionFlagPath,
-		EventsLogPath:     eventsLogPath,
-		InstallationToken: installToken,
-		GitAuthorName:     gitAuthorName,
-		GitAuthorEmail:    gitAuthorEmail,
+		Cfg:                r.cfg,
+		Home:               r.home,
+		WorktreePath:       in.WorktreePath,
+		ClaudeProjectsDir:  projectsDir,
+		SessionID:          in.SessionID,
+		Resume:             in.IsResume,
+		Prompt:             in.Prompt,
+		LogPath:            logPath,
+		Timeout:            timeout,
+		Streaming:          in.Streaming,
+		ModelAlias:         in.ModelAlias,
+		ActionLogPath:      actionLogPath,
+		NoActionFlagPath:   noActionFlagPath,
+		EventsLogPath:      eventsLogPath,
+		InstallationToken:  installToken,
+		GitAuthorName:      gitAuthorName,
+		GitAuthorEmail:     gitAuthorEmail,
+		AppendSystemPrompt: in.AppendSystemPrompt,
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,

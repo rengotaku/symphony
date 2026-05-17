@@ -245,18 +245,19 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir)
 	worktreeResolver := bot.NewWorktreeResolver(worktreeMgr)
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
-		Sessions:    bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
-		Worktrees:   worktreeResolver,
-		Runner:      bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
-		Poster:      poster,
-		Reactor:     poster,
-		Guard:       threads,
-		TokenSource: tokenSource,
-		Throttle:    bot.ThrottleFromConfig(cfg),
-		CostCap:     bot.CostCapFromConfig(cfg),
-		Throttles:   bot.ThrottlesByMode(cfg),
-		CostCaps:    bot.CostCapsByMode(cfg),
-		BotName:     cfg.BotName,
+		Sessions:         bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
+		Worktrees:        worktreeResolver,
+		Runner:           bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
+		Poster:           poster,
+		Reactor:          poster,
+		Guard:            threads,
+		TokenSource:      tokenSource,
+		Throttle:         bot.ThrottleFromConfig(cfg),
+		CostCap:          bot.CostCapFromConfig(cfg),
+		Throttles:        bot.ThrottlesByMode(cfg),
+		CostCaps:         bot.CostCapsByMode(cfg),
+		BotName:          cfg.BotName,
+		TasksStateReader: threads,
 	})
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
@@ -270,7 +271,13 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// re-flips are capped at one verification run. The shared worktreeResolver
 	// ensures verification and subsequent @-mention Q&A use the same worktree.
 	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource, worktreeResolver)
-	started, done := bot.StartFull(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner)
+
+	// #145: Tasks breakdown runner. Uses the classic token for GitHub REST reads
+	// and the App installation token for the Claude sandbox. Re-entry detection
+	// uses last_seen_status in bot_threads; re-generation triggers on Discussion
+	// → Tasks status transition.
+	tasksRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource)
+	started, done := bot.StartWithTasksDispatcher(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner)
 	if !started {
 		return nil, nil
 	}
