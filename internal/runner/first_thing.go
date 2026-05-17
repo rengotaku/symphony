@@ -5,6 +5,7 @@
 package runner
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
 )
@@ -43,17 +44,22 @@ type FirstThingInput struct {
 // QA mode budget (~5-10k input).
 const firstThingMaxBodyBytes = 6000
 
+//go:embed first_thing_prompt.md
+var firstThingPromptTemplate string
+
 // BuildFirstThingPrompt constructs the Claude prompt for a First thing
-// verification run. The prompt asks Claude to identify ambiguities, design
-// risks, and scope conflicts with completed sibling sub-issues.
+// verification run. The prompt asks Claude to identify specification-level
+// decision points that a human must decide before implementation can proceed.
 func BuildFirstThingPrompt(in FirstThingInput) string {
 	var b strings.Builder
 
-	b.WriteString("以下のissueについて、実装着手前に確認しておくべき **不明点 / 矛盾 / 設計上の見落とし** があれば指摘してください。")
+	b.WriteString("このissueの実装に着手する前に、**人が決断しなければ実装を進められない仕様レベルの選択肢**を列挙してください。\n")
 	if len(in.DoneSiblings) > 0 {
-		b.WriteString("完了済み兄弟 sub-issue がある場合、それらの DoD / 「やってはいけないこと」と本 issue のスコープがずれていないかも確認してください。")
+		b.WriteString("完了済み兄弟 sub-issue がある場合、それらの DoD / 「やってはいけないこと」と本 issue のスコープがずれていないかも確認してください。\n")
 	}
-	b.WriteString("応答は (1)(2)(3) 形式の箇条書きで、3-7 件、各 50-150 字。不明点がなければ「不明点は検出されませんでした」と一行で返してください。\n\n")
+	b.WriteString("\n")
+	b.WriteString(firstThingPromptTemplate)
+	b.WriteString("\n")
 
 	fmt.Fprintf(&b, "## 対象 issue: %s/%s#%d %s\n\n", in.IssueOwner, in.IssueRepo, in.IssueNumber, in.IssueTitle)
 	b.WriteString("### 本文\n\n")

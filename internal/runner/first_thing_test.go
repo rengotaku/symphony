@@ -23,7 +23,12 @@ func TestBuildFirstThingPrompt_StandaloneIssue(t *testing.T) {
 	assert.Contains(t, prompt, "This issue describes the auth module implementation.")
 	assert.NotContains(t, prompt, "親 issue")
 	assert.NotContains(t, prompt, "兄弟 sub-issue")
-	assert.Contains(t, prompt, "不明点 / 矛盾 / 設計上の見落とし")
+	// new decision-point format
+	assert.Contains(t, prompt, "仕様レベルの選択肢")
+	assert.Contains(t, prompt, "【決断ポイント】")
+	assert.Contains(t, prompt, "選択肢:")
+	assert.Contains(t, prompt, "無効とみなされます")
+	assert.Contains(t, prompt, "仕様判断ポイントは検出されませんでした")
 	// standalone issue prompt does not mention sibling check
 	assert.NotContains(t, prompt, "完了済み兄弟 sub-issue がある場合")
 }
@@ -71,7 +76,7 @@ func TestBuildFirstThingPrompt_SubIssueWithParentAndSiblings(t *testing.T) {
 	assert.Contains(t, prompt, "Sub: implement logout")
 	assert.Contains(t, prompt, "Do not modify the session cookie name.")
 
-	// Sibling check instruction included
+	// Sibling check instruction included when siblings present
 	assert.Contains(t, prompt, "完了済み兄弟 sub-issue がある場合")
 }
 
@@ -95,9 +100,9 @@ func TestBuildFirstThingPrompt_SubIssueNoSiblings(t *testing.T) {
 	prompt := BuildFirstThingPrompt(in)
 
 	assert.Contains(t, prompt, "親 issue")
-	// No sibling section
+	// No sibling section when DoneSiblings is empty
 	assert.NotContains(t, prompt, "兄弟 sub-issue (1/")
-	// No sibling check instruction since DoneSiblings is empty
+	// No sibling check instruction when DoneSiblings is empty
 	assert.NotContains(t, prompt, "完了済み兄弟 sub-issue がある場合")
 }
 
@@ -128,6 +133,68 @@ func TestBuildFirstThingPrompt_EmptyBody(t *testing.T) {
 	prompt := BuildFirstThingPrompt(in)
 	assert.Contains(t, prompt, "o/r#99")
 	assert.NotContains(t, prompt, "以下省略")
+}
+
+func TestBuildFirstThingPrompt_ContainsDecisionPointTemplate(t *testing.T) {
+	in := FirstThingInput{
+		IssueOwner:  "owner",
+		IssueRepo:   "repo",
+		IssueNumber: 1,
+		IssueTitle:  "Some feature",
+		IssueBody:   "Feature body.",
+	}
+	prompt := BuildFirstThingPrompt(in)
+
+	// Decision-point template markers must be present.
+	assert.Contains(t, prompt, "【決断ポイント】")
+	assert.Contains(t, prompt, "選択肢:")
+	assert.Contains(t, prompt, "推奨:")
+	// No-finding sentinel must appear in instructions.
+	assert.Contains(t, prompt, "仕様判断ポイントは検出されませんでした")
+	// Few-shot bad example present.
+	assert.Contains(t, prompt, "悪い例")
+	// Few-shot good example present.
+	assert.Contains(t, prompt, "良い例")
+}
+
+func TestBuildFirstThingPrompt_HardPenaltyWording(t *testing.T) {
+	in := FirstThingInput{
+		IssueOwner:  "owner",
+		IssueRepo:   "repo",
+		IssueNumber: 2,
+		IssueTitle:  "Another feature",
+		IssueBody:   "Body.",
+	}
+	prompt := BuildFirstThingPrompt(in)
+
+	// Hard penalty wording must appear (論点2=B).
+	assert.Contains(t, prompt, "無効とみなされます")
+}
+
+func TestBuildFirstThingPrompt_SiblingCheckAppearsOnlyWithSiblings(t *testing.T) {
+	withSiblings := FirstThingInput{
+		IssueOwner:  "owner",
+		IssueRepo:   "repo",
+		IssueNumber: 3,
+		IssueTitle:  "Sub",
+		IssueBody:   "Body.",
+		ParentIssue: &IssueRef{Owner: "owner", Repo: "repo", Number: 1, Title: "Parent", Body: "P."},
+		DoneSiblings: []IssueRef{
+			{Owner: "owner", Repo: "repo", Number: 2, Title: "Sib", Body: "S."},
+		},
+	}
+	withoutSiblings := FirstThingInput{
+		IssueOwner:  "owner",
+		IssueRepo:   "repo",
+		IssueNumber: 4,
+		IssueTitle:  "Standalone",
+		IssueBody:   "Body.",
+	}
+
+	assert.Contains(t, BuildFirstThingPrompt(withSiblings), "完了済み兄弟 sub-issue がある場合",
+		"sibling check instruction must appear when DoneSiblings is non-empty")
+	assert.NotContains(t, BuildFirstThingPrompt(withoutSiblings), "完了済み兄弟 sub-issue がある場合",
+		"sibling check instruction must not appear for standalone issues")
 }
 
 func TestTruncateFirstThingBody_NoBelowLimit(t *testing.T) {
