@@ -409,21 +409,32 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		AppendSystemPrompt: appendSystemPrompt,
 	})
 	if err != nil {
-		// #50 salvage: distinguish "claude exited cleanly but did
-		// nothing visible" from a hard failure. The former is the only
-		// shape worth retrying — every other error (timeout, exec crash,
-		// resume-of-stale-session) means the user is staring at a silent
-		// thread for reasons a second `claude -p --resume` would not
-		// help with. We bail to fallback in those cases without spending
-		// another claude turn.
-		if !errors.Is(err, runner.ErrBotRunNoAction) {
+		switch {
+		case errors.Is(err, runner.ErrClaudeAuth401):
+			// #158: 401 token refresh race recovery. Sleep inside the threadMutex
+			// (this goroutine holds it) so concurrent mentions are serialised
+			// during the cooldown (#93 invariant preserved).
+			out, err = d.auth401Retry(ctx, ev, worktreePath, sessionID, streaming, appendSystemPrompt)
+			if err != nil {
+				d.postFallback(ctx, ev, "claude run (auth 401 retry)", err)
+				return fmt.Errorf("claude run 401 retry %s: %w", ev.Thread.String(), err)
+			}
+		case !errors.Is(err, runner.ErrBotRunNoAction):
+			// #50 salvage: distinguish "claude exited cleanly but did
+			// nothing visible" from a hard failure. The former is the only
+			// shape worth retrying — every other error (timeout, exec crash,
+			// resume-of-stale-session) means the user is staring at a silent
+			// thread for reasons a second `claude -p --resume` would not
+			// help with. We bail to fallback in those cases without spending
+			// another claude turn.
 			d.postFallback(ctx, ev, "claude run", err)
 			return fmt.Errorf("claude run %s: %w", ev.Thread.String(), err)
-		}
-		out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, streaming, ev.ModelAlias)
-		if err != nil {
-			d.postFallback(ctx, ev, "claude salvage retry", err)
-			return fmt.Errorf("claude salvage retry %s: %w", ev.Thread.String(), err)
+		default:
+			out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, streaming, ev.ModelAlias)
+			if err != nil {
+				d.postFallback(ctx, ev, "claude salvage retry", err)
+				return fmt.Errorf("claude salvage retry %s: %w", ev.Thread.String(), err)
+			}
 		}
 	}
 
@@ -471,6 +482,48 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		"output_tokens", out.OutputTokens,
 	)
 	return nil
+}
+
+// auth401Cooldown is the sleep between 401 detection and the --resume retry.
+// Production uses 5 s (enough for the token refresh race to settle without
+// burning the 200k-token cache TTL). Tests override this via shortenAuth401Cooldown.
+var auth401Cooldown = 5 * time.Second
+
+// auth401Retry handles the #158 token refresh race: when the first Run returns
+// ErrClaudeAuth401, this method retries up to 2 times with --resume so the
+// new claude process re-reads ~/.claude/.credentials.json with the latest token.
+//
+// The sleep runs inside the per-thread mutex (the caller holds it via
+// Handle's defer mu.Unlock) so concurrent mentions are serialised during the
+// cooldown — keeping the #93 invariant.
+func (d *Dispatcher) auth401Retry(ctx context.Context, ev MentionEvent, worktreePath, sessionID string, streaming bool, appendSystemPrompt string) (BotRunOutput, error) {
+	const maxRetries = 2
+	var (
+		out BotRunOutput
+		err error
+	)
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		slog.WarnContext(ctx, "bot dispatch: 401 auth error, sleeping before --resume retry",
+			"thread", ev.Thread.String(),
+			"session", sessionID,
+			"retry_attempt", attempt,
+		)
+		time.Sleep(auth401Cooldown)
+		out, err = d.runner.Run(ctx, BotRunInput{
+			Thread:             ev.Thread,
+			WorktreePath:       worktreePath,
+			SessionID:          sessionID,
+			IsResume:           true,
+			Prompt:             ev.Body,
+			Streaming:          streaming,
+			ModelAlias:         ev.ModelAlias,
+			AppendSystemPrompt: appendSystemPrompt,
+		})
+		if err == nil || !errors.Is(err, runner.ErrClaudeAuth401) {
+			return out, err
+		}
+	}
+	return out, err
 }
 
 // salvageRetry runs a single `claude -p --resume <session>` retry with

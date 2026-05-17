@@ -320,6 +320,37 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	res, runErr := runClaude(ctx, r.cfg.Runner, worktreePath, prompt, logPath, debugPath, sbCfg, claudeOpts)
 	finishedAt := time.Now()
 
+	// 401 retry loop: token refresh race recovery (#158).
+	// max 2 retries; each retry sleeps 5 s then resumes the same session.
+	// Skip retry when a PR was already created to avoid re-running after
+	// a successful push that raced the token refresh.
+	const auth401RetryMax = 2
+	for auth401Retry := 0; auth401Retry < auth401RetryMax && runErr != nil && res.cause == killCauseClaudeAuth401; auth401Retry++ {
+		resumeSessionID := res.sessionID
+		if resumeSessionID == "" {
+			resumeSessionID = claudeOpts.SessionID
+		}
+		if resumeSessionID == "" {
+			slog.WarnContext(ctx, "runner: 401 detected but no session_id available for --resume, skipping retry",
+				"id", item.ID, "retry_attempt", auth401Retry+1)
+			break
+		}
+		existingPR, _ := findPRURL(ctx, item.NameWithOwner, worktreePath)
+		if existingPR != "" {
+			slog.InfoContext(ctx, "runner: 401 detected but PR already created, skipping resume retry",
+				"id", item.ID, "pr", existingPR, "retry_attempt", auth401Retry+1)
+			break
+		}
+		slog.WarnContext(ctx, "runner: 401 auth error, sleeping before --resume retry",
+			"id", item.ID, "session", resumeSessionID, "retry_attempt", auth401Retry+1)
+		time.Sleep(5 * time.Second)
+		retryLogBase := logBase + fmt.Sprintf("_auth401retry%d", auth401Retry+1)
+		retryOpts := claudeRunOptions{SessionID: resumeSessionID, Resume: true}
+		res, runErr = runClaude(ctx, r.cfg.Runner, worktreePath, prompt,
+			retryLogBase+".log", retryLogBase+"-debug.txt", sbCfg, retryOpts)
+		finishedAt = time.Now()
+	}
+
 	if runErr != nil {
 		slog.ErrorContext(ctx, "claude failed", "id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", logPath)
 		r.postFailureComment(ctx, item, res.exitCode, res.cause, res.rateLimitWaits, res.modifiedFiles, attempt)

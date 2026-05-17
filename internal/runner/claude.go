@@ -29,6 +29,7 @@ const (
 	killCauseRuntime           killCause = "runtime_error"
 	killCauseRateLimitExceeded killCause = "rate_limit_exceeded"
 	killCauseNoPR              killCause = "no_pr_created"
+	killCauseClaudeAuth401     killCause = "claude_auth_401"
 )
 
 const (
@@ -53,14 +54,17 @@ type claudeOutput struct {
 	cause          killCause       // 失敗時のみ非空
 	rateLimitWaits []rateLimitWait // 検出された rate limit イベント（failure comment 用）
 	modifiedFiles  int             // タイムアウト時点の git diff --stat ファイル数
+	sessionID      string          // type=result event の session_id (401 resume retry 用)
 }
 
 // streamEvent is a single line from `claude -p --output-format stream-json`.
 type streamEvent struct {
-	Type          string         `json:"type"`
-	IsError       bool           `json:"is_error"`
-	Message       *streamMessage `json:"message,omitempty"`
-	RateLimitInfo *rateLimitInfo `json:"rate_limit_info,omitempty"`
+	Type           string         `json:"type"`
+	IsError        bool           `json:"is_error"`
+	APIErrorStatus int            `json:"api_error_status,omitempty"`
+	SessionID      string         `json:"session_id,omitempty"`
+	Message        *streamMessage `json:"message,omitempty"`
+	RateLimitInfo  *rateLimitInfo `json:"rate_limit_info,omitempty"`
 }
 
 // streamMessage holds the assistant/user message payload of a stream-json line.
@@ -210,6 +214,8 @@ type streamingLoopResult struct {
 	modifiedFiles     int
 	heartbeatKilled   bool
 	rateLimitExceeded bool
+	claudeAuth401     bool   // type=result had is_error=true && api_error_status=401
+	sessionID         string // session_id from type=result event, for --resume retry
 }
 
 // runClaudeStreamingLoop reads stream-json events from stdoutPipe, tees them
@@ -339,9 +345,11 @@ func runClaudeStreamingLoop(
 	}()
 
 	var (
-		rawResponse    []byte
-		isError        bool
-		rateLimitWaits []rateLimitWait
+		rawResponse     []byte
+		isError         bool
+		claudeAuth401   bool
+		resultSessionID string
+		rateLimitWaits  []rateLimitWait
 	)
 
 	scanner := bufio.NewScanner(stdoutPipe)
@@ -366,6 +374,12 @@ scanLoop:
 		case "result":
 			isError = event.IsError
 			rawResponse = bytes.Clone(line) // result event contains "usage" at top level
+			if event.SessionID != "" {
+				resultSessionID = event.SessionID
+			}
+			if event.IsError && event.APIErrorStatus == 401 {
+				claudeAuth401 = true
+			}
 		case "message_start":
 			mu.Lock()
 			apiCalls++
@@ -497,6 +511,8 @@ scanLoop:
 		modifiedFiles:     lastModifiedCount,
 		heartbeatKilled:   heartbeatKilled,
 		rateLimitExceeded: rateLimitExceeded,
+		claudeAuth401:     claudeAuth401,
+		sessionID:         resultSessionID,
 	}
 	mu.Unlock()
 	return res
@@ -519,6 +535,14 @@ func finalizeClaudeRun(runErr error, sres streamingLoopResult, runnerCfg config.
 	if sres.rateLimitExceeded {
 		return claudeOutput{exitCode: 1, rawResponse: sres.rawResponse, cause: killCauseRateLimitExceeded, rateLimitWaits: sres.rateLimitWaits, modifiedFiles: sres.modifiedFiles},
 			fmt.Errorf("%s (threshold=%ds)", killCauseRateLimitExceeded, int(runnerCfg.RateLimitMaxWait.Seconds()))
+	}
+
+	// 401 check before generic runtime_error: a stale in-memory OAuth token
+	// produces is_error=true + api_error_status=401 in the type=result event.
+	// Return killCauseClaudeAuth401 so the caller can --resume with fresh credentials.
+	if sres.claudeAuth401 {
+		return claudeOutput{exitCode: 1, rawResponse: sres.rawResponse, cause: killCauseClaudeAuth401, rateLimitWaits: sres.rateLimitWaits, modifiedFiles: sres.modifiedFiles, sessionID: sres.sessionID},
+			fmt.Errorf("%s", killCauseClaudeAuth401)
 	}
 
 	if runErr != nil {

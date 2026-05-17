@@ -608,6 +608,131 @@ func (f *dispatchFakeSessionStore) UpsertSession(_ context.Context, st ThreadSta
 	return nil
 }
 
+// shortenAuth401Cooldown replaces the 5-second 401 retry cooldown with 1ms for
+// the lifetime of the test to keep the test suite fast without sacrificing the
+// correctness guarantee that the cooldown fires.
+func shortenAuth401Cooldown(t *testing.T) {
+	t.Helper()
+	orig := auth401Cooldown
+	auth401Cooldown = 1 * time.Millisecond
+	t.Cleanup(func() { auth401Cooldown = orig })
+}
+
+// TestDispatcher_ClaudeAuth401_RetriesWithResume is the DoD test for #158:
+// when the first Run returns ErrClaudeAuth401, the dispatcher must retry
+// with IsResume=true (--resume) up to 2 times before falling back. On a
+// successful retry the reply is posted and no fallback comment appears.
+func TestDispatcher_ClaudeAuth401_RetriesWithResume(t *testing.T) {
+	shortenAuth401Cooldown(t)
+	sess := &fakeSessionResolver{id: "uuid-401", isResume: true}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{
+			{},                                 // first call: 401 error
+			{Reply: "recovered!", ExitCode: 0}, // retry: success
+		},
+		seqErr: []error{
+			fmt.Errorf("%w (session=uuid-401)", runner.ErrClaudeAuth401),
+			nil,
+		},
+	}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 2, "must invoke runner twice: initial + 1 retry")
+	assert.True(t, run.inputs[1].IsResume, "retry must use --resume")
+	assert.Equal(t, "uuid-401", run.inputs[1].SessionID, "retry must preserve session_id")
+	require.Len(t, poster.posts, 1, "exactly one reply comment posted")
+	assert.Equal(t, "recovered!", poster.posts[0])
+}
+
+// TestDispatcher_ClaudeAuth401_ExhaustsRetries_PostsFallback verifies the
+// DoD: after max retries (2) the dispatcher gives up and posts the generic
+// fallback so the user is never left staring at a silent thread.
+func TestDispatcher_ClaudeAuth401_ExhaustsRetries_PostsFallback(t *testing.T) {
+	shortenAuth401Cooldown(t)
+	sess := &fakeSessionResolver{id: "uuid-401x", isResume: true}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	// 3 calls: initial + 2 retries, all returning 401
+	auth401Err := fmt.Errorf("%w (session=uuid-401x)", runner.ErrClaudeAuth401)
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{{}, {}, {}},
+		seqErr: []error{auth401Err, auth401Err, auth401Err},
+	}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err, "Handle must return error after retry exhaustion")
+	assert.Contains(t, err.Error(), "401 retry")
+
+	assert.LessOrEqual(t, len(run.inputs), 3, "at most initial + 2 retries")
+	require.Len(t, poster.posts, 1, "fallback comment must be posted")
+	assert.Contains(t, poster.posts[0], "応答生成に失敗")
+}
+
+// TestDispatcher_ClaudeAuth401_UsesResumeTrue verifies the DoD contract that
+// --resume is used (IsResume=true) for all 401 retry calls regardless of
+// whether the original call used --session-id.
+func TestDispatcher_ClaudeAuth401_UsesResumeTrue(t *testing.T) {
+	shortenAuth401Cooldown(t)
+	sess := &fakeSessionResolver{id: "uuid-fresh", isResume: false} // first-ever mention
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{
+			{},
+			{Reply: "ok"},
+		},
+		seqErr: []error{
+			fmt.Errorf("%w", runner.ErrClaudeAuth401),
+			nil,
+		},
+	}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 2)
+	assert.False(t, run.inputs[0].IsResume, "initial call may be --session-id")
+	assert.True(t, run.inputs[1].IsResume, "401 retry must always use --resume")
+}
+
+// TestDispatcher_ClaudeAuth401_IsDistinctFromSalvageRetry verifies that a
+// 401 error is NOT routed through the salvage retry path: the salvage path
+// is for ErrBotRunNoAction (empty reply with no action), while 401 is a
+// separate error class that must use the auth401Retry path.
+func TestDispatcher_ClaudeAuth401_IsDistinctFromSalvageRetry(t *testing.T) {
+	shortenAuth401Cooldown(t)
+	sess := &fakeSessionResolver{id: "uuid-dist"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{
+		seqOut: []BotRunOutput{{}, {Reply: "ok"}},
+		seqErr: []error{fmt.Errorf("%w", runner.ErrClaudeAuth401), nil},
+	}
+	poster := &fakePoster{}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, run.inputs, 2)
+	// Salvage retry uses BuildSalvageRetryPrompt; 401 retry uses ev.Body.
+	// Verify the retry prompt is NOT the salvage prompt.
+	assert.NotContains(t, run.inputs[1].Prompt,
+		"直前のターンで GitHub/git の書き込み",
+		"401 retry must NOT use the salvage prompt")
+}
+
 // TestDispatcher_ConcurrentSameThread_SecondDropped verifies the #93
 // in-process mutex: when two goroutines call Handle concurrently on the
 // same thread, the second must be silently dropped (no claude run, no

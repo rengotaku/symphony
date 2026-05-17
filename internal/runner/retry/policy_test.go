@@ -1,0 +1,46 @@
+package retry
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+// TestClassifyCause_ClaudeAuth401 is the DoD unit test: claude_auth_401 must
+// be classified as PolicyClassAuto so the scheduler retries it automatically,
+// and its cooldown must be 5 seconds (enough for the token refresh race to
+// settle without burning the 200k-token cache TTL).
+func TestClassifyCause_ClaudeAuth401(t *testing.T) {
+	p := ClassifyCause("claude_auth_401")
+	assert.Equal(t, PolicyClassAuto, p.Class,
+		"claude_auth_401 must be PolicyClassAuto so the scheduler retries automatically")
+	assert.Equal(t, 5, p.CooldownSecs,
+		"claude_auth_401 cooldown must be 5 s — enough for token refresh race to settle")
+}
+
+// TestClassifyCause_KnownAutoSentinels guards against accidental reclassification
+// of the existing auto-retry causes. Changing any of these to Mention/Infra
+// would silently stop automatic retries for those failure modes.
+func TestClassifyCause_KnownAutoSentinels(t *testing.T) {
+	autoCauses := []string{
+		"heartbeat_killed",
+		"rate_limit_exceeded",
+		"context_fetch",
+		"claude_auth_401",
+	}
+	for _, cause := range autoCauses {
+		t.Run(cause, func(t *testing.T) {
+			p := ClassifyCause(cause)
+			assert.Equal(t, PolicyClassAuto, p.Class,
+				"%q must stay PolicyClassAuto", cause)
+		})
+	}
+}
+
+// TestClassifyCause_UnknownCauseIsInfra verifies the fail-safe default:
+// an unknown cause returns PolicyClassInfra so new/misspelled causes are
+// never silently auto-retried.
+func TestClassifyCause_UnknownCauseIsInfra(t *testing.T) {
+	p := ClassifyCause("not_a_real_cause_xyz")
+	assert.Equal(t, PolicyClassInfra, p.Class)
+}
