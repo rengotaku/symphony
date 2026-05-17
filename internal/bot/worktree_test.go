@@ -626,6 +626,150 @@ func TestWorktreeManager_FindExistingWorktreeAllOrphan(t *testing.T) {
 	assert.Contains(t, err.Error(), "orphan")
 }
 
+// fakeCommentPoster captures Post calls so orphan-comment tests can
+// assert that GetOrCreate fired (or did not fire) a notification.
+type fakeCommentPoster struct {
+	calls []fakeCommentCall
+	err   error
+}
+
+type fakeCommentCall struct {
+	thread ThreadKey
+	body   string
+}
+
+func (f *fakeCommentPoster) Post(_ context.Context, thread ThreadKey, body string) error {
+	f.calls = append(f.calls, fakeCommentCall{thread: thread, body: body})
+	return f.err
+}
+
+// TestWorktreeManager_OrphanPostsComment verifies that GetOrCreate posts
+// a one-line warning to the issue thread when an orphan worktree is
+// detected, so the user sees the regeneration in their GitHub
+// notifications (not just in the Live UI).
+func TestWorktreeManager_OrphanPostsComment(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 154}
+
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	orphan := filepath.Join(repoDir, "myrepo--feat-issue-154-orphandead")
+	require.NoError(t, os.MkdirAll(orphan, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: orphan,
+		SessionID:    "stale",
+		Status:       config.StatusBacklog,
+	}
+
+	poster := &fakeCommentPoster{}
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithOrphanCommentPoster(poster).
+		WithWorktreeValidator(func(path string) bool { return path != orphan }).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			fresh := filepath.Join(repoDir, "myrepo--feat-issue-154-cafebabe")
+			require.NoError(t, os.MkdirAll(fresh, 0o700))
+			return fresh, "feat/issue-154-cafebabe", nil
+		})
+
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
+	require.NoError(t, err)
+
+	require.Len(t, poster.calls, 1, "orphan detection must trigger exactly one Post call")
+	assert.Equal(t, key, poster.calls[0].thread)
+	assert.Contains(t, poster.calls[0].body, orphan, "comment must mention the orphan path so the user can correlate")
+	assert.Contains(t, poster.calls[0].body, "再生成", "comment must explain the regeneration in JA per project language")
+}
+
+// TestWorktreeManager_OrphanCommentCooldown verifies that repeated
+// orphan events on the same thread post at most one comment per
+// cooldown window. Without this guard a thread that loses its worktree
+// would receive a comment on every subsequent mention.
+func TestWorktreeManager_OrphanCommentCooldown(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 154}
+
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	orphan := filepath.Join(repoDir, "myrepo--feat-issue-154-orphandead")
+	require.NoError(t, os.MkdirAll(orphan, 0o700))
+	resetState := func() {
+		store.state[key.String()] = ThreadState{
+			ThreadKey:    key,
+			WorktreePath: orphan,
+			SessionID:    "stale",
+			Status:       config.StatusBacklog,
+		}
+	}
+
+	poster := &fakeCommentPoster{}
+	frozen := time.Date(2026, 5, 18, 12, 0, 0, 0, time.UTC)
+	clock := frozen
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithOrphanCommentPoster(poster).
+		WithOrphanClock(func() time.Time { return clock }).
+		WithWorktreeValidator(func(path string) bool { return path != orphan }).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			fresh := filepath.Join(repoDir, fmt.Sprintf("myrepo--feat-issue-154-%d", clock.UnixNano()))
+			require.NoError(t, os.MkdirAll(fresh, 0o700))
+			return fresh, "feat/issue-154-x", nil
+		})
+
+	resetState()
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
+	require.NoError(t, err)
+
+	// Second orphan event 1 hour later — still inside the 24h cooldown.
+	resetState()
+	clock = frozen.Add(1 * time.Hour)
+	_, err = mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
+	require.NoError(t, err)
+	assert.Len(t, poster.calls, 1, "second orphan inside cooldown must NOT post")
+
+	// Past the cooldown — a third event should produce a second comment.
+	resetState()
+	clock = frozen.Add(25 * time.Hour)
+	_, err = mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
+	require.NoError(t, err)
+	assert.Len(t, poster.calls, 2, "orphan past cooldown must post again")
+}
+
+// TestWorktreeManager_OrphanCommentSkippedWhenNoPoster verifies that
+// callers (e.g. unit tests of unrelated paths) that never wire a poster
+// continue to work — the orphan code path is best-effort, not required.
+func TestWorktreeManager_OrphanCommentSkippedWhenNoPoster(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 154}
+
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	orphan := filepath.Join(repoDir, "myrepo--feat-issue-154-orphandead")
+	require.NoError(t, os.MkdirAll(orphan, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: orphan,
+		SessionID:    "stale",
+		Status:       config.StatusBacklog,
+	}
+
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(func(path string) bool { return path != orphan }).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			fresh := filepath.Join(repoDir, "myrepo--feat-issue-154-cafebabe")
+			require.NoError(t, os.MkdirAll(fresh, 0o700))
+			return fresh, "feat/issue-154-cafebabe", nil
+		})
+
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
+	require.NoError(t, err)
+}
+
 // sanitize is the test-side approximation of the worktree → suffix
 // transformation. internal/worktree replaces '/' with '-' so
 // `feat/issue-1-X` becomes `feat-issue-1-X`.

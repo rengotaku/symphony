@@ -9,10 +9,19 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"symphony/internal/config"
 	"symphony/internal/worktree"
 )
+
+// defaultOrphanCommentCooldown caps orphan-detected issue comments at one
+// per thread per 24h so repeated mentions on a broken thread do not bury
+// the issue conversation in identical warnings. The cooldown is held in
+// process memory; a daemon restart resets it (acceptable because restarts
+// are rare and the first post-restart comment is still informative).
+const defaultOrphanCommentCooldown = 24 * time.Hour
 
 // WorktreeValidator returns true when path is a working dir whose
 // `.git` file/dir still resolves to a real gitdir (i.e. the
@@ -83,6 +92,16 @@ type WorktreeManager struct {
 	ensureMain       EnsureMainFunc
 	recreateWorktree WorktreeRecreator
 	validate         WorktreeValidator
+
+	// orphanPoster posts a one-line warning to the issue thread when an
+	// orphan worktree is detected so the user sees the regeneration in
+	// their GitHub notifications, not just in the Live UI. Optional —
+	// when nil (e.g. unit tests) the manager silently skips posting.
+	orphanPoster          CommentPoster
+	orphanCommentMu       sync.Mutex
+	lastOrphanComment     map[ThreadKey]time.Time
+	orphanCommentCooldown time.Duration
+	orphanClock           func() time.Time // overridable for tests
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -90,12 +109,15 @@ type WorktreeManager struct {
 // non-default `[workspace] dir = ...` config flows through to the bot.
 func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManager {
 	return &WorktreeManager{
-		store:            store,
-		workspaceDir:     workspaceDir,
-		addWorktree:      defaultWorktreeAdd,
-		ensureMain:       defaultEnsureMain,
-		recreateWorktree: defaultWorktreeRecreate,
-		validate:         isValidWorktree,
+		store:                 store,
+		workspaceDir:          workspaceDir,
+		addWorktree:           defaultWorktreeAdd,
+		ensureMain:            defaultEnsureMain,
+		recreateWorktree:      defaultWorktreeRecreate,
+		validate:              isValidWorktree,
+		lastOrphanComment:     map[ThreadKey]time.Time{},
+		orphanCommentCooldown: defaultOrphanCommentCooldown,
+		orphanClock:           time.Now,
 	}
 }
 
@@ -132,6 +154,30 @@ func (m *WorktreeManager) WithWorktreeRecreator(fn WorktreeRecreator) *WorktreeM
 // discovery. Used in tests pointing at a t.TempDir().
 func (m *WorktreeManager) WithWorkspaceDir(dir string) *WorktreeManager {
 	m.workspaceDir = dir
+	return m
+}
+
+// WithOrphanCommentPoster wires a CommentPoster used to surface
+// orphan-detected events to the issue thread. When unset the manager
+// still invalidates the cache and emits slog events, but does not post.
+func (m *WorktreeManager) WithOrphanCommentPoster(p CommentPoster) *WorktreeManager {
+	m.orphanPoster = p
+	return m
+}
+
+// WithOrphanCommentCooldown overrides the per-thread cooldown between
+// orphan comments. Tests use this to shrink the window to zero so
+// successive orphan events still produce comments.
+func (m *WorktreeManager) WithOrphanCommentCooldown(d time.Duration) *WorktreeManager {
+	m.orphanCommentCooldown = d
+	return m
+}
+
+// WithOrphanClock overrides the time source used by the orphan-comment
+// cooldown. Tests inject a deterministic clock so the cooldown can be
+// exercised without sleeping.
+func (m *WorktreeManager) WithOrphanClock(fn func() time.Time) *WorktreeManager {
+	m.orphanClock = fn
 	return m
 }
 
@@ -206,6 +252,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			"cleared_path", clearedPath,
 			"cleared_session", clearedSession != "",
 		)
+		m.maybePostOrphanComment(ctx, key, clearedPath)
 	} else {
 		slog.DebugContext(ctx, "worktree state",
 			"thread", threadTag,
@@ -370,6 +417,57 @@ func defaultEnsureMain(ctx context.Context, owner, repo string, opts worktree.Ad
 func defaultWorktreeRecreate(ctx context.Context, repo string, issueNumber int, opts worktree.AddOptions) (string, error) {
 	path, _, err := worktree.RecreateIssueWorktree(ctx, repo, issueNumber, opts)
 	return path, err
+}
+
+// maybePostOrphanComment best-effort posts a one-line warning to the
+// issue thread when an orphan worktree is detected. The post is gated by
+// a per-thread cooldown so a noisy thread cannot bury the conversation
+// in identical warnings; on cooldown hits the function still emits a
+// slog event so operators see that the comment was suppressed.
+//
+// All failures are non-fatal: a nil poster, a marshalling failure, or a
+// non-2xx response from GitHub all log WARN and return. The cache
+// invalidation has already been committed by the caller, so suppressing
+// the comment never blocks the worktree recreation.
+func (m *WorktreeManager) maybePostOrphanComment(ctx context.Context, key ThreadKey, clearedPath string) {
+	if m.orphanPoster == nil {
+		return
+	}
+	now := m.orphanClock()
+	m.orphanCommentMu.Lock()
+	last, seen := m.lastOrphanComment[key]
+	if seen && m.orphanCommentCooldown > 0 && now.Sub(last) < m.orphanCommentCooldown {
+		m.orphanCommentMu.Unlock()
+		slog.InfoContext(ctx, "orphan comment suppressed by cooldown",
+			"thread", key.String(),
+			"event", "worktree.orphan_comment_suppressed",
+			"since", now.Sub(last).String(),
+			"cooldown", m.orphanCommentCooldown.String(),
+		)
+		return
+	}
+	m.lastOrphanComment[key] = now
+	m.orphanCommentMu.Unlock()
+
+	body := fmt.Sprintf(
+		"⚠️ Worktree が消えていたため再生成します。\n"+
+			"- 旧パス: `%s`\n"+
+			"- セッション ID も破棄したので、この会話は新しい Claude セッションになります (`--resume` の整合性確保)。\n"+
+			"<sub>event: `worktree.orphan_detected` (#154)</sub>",
+		clearedPath,
+	)
+	if err := m.orphanPoster.Post(ctx, key, body); err != nil {
+		slog.WarnContext(ctx, "orphan comment post failed",
+			"thread", key.String(),
+			"event", "worktree.orphan_comment_failed",
+			"err", err,
+		)
+		return
+	}
+	slog.InfoContext(ctx, "orphan comment posted",
+		"thread", key.String(),
+		"event", "worktree.orphan_comment_posted",
+	)
 }
 
 // dirExists is a small helper so the manager does not depend on runner's

@@ -299,7 +299,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// the First thing runner so both paths resolve to the same on-disk
 	// worktree and Claude session (#136).
 	workspaceDir := cfg.ResolveWorkspaceDir(home)
-	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir)
+	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir).
+		WithOrphanCommentPoster(poster)
 	worktreeResolver := bot.NewWorktreeResolver(worktreeMgr)
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
 		Sessions:         bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
