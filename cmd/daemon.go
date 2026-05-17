@@ -154,6 +154,23 @@ func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.Installat
 	return done, nil
 }
 
+// firstThingProjectUpdater adapts *projects.Client to implement
+// bot.FirstThingProjectUpdater. It bakes in the project ID and status field ID
+// so the FirstThingRunner does not need to carry those constants.
+type firstThingProjectUpdater struct {
+	client    *projects.Client
+	projectID string
+	fieldID   string
+}
+
+func (u *firstThingProjectUpdater) CurrentStatus(ctx context.Context, itemID string) (string, error) {
+	return u.client.FetchItemStatus(ctx, u.projectID, itemID)
+}
+
+func (u *firstThingProjectUpdater) FlipStatus(ctx context.Context, itemID, optionID string) error {
+	return u.client.UpdateStatus(ctx, u.projectID, itemID, u.fieldID, optionID)
+}
+
 // flowSessionLookup adapts *bot.ThreadStore onto runner.SessionLookup so
 // the flow runner can resume a Claude session that a bot mention may have
 // already opened against the same worktree (#89). Keeping the adapter in
@@ -270,7 +287,15 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// for the Claude sandbox. The metrics store records one row per item so
 	// re-flips are capped at one verification run. The shared worktreeResolver
 	// ensures verification and subsequent @-mention Q&A use the same worktree.
-	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource, worktreeResolver)
+	// #146: Project updater enables automatic status transitions (success →
+	// Discussion, failure → Backlog rollback).
+	ftProjectUpdater := &firstThingProjectUpdater{
+		client:    botProjects,
+		projectID: cfg.ProjectID,
+		fieldID:   cfg.StatusFieldID,
+	}
+	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource, worktreeResolver).
+		WithProjectUpdater(ftProjectUpdater)
 
 	// #145: Tasks breakdown runner. Uses the classic token for GitHub REST reads
 	// and the App installation token for the Claude sandbox. Re-entry detection

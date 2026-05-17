@@ -59,6 +59,19 @@ type FirstThingStore interface {
 	Insert(ctx context.Context, row metrics.Row) error
 }
 
+// FirstThingProjectUpdater allows the FirstThingRunner to check and update
+// Project v2 item status for automatic transitions (success → Discussion,
+// failure → Backlog rollback). Production wires a thin adapter that bakes
+// in projectID and statusFieldID from config.
+type FirstThingProjectUpdater interface {
+	// CurrentStatus returns the current status option ID for a project item.
+	// Used to guard against races where the user manually changed status
+	// during a long Claude verification run.
+	CurrentStatus(ctx context.Context, itemID string) (string, error)
+	// FlipStatus sets the project status for an item.
+	FlipStatus(ctx context.Context, itemID, optionID string) error
+}
+
 // FirstThingRunner implements FirstThingDispatcher. It:
 //  1. Checks the one-run-per-item cap via the metrics store.
 //  2. Fetches parent issue + closed sibling sub-issues from GitHub REST API.
@@ -66,6 +79,9 @@ type FirstThingStore interface {
 //     same bot worktree as mention-driven Q&A (via WorktreeResolver).
 //  4. Posts the result comment to the issue.
 //  5. Records the run in the metrics table.
+//  6. On success: transitions status First thing → Discussion.
+//  7. On failure (a/c): rolls back status to Backlog and posts ⚠️ comment.
+//     On failure (b, token mint): logs only, stays at First thing.
 type FirstThingRunner struct {
 	cfg         *config.Config
 	home        string
@@ -74,6 +90,9 @@ type FirstThingRunner struct {
 	store       FirstThingStore
 	poster      CommentPoster
 	tokenSource InstallationTokenSource
+	// projectUpdater transitions Project v2 status on success/failure.
+	// When nil, status transitions are skipped (degraded mode).
+	projectUpdater FirstThingProjectUpdater
 	// worktrees resolves (and creates) the bot worktree for this issue.
 	// Using the same WorktreeResolver as the mention dispatcher ensures the
 	// verification run and subsequent @-mention Q&A share one worktree and
@@ -119,6 +138,12 @@ func NewFirstThingRunner(
 // WithRunFn overrides the underlying runner.RunBot call for tests.
 func (r *FirstThingRunner) WithRunFn(fn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)) *FirstThingRunner {
 	r.runFn = fn
+	return r
+}
+
+// WithProjectUpdater sets the project status updater for automatic transitions.
+func (r *FirstThingRunner) WithProjectUpdater(pu FirstThingProjectUpdater) *FirstThingRunner {
+	r.projectUpdater = pu
 	return r
 }
 
@@ -204,6 +229,11 @@ func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 }
 
 // runVerification executes Claude and posts the verification result.
+// Failure categories:
+//
+//	(a) transient (Claude run rate-limit/timeout/context-cancel) → rollback to Backlog
+//	(b) token mint failure (GitHub API unreachable) → First thing 滞留, slog.Error only
+//	(c) structural (worktree resolve, leak guard, etc.) → rollback to Backlog
 func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input runner.FirstThingInput) error {
 	if r.runFn == nil {
 		r.runFn = runner.RunBot
@@ -214,23 +244,29 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 
 	prompt := runner.BuildFirstThingPrompt(input)
 
+	// (b) token mint failure: GitHub API unreachable, assume rollback API also
+	// unavailable. Log only; do not attempt comment or rollback.
 	if r.tokenSource == nil {
-		return r.postError(ctx, item, fmt.Errorf("no installation token source configured"))
+		slog.ErrorContext(ctx, "first thing: token source not configured",
+			"item", item.ProjectItemID)
+		return fmt.Errorf("first thing: no installation token source configured")
 	}
 	installToken, mintErr := r.tokenSource.InstallationTokenWithMinTTL(ctx, 10*time.Minute)
 	if mintErr != nil {
-		return r.postError(ctx, item, fmt.Errorf("mint installation token: %w", mintErr))
+		slog.ErrorContext(ctx, "first thing: installation token mint failed — staying at First thing",
+			"item", item.ProjectItemID, "error", mintErr)
+		return fmt.Errorf("mint installation token: %w", mintErr)
 	}
 
 	// Resolve the shared bot worktree so that the verification run and any
 	// subsequent @-mention Q&A sessions share the same cwd and Claude session.
 	workDir, resolveErr := r.worktrees.Resolve(ctx, item.Thread, config.StatusFirstThing, installToken)
 	if resolveErr != nil {
-		return r.postError(ctx, item, fmt.Errorf("get worktree: %w", resolveErr))
+		return r.rollbackToBacklog(ctx, item, fmt.Errorf("get worktree: %w", resolveErr))
 	}
 	projectsDir, err := EnsureClaudeProjectsDir(r.home, workDir)
 	if err != nil {
-		return r.postError(ctx, item, fmt.Errorf("ensure projects dir: %w", err))
+		return r.rollbackToBacklog(ctx, item, fmt.Errorf("ensure projects dir: %w", err))
 	}
 
 	// Fresh session UUID per run — verification runs never resume past sessions.
@@ -266,11 +302,79 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 	})
 	finishedAt := time.Now()
 
-	// Record the run regardless of error so the cap fires correctly on re-flip.
-	status := "success"
 	if runErr != nil {
-		status = "error"
+		// (a) transient failure: insert error row (cap stays unset) then rollback.
+		_ = r.store.Insert(ctx, metrics.Row{
+			ItemID:       item.ProjectItemID,
+			IssueURL:     issueURL,
+			Repo:         item.Thread.NameWithOwner,
+			IssueKind:    firstThingKind,
+			Model:        resolvedModel,
+			InputTokens:  res.InputTokens,
+			OutputTokens: res.OutputTokens,
+			DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
+			ExitCode:     res.ExitCode,
+			Status:       "error",
+			StartedAt:    startedAt.Format(time.RFC3339),
+			FinishedAt:   finishedAt.Format(time.RFC3339),
+			Attempt:      1,
+		})
+		return r.rollbackToBacklog(ctx, item, runErr)
 	}
+
+	// (c) Leak guard before posting.
+	if leakErr := AssertNoLeak(res.Reply); leakErr != nil {
+		slog.WarnContext(ctx, "first thing: reply failed leak guard",
+			"item", item.ProjectItemID, "error", leakErr)
+		_ = r.store.Insert(ctx, metrics.Row{
+			ItemID:       item.ProjectItemID,
+			IssueURL:     issueURL,
+			Repo:         item.Thread.NameWithOwner,
+			IssueKind:    firstThingKind,
+			Model:        resolvedModel,
+			InputTokens:  res.InputTokens,
+			OutputTokens: res.OutputTokens,
+			DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
+			ExitCode:     res.ExitCode,
+			Status:       "error",
+			StartedAt:    startedAt.Format(time.RFC3339),
+			FinishedAt:   finishedAt.Format(time.RFC3339),
+			Attempt:      1,
+		})
+		return r.rollbackToBacklog(ctx, item, leakErr)
+	}
+
+	var commentBody string
+	if res.Reply == "" {
+		commentBody = fmt.Sprintf("%s (model: %s, attempt: 1)\n\n仕様判断ポイントは検出されませんでした。",
+			firstThingCommentHeader, resolvedModel)
+	} else {
+		commentBody = fmt.Sprintf("%s (model: %s, attempt: 1)\n\n%s",
+			firstThingCommentHeader, resolvedModel, res.Reply)
+	}
+
+	if postErr := r.poster.Post(ctx, item.Thread, commentBody); postErr != nil {
+		slog.WarnContext(ctx, "first thing: comment post failed",
+			"item", item.ProjectItemID, "error", postErr)
+		_ = r.store.Insert(ctx, metrics.Row{
+			ItemID:       item.ProjectItemID,
+			IssueURL:     issueURL,
+			Repo:         item.Thread.NameWithOwner,
+			IssueKind:    firstThingKind,
+			Model:        resolvedModel,
+			InputTokens:  res.InputTokens,
+			OutputTokens: res.OutputTokens,
+			DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
+			ExitCode:     res.ExitCode,
+			Status:       "error",
+			StartedAt:    startedAt.Format(time.RFC3339),
+			FinishedAt:   finishedAt.Format(time.RFC3339),
+			Attempt:      1,
+		})
+		return r.rollbackToBacklog(ctx, item, postErr)
+	}
+
+	// Full success: insert success row (cap is set here), then transition to Discussion.
 	_ = r.store.Insert(ctx, metrics.Row{
 		ItemID:       item.ProjectItemID,
 		IssueURL:     issueURL,
@@ -281,37 +385,11 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		OutputTokens: res.OutputTokens,
 		DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
 		ExitCode:     res.ExitCode,
-		Status:       status,
+		Status:       "success",
 		StartedAt:    startedAt.Format(time.RFC3339),
 		FinishedAt:   finishedAt.Format(time.RFC3339),
 		Attempt:      1,
 	})
-
-	if runErr != nil {
-		return r.postError(ctx, item, runErr)
-	}
-
-	// Leak guard before posting.
-	if leakErr := AssertNoLeak(res.Reply); leakErr != nil {
-		slog.WarnContext(ctx, "first thing: reply failed leak guard",
-			"item", item.ProjectItemID, "error", leakErr)
-		return r.postError(ctx, item, leakErr)
-	}
-
-	var commentBody string
-	if res.Reply == "" {
-		commentBody = fmt.Sprintf("%s (model: %s, attempt: 1)\n\n不明点は検出されませんでした。Ready に進めて問題ありません。",
-			firstThingCommentHeader, resolvedModel)
-	} else {
-		commentBody = fmt.Sprintf("%s (model: %s, attempt: 1)\n\n%s",
-			firstThingCommentHeader, resolvedModel, res.Reply)
-	}
-
-	if postErr := r.poster.Post(ctx, item.Thread, commentBody); postErr != nil {
-		slog.WarnContext(ctx, "first thing: comment post failed",
-			"item", item.ProjectItemID, "error", postErr)
-		return fmt.Errorf("post first thing comment: %w", postErr)
-	}
 
 	slog.InfoContext(ctx, "first thing: verification complete",
 		"item", item.ProjectItemID,
@@ -319,18 +397,71 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		"input_tokens", res.InputTokens,
 		"output_tokens", res.OutputTokens,
 	)
-	return nil
+	return r.transitionToDiscussion(ctx, item)
 }
 
-// postError posts an error comment to the issue and returns the original error.
-// Status stays First thing — only the human decides when to move forward.
-func (r *FirstThingRunner) postError(ctx context.Context, item Item, cause error) error {
-	body := fmt.Sprintf("⚠️ First thing 検証中にエラー (cause: %s)。Status は First thing のままです。手動で確認のうえ Ready に進めてください。", cause)
-	if postErr := r.poster.Post(ctx, item.Thread, body); postErr != nil {
-		slog.WarnContext(ctx, "first thing: error comment post failed",
+// rollbackToBacklog rolls back the item's status to Backlog and posts a
+// ⚠️ comment. Used for failure categories (a) and (c). When the project
+// updater is not configured, logs a warning and returns the original error.
+func (r *FirstThingRunner) rollbackToBacklog(ctx context.Context, item Item, cause error) error {
+	if r.projectUpdater == nil {
+		slog.WarnContext(ctx, "first thing: no project updater — rollback skipped",
+			"item", item.ProjectItemID, "error", cause)
+		return cause
+	}
+
+	if flipErr := r.projectUpdater.FlipStatus(ctx, item.ProjectItemID, config.StatusBacklog); flipErr != nil {
+		slog.ErrorContext(ctx, "first thing: Backlog rollback failed — staying at First thing",
+			"item", item.ProjectItemID, "original_error", cause, "flip_error", flipErr)
+		return cause
+	}
+
+	// Best-effort ⚠️ comment. If posting fails, log a warning and record metrics only.
+	rollbackMsg := "⚠️ First thing 検証に失敗したため Backlog に戻しました。修正後、再度 First thing にフリップしてください。"
+	if postErr := r.poster.Post(ctx, item.Thread, rollbackMsg); postErr != nil {
+		slog.WarnContext(ctx, "first thing: rollback comment post failed",
 			"item", item.ProjectItemID, "error", postErr)
 	}
+
 	return cause
+}
+
+// transitionToDiscussion moves the item from First thing to Discussion after
+// a successful verification run. Re-fetches current status first to guard
+// against races where the user manually changed status during the Claude run.
+// When the project updater is not configured, logs and returns nil (no-op).
+// When the status update API itself fails, logs an error and returns nil
+// (First thing 滞留容認, per 論点7).
+func (r *FirstThingRunner) transitionToDiscussion(ctx context.Context, item Item) error {
+	if r.projectUpdater == nil {
+		slog.InfoContext(ctx, "first thing: no project updater — Discussion transition skipped",
+			"item", item.ProjectItemID)
+		return nil
+	}
+
+	// Race guard: re-fetch current status to detect user manual changes.
+	currentStatus, fetchErr := r.projectUpdater.CurrentStatus(ctx, item.ProjectItemID)
+	if fetchErr != nil {
+		slog.WarnContext(ctx, "first thing: current status fetch failed — Discussion transition skipped",
+			"item", item.ProjectItemID, "error", fetchErr)
+		return nil
+	}
+	if currentStatus != r.cfg.StatusFirstThingID {
+		slog.InfoContext(ctx, "first thing: status changed during run — Discussion transition skipped",
+			"item", item.ProjectItemID, "current_status", currentStatus)
+		return nil
+	}
+
+	if flipErr := r.projectUpdater.FlipStatus(ctx, item.ProjectItemID, r.cfg.StatusDiscussionID); flipErr != nil {
+		// Status update API failure: log error, stay at First thing (論点7).
+		slog.ErrorContext(ctx, "first thing: Discussion transition failed — staying at First thing",
+			"item", item.ProjectItemID, "error", flipErr)
+		return nil
+	}
+
+	slog.InfoContext(ctx, "first thing: status transitioned to Discussion",
+		"item", item.ProjectItemID)
+	return nil
 }
 
 // fetchIssue retrieves title/body/parent_issue_url for one GitHub issue.

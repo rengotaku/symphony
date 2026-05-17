@@ -94,6 +94,22 @@ func (c *Client) FetchItems(ctx context.Context, projectID string, filterOptionI
 	return items, nil
 }
 
+// FetchItemStatus returns the current Status option ID for a single project item.
+// Returns ("", nil) when the item exists but has no status set.
+// Returns an error when the item cannot be found or the API call fails.
+func (c *Client) FetchItemStatus(ctx context.Context, projectID, itemID string) (string, error) {
+	items, err := c.FetchItems(ctx, projectID)
+	if err != nil {
+		return "", err
+	}
+	for _, item := range items {
+		if item.ID == itemID {
+			return item.StatusOptionID, nil
+		}
+	}
+	return "", fmt.Errorf("item %q not found in project", itemID)
+}
+
 // UpdateStatus sets the Status field of an item to the given option ID.
 func (c *Client) UpdateStatus(ctx context.Context, projectID, itemID, fieldID, optionID string) error {
 	_, err := UpdateItemStatus(ctx, c.gql, projectID, itemID, fieldID, optionID)

@@ -68,8 +68,53 @@ func ftTestConfig() *config.Config {
 	return &config.Config{
 		GHClassicToken:     "classic-token",
 		BotModels:          map[string]string{"sonnet": "claude-sonnet-4-6"},
-		StatusFirstThingID: "eb310bc8",
+		StatusFirstThingID: config.StatusFirstThing,
+		StatusDiscussionID: config.StatusDiscussion,
 	}
+}
+
+// fakeFirstThingProjectUpdater records FlipStatus calls and returns CurrentStatus.
+type fakeFirstThingProjectUpdater struct {
+	currentStatus string
+	currentErr    error
+	flips         []struct {
+		itemID   string
+		optionID string
+	}
+	flipErr error
+}
+
+func (f *fakeFirstThingProjectUpdater) CurrentStatus(_ context.Context, _ string) (string, error) {
+	return f.currentStatus, f.currentErr
+}
+
+func (f *fakeFirstThingProjectUpdater) FlipStatus(_ context.Context, itemID, optionID string) error {
+	f.flips = append(f.flips, struct {
+		itemID   string
+		optionID string
+	}{itemID, optionID})
+	return f.flipErr
+}
+
+// fakePosterFTWithErr can be configured to fail on a specific post index.
+type fakePosterFTWithErr struct {
+	posts []struct {
+		thread ThreadKey
+		body   string
+	}
+	failOnIndex int // -1 = never fail
+}
+
+func (f *fakePosterFTWithErr) Post(_ context.Context, thread ThreadKey, body string) error {
+	idx := len(f.posts)
+	f.posts = append(f.posts, struct {
+		thread ThreadKey
+		body   string
+	}{thread, body})
+	if f.failOnIndex >= 0 && idx == f.failOnIndex {
+		return fmt.Errorf("poster: simulated failure at index %d", idx)
+	}
+	return nil
 }
 
 func ftTestItem() Item {
@@ -122,6 +167,7 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 	var capturedPrompt string
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
 	worktreeDir := t.TempDir()
 	r := &FirstThingRunner{
 		cfg:    ftTestConfig(),
@@ -130,11 +176,12 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("install-token"),
-		worktrees:    &fakeWorktreeResolverFT{path: worktreeDir},
-		newSessionID: uuid.NewString,
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("install-token"),
+		worktrees:      &fakeWorktreeResolverFT{path: worktreeDir},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
 			return runner.BotRunResult{Reply: "(1) 確認項目A\n(2) 確認項目B"}, nil
@@ -159,6 +206,10 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 	assert.Equal(t, "PVTI_ft_001", store.rows[0].ItemID)
 	assert.Equal(t, firstThingKind, store.rows[0].IssueKind)
 	assert.Equal(t, "success", store.rows[0].Status)
+
+	// Success path: Discussion transition should be attempted.
+	require.Len(t, updater.flips, 1)
+	assert.Equal(t, config.StatusDiscussion, updater.flips[0].optionID)
 }
 
 // TestFirstThingRunner_SubIssue_IncludesParentAndSiblings verifies that a
@@ -201,6 +252,7 @@ func TestFirstThingRunner_SubIssue_IncludesParentAndSiblings(t *testing.T) {
 	var capturedPrompt string
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
 	r := &FirstThingRunner{
 		cfg:    ftTestConfig(),
 		home:   t.TempDir(),
@@ -208,11 +260,12 @@ func TestFirstThingRunner_SubIssue_IncludesParentAndSiblings(t *testing.T) {
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("install-token"),
-		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
-		newSessionID: uuid.NewString,
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("install-token"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedPrompt = opts.Prompt
 			return runner.BotRunResult{Reply: "(1) 確認事項"}, nil
@@ -239,7 +292,7 @@ func TestFirstThingRunner_SubIssue_IncludesParentAndSiblings(t *testing.T) {
 }
 
 // TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage verifies that an
-// empty Claude reply triggers the "not found" message instead of an empty comment.
+// empty Claude reply triggers the "仕様判断ポイントは検出されませんでした" message.
 func TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage(t *testing.T) {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -247,18 +300,20 @@ func TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage(t *testing.T) {
 	}))
 	defer ghServer.Close()
 
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:          ftTestConfig(),
-		home:         t.TempDir(),
-		logDir:       t.TempDir(),
-		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("tok"),
-		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
-		newSessionID: uuid.NewString,
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: ""}, nil
 		},
@@ -267,12 +322,13 @@ func TestFirstThingRunner_EmptyReply_PostsNoAmbiguityMessage(t *testing.T) {
 	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
 	require.Len(t, poster.posts, 2)
 	assert.Contains(t, poster.posts[0].body, "🔄 First thing 自動検証を開始しました")
-	assert.Contains(t, poster.posts[1].body, "不明点は検出されませんでした")
+	assert.Contains(t, poster.posts[1].body, "仕様判断ポイントは検出されませんでした")
 }
 
-// TestFirstThingRunner_RunError_PostsErrorComment verifies that a Claude
-// run error causes an error comment and does NOT flip the status.
-func TestFirstThingRunner_RunError_PostsErrorComment(t *testing.T) {
+// TestFirstThingRunner_RunError_RollsBackToBacklog verifies that a Claude
+// run error causes a Backlog rollback and a ⚠️ comment. The cap is NOT set
+// so re-flip triggers re-verification.
+func TestFirstThingRunner_RunError_RollsBackToBacklog(t *testing.T) {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
@@ -281,16 +337,18 @@ func TestFirstThingRunner_RunError_PostsErrorComment(t *testing.T) {
 
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
+	updater := &fakeFirstThingProjectUpdater{}
 	r := &FirstThingRunner{
-		cfg:          ftTestConfig(),
-		home:         t.TempDir(),
-		logDir:       t.TempDir(),
-		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("tok"),
-		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
-		newSessionID: uuid.NewString,
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{}, fmt.Errorf("claude crashed")
 		},
@@ -299,12 +357,16 @@ func TestFirstThingRunner_RunError_PostsErrorComment(t *testing.T) {
 	err := r.Dispatch(context.Background(), ftTestItem())
 	require.Error(t, err)
 
+	// Progress comment + rollback comment.
 	require.Len(t, poster.posts, 2)
 	assert.Contains(t, poster.posts[0].body, "🔄 First thing 自動検証を開始しました")
-	assert.Contains(t, poster.posts[1].body, "⚠️ First thing 検証中にエラー")
-	assert.Contains(t, poster.posts[1].body, "cause: claude crashed")
+	assert.Contains(t, poster.posts[1].body, "Backlog に戻しました")
 
-	// Error run is still recorded in metrics so the cap fires on re-flip.
+	// Backlog rollback mutation must be called.
+	require.Len(t, updater.flips, 1)
+	assert.Equal(t, config.StatusBacklog, updater.flips[0].optionID)
+
+	// Error row recorded; status='error' so HasFirstThingRun returns false → no cap.
 	require.Len(t, store.rows, 1)
 	assert.Equal(t, "error", store.rows[0].Status)
 }
@@ -357,15 +419,16 @@ func TestFirstThingRunner_SessionID_IsUUID(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:          ftTestConfig(),
-		home:         t.TempDir(),
-		logDir:       t.TempDir(),
-		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("tok"),
-		worktrees:    &fakeWorktreeResolverFT{path: t.TempDir()},
-		newSessionID: uuid.NewString,
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing},
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedSessionID = opts.SessionID
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -391,15 +454,16 @@ func TestFirstThingRunner_ProgressComment_OrderedBeforeResult(t *testing.T) {
 	poster := &fakePosterFT{}
 	worktreeDir := t.TempDir()
 	r := &FirstThingRunner{
-		cfg:          ftTestConfig(),
-		home:         t.TempDir(),
-		logDir:       t.TempDir(),
-		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("tok"),
-		worktrees:    &fakeWorktreeResolverFT{path: worktreeDir},
-		newSessionID: uuid.NewString,
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: worktreeDir},
+		newSessionID:   uuid.NewString,
+		projectUpdater: &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing},
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: "検証結果"}, nil
 		},
@@ -429,15 +493,16 @@ func TestFirstThingRunner_UsesWorktreePath(t *testing.T) {
 	store := &fakeFirstThingStore{}
 	poster := &fakePosterFT{}
 	r := &FirstThingRunner{
-		cfg:          ftTestConfig(),
-		home:         t.TempDir(),
-		logDir:       t.TempDir(),
-		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("tok"),
-		worktrees:    &fakeWorktreeResolverFT{path: wt},
-		newSessionID: uuid.NewString,
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: wt},
+		newSessionID:   uuid.NewString,
+		projectUpdater: &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing},
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedWorktreePath = opts.WorktreePath
 			return runner.BotRunResult{Reply: "ok"}, nil
@@ -447,6 +512,227 @@ func TestFirstThingRunner_UsesWorktreePath(t *testing.T) {
 	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
 	assert.Equal(t, wt, capturedWorktreePath,
 		"WorktreePath passed to runner must equal the path returned by WorktreeResolver")
+}
+
+// TestFirstThingRunner_SuccessTransitionsToDiscussion verifies that a
+// successful verification run transitions the item to Discussion status.
+func TestFirstThingRunner_SuccessTransitionsToDiscussion(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "決断ポイント"}, nil
+		},
+	}
+
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+
+	// Discussion flip must be called exactly once.
+	require.Len(t, updater.flips, 1)
+	assert.Equal(t, config.StatusDiscussion, updater.flips[0].optionID)
+	assert.Equal(t, "PVTI_ft_001", updater.flips[0].itemID)
+}
+
+// TestFirstThingRunner_SuccessRaceConditionGuard verifies that if the user
+// manually changed the status during a long run, the Discussion transition is
+// skipped.
+func TestFirstThingRunner_SuccessRaceConditionGuard(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	// Simulate user moving item to a different status during the run.
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusDiscussion}
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "ok"}, nil
+		},
+	}
+
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+
+	// No flip — user's manual change must be respected.
+	assert.Empty(t, updater.flips)
+}
+
+// TestFirstThingRunner_TokenMintFailure_StaysAtFirstThing verifies that
+// token mint failures (category b) do not post any comment and do not
+// attempt a rollback.
+func TestFirstThingRunner_TokenMintFailure_StaysAtFirstThing(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	updater := &fakeFirstThingProjectUpdater{}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+		tokenSource:    stubTokenSourceWithError("mint error"),
+	}
+
+	err := r.Dispatch(context.Background(), ftTestItem())
+	require.Error(t, err)
+
+	// No comment posted (token mint happens before progress comment).
+	assert.Empty(t, poster.posts)
+	// No rollback attempted.
+	assert.Empty(t, updater.flips)
+	// No metrics row (Claude never ran).
+	assert.Empty(t, store.rows)
+}
+
+// TestFirstThingRunner_WorktreeResolveFail_RollsBackToBacklog verifies that
+// worktree resolve failures (category c) trigger Backlog rollback.
+func TestFirstThingRunner_WorktreeResolveFail_RollsBackToBacklog(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	updater := &fakeFirstThingProjectUpdater{}
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{err: fmt.Errorf("resolve failed")},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+	}
+
+	err := r.Dispatch(context.Background(), ftTestItem())
+	require.Error(t, err)
+
+	// Rollback to Backlog called.
+	require.Len(t, updater.flips, 1)
+	assert.Equal(t, config.StatusBacklog, updater.flips[0].optionID)
+	// ⚠️ rollback comment posted (no progress comment for resolve failure).
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0].body, "Backlog に戻しました")
+}
+
+// TestFirstThingRunner_RollbackFails_LogsAndReturnsError verifies that when
+// the rollback mutation itself fails, the error is returned and no ⚠️ comment
+// is posted.
+func TestFirstThingRunner_RollbackFails_LogsAndReturnsError(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	updater := &fakeFirstThingProjectUpdater{flipErr: fmt.Errorf("rollback API down")}
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{err: fmt.Errorf("resolve failed")},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+	}
+
+	err := r.Dispatch(context.Background(), ftTestItem())
+	require.Error(t, err)
+
+	// No rollback comment when flip itself fails (First thing 滞留).
+	assert.Empty(t, poster.posts)
+}
+
+// TestFirstThingRunner_DoubleFailure_RollbackOKCommentFails verifies D9:
+// rollback succeeds but ⚠️ comment post fails → slog.Warn only, metrics recorded.
+func TestFirstThingRunner_DoubleFailure_RollbackOKCommentFails(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	updater := &fakeFirstThingProjectUpdater{}
+	store := &fakeFirstThingStore{}
+	// Progress (index 0) succeeds; rollback ⚠️ comment (index 1) fails.
+	poster := &fakePosterFTWithErr{failOnIndex: 1}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{}, fmt.Errorf("claude crashed")
+		},
+	}
+
+	err := r.Dispatch(context.Background(), ftTestItem())
+	// Original Claude error propagated.
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "claude crashed")
+
+	// Rollback was still attempted.
+	require.Len(t, updater.flips, 1)
+	assert.Equal(t, config.StatusBacklog, updater.flips[0].optionID)
+
+	// Metrics error row recorded.
+	require.Len(t, store.rows, 1)
+	assert.Equal(t, "error", store.rows[0].Status)
 }
 
 // testServerRedirectTransport rewrites requests to api.github.com to the
@@ -466,4 +752,12 @@ func (t *testServerRedirectTransport) RoundTrip(req *http.Request) (*http.Respon
 		req = req.Clone(req.Context())
 	}
 	return http.DefaultTransport.RoundTrip(req)
+}
+
+// stubTokenSourceWithError returns an InstallationTokenSource that always
+// returns the given error — used to simulate token mint failures (category b).
+func stubTokenSourceWithError(msg string) InstallationTokenSource {
+	return installationTokenSourceFunc(func(_ context.Context) (string, error) {
+		return "", fmt.Errorf("%s", msg)
+	})
 }
