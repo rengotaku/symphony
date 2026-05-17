@@ -5,6 +5,7 @@
 package runner
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
 )
@@ -43,6 +44,9 @@ type FirstThingInput struct {
 // QA mode budget (~5-10k input).
 const firstThingMaxBodyBytes = 6000
 
+//go:embed first_thing_prompt.md
+var firstThingPromptTemplate string
+
 // BuildFirstThingPrompt constructs the Claude prompt for a First thing
 // verification run. The prompt asks Claude to identify specification-level
 // decision points that a human must decide before implementation can proceed.
@@ -54,42 +58,7 @@ func BuildFirstThingPrompt(in FirstThingInput) string {
 		b.WriteString("完了済み兄弟 sub-issue がある場合、それらの DoD / 「やってはいけないこと」と本 issue のスコープがずれていないかも確認してください。\n")
 	}
 	b.WriteString("\n")
-	b.WriteString("【優先して拾う軸】\n")
-	b.WriteString("- UX/UI の選択肢が複数ある箇所 (e.g. 折りたたみ default vs 展開 default)\n")
-	b.WriteString("- 既存ワークフロー・API との互換性のために決めるべき境界\n")
-	b.WriteString("- エッジケース: 「2 tick 目以降」「再フリップ」「daemon restart 直後」「同時並行」など状態機械的な穴\n")
-	b.WriteString("- エラー時の挙動 (誰がロールバックするか、再試行可否、UI フィードバック)\n")
-	b.WriteString("- スコープの境界 (issue に「やる」とも「やらない」とも書かれていない領域)\n")
-	b.WriteString("\n")
-	b.WriteString("【除外する軸】\n")
-	b.WriteString("以下を出力した項目は無効とみなされます:\n")
-	b.WriteString("- 関数名・正規表現・型シグネチャ等のコード詳細\n")
-	b.WriteString("- 「現状◯◯を確認してください」系の調査タスク\n")
-	b.WriteString("- 実装者が自然に解決する技術的な doability チェック\n")
-	b.WriteString("\n")
-	b.WriteString("【出力形式】\n")
-	b.WriteString("各項目を以下のテンプレで出力:\n")
-	b.WriteString("(N) 【決断ポイント】<1 行で論点>\n")
-	b.WriteString("    選択肢:\n")
-	b.WriteString("      A) <選択肢 A と帰結>\n")
-	b.WriteString("      B) <選択肢 B と帰結>\n")
-	b.WriteString("    推奨: <あなたの推奨と理由> (任意・確信があるときだけ)\n")
-	b.WriteString("\n")
-	b.WriteString("3〜7 件。仕様レベルの決断が無ければ「仕様判断ポイントは検出されませんでした」と一行で返す。\n")
-	b.WriteString("\n")
-	b.WriteString("【悪い例 — 除外軸に該当するため無効】\n")
-	b.WriteString("(例) 【決断ポイント】URL ルータが既存パスを透過するか\n")
-	b.WriteString("    選択肢:\n")
-	b.WriteString("      A) 既存パスはルータを透過させる (実装者が読めば分かる)\n")
-	b.WriteString("      B) 明示的なリダイレクト処理を追加する\n")
-	b.WriteString("    → 実装者が既存コードを読めば判断できる doability チェック。除外。\n")
-	b.WriteString("\n")
-	b.WriteString("【良い例 — 仕様レベルの決断】\n")
-	b.WriteString("(例) 【決断ポイント】ソート責務をサーバー側と UI 側どちらに置くか\n")
-	b.WriteString("    選択肢:\n")
-	b.WriteString("      A) サーバー側でソートして返す — UI はシンプルになるが API 仕様が固定化する\n")
-	b.WriteString("      B) UI 側でソートする — 柔軟性は高いがクライアント負荷が上がる\n")
-	b.WriteString("    推奨: A — 既存 API との整合性を優先しクライアント実装を簡素に保つ\n")
+	b.WriteString(firstThingPromptTemplate)
 	b.WriteString("\n")
 
 	fmt.Fprintf(&b, "## 対象 issue: %s/%s#%d %s\n\n", in.IssueOwner, in.IssueRepo, in.IssueNumber, in.IssueTitle)
