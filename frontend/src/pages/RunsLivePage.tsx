@@ -9,6 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { KindBadge } from "@/components/KindBadge";
 import { useActiveRuns } from "@/hooks";
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/format";
 
@@ -69,20 +70,7 @@ export function RunsLivePage() {
               {query.data.map((run) => (
                 <TableRow key={run.run_id}>
                   <TableCell>
-                    <span
-                      className={
-                        run.kind === "bot"
-                          ? "inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-300"
-                          : "inline-flex rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300"
-                      }
-                      title={
-                        run.kind === "bot"
-                          ? "@symphony Q&A run (bot mention)"
-                          : "implementation run (Project v2 dispatch)"
-                      }
-                    >
-                      {run.kind === "bot" ? "QA" : "impl"}
-                    </span>
+                    <KindBadge kind={run.kind} />
                   </TableCell>
                   <TableCell className="font-mono text-xs">
                     {run.run_id}

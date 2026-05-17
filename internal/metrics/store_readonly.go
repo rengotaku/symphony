@@ -205,6 +205,51 @@ func (s *Store) GetMetric(ctx context.Context, itemID string) (ListRow, error) {
 // for the given ids. IDs absent from the DB or with an empty worktree_path are
 // silently omitted. A single IN(...) query is used so callers avoid N+1
 // lookups on a history page of 50–200 runs.
+// ItemHistoryRow holds the columns needed for the /api/metrics/:item_id/history
+// endpoint. Includes cause and attempt (post-#117) for Past Runs display.
+type ItemHistoryRow struct {
+	IssueURL     string // used to derive the bot_threads key for QA run lookup
+	StartedAt    string
+	FinishedAt   string
+	Status       string
+	Cause        string
+	DurationSec  int64
+	Attempt      int
+	WorktreePath string
+}
+
+const itemHistorySelectCols = `issue_url, started_at, finished_at, status, cause, duration_sec, attempt, worktree_path`
+
+// ListMetricsByItem returns all rows for the given item_id ordered by
+// started_at DESC. limit ≤ 0 means no limit; callers must enforce a hard cap.
+func (s *Store) ListMetricsByItem(ctx context.Context, itemID string, limit int) ([]ItemHistoryRow, error) {
+	q := `SELECT ` + itemHistorySelectCols + ` FROM metrics WHERE item_id = ? ORDER BY started_at DESC`
+	args := []any{itemID}
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list metrics by item: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ItemHistoryRow, 0)
+	for rows.Next() {
+		var r ItemHistoryRow
+		if err := rows.Scan(
+			&r.IssueURL, &r.StartedAt, &r.FinishedAt, &r.Status,
+			&r.Cause, &r.DurationSec, &r.Attempt, &r.WorktreePath,
+		); err != nil {
+			return nil, fmt.Errorf("scan item history row: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// BulkLookupWorktreePaths returns a map of item_id → most-recent worktree_path
 func (s *Store) BulkLookupWorktreePaths(ctx context.Context, itemIDs []string) (map[string]string, error) {
 	if len(itemIDs) == 0 {
 		return map[string]string{}, nil

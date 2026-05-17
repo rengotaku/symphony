@@ -325,3 +325,96 @@ func TestAggregate_Empty(t *testing.T) {
 		t.Errorf("want non-nil empty slice, got %v", got)
 	}
 }
+
+func TestListMetricsByItem_ThreeAttempts_DescOrder(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	base := sampleRow("PVTI_aaa", "owner/repo", "feat", "In review", 0, 100, 50)
+	r1 := base
+	r1.StartedAt = "2026-05-01T08:00:00Z"
+	r1.Attempt = 1
+	r2 := base
+	r2.StartedAt = "2026-05-01T09:00:00Z"
+	r2.Attempt = 2
+	r2.Cause = "rate_limit"
+	r3 := base
+	r3.StartedAt = "2026-05-01T10:00:00Z"
+	r3.Attempt = 3
+	seedRows(t, s, []Row{r1, r2, r3})
+
+	got, err := s.ListMetricsByItem(ctx, "PVTI_aaa", 0)
+	if err != nil {
+		t.Fatalf("ListMetricsByItem: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len=%d, want 3", len(got))
+	}
+	// Descending order: attempt 3 first.
+	if got[0].Attempt != 3 || got[0].StartedAt != "2026-05-01T10:00:00Z" {
+		t.Errorf("got[0] = %+v, want attempt=3", got[0])
+	}
+	if got[1].Attempt != 2 || got[1].Cause != "rate_limit" {
+		t.Errorf("got[1] = %+v, want attempt=2, cause=rate_limit", got[1])
+	}
+	if got[2].Attempt != 1 {
+		t.Errorf("got[2] = %+v, want attempt=1", got[2])
+	}
+}
+
+func TestListMetricsByItem_LimitEnforced(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	for i := 0; i < 5; i++ {
+		r := sampleRow("PVTI_bbb", "owner/repo", "feat", "In review", 0, 100, 50)
+		r.StartedAt = "2026-05-0" + string(rune('1'+i)) + "T10:00:00Z"
+		r.Attempt = i + 1
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	got, err := s.ListMetricsByItem(ctx, "PVTI_bbb", 3)
+	if err != nil {
+		t.Fatalf("ListMetricsByItem: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len=%d, want 3 (limit enforced)", len(got))
+	}
+	// Most recent first.
+	if got[0].Attempt != 5 {
+		t.Errorf("got[0].Attempt=%d, want 5", got[0].Attempt)
+	}
+}
+
+func TestListMetricsByItem_NotFound_ReturnsEmpty(t *testing.T) {
+	s := openMemoryStore(t)
+	got, err := s.ListMetricsByItem(context.Background(), "PVTI_absent", 0)
+	if err != nil {
+		t.Fatalf("ListMetricsByItem: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("expected empty slice for unknown item, got %d rows", len(got))
+	}
+}
+
+func TestListMetricsByItem_IssueURLIncluded(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	r := sampleRow("PVTI_ccc", "owner/repo", "feat", "In review", 0, 100, 50)
+	r.IssueURL = "https://github.com/owner/repo/issues/42"
+	seedRows(t, s, []Row{r})
+
+	got, err := s.ListMetricsByItem(ctx, "PVTI_ccc", 0)
+	if err != nil {
+		t.Fatalf("ListMetricsByItem: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len=%d, want 1", len(got))
+	}
+	if got[0].IssueURL != "https://github.com/owner/repo/issues/42" {
+		t.Errorf("IssueURL=%q, want https://github.com/owner/repo/issues/42", got[0].IssueURL)
+	}
+}
