@@ -48,6 +48,11 @@ type Config struct {
 	// Backlog/In Review items. Independent from the main PollInterval
 	// because the bot's scope is wider but its work is lighter.
 	BotPollInterval time.Duration `env:"SYMPHONY_BOT_POLL_INTERVAL,default=60s"`
+	// BotMaxConcurrentRuns caps the number of concurrent mention Handle calls
+	// the worker pool may execute in parallel per tick. Default 3 is safe for
+	// small-scale deployments; raise when Claude API rate limits and SQLite
+	// write throughput allow. Env: SYMPHONY_BOT_MAX_CONCURRENT_RUNS.
+	BotMaxConcurrentRuns int `env:"SYMPHONY_BOT_MAX_CONCURRENT_RUNS,default=3"`
 	// BotCooldown is the minimum gap between two Q&A responses on the same
 	// thread (#21 — guards against rapid-fire human or runaway bot loops).
 	BotCooldown time.Duration `env:"SYMPHONY_BOT_COOLDOWN,default=60s"`
@@ -250,6 +255,7 @@ type tomlFile struct {
 		PROpsMaxTurnsPerWindow    int               `toml:"pr_ops_max_turns_per_window"`
 		PROpsTokenCapInput        int64             `toml:"pr_ops_token_cap_input"`
 		PROpsTokenCapOutput       int64             `toml:"pr_ops_token_cap_output"`
+		MaxConcurrentRuns         int               `toml:"max_concurrent_runs"`
 		MentionAliases            []string          `toml:"mention_aliases"`
 		AllowedAuthors            []string          `toml:"allowed_authors"`
 		Models                    map[string]string `toml:"models"`
@@ -368,6 +374,7 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt("SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW", tf.Bot.PROpsMaxTurnsPerWindow, &cfg.BotPROpsMaxTurnsPerWindow)
 	applyTomlInt64("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT", tf.Bot.PROpsTokenCapInput, &cfg.BotPROpsTokenCapInput)
 	applyTomlInt64("SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT", tf.Bot.PROpsTokenCapOutput, &cfg.BotPROpsTokenCapOutput)
+	applyTomlInt("SYMPHONY_BOT_MAX_CONCURRENT_RUNS", tf.Bot.MaxConcurrentRuns, &cfg.BotMaxConcurrentRuns)
 	applyTomlStringSlice("SYMPHONY_BOT_MENTION_ALIASES", tf.Bot.MentionAliases, &cfg.BotMentionAliases)
 	applyTomlStringSlice("SYMPHONY_BOT_ALLOWED_AUTHORS", tf.Bot.AllowedAuthors, &cfg.BotAllowedAuthors)
 	// Merge TOML overrides on top of the built-in defaults per-key so an
