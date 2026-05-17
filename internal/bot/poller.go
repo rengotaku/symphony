@@ -102,6 +102,7 @@ type Poller struct {
 	sink                 MentionSink
 	prResolver           PRResolver
 	prReviewComments     PRReviewCommenter
+	prReviewBodyFetcher  PRReviewBodyFetcher
 	prParentCache        map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
 	firstThingDispatcher FirstThingDispatcher
 	tasksDispatcher      TasksDispatcher
@@ -144,6 +145,15 @@ func (p *Poller) WithCommentPolling(repos RepoCursorStore, comments RepoCommente
 func (p *Poller) WithPRDirectMentions(resolver PRResolver, reviewComments PRReviewCommenter) *Poller {
 	p.prResolver = resolver
 	p.prReviewComments = reviewComments
+	return p
+}
+
+// WithPRReviewBodyMentions wires the /pulls/{n}/reviews polling path (#137).
+// When non-nil the poller fetches review submission bodies for every PR in
+// scope each tick and dispatches matching mentions as SourceKindPRReviewBody
+// events. Pass nil to keep the pre-#137 behaviour (review bodies are ignored).
+func (p *Poller) WithPRReviewBodyMentions(fetcher PRReviewBodyFetcher) *Poller {
+	p.prReviewBodyFetcher = fetcher
 	return p
 }
 
@@ -359,6 +369,11 @@ func (p *Poller) tick(ctx context.Context) error {
 		}
 		if p.prReviewComments != nil {
 			if adv := p.pollPRReviewStream(ctx, repo, scope, &tickWg); adv != nil {
+				advances = append(advances, adv)
+			}
+		}
+		if p.prReviewBodyFetcher != nil {
+			if adv := p.pollPRReviewSubmissionStream(ctx, repo, scope, &tickWg); adv != nil {
 				advances = append(advances, adv)
 			}
 		}
@@ -755,6 +770,134 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 	}
 }
 
+// pollPRReviewSubmissionStream fetches review submission bodies for every PR
+// in scope within repo via /repos/{o}/{r}/pulls/{n}/reviews, submits
+// detected mention events to the worker pool, and returns a closure that
+// advances the cursor. Like pollRepo and pollPRReviewStream the closure must
+// be called after tickWg.Wait().
+//
+// The cursor lives in bot_repos under the namespaced key "<repo>#reviews" so
+// it does not collide with the /issues/comments or /pulls/comments cursors.
+// LastSeenCommentID stores the maximum review ID seen across all in-scope PRs
+// (review IDs are monotonically increasing globally like comment IDs).
+//
+// Unlike the other two streams, /pulls/{n}/reviews does not support ETag
+// conditional GETs or `since` filtering. The poller relies on ID-based dedup
+// and first-poll seeding (skipping dispatch when LastPolledAt is zero so
+// historical reviews on a fresh install do not flood the sink).
+//
+// Only reviews in state APPROVED, CHANGES_REQUESTED, COMMENTED, or DISMISSED
+// are dispatched. PENDING reviews (unsubmitted drafts) are silently skipped
+// to avoid acting on content the author has not yet published (#137 決定 B).
+//
+// Empty bodies are automatically rejected by ParseMention so no explicit
+// check is needed (#137 論点 4).
+func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, scope map[ThreadKey]Item, tickWg *sync.WaitGroup) func() {
+	cursorKey := repo + "#reviews"
+	cursor, found, err := p.repos.Get(ctx, cursorKey)
+	if err != nil {
+		slog.WarnContext(ctx, "bot reviews-stream repos get failed", "repo", repo, "error", err)
+		return nil
+	}
+	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
+
+	firstPoll := !found || cursor.LastPolledAt.IsZero()
+	pollStartedAt := time.Now().UTC()
+
+	prNumbers := collectPRNumbersFromScope(repo, scope)
+	if len(prNumbers) == 0 && !firstPoll {
+		// Nothing in scope; no cursor advance needed.
+		return nil
+	}
+
+	maxID := cursor.LastSeenCommentID
+	dispatched := false
+
+	for _, prNumber := range prNumbers {
+		res, err := p.prReviewBodyFetcher.FetchPRReviews(ctx, repo, prNumber)
+		if err != nil {
+			slog.WarnContext(ctx, "bot reviews-stream fetch failed",
+				"repo", repo, "pr_number", prNumber, "error", err)
+			continue
+		}
+
+		for i := range res.Reviews {
+			if id := res.Reviews[i].ID; id > maxID {
+				maxID = id
+			}
+		}
+
+		if firstPoll {
+			// Seed only — do not dispatch historical reviews.
+			continue
+		}
+
+		for i := range res.Reviews {
+			r := &res.Reviews[i]
+			if r.ID <= cursor.LastSeenCommentID {
+				continue
+			}
+			if r.IsBot() {
+				continue
+			}
+			if r.IsPending() {
+				slog.DebugContext(ctx, "bot reviews-stream: skipping PENDING review",
+					"repo", repo, "pr_number", prNumber, "review_id", r.ID)
+				continue
+			}
+			matched, modelAlias, slashCmd, cmd := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+			if !matched {
+				continue
+			}
+			var login string
+			if r.User != nil {
+				login = r.User.Login
+			}
+			if !authorAllowed(login, allowedAuthors) {
+				continue
+			}
+			stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, prNumber, true, SourceKindPRReviewBody, scope)
+			if !ok {
+				continue
+			}
+			ev := MentionEvent{
+				Thread:             stateThread,
+				Source:             sourceThread,
+				SourceKind:         kind,
+				CommentID:          r.ID,
+				AuthorLogin:        login,
+				HTMLURL:            r.HTMLURL,
+				Body:               r.Body,
+				CreatedAt:          r.SubmittedAt,
+				IssueTitle:         item.Title,
+				ItemStatusOptionID: item.StatusOptionID,
+				ProjectItemID:      item.ProjectItemID,
+				ModelAlias:         modelAlias,
+				SlashCmd:           slashCmd,
+				Command:            cmd,
+			}
+			dispatched = true
+			if !p.submitHandle(ctx, ev, tickWg) {
+				// ctx cancelled; build cursor with what we have and return.
+				goto buildCursor
+			}
+		}
+	}
+
+buildCursor:
+	_ = dispatched
+	newCursor := RepoCursor{
+		Repo:              cursorKey,
+		LastSeenCommentID: maxID,
+		LastPolledAt:      pollStartedAt,
+	}
+	return func() {
+		if err := p.repos.Upsert(ctx, newCursor); err != nil {
+			slog.WarnContext(ctx, "bot reviews-stream repos upsert failed", "repo", repo, "error", err)
+		}
+	}
+}
+
 // resolveTopic maps an issue/PR comment to the (Thread, Source) pair the
 // dispatcher needs. For an Issue comment the two are identical; for a PR
 // comment Thread is the parent Issue's ThreadKey and Source is the PR.
@@ -903,6 +1046,15 @@ func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, re
 // the poller generates task breakdowns for items in Tasks status and records
 // observed statuses for non-Tasks items to enable re-entry detection.
 func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher) (started bool, done <-chan struct{}) {
+	return StartWithPRReviewBody(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, nil)
+}
+
+// StartWithPRReviewBody is the full-featured variant of StartWithTasksDispatcher
+// that also wires the /pulls/{n}/reviews polling path (#137). When
+// reviewBodyFetcher is non-nil the poller detects @-mentions in PR review
+// submission bodies and dispatches them as SourceKindPRReviewBody events.
+// Pass nil to keep the pre-#137 behaviour.
+func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -912,6 +1064,9 @@ func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *co
 	}
 	if resolver != nil || reviewComments != nil {
 		p.WithPRDirectMentions(resolver, reviewComments)
+	}
+	if reviewBodyFetcher != nil {
+		p.WithPRReviewBodyMentions(reviewBodyFetcher)
 	}
 	if ftDispatcher != nil {
 		p.WithFirstThingDispatcher(ftDispatcher)
