@@ -260,3 +260,85 @@ func TestThreadStore_UpsertReplacesCursor(t *testing.T) {
 	assert.Equal(t, "etag-2", got.LastETag)
 	assert.Equal(t, int64(5), got.LastSeenCommentID)
 }
+
+// TestThreadStore_GetTasksState_Missing verifies that GetTasksState returns zero
+// values when no row exists for the key (#145).
+func TestThreadStore_GetTasksState_Missing(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	lastSeen, commentID, err := s.GetTasksState(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 99})
+	require.NoError(t, err)
+	assert.Equal(t, "", lastSeen)
+	assert.Equal(t, int64(0), commentID)
+}
+
+// TestThreadStore_SetLastSeenStatus persists last_seen_status without touching
+// other columns, and a second call updates it.
+func TestThreadStore_SetLastSeenStatus(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 30}
+
+	require.NoError(t, s.SetLastSeenStatus(ctx, key, "discussion_id"))
+	lastSeen, _, err := s.GetTasksState(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, "discussion_id", lastSeen)
+
+	// Second call updates the status.
+	require.NoError(t, s.SetLastSeenStatus(ctx, key, "tasks_id"))
+	lastSeen, _, err = s.GetTasksState(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, "tasks_id", lastSeen)
+}
+
+// TestThreadStore_SetTasksState persists both last_seen_status and
+// tasks_comment_id, and does not disturb other columns.
+func TestThreadStore_SetTasksState(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 31}
+
+	// Pre-populate session so we can verify it's preserved.
+	require.NoError(t, s.UpsertSession(ctx, ThreadState{
+		ThreadKey: key,
+		SessionID: "session-abc",
+	}))
+
+	require.NoError(t, s.SetTasksState(ctx, key, "tasks_id", 42000))
+
+	lastSeen, commentID, err := s.GetTasksState(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, "tasks_id", lastSeen)
+	assert.Equal(t, int64(42000), commentID)
+
+	// session_id must still be intact.
+	thr, ok, err := s.Get(ctx, key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "session-abc", thr.SessionID, "SetTasksState must not clobber session_id")
+}
+
+// TestThreadStore_GetTasksCommentID returns the stored ID or 0 when missing.
+func TestThreadStore_GetTasksCommentID(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 32}
+
+	// Missing row returns 0.
+	id, err := s.GetTasksCommentID(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), id)
+
+	// After SetTasksState, returns the stored ID.
+	require.NoError(t, s.SetTasksState(ctx, key, "tasks_id", 99999))
+	id, err = s.GetTasksCommentID(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(99999), id)
+}

@@ -90,6 +90,55 @@ func (c *IssueResponseClient) Post(ctx context.Context, thread ThreadKey, body s
 	return nil
 }
 
+// ghCommentID is the subset of the GitHub Issues REST response used by PostGetID
+// to extract the newly-created comment's database ID.
+type ghCommentID struct {
+	ID int64 `json:"id"`
+}
+
+// PostGetID creates a new comment on the given thread and returns the GitHub
+// comment ID assigned to it. Used by the Tasks runner (#145) to store the
+// comment ID in bot_threads.tasks_comment_id so the dispatcher can later
+// inject the comment URL as --append-system-prompt for In Progress turns.
+func (c *IssueResponseClient) PostGetID(ctx context.Context, thread ThreadKey, body string) (int64, error) {
+	if err := AssertNoLeak(body); err != nil {
+		return 0, err
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", c.baseURL, thread.NameWithOwner, thread.Number)
+
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return 0, fmt.Errorf("marshal comment: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return 0, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("post comment: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return 0, fmt.Errorf("post comment %s: HTTP %d body=%s",
+			thread.String(), resp.StatusCode, string(respBody))
+	}
+
+	var response ghCommentID
+	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+		return 0, fmt.Errorf("decode comment response: %w", err)
+	}
+	return response.ID, nil
+}
+
 // PostReviewReply posts a reply to an existing PR review-line comment,
 // landing it inside the same Files-changed-tab thread instead of the PR
 // conversation. Per parent #37 ②, a `@symphony` mention dropped on a

@@ -214,6 +214,70 @@ ON CONFLICT(thread_key) DO UPDATE SET
 	return nil
 }
 
+// GetTasksState returns the last_seen_status and tasks_comment_id for a thread.
+// Returns ("", 0, nil) when the row does not exist.
+func (s *ThreadStore) GetTasksState(ctx context.Context, key ThreadKey) (lastSeenStatus string, tasksCommentID int64, err error) {
+	const q = `SELECT last_seen_status, tasks_comment_id FROM bot_threads WHERE thread_key = ?`
+	err = s.db.QueryRowContext(ctx, q, key.String()).Scan(&lastSeenStatus, &tasksCommentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("get tasks state: %w", err)
+	}
+	return lastSeenStatus, tasksCommentID, nil
+}
+
+// SetLastSeenStatus upserts last_seen_status for a thread without disturbing
+// other columns. Creates the row if it does not exist. Used by the poller to
+// record the observed status for non-Tasks items so Tasks re-entry detection
+// works correctly across Discussion → Tasks transitions (#145).
+func (s *ThreadStore) SetLastSeenStatus(ctx context.Context, key ThreadKey, status string) error {
+	const q = `
+INSERT INTO bot_threads (thread_key, last_seen_status, created_at, updated_at)
+VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key) DO UPDATE SET
+    last_seen_status = excluded.last_seen_status,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q, key.String(), status); err != nil {
+		return fmt.Errorf("set last_seen_status: %w", err)
+	}
+	return nil
+}
+
+// SetTasksState upserts both last_seen_status and tasks_comment_id for a thread.
+// Creates the row if it does not exist. Called by the Tasks runner after generating
+// a Tasks comment (#145).
+func (s *ThreadStore) SetTasksState(ctx context.Context, key ThreadKey, lastSeenStatus string, tasksCommentID int64) error {
+	const q = `
+INSERT INTO bot_threads (thread_key, last_seen_status, tasks_comment_id, created_at, updated_at)
+VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key) DO UPDATE SET
+    last_seen_status = excluded.last_seen_status,
+    tasks_comment_id = excluded.tasks_comment_id,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q, key.String(), lastSeenStatus, tasksCommentID); err != nil {
+		return fmt.Errorf("set tasks state: %w", err)
+	}
+	return nil
+}
+
+// GetTasksCommentID returns the tasks_comment_id for a thread, or 0 when no
+// Tasks comment has been generated yet. Used by the dispatcher to inject the
+// Tasks comment URL as --append-system-prompt (#145).
+func (s *ThreadStore) GetTasksCommentID(ctx context.Context, key ThreadKey) (int64, error) {
+	const q = `SELECT tasks_comment_id FROM bot_threads WHERE thread_key = ?`
+	var id int64
+	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get tasks comment id: %w", err)
+	}
+	return id, nil
+}
+
 // formatStoredTime renders a time as RFC3339Nano UTC, returning the empty
 // string for the zero value so the column round-trips through Get.
 func formatStoredTime(t time.Time) string {

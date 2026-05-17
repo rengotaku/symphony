@@ -97,6 +97,12 @@ type BotRunOptions struct {
 	// operator.
 	GitAuthorName  string
 	GitAuthorEmail string
+
+	// AppendSystemPrompt is passed as `--append-system-prompt` to claude
+	// when non-empty. Used by the Tasks feature (#145) to inject the Tasks
+	// comment URL so In Progress runs have access to the task breakdown
+	// without having to search for it.
+	AppendSystemPrompt string
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -251,6 +257,9 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 	} else {
 		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
 	}
+	if opts.AppendSystemPrompt != "" {
+		bwrapArgs = append(bwrapArgs, "--append-system-prompt", opts.AppendSystemPrompt)
+	}
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -346,6 +355,9 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 		bwrapArgs = append(bwrapArgs, "--resume", opts.SessionID)
 	} else {
 		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
+	}
+	if opts.AppendSystemPrompt != "" {
+		bwrapArgs = append(bwrapArgs, "--append-system-prompt", opts.AppendSystemPrompt)
 	}
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)

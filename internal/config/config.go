@@ -19,6 +19,7 @@ const (
 	StatusBacklog    = "132beccd"
 	StatusFirstThing = "eb310bc8"
 	StatusDiscussion = "4cc7ec45"
+	StatusTasks      = "ecacfb03"
 	StatusReady      = "61e5a76f"
 	StatusInProgress = "9df55632"
 	StatusInReview   = "5f7caced"
@@ -40,6 +41,9 @@ type Config struct {
 	// StatusDiscussionID is the Project v2 Status option ID for "Discussion".
 	// Override via SYMPHONY_STATUS_DISCUSSION_ID when the board uses a different ID.
 	StatusDiscussionID string `env:"SYMPHONY_STATUS_DISCUSSION_ID,default=4cc7ec45"`
+	// StatusTasksID is the Project v2 Status option ID for "Tasks".
+	// Override via SYMPHONY_STATUS_TASKS_ID when the board uses a different ID.
+	StatusTasksID string `env:"SYMPHONY_STATUS_TASKS_ID,default=ecacfb03"`
 	// BotEnabled gates the GitHub bot feature (issue/PR mention reply).
 	// Default is off so existing users see no behavior change; flip on once
 	// GithubApp credentials are configured.

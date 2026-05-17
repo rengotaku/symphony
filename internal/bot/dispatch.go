@@ -124,6 +124,10 @@ type Dispatcher struct {
 	retryStore     RetryStore
 	retryScheduler RetryScheduler
 	statusFlipper  StatusFlipper
+	// #145: optional — when non-nil the dispatcher injects the Tasks comment
+	// URL as --append-system-prompt so In Progress runs have the task
+	// breakdown in their system context.
+	tasksStateReader TasksStateReader
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -164,6 +168,9 @@ type DispatcherDeps struct {
 	RetryStore     RetryStore
 	RetryScheduler RetryScheduler
 	StatusFlipper  StatusFlipper
+	// #145: optional — when non-nil the dispatcher injects the Tasks comment
+	// URL as --append-system-prompt on In Progress turns.
+	TasksStateReader TasksStateReader
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -175,20 +182,21 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:       deps.Sessions,
-		worktrees:      deps.Worktrees,
-		runner:         deps.Runner,
-		poster:         deps.Poster,
-		reactor:        deps.Reactor,
-		guard:          deps.Guard,
-		tokenSource:    deps.TokenSource,
-		throttles:      throttles,
-		costCaps:       costCaps,
-		botName:        deps.BotName,
-		now:            time.Now,
-		retryStore:     deps.RetryStore,
-		retryScheduler: deps.RetryScheduler,
-		statusFlipper:  deps.StatusFlipper,
+		sessions:         deps.Sessions,
+		worktrees:        deps.Worktrees,
+		runner:           deps.Runner,
+		poster:           deps.Poster,
+		reactor:          deps.Reactor,
+		guard:            deps.Guard,
+		tokenSource:      deps.TokenSource,
+		throttles:        throttles,
+		costCaps:         costCaps,
+		botName:          deps.BotName,
+		now:              time.Now,
+		retryStore:       deps.RetryStore,
+		retryScheduler:   deps.RetryScheduler,
+		statusFlipper:    deps.StatusFlipper,
+		tasksStateReader: deps.TasksStateReader,
 	}
 }
 
@@ -373,14 +381,32 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		Trigger: ev,
 	})
 
+	// #145: inject Tasks comment URL as --append-system-prompt when a Tasks
+	// comment has been generated for this thread, so In Progress Claude runs
+	// have the task breakdown in their system context without having to search
+	// for it. Best-effort: lookup failure is logged but does not abort the run.
+	var appendSystemPrompt string
+	if d.tasksStateReader != nil {
+		if tasksCommentID, lookupErr := d.tasksStateReader.GetTasksCommentID(ctx, ev.Thread); lookupErr != nil {
+			slog.WarnContext(ctx, "bot dispatch: tasks comment id lookup failed",
+				"thread", ev.Thread.String(), "error", lookupErr)
+		} else if tasksCommentID > 0 {
+			appendSystemPrompt = fmt.Sprintf(
+				"Tasks comment: https://github.com/%s/issues/%d#issuecomment-%d",
+				ev.Thread.NameWithOwner, ev.Thread.Number, tasksCommentID,
+			)
+		}
+	}
+
 	out, err := d.runner.Run(ctx, BotRunInput{
-		Thread:       ev.Thread,
-		WorktreePath: worktreePath,
-		SessionID:    sessionID,
-		IsResume:     isResume,
-		Prompt:       prompt,
-		Streaming:    streaming,
-		ModelAlias:   ev.ModelAlias,
+		Thread:             ev.Thread,
+		WorktreePath:       worktreePath,
+		SessionID:          sessionID,
+		IsResume:           isResume,
+		Prompt:             prompt,
+		Streaming:          streaming,
+		ModelAlias:         ev.ModelAlias,
+		AppendSystemPrompt: appendSystemPrompt,
 	})
 	if err != nil {
 		// #50 salvage: distinguish "claude exited cleanly but did
