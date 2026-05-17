@@ -52,14 +52,10 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 			cause:       "worktree_ensure_clone",
 			wantContain: "worktree セットアップ失敗",
 		},
-		// infra class
+		// infra class — retry:force removed; guidance points to Ready 手動変更
 		{
 			cause:       "runtime_error",
 			wantContain: "人手介入推奨",
-		},
-		{
-			cause:       "runtime_error",
-			wantContain: MentionRetryForce,
 		},
 		{
 			cause:       "prompt_render",
@@ -80,6 +76,17 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 		{
 			cause:       "setup_log_dir",
 			wantContain: "ログディレクトリ作成失敗",
+		},
+		// infra causes must NOT reference retry:force (deleted)
+		{
+			cause:       "runtime_error",
+			wantContain: "Ready",
+			wantAbsent:  "retry:force",
+		},
+		{
+			cause:       "oauth_refresh",
+			wantContain: "Ready",
+			wantAbsent:  "retry:force",
 		},
 	}
 	for _, tc := range cases {
@@ -105,14 +112,18 @@ func TestFormatRetryGuidance_emptyCauseFallback(t *testing.T) {
 }
 
 // TestFormatRetryGuidance_unknownCauseInfraFallback verifies that an unrecognised
-// cause uses the infra fallback guidance (safe default).
+// cause uses the infra fallback guidance (safe default) and does not reference
+// the deleted retry:force command.
 func TestFormatRetryGuidance_unknownCauseInfraFallback(t *testing.T) {
 	got := formatRetryGuidance("totally_unknown_cause", 1, 2, 0)
 	if got == "" {
 		t.Error("expected non-empty guidance for unknown cause, got empty string")
 	}
-	if !strings.Contains(got, MentionRetryForce) {
-		t.Errorf("expected %q in unknown-cause guidance (infra fallback), got:\n%s", MentionRetryForce, got)
+	if strings.Contains(got, "retry:force") {
+		t.Errorf("expected no 'retry:force' in unknown-cause guidance (command deleted), got:\n%s", got)
+	}
+	if !strings.Contains(got, "Ready") {
+		t.Errorf("expected 'Ready' in unknown-cause infra guidance, got:\n%s", got)
 	}
 }
 
@@ -229,14 +240,17 @@ func TestFormatFailureComment_guidanceAbsentForEmptyCause(t *testing.T) {
 }
 
 // TestFormatFailureComment_runtimeErrorGuidance verifies "人手介入推奨" and
-// retry:force are present in the runtime_error comment.
+// "Ready" are present in the runtime_error comment, and retry:force is absent.
 func TestFormatFailureComment_runtimeErrorGuidance(t *testing.T) {
 	body := formatFailureComment(1, killCauseRuntime, nil, 0, 1, 2, 0)
 	if !strings.Contains(body, "人手介入推奨") {
 		t.Errorf("expected '人手介入推奨' in runtime_error comment, got:\n%s", body)
 	}
-	if !strings.Contains(body, MentionRetryForce) {
-		t.Errorf("expected %q in runtime_error comment, got:\n%s", MentionRetryForce, body)
+	if strings.Contains(body, "retry:force") {
+		t.Errorf("expected no 'retry:force' in runtime_error comment (command deleted), got:\n%s", body)
+	}
+	if !strings.Contains(body, "Ready") {
+		t.Errorf("expected 'Ready' (manual status change guidance) in runtime_error comment, got:\n%s", body)
 	}
 }
 
@@ -245,8 +259,5 @@ func TestFormatFailureComment_runtimeErrorGuidance(t *testing.T) {
 func TestMentionRetryConst(t *testing.T) {
 	if MentionRetry != "@symphony:opus retry" {
 		t.Errorf("MentionRetry = %q, want %q", MentionRetry, "@symphony:opus retry")
-	}
-	if MentionRetryForce != "@symphony:opus retry:force" {
-		t.Errorf("MentionRetryForce = %q, want %q", MentionRetryForce, "@symphony:opus retry:force")
 	}
 }

@@ -55,9 +55,8 @@ run が失敗すると Issue にコメントが投稿されます。`attempt >= 
 | コマンド | 対象 |
 |---|---|
 | `@symphony:opus retry` | auto / mention-required class の再走 |
-| `@symphony:opus retry:force` | infra-failure class を含む強制再走 |
 
-`:<model>` は必須（`@symphony retry` は reject されます）。
+`:<model>` は必須（`@symphony retry` は reject されます）。infra-failure class は `retry` では受理されません。status を Ready に手動変更してください。
 
 ### Cause × 失敗コメント文面
 
@@ -70,15 +69,17 @@ run が失敗すると Issue にコメントが投稿されます。`attempt >= 
 | `no_pr_created` | mention | Claude が PR 未作成で完了。`@symphony:opus retry` で再走。 |
 | `worktree` | mention | worktree セットアップ失敗。`@symphony:opus retry` で再走。git-crypt 等を確認。 |
 | `worktree_ensure_clone` | mention | main worktree clone 失敗。`@symphony:opus retry` で再走。git-crypt 等を確認。 |
-| `runtime_error` | infra | 実行環境エラー (人手介入推奨)。`@symphony:opus retry:force` で強制再走可。 |
-| `prompt_render` | infra | prompt 構築エラー (実装バグの可能性)。`@symphony:opus retry:force` で再試行可。 |
-| `oauth_refresh` | infra | OAuth token refresh 失敗。daemon log 確認後 `@symphony:opus retry:force`。 |
-| `install_token` | infra | GitHub App install token 取得失敗。`@symphony:opus retry:force` で再試行可。 |
-| `proxy` | infra | proxy 起動失敗。daemon log 確認後 `@symphony:opus retry:force`。 |
-| `setup_log_dir` | infra | ログディレクトリ作成失敗。daemon log 確認後 `@symphony:opus retry:force`。 |
-| (unknown) | infra | 実行環境エラー (人手介入推奨)。`@symphony:opus retry:force` で強制再走可。 |
+| `runtime_error` | infra | 実行環境エラー (人手介入推奨)。log 確認後、status を Ready に手動変更して再走。 |
+| `prompt_render` | infra | prompt 構築エラー (実装バグの可能性)。報告推奨。解決後、status を Ready に手動変更。 |
+| `oauth_refresh` | infra | OAuth token refresh 失敗。daemon log 確認後、status を Ready に手動変更して再走。 |
+| `install_token` | infra | GitHub App install token 取得失敗。daemon log 確認後、status を Ready に手動変更して再走。 |
+| `proxy` | infra | proxy 起動失敗。daemon log 確認後、status を Ready に手動変更して再走。 |
+| `setup_log_dir` | infra | ログディレクトリ作成失敗。daemon log 確認後、status を Ready に手動変更して再走。 |
+| (unknown) | infra | 実行環境エラー (人手介入推奨)。原因確認後、status を Ready に手動変更して再走。 |
 
 auto class で `attempt >= maxAttempts` に到達した場合、ガイダンス末尾に「試行上限に到達済み。`@symphony:opus retry` で手動再走してください。」が追加されます。
+
+infra-failure class は `@symphony:opus retry` では受理されません（😕 reaction）。原因を確認・修正後、status を Ready に手動変更して再走してください。
 
 ## `no_pr_created` re-prompt 挿入の挙動
 
