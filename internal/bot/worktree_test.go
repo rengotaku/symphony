@@ -32,6 +32,7 @@ func TestWorktreeManager_BacklogCreatesNewWorktreeOnce(t *testing.T) {
 	store := newFakeWorktreeStore()
 	addCalls := 0
 	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
 		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
 		WithWorktreeAdder(func(_ context.Context, opts worktree.AddOptions) (string, string, error) {
 			addCalls++
@@ -72,10 +73,12 @@ func TestWorktreeManager_BacklogReusesExistingWorktree(t *testing.T) {
 	existing := filepath.Join(repoDir, "myrepo--feat-issue-3-cafebabe")
 	require.NoError(t, os.MkdirAll(existing, 0o700))
 
-	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
-		t.Fatalf("must NOT call the adder when a feat/issue-<N>-* worktree already exists")
-		return "", "", nil
-	})
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
+			t.Fatalf("must NOT call the adder when a feat/issue-<N>-* worktree already exists")
+			return "", "", nil
+		})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 3}
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
@@ -93,10 +96,12 @@ func TestWorktreeManager_InReviewReusesSymphonyWorktree(t *testing.T) {
 	wt := filepath.Join(repoDir, "myrepo--feat-issue-2-deadbeef")
 	require.NoError(t, os.MkdirAll(wt, 0o700))
 
-	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
-		t.Fatalf("In Review must NOT call the adder; would have created a duplicate worktree")
-		return "", "", nil
-	})
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
+			t.Fatalf("In Review must NOT call the adder; would have created a duplicate worktree")
+			return "", "", nil
+		})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 2}
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 99, "")
@@ -121,7 +126,7 @@ func TestWorktreeManager_InReviewPicksMostRecentMatch(t *testing.T) {
 	past := time.Now().Add(-1 * time.Hour)
 	require.NoError(t, os.Chtimes(older, past, past))
 
-	mgr := NewWorktreeManager(store, workspaceDir)
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeValidator(dirExists)
 	got, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 5}, config.StatusInReview, 0, "")
 	require.NoError(t, err)
 	assert.Equal(t, newer, got, "newer worktree must win on mtime tie-break")
@@ -258,10 +263,12 @@ func TestWorktreeManager_StatusTransitionReusesSameWorktree(t *testing.T) {
 		Status:       config.StatusBacklog,
 	}
 
-	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
-		t.Fatalf("status transition must NOT call the adder (unified worktree)")
-		return "", "", nil
-	})
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
+			t.Fatalf("status transition must NOT call the adder (unified worktree)")
+			return "", "", nil
+		})
 
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42, "")
 	require.NoError(t, err)
@@ -293,7 +300,7 @@ func TestWorktreeManager_StatusTransitionPreservesSessionID(t *testing.T) {
 		SessionID:    "shared-uuid",
 	}
 
-	mgr := NewWorktreeManager(store, workspaceDir)
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeValidator(dirExists)
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42, "")
 	require.NoError(t, err)
 	assert.Equal(t, shared, got)
@@ -323,7 +330,7 @@ func TestWorktreeManager_SamePathPreservesSessionID(t *testing.T) {
 		SessionID:    "stable-uuid",
 	}
 
-	mgr := NewWorktreeManager(store, workspaceDir)
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeValidator(dirExists)
 	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
 	require.NoError(t, err)
 
@@ -484,6 +491,78 @@ func TestEnsureClaudeProjectsDir_CreatesWith0700(t *testing.T) {
 		// File systems / umask may relax this slightly; assert "no group/other" not strict 0o700.
 		assert.Zerof(t, mode&0o077, "directory must not be group/other-readable, got perm %o", mode)
 	}
+}
+
+// TestGetOrCreate_OrphanCacheBypassed verifies that a cached worktree_path
+// whose directory exists on disk but whose git metadata is gone (orphan) does
+// NOT trigger the fast-path cache hit. Instead the manager must:
+//  1. Detect the orphan (validator returns false, dirExists returns true).
+//  2. Invalidate the DB row (clear both worktree_path and session_id).
+//  3. Fall through to the Backlog create path and return a fresh worktree.
+func TestGetOrCreate_OrphanCacheBypassed(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "o/myrepo", Number: 42}
+
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	orphanDir := filepath.Join(repoDir, "myrepo--feat-issue-42-deadbeef")
+	freshDir := filepath.Join(repoDir, "myrepo--feat-issue-42-cafebabe")
+	require.NoError(t, os.MkdirAll(orphanDir, 0o700))
+
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: orphanDir,
+		SessionID:    "stale-session",
+		Status:       config.StatusBacklog,
+	}
+
+	addCalls := 0
+	mgr := NewWorktreeManager(store, workspaceDir).
+		// orphanDir fails validation; freshDir (not yet on disk) passes once created.
+		WithWorktreeValidator(func(p string) bool { return p == freshDir }).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			addCalls++
+			require.NoError(t, os.MkdirAll(freshDir, 0o700))
+			return freshDir, "feat/issue-42-cafebabe", nil
+		})
+
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, freshDir, got, "must return fresh path, not the orphan")
+	assert.Equal(t, 1, addCalls, "adder must be called exactly once to replace orphan")
+
+	saved := store.state[key.String()]
+	assert.Equal(t, freshDir, saved.WorktreePath)
+	assert.Equal(t, "", saved.SessionID,
+		"session_id must be cleared when orphan is detected so claude --resume does not fail at new cwd")
+}
+
+// TestFindExistingWorktree_OrphanSkipped verifies that when the glob returns
+// multiple candidates but some are orphans, only valid worktrees are
+// considered. The most-recently-modified *valid* worktree wins; an orphan
+// that is newer on disk must not be chosen over an older valid one.
+func TestFindExistingWorktree_OrphanSkipped(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	repoDir := filepath.Join(workspaceDir, "r")
+
+	orphanDir := filepath.Join(repoDir, "r--feat-issue-10-aaaa0000")
+	validDir := filepath.Join(repoDir, "r--feat-issue-10-bbbb1111")
+	require.NoError(t, os.MkdirAll(orphanDir, 0o700))
+	require.NoError(t, os.MkdirAll(validDir, 0o700))
+	// Make orphan appear newer so it would win on mtime if orphan filtering
+	// were absent.
+	past := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(validDir, past, past))
+
+	mgr := NewWorktreeManager(newFakeWorktreeStore(), workspaceDir).
+		WithWorktreeValidator(func(p string) bool { return p != orphanDir })
+
+	got, err := mgr.findExistingWorktree("r", 10)
+	require.NoError(t, err)
+	assert.Equal(t, validDir, got, "must skip orphan and return the valid worktree")
 }
 
 // sanitize is the test-side approximation of the worktree → suffix
