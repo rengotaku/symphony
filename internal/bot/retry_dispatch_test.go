@@ -63,10 +63,11 @@ func TestParseMention_RetryVariants(t *testing.T) {
 		{"model alias only → query", "@s:opus", true, "opus", "", CommandQuery},
 		{"retry → CommandRetry", "@s:opus retry", true, "opus", "", CommandRetry},
 		{"retry with extra text → CommandRetry", "@s:opus retry please", true, "opus", "", CommandRetry},
-		{"retry:force → CommandRetryForce", "@s:opus retry:force", true, "opus", "", CommandRetryForce},
-		{"retry:force with extra text → CommandRetryForce", "@s:opus retry:force extra", true, "opus", "", CommandRetryForce},
 		{"retry on other model → CommandRetry", "@s:sonnet retry", true, "sonnet", "", CommandRetry},
-		{"retry:force on other model → CommandRetryForce", "@s:sonnet retry:force", true, "sonnet", "", CommandRetryForce},
+		// retry:force is deleted (#149) — all forms are now silently dropped
+		{"retry:force (deleted) → not matched", "@s:opus retry:force", false, "", "", CommandQuery},
+		{"retry:force with extra text (deleted) → not matched", "@s:opus retry:force extra", false, "", "", CommandQuery},
+		{"retry:force on other model (deleted) → not matched", "@s:sonnet retry:force", false, "", "", CommandQuery},
 		{"invalid suffix → not matched", "@s:opus retryyy", false, "", "", CommandQuery},
 		{"invalid model → not matched", "@s:haiku retry", false, "", "", CommandQuery},
 		{"retry without model → not matched", "@s retry", false, "", "", CommandQuery},
@@ -155,27 +156,6 @@ func TestHandleRetry_InfraCause_CommandRetry_Rejected(t *testing.T) {
 	assert.Empty(t, reactor.snapshot(), "no 👀 on rejection")
 	assert.Len(t, reactor.cooldownSnapshot(), 1, "one 😕 on infra-cause rejection")
 	assert.Empty(t, flipper.calls, "status must not flip")
-}
-
-// TestHandleRetry_InfraCause_RetryForce_Accepted verifies that retry:force on
-// an infra-class cause is accepted.
-func TestHandleRetry_InfraCause_RetryForce_Accepted(t *testing.T) {
-	store := &fakeRetryStore{cause: "runtime_error", attempt: 1}
-	sched := &fakeRetryScheduler{allowed: true}
-	flipper := &fakeStatusFlipper{}
-	guard := newFakeGuard()
-	reactor := &fakeReactor{}
-
-	d := newRetryDispatcher(store, sched, flipper, guard, reactor)
-	ev := retryBaseEvent()
-	ev.Command = CommandRetryForce
-
-	require.NoError(t, d.Handle(context.Background(), ev))
-
-	assert.Len(t, reactor.snapshot(), 1, "one 👀 on retry:force success")
-	assert.Empty(t, reactor.cooldownSnapshot(), "no 😕 on success")
-	require.Len(t, flipper.calls, 1)
-	assert.Equal(t, config.StatusReady, flipper.calls[0])
 }
 
 // TestHandleRetry_QuotaExceeded verifies that a rejected quota check results

@@ -302,11 +302,10 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return d.handleCodereset(ctx, ev)
 	}
 
-	// #119: retry-command early-route. `retry` / `retry:force` flip the
-	// item status Failed → Ready. This MUST run before quotaModeFromStatus
-	// because StatusFailed is not a mapped quota mode and would cause a
-	// hard error below. Cooldown uses the QuotaModeQA bucket.
-	if ev.Command == CommandRetry || ev.Command == CommandRetryForce {
+	// #119: retry-command early-route. `retry` flips the item status Failed → Ready.
+	// This MUST run before quotaModeFromStatus because StatusFailed is not a mapped
+	// quota mode and would cause a hard error below. Cooldown uses the QuotaModeQA bucket.
+	if ev.Command == CommandRetry {
 		return d.handleRetry(ctx, ev)
 	}
 

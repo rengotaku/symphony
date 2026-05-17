@@ -26,9 +26,6 @@ const (
 	// dispatcher applies it when the last failure cause is in the
 	// mention-required or auto policy class.
 	CommandRetry
-	// CommandRetryForce identifies `@<alias>:<model> retry:force`. It
-	// additionally accepts infra-failure causes that CommandRetry rejects.
-	CommandRetryForce
 )
 
 // KnownSlashCommands is the set of `/<command>` words accepted as the
@@ -46,9 +43,8 @@ var KnownSlashCommands = map[string]bool{
 // rule, extended by #55 to recognize an optional `:<model-alias>` suffix
 // that selects which Claude model handles the run, by #78 to recognize an
 // optional ` /<command>` suffix that routes the mention to a dedicated
-// host-side command handler, and by #119 to recognize ` retry` /
-// ` retry:force` suffixes after the model alias that trigger the retry
-// dispatch path.
+// host-side command handler, and by #119 to recognize a ` retry` suffix
+// after the model alias that triggers the retry dispatch path.
 //
 // The comment's first line (trimmed, with trailing CR stripped) must match
 // exactly one of:
@@ -57,8 +53,6 @@ var KnownSlashCommands = map[string]bool{
 //   - `@<alias>:<model-alias>`            → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandQuery
 //   - `@<alias>:<model-alias> retry`      → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandRetry
 //     (trailing text after "retry" is ignored per #119 spec)
-//   - `@<alias>:<model-alias> retry:force` → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandRetryForce
-//     (trailing text after "retry:force" is ignored per #119 spec)
 //   - `@<alias> /<command>`               → matched=true, modelAlias="", slashCmd=<command>, cmd=CommandQuery
 //     where <command> appears in KnownSlashCommands.
 //
@@ -119,15 +113,11 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 			if suffix == m {
 				return true, m, "", CommandQuery
 			}
-			// `@<alias>:<model> retry` / `@<alias>:<model> retry:force` (#119).
-			// Trailing text after the command token is allowed (spec: "余剰文字
-			// → CommandRetry, 残りは無視"). retry:force must be checked first
-			// because it is a prefix of "retry".
+			// `@<alias>:<model> retry` (#119). Trailing text after the
+			// command token is allowed (spec: "余剰文字 → CommandRetry, 残りは無視").
 			if strings.HasPrefix(suffix, m+" ") {
 				rest := strings.TrimSpace(suffix[len(m):])
 				switch {
-				case rest == "retry:force" || strings.HasPrefix(rest, "retry:force "):
-					return true, m, "", CommandRetryForce
 				case rest == "retry" || strings.HasPrefix(rest, "retry "):
 					return true, m, "", CommandRetry
 				default:
