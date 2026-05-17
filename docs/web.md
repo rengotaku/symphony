@@ -268,8 +268,18 @@ The `hook` `LogEventKind` is rendered with a violet badge in `EventTimeline`. Un
 - **Backfill**: initial connect requests `?since=50` to backfill the last
   50 lines. Reconnects request `?since=0` so we don't replay already-seen
   lines.
-- **Event buffer**: client keeps the most recent 50 events. Older events
-  are dropped to bound memory.
+- **Event buffer**: client keeps the most recent **1000 events** (FIFO trim).
+  Override per session with `?max_events=<N>` query param (clamped to
+  100–5000; values outside that range fall back to 1000). Events are
+  rendered with virtual scroll (only visible rows are in the DOM) when
+  the count is ≥ 20; below 20 the list renders normally.
+- **Phase Timeline**: displayed below the Heartbeat panel. Heartbeat events'
+  `phase` field is accumulated client-side into a list of `PhaseSegment`
+  entries (no backend change required). Each segment tracks the start time,
+  end time, and duration. The panel shows a horizontal stacked bar (each
+  segment's width proportional to its duration and color-coded by phase)
+  plus a text list `idle 12s → thinking 45s → writing 3m12s`. The last
+  segment shows `(進行中)` while the run is still active.
 - **Reconnect strategy**: exponential backoff `1s → 2s → 4s → 8s → 16s`
   (capped at 16 s) for up to 5 attempts. After exhaustion, the badge
   shows `切断` and a `再接続` button is offered.
