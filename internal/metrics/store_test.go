@@ -648,3 +648,105 @@ func TestStore_GetThreadSummary_NotFound(t *testing.T) {
 		t.Error("ok = true on missing row, want false")
 	}
 }
+
+// TestStore_ListThreadSummaries_OrdersByLastActionAt verifies that threads are
+// ordered by MAX(bot_events.at) rather than last_response_at, so a thread with
+// a recent status-transition event appears before a thread whose last_response_at
+// is older — even when the latter's last_response_at is more recent.
+func TestStore_ListThreadSummaries_OrdersByLastActionAt(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	// thread A: old last_response_at, but will get a very recent bot_event
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, last_response_at, updated_at)
+		VALUES (?, ?, ?)`, "o/r#1", "2026-05-01T10:00:00Z", "2026-05-01T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert o/r#1: %v", err)
+	}
+	// thread B: newer last_response_at, but no bot_events
+	_, err = db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, last_response_at, updated_at)
+		VALUES (?, ?, ?)`, "o/r#2", "2026-05-02T10:00:00Z", "2026-05-02T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert o/r#2: %v", err)
+	}
+
+	// Add a more-recent event for thread A so its last_action_at beats B.
+	if err := s.InsertBotEvent(ctx, BotEventInsert{
+		ThreadKey: "o/r#1",
+		Event:     "status.transition",
+		At:        "2026-05-03T12:00:00Z",
+	}); err != nil {
+		t.Fatalf("InsertBotEvent: %v", err)
+	}
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 2 {
+		t.Fatalf("len(summaries) = %d, want 2", len(summaries))
+	}
+	if summaries[0].ThreadKey != "o/r#1" {
+		t.Errorf("summaries[0].ThreadKey = %q, want o/r#1 (thread A has more recent event)",
+			summaries[0].ThreadKey)
+	}
+	if summaries[0].LastActionAt != "2026-05-03T12:00:00Z" {
+		t.Errorf("summaries[0].LastActionAt = %q, want 2026-05-03T12:00:00Z",
+			summaries[0].LastActionAt)
+	}
+	// thread B has no events; last_action_at should fall back to its updated_at
+	if summaries[1].LastActionAt == "" {
+		t.Errorf("summaries[1].LastActionAt is empty, want updated_at fallback")
+	}
+}
+
+// TestStore_GetThreadSummary_LastActionAt verifies that LastActionAt is set
+// from the most-recent bot_events.at when events exist, and falls back to
+// updated_at when no events are present.
+func TestStore_GetThreadSummary_LastActionAt(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
+		VALUES (?, ?)`, "o/r#10", "2026-05-01T08:00:00Z")
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// No events yet — should fall back to updated_at.
+	ts, ok, err := s.GetThreadSummary(ctx, "o/r#10")
+	if err != nil {
+		t.Fatalf("GetThreadSummary (no events): %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if ts.LastActionAt != "2026-05-01T08:00:00Z" {
+		t.Errorf("LastActionAt = %q, want 2026-05-01T08:00:00Z (fallback to updated_at)", ts.LastActionAt)
+	}
+
+	// Insert two events; LastActionAt must be the later one.
+	if err := s.InsertBotEvent(ctx, BotEventInsert{
+		ThreadKey: "o/r#10", Event: "status.transition", At: "2026-05-02T10:00:00Z",
+	}); err != nil {
+		t.Fatalf("InsertBotEvent early: %v", err)
+	}
+	if err := s.InsertBotEvent(ctx, BotEventInsert{
+		ThreadKey: "o/r#10", Event: "status.transition", At: "2026-05-02T12:00:00Z",
+	}); err != nil {
+		t.Fatalf("InsertBotEvent late: %v", err)
+	}
+
+	ts, ok, err = s.GetThreadSummary(ctx, "o/r#10")
+	if err != nil {
+		t.Fatalf("GetThreadSummary (with events): %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if ts.LastActionAt != "2026-05-02T12:00:00Z" {
+		t.Errorf("LastActionAt = %q, want 2026-05-02T12:00:00Z (MAX of bot_events.at)", ts.LastActionAt)
+	}
+}

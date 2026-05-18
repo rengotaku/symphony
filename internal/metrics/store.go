@@ -235,6 +235,7 @@ type ThreadSummary struct {
 	SessionID         string
 	TotalInputTokens  int64
 	TotalOutputTokens int64
+	LastActionAt      string // MAX(bot_events.at) or updated_at when no events
 }
 
 // Store は SQLite ラッパー。
@@ -387,9 +388,10 @@ func (s *Store) ListBotEvents(ctx context.Context, threadKey string, limit int) 
 }
 
 // ListThreadSummaries returns one row per known bot_thread for the
-// Issues list page. Ordering: last_response_at DESC (most recently
-// active threads first), with empty timestamps sorted last so brand-new
-// threads do not displace the active ones.
+// Issues list page. Ordering: last_action_at DESC, where last_action_at is
+// MAX(bot_events.at) — the most recent recorded event for the thread. Falls
+// back to updated_at when no bot_events row exists so brand-new threads still
+// sort by their creation time.
 //
 // Token totals are aggregated from bot_quota (LEFT JOIN + GROUP BY) so the
 // summary reflects actual usage. The legacy bot_threads.total_*_tokens
@@ -398,13 +400,13 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 	q := `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
 	             t.updated_at, t.session_id,
 	             COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
-	             COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens
+	             COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens,
+	             MAX(COALESCE(e.at, t.updated_at))       AS last_action_at
 	      FROM bot_threads t
-	      LEFT JOIN bot_quota q ON q.thread_key = t.thread_key
+	      LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
+	      LEFT JOIN bot_events e ON e.thread_key = t.thread_key
 	      GROUP BY t.thread_key
-	      ORDER BY CASE WHEN t.last_response_at = '' THEN 1 ELSE 0 END,
-	               t.last_response_at DESC,
-	               t.updated_at DESC`
+	      ORDER BY last_action_at DESC`
 	args := []any{}
 	if limit > 0 {
 		q += ` LIMIT ?`
@@ -419,7 +421,7 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 	for rows.Next() {
 		var t ThreadSummary
 		if scanErr := rows.Scan(&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
-			&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens); scanErr != nil {
+			&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens, &t.LastActionAt); scanErr != nil {
 			return nil, fmt.Errorf("scan bot_threads: %w", scanErr)
 		}
 		out = append(out, t)
@@ -437,15 +439,17 @@ func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadS
 	const q = `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
 	                  t.updated_at, t.session_id,
 	                  COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
-	                  COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens
+	                  COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens,
+	                  MAX(COALESCE(e.at, t.updated_at))       AS last_action_at
 	           FROM bot_threads t
-	           LEFT JOIN bot_quota q ON q.thread_key = t.thread_key
+	           LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
+	           LEFT JOIN bot_events e ON e.thread_key = t.thread_key
 	           WHERE t.thread_key = ?
 	           GROUP BY t.thread_key`
 	var t ThreadSummary
 	err := s.db.QueryRowContext(ctx, q, threadKey).Scan(
 		&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
-		&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens,
+		&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens, &t.LastActionAt,
 	)
 	if err == sql.ErrNoRows {
 		return ThreadSummary{}, false, nil
