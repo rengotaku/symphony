@@ -31,7 +31,7 @@ describe("IssuesPage", () => {
   it("renders issue rows from /api/issues", async () => {
     renderPage();
     expect(await screen.findByText("rengotaku/symphony#165")).toBeInTheDocument();
-    expect(screen.getByText("in_progress")).toBeInTheDocument();
+    expect(screen.getByText("In progress")).toBeInTheDocument();
   });
 
   it("links to the detail page using owner/repo/number", async () => {

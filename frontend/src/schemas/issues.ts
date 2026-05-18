@@ -6,7 +6,6 @@ export const issueSummarySchema = z.object({
   repo: z.string(),
   number: z.number().int().nonnegative(),
   last_seen_status: z.string(),
-  worktree_path: z.string(),
   last_response_at: z.string(),
   updated_at: z.string(),
   session_id: z.string(),

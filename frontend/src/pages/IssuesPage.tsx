@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/table";
 import { listIssues } from "@/api";
 import { formatAbsoluteTime, formatRelativeTime, formatTokens } from "@/lib/format";
+import { statusLabel } from "@/lib/status";
 import type { IssueSummary } from "@/schemas";
 
 const QUERY_KEY = ["issues"];
@@ -80,8 +81,8 @@ export function IssuesPage() {
                     {row.owner}/{row.repo}#{row.number}
                   </TableCell>
                   <TableCell>
-                    <span className="font-mono text-xs">
-                      {row.last_seen_status || "—"}
+                    <span className="text-xs">
+                      {statusLabel(row.last_seen_status) || "—"}
                     </span>
                   </TableCell>
                   <TableCell className="text-xs">

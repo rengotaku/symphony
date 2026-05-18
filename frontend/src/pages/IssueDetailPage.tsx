@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/table";
 import { getIssueDetail } from "@/api";
 import { formatAbsoluteTime, formatRelativeTime, formatTokens } from "@/lib/format";
+import { statusLabel } from "@/lib/status";
 import type { IssueDetail, IssueEvent } from "@/schemas";
 
 export function IssueDetailPage() {
@@ -96,8 +97,7 @@ function SummaryCard({ detail }: { detail: IssueDetail }) {
     <section className="space-y-2">
       <h2 className="text-lg font-medium">概要</h2>
       <div className="grid grid-cols-1 gap-2 rounded-md border p-4 text-sm sm:grid-cols-2">
-        <Field label="Status" value={summary.last_seen_status || "—"} mono />
-        <Field label="Worktree path" value={summary.worktree_path || "—"} mono breakAll />
+        <Field label="Status" value={statusLabel(summary.last_seen_status) || "—"} />
         <Field label="Session ID" value={summary.session_id || "—"} mono />
         <Field
           label="入力 / 出力 tokens"
