@@ -151,6 +151,10 @@ type Config struct {
 	// prompt so the model addresses itself by the right name. Required when
 	// BotEnabled=true (validated at daemon startup).
 	BotName string `env:"SYMPHONY_BOT_NAME"`
+	// BotTimeout is the per-turn wall-clock budget for the Q&A path. When
+	// zero (the default), internal/bot falls back to DefaultBotTimeout (5m).
+	// Set via SYMPHONY_BOT_TIMEOUT env or [bot] timeout in config.toml.
+	BotTimeout time.Duration `env:"SYMPHONY_BOT_TIMEOUT"`
 	// WorkspaceDir is the on-disk root under which the worktree subsystem
 	// (#98 Phase 1) places `<repo>/main` and per-issue worktrees. Defaults
 	// to `<home>/Workspace`; override via `SYMPHONY_WORKSPACE_DIR` or the
@@ -292,6 +296,7 @@ type tomlFile struct {
 		AllowedAuthors            []string          `toml:"allowed_authors"`
 		Models                    map[string]string `toml:"models"`
 		Name                      string            `toml:"bot_name"`
+		Timeout                   string            `toml:"timeout"`
 	} `toml:"bot"`
 	Web struct {
 		Addr            string `toml:"addr"`
@@ -421,6 +426,7 @@ func Load(ctx context.Context) (*Config, error) {
 		cfg.BotModels[k] = v
 	}
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
+	applyTomlDuration("SYMPHONY_BOT_TIMEOUT", tf.Bot.Timeout, &cfg.BotTimeout)
 	applyTomlString("SYMPHONY_WORKSPACE_DIR", tf.Workspace.Dir, &cfg.WorkspaceDir)
 
 	return &cfg, nil
