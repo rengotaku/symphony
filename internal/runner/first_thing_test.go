@@ -25,7 +25,7 @@ func TestBuildFirstThingPrompt_StandaloneIssue(t *testing.T) {
 	assert.NotContains(t, prompt, "兄弟 sub-issue")
 	// new decision-point format
 	assert.Contains(t, prompt, "仕様レベルの選択肢")
-	assert.Contains(t, prompt, "【決断ポイント】")
+	assert.Contains(t, prompt, "### 決断ポイント")
 	assert.Contains(t, prompt, "選択肢:")
 	assert.Contains(t, prompt, "無効とみなされます")
 	assert.Contains(t, prompt, "仕様判断ポイントは検出されませんでした")
@@ -146,7 +146,7 @@ func TestBuildFirstThingPrompt_ContainsDecisionPointTemplate(t *testing.T) {
 	prompt := BuildFirstThingPrompt(in)
 
 	// Decision-point template markers must be present.
-	assert.Contains(t, prompt, "【決断ポイント】")
+	assert.Contains(t, prompt, "### 決断ポイント")
 	assert.Contains(t, prompt, "選択肢:")
 	assert.Contains(t, prompt, "推奨:")
 	// No-finding sentinel must appear in instructions.
