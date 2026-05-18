@@ -107,8 +107,8 @@ func (a *IssuesAPI) list(c *gin.Context) {
 		return
 	}
 	out := make([]IssueSummary, 0, len(summaries))
-	for _, s := range summaries {
-		row, ok := toIssueSummary(s)
+	for i := range summaries {
+		row, ok := toIssueSummary(summaries[i])
 		if !ok {
 			continue
 		}
