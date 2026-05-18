@@ -27,6 +27,34 @@ const (
 	StatusFailed     = "4d0d86c3"
 )
 
+// statusNames maps each Project v2 Status option ID to its human-readable
+// label. Used by event recorders and the Issues page so timeline rows show
+// "Ready → In progress" instead of "61e5a76f → 9df55632". Override IDs are
+// not in this map by design: operators who customize SYMPHONY_STATUS_*_ID
+// see the raw ID, which is the right cue that their config doesn't match
+// the canonical project.
+var statusNames = map[string]string{
+	StatusBacklog:    "Backlog",
+	StatusFirstThing: "First thing",
+	StatusDiscussion: "Discussion",
+	StatusTasks:      "Tasks",
+	StatusReady:      "Ready",
+	StatusInProgress: "In progress",
+	StatusInReview:   "In review",
+	StatusDone:       "Done",
+	StatusFailed:     "Failed",
+}
+
+// StatusName returns the human-readable label for a Project v2 Status
+// option ID. Unknown IDs (including custom overrides) pass through
+// untouched so the UI surfaces the discrepancy rather than masking it.
+func StatusName(id string) string {
+	if name, ok := statusNames[id]; ok {
+		return name
+	}
+	return id
+}
+
 // Config holds runtime configuration for symphony.
 type Config struct {
 	AppEnv         string        `env:"APP_ENV,default=development"`

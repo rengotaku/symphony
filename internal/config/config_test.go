@@ -715,3 +715,29 @@ tool_idle_timeout = "-5m"
 	assert.Equal(t, 5*time.Minute, cfg.Runner.IdleTimeout, "0s -> env default")
 	assert.Equal(t, 15*time.Minute, cfg.Runner.ToolIdleTimeout, "negative -> env default")
 }
+
+func TestStatusName(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{StatusBacklog, "Backlog"},
+		{StatusFirstThing, "First thing"},
+		{StatusDiscussion, "Discussion"},
+		{StatusTasks, "Tasks"},
+		{StatusReady, "Ready"},
+		{StatusInProgress, "In progress"},
+		{StatusInReview, "In review"},
+		{StatusDone, "Done"},
+		{StatusFailed, "Failed"},
+		// Unknown IDs (typo or custom override) fall through to the raw value
+		// — the UI then surfaces the discrepancy instead of swallowing it.
+		{"abc12345", "abc12345"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, StatusName(tc.in))
+		})
+	}
+}
