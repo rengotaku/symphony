@@ -390,13 +390,21 @@ func (s *Store) ListBotEvents(ctx context.Context, threadKey string, limit int) 
 // Issues list page. Ordering: last_response_at DESC (most recently
 // active threads first), with empty timestamps sorted last so brand-new
 // threads do not displace the active ones.
+//
+// Token totals are aggregated from bot_quota (LEFT JOIN + GROUP BY) so the
+// summary reflects actual usage. The legacy bot_threads.total_*_tokens
+// columns are never written and stay 0 — see #167.
 func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSummary, error) {
-	q := `SELECT thread_key, last_seen_status, worktree_path, last_response_at,
-	             updated_at, session_id, total_input_tokens, total_output_tokens
-	      FROM bot_threads
-	      ORDER BY CASE WHEN last_response_at = '' THEN 1 ELSE 0 END,
-	               last_response_at DESC,
-	               updated_at DESC`
+	q := `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
+	             t.updated_at, t.session_id,
+	             COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
+	             COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens
+	      FROM bot_threads t
+	      LEFT JOIN bot_quota q ON q.thread_key = t.thread_key
+	      GROUP BY t.thread_key
+	      ORDER BY CASE WHEN t.last_response_at = '' THEN 1 ELSE 0 END,
+	               t.last_response_at DESC,
+	               t.updated_at DESC`
 	args := []any{}
 	if limit > 0 {
 		q += ` LIMIT ?`
@@ -422,10 +430,18 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 // GetThreadSummary returns the bot_threads row for a single thread_key
 // or (zero, false, nil) when no row exists. Used by the Issues detail
 // API so it can return 404 instead of an empty 200.
+//
+// Token totals are aggregated from bot_quota — same rationale as
+// ListThreadSummaries.
 func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadSummary, bool, error) {
-	const q = `SELECT thread_key, last_seen_status, worktree_path, last_response_at,
-	                  updated_at, session_id, total_input_tokens, total_output_tokens
-	           FROM bot_threads WHERE thread_key = ?`
+	const q = `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
+	                  t.updated_at, t.session_id,
+	                  COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
+	                  COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens
+	           FROM bot_threads t
+	           LEFT JOIN bot_quota q ON q.thread_key = t.thread_key
+	           WHERE t.thread_key = ?
+	           GROUP BY t.thread_key`
 	var t ThreadSummary
 	err := s.db.QueryRowContext(ctx, q, threadKey).Scan(
 		&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
