@@ -5714,8 +5714,15 @@ func (v *GetProjectItemsNodeProjectV2ItemStatusChangedEvent) GetTypename() strin
 //
 // The connection type for ProjectV2Item.
 type GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnection struct {
+	// Information to aid in pagination.
+	PageInfo GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo `json:"pageInfo"`
 	// A list of nodes.
 	Nodes []GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2Item `json:"nodes"`
+}
+
+// GetPageInfo returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnection.PageInfo, and is useful for accessing the field via an interface.
+func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnection) GetPageInfo() GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo {
+	return v.PageInfo
 }
 
 // GetNodes returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnection.Nodes, and is useful for accessing the field via an interface.
@@ -6407,6 +6414,27 @@ type GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemF
 // GetTypename returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemFieldValueByNameProjectV2ItemIssueFieldValue.Typename, and is useful for accessing the field via an interface.
 func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemFieldValueByNameProjectV2ItemIssueFieldValue) GetTypename() string {
 	return v.Typename
+}
+
+// GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo includes the requested fields of the GraphQL type PageInfo.
+// The GraphQL type's documentation follows.
+//
+// Information about pagination in a connection.
+type GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo struct {
+	// When paginating forwards, are there more items?
+	HasNextPage bool `json:"hasNextPage"`
+	// When paginating forwards, the cursor to continue.
+	EndCursor string `json:"endCursor"`
+}
+
+// GetHasNextPage returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo.HasNextPage, and is useful for accessing the field via an interface.
+func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo) GetHasNextPage() bool {
+	return v.HasNextPage
+}
+
+// GetEndCursor returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo.EndCursor, and is useful for accessing the field via an interface.
+func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionPageInfo) GetEndCursor() string {
+	return v.EndCursor
 }
 
 // GetProjectItemsNodeProjectV2IterationField includes the requested fields of the GraphQL type ProjectV2IterationField.
@@ -7670,10 +7698,14 @@ func (v *UpdateItemStatusUpdateProjectV2ItemFieldValueUpdateProjectV2ItemFieldVa
 // __GetProjectItemsInput is used internally by genqlient
 type __GetProjectItemsInput struct {
 	ProjectId string `json:"projectId"`
+	After     string `json:"after"`
 }
 
 // GetProjectId returns __GetProjectItemsInput.ProjectId, and is useful for accessing the field via an interface.
 func (v *__GetProjectItemsInput) GetProjectId() string { return v.ProjectId }
+
+// GetAfter returns __GetProjectItemsInput.After, and is useful for accessing the field via an interface.
+func (v *__GetProjectItemsInput) GetAfter() string { return v.After }
 
 // __UpdateItemStatusInput is used internally by genqlient
 type __UpdateItemStatusInput struct {
@@ -7697,11 +7729,15 @@ func (v *__UpdateItemStatusInput) GetOptionId() string { return v.OptionId }
 
 // The query executed by GetProjectItems.
 const GetProjectItems_Operation = `
-query GetProjectItems ($projectId: ID!) {
+query GetProjectItems ($projectId: ID!, $after: String) {
 	node(id: $projectId) {
 		__typename
 		... on ProjectV2 {
-			items(first: 100) {
+			items(first: 100, after: $after) {
+				pageInfo {
+					hasNextPage
+					endCursor
+				}
 				nodes {
 					id
 					content {
@@ -7735,12 +7771,14 @@ func GetProjectItems(
 	ctx_ context.Context,
 	client_ graphql.Client,
 	projectId string,
+	after string,
 ) (data_ *GetProjectItemsResponse, err_ error) {
 	req_ := &graphql.Request{
 		OpName: "GetProjectItems",
 		Query:  GetProjectItems_Operation,
 		Variables: &__GetProjectItemsInput{
 			ProjectId: projectId,
+			After:     after,
 		},
 	}
 

@@ -4,10 +4,13 @@ package projects
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"github.com/Khan/genqlient/graphql"
 )
+
+const maxFetchPages = 10
 
 const githubGraphQLEndpoint = "https://api.github.com/graphql"
 
@@ -49,49 +52,72 @@ func newClientWithEndpoint(token, endpoint string) *Client {
 
 // FetchItems fetches all items in the project, returning those whose Status matches any of the given option IDs.
 // Pass nil or empty slice to return all items.
+// Pagination is handled automatically. If the project exceeds maxFetchPages*100 items, a warning is logged
+// and the partial result is returned (daemon continues running).
+// If a GraphQL error occurs mid-pagination, all partial results are discarded and the error is returned.
 func (c *Client) FetchItems(ctx context.Context, projectID string, filterOptionIDs ...string) ([]Item, error) {
-	resp, err := GetProjectItems(ctx, c.gql, projectID)
-	if err != nil {
-		return nil, fmt.Errorf("GetProjectItems: %w", err)
-	}
-
-	proj, ok := resp.Node.(*GetProjectItemsNodeProjectV2)
-	if !ok {
-		return nil, fmt.Errorf("node is not a ProjectV2")
-	}
-
 	filter := make(map[string]bool, len(filterOptionIDs))
 	for _, id := range filterOptionIDs {
 		filter[id] = true
 	}
 
-	var items []Item
-	for _, node := range proj.Items.Nodes {
-		issue, ok := node.Content.(*GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue)
+	var allItems []Item
+	var cursor string
+
+	for page := 0; ; page++ {
+		resp, err := GetProjectItems(ctx, c.gql, projectID, cursor)
+		if err != nil {
+			return nil, fmt.Errorf("GetProjectItems (page %d): %w", page+1, err)
+		}
+
+		proj, ok := resp.Node.(*GetProjectItemsNodeProjectV2)
 		if !ok {
-			continue
+			return nil, fmt.Errorf("node is not a ProjectV2")
 		}
 
-		var optionID string
-		if sv, ok := node.FieldValueByName.(*GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemFieldValueByNameProjectV2ItemFieldSingleSelectValue); ok {
-			optionID = sv.OptionId
+		for _, node := range proj.Items.Nodes {
+			issue, ok := node.Content.(*GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue)
+			if !ok {
+				continue
+			}
+
+			var optionID string
+			if sv, ok := node.FieldValueByName.(*GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemFieldValueByNameProjectV2ItemFieldSingleSelectValue); ok {
+				optionID = sv.OptionId
+			}
+
+			if len(filter) > 0 && !filter[optionID] {
+				continue
+			}
+
+			allItems = append(allItems, Item{
+				ID:             node.Id,
+				URL:            issue.Url,
+				NameWithOwner:  issue.Repository.NameWithOwner,
+				Number:         issue.Number,
+				Title:          issue.Title,
+				Body:           issue.Body,
+				StatusOptionID: optionID,
+			})
 		}
 
-		if len(filter) > 0 && !filter[optionID] {
-			continue
+		if !proj.Items.PageInfo.HasNextPage {
+			break
 		}
 
-		items = append(items, Item{
-			ID:             node.Id,
-			URL:            issue.Url,
-			NameWithOwner:  issue.Repository.NameWithOwner,
-			Number:         issue.Number,
-			Title:          issue.Title,
-			Body:           issue.Body,
-			StatusOptionID: optionID,
-		})
+		if page+1 >= maxFetchPages {
+			slog.Warn("FetchItems reached page limit; some items may be missing",
+				"projectID", projectID,
+				"pageLimit", maxFetchPages,
+				"itemsFetched", len(allItems),
+			)
+			break
+		}
+
+		cursor = proj.Items.PageInfo.EndCursor
 	}
-	return items, nil
+
+	return allItems, nil
 }
 
 // FetchItemStatus returns the current Status option ID for a single project item.

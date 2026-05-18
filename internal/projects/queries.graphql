@@ -1,8 +1,12 @@
 # GetProjectItems fetches all items from a ProjectV2 node with their status and content.
-query GetProjectItems($projectId: ID!) {
+query GetProjectItems($projectId: ID!, $after: String) {
   node(id: $projectId) {
     ... on ProjectV2 {
-      items(first: 100) {
+      items(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           id
           content {
