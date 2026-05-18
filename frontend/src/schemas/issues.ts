@@ -1,0 +1,49 @@
+import { z } from "zod";
+
+export const issueSummarySchema = z.object({
+  thread_key: z.string(),
+  owner: z.string(),
+  repo: z.string(),
+  number: z.number().int().nonnegative(),
+  last_seen_status: z.string(),
+  worktree_path: z.string(),
+  last_response_at: z.string(),
+  updated_at: z.string(),
+  session_id: z.string(),
+  total_input_tokens: z.number().int().nonnegative(),
+  total_output_tokens: z.number().int().nonnegative(),
+});
+
+export type IssueSummary = z.infer<typeof issueSummarySchema>;
+
+export const issuesListResponseSchema = z.object({
+  data: z.array(issueSummarySchema),
+});
+
+export const issueWorktreeRowSchema = z.object({
+  path: z.string(),
+  branch: z.string(),
+  head: z.string(),
+  created_at: z.string(),
+});
+
+export type IssueWorktreeRow = z.infer<typeof issueWorktreeRowSchema>;
+
+export const issueEventSchema = z.object({
+  id: z.number().int().nonnegative(),
+  event: z.string(),
+  actor: z.string(),
+  comment_id: z.number().int().nonnegative(),
+  body: z.string(),
+  at: z.string(),
+});
+
+export type IssueEvent = z.infer<typeof issueEventSchema>;
+
+export const issueDetailSchema = z.object({
+  summary: issueSummarySchema,
+  worktrees: z.array(issueWorktreeRowSchema),
+  events: z.array(issueEventSchema),
+});
+
+export type IssueDetail = z.infer<typeof issueDetailSchema>;

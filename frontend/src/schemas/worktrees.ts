@@ -5,6 +5,7 @@ export const worktreeRowSchema = z.object({
   path: z.string(),
   branch: z.string(),
   head: z.string(),
+  created_at: z.string().default(""),
 });
 
 export type WorktreeRow = z.infer<typeof worktreeRowSchema>;

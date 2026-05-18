@@ -5,6 +5,8 @@ import {
   ChartsPage,
   HistoryRunDetailPage,
   HistoryRunsPage,
+  IssueDetailPage,
+  IssuesPage,
   MetricsListPage,
   MetricsDetailPage,
   RunLivePage,
@@ -36,6 +38,8 @@ function App() {
             <Route path="runs/:itemId" element={<MetricsDetailPage />} />
             <Route path="charts" element={<ChartsPage />} />
             <Route path="worktrees" element={<WorktreesPage />} />
+            <Route path="issues" element={<IssuesPage />} />
+            <Route path="issues/:owner/:repo/:number" element={<IssueDetailPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

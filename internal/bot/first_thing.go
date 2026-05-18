@@ -107,6 +107,9 @@ type FirstThingRunner struct {
 
 	// runFn allows tests to inject a fake runner.RunBot.
 	runFn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
+
+	// events persists timeline events for the Issues UI (#165). Optional.
+	events *EventRecorder
 }
 
 // NewFirstThingRunner creates a FirstThingRunner that uses the classic token
@@ -147,6 +150,12 @@ func (r *FirstThingRunner) WithProjectUpdater(pu FirstThingProjectUpdater) *Firs
 	return r
 }
 
+// WithEventRecorder wires the bot_events persistence layer (#165).
+func (r *FirstThingRunner) WithEventRecorder(ev *EventRecorder) *FirstThingRunner {
+	r.events = ev
+	return r
+}
+
 // Dispatch implements FirstThingDispatcher.
 func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 	owner, repo, ok := splitNameWithOwner(item.Thread.NameWithOwner)
@@ -162,6 +171,7 @@ func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 	if ran {
 		slog.InfoContext(ctx, "first thing: already verified, skipping",
 			"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.first_thing.skip")
+		r.events.Record(ctx, item.Thread, "bot.first_thing.skip", WithEventActor("system"))
 		return nil
 	}
 
@@ -225,6 +235,7 @@ func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 		"has_parent", input.ParentIssue != nil,
 		"done_siblings", len(input.DoneSiblings),
 	)
+	r.events.Record(ctx, item.Thread, "bot.first_thing.start", WithEventActor("bot"))
 
 	return r.runVerification(ctx, item, input)
 }
@@ -399,6 +410,7 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		"input_tokens", res.InputTokens,
 		"output_tokens", res.OutputTokens,
 	)
+	r.events.Record(ctx, item.Thread, "bot.first_thing.complete", WithEventActor("bot"))
 	return r.transitionToDiscussion(ctx, item)
 }
 

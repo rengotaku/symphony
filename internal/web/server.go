@@ -44,6 +44,11 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
+	issuesAPI, err := openIssuesAPI(api.store, worktreesAPI.WorkspaceDir)
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		// WriteTimeout deliberately omitted from this handler chain: the
@@ -51,7 +56,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}
@@ -137,6 +142,18 @@ func openRunsAPI(store *metrics.Store) (*RunsAPI, error) {
 		LogsDir: filepath.Join(base, "logs"),
 		Metrics: store, // nil when metrics.db does not exist yet
 	}, nil
+}
+
+// openIssuesAPI wires the Issues HTTP surface (#154 / #165). The store
+// may be nil before the daemon has written any bot_threads row; the
+// handlers return empty arrays in that case so a fresh install renders
+// cleanly. WorkspaceDir comes from openWorktreesAPI so the detail handler
+// can enumerate on-disk worktrees that match the issue's branch prefix.
+func openIssuesAPI(store *metrics.Store, workspaceDir string) (*IssuesAPI, error) {
+	if store == nil {
+		return &IssuesAPI{Store: nil, WorkspaceDir: workspaceDir}, nil
+	}
+	return &IssuesAPI{Store: store, WorkspaceDir: workspaceDir}, nil
 }
 
 // openWorktreesAPI wires the worktree HTTP surface (#100). The token

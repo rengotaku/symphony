@@ -53,7 +53,7 @@ func writeHistoryBotLog(t *testing.T, botDir, id, body string, mtime time.Time) 
 
 func TestHistory_List_Empty_NoLogsDir(t *testing.T) {
 	api := &RunsAPI{LogsDir: filepath.Join(t.TempDir(), "absent"), Now: time.Now}
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -73,7 +73,7 @@ func TestHistory_List_FlowAndBot_SortedByEndedDesc(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(logsDir, "PVTI_aaa-1778444000-proxy.log"), []byte("p"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(logsDir, "PVTI_aaa-1778444000-events.jsonl"), []byte("{}\n"), 0o600))
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -107,7 +107,7 @@ func TestHistory_List_KindFilter(t *testing.T) {
 	writeHistoryFlowLog(t, logsDir, "PVTI_aaa-1778444000", "", t0)
 	writeHistoryBotLog(t, botDir, "rengotaku_symphony_42-1778444500", "", t0)
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history?kind=bot")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)
@@ -130,7 +130,7 @@ func TestHistory_List_RepoSubstringFilter(t *testing.T) {
 	writeHistoryBotLog(t, botDir, "rengotaku_symphony_42-1778444500", "", t0)
 	writeHistoryBotLog(t, botDir, "rengotaku_wt_17-1778444600", "", t0)
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history?repo=symphony")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)
@@ -145,7 +145,7 @@ func TestHistory_List_PaginationViaLimitOffset(t *testing.T) {
 		id := "PVTI_aaa-" + jsonInt(1778444000+int64(i))
 		writeHistoryFlowLog(t, logsDir, id, "", t0)
 	}
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history?limit=2")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -168,7 +168,7 @@ func TestHistory_Log_FullBody(t *testing.T) {
 	t0 := time.Date(2026, 5, 13, 7, 0, 0, 0, time.UTC)
 	writeHistoryFlowLog(t, logsDir, "PVTI_aaa-1778444000", "hello world\n", t0)
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history/PVTI_aaa-1778444000/log")
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "text/plain; charset=utf-8", rec.Header().Get("Content-Type"))
@@ -184,7 +184,7 @@ func TestHistory_Log_RangeSuffix(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/runs/history/rengotaku_symphony_42-1778444500/log", http.NoBody)
 	req.Header.Set("Range", "bytes=-12")
 	rec := httptest.NewRecorder()
-	Routes(staticStub(), nil, api, nil).ServeHTTP(rec, req)
+	Routes(staticStub(), nil, api, nil, nil).ServeHTTP(rec, req)
 	require.Equal(t, http.StatusPartialContent, rec.Code)
 	last12 := body[len(body)-12:]
 	assert.Equal(t, last12, rec.Body.String())
@@ -193,7 +193,7 @@ func TestHistory_Log_RangeSuffix(t *testing.T) {
 
 func TestHistory_Log_NotFound(t *testing.T) {
 	api, _, _ := historySetup(t)
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history/PVTI_missing-1/log")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
@@ -205,7 +205,7 @@ func TestHistory_Log_PathTraversalRejected(t *testing.T) {
 	secret := filepath.Join(parent, "secret.log")
 	require.NoError(t, os.WriteFile(secret, []byte("top secret"), 0o600))
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	// `..%2F…` must not surface the secret regardless of how gin's
 	// router handles the percent-encoded slash: either the request
 	// routes to /api/runs/history/secret/log (404 NoRoute), or the
@@ -229,7 +229,7 @@ func TestHistory_Events_MasksTokens(t *testing.T) {
 	line := `{"tool":"Bash","tool_response":"ghs_abcdefghijklmnopqrstuvwxyz0123 bearer Authorization: Bearer abc.def.ghi"}` + "\n"
 	require.NoError(t, os.WriteFile(events, []byte(line), 0o600))
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history/rengotaku_symphony_42-1778444500/events")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := rec.Body.String()
@@ -240,7 +240,7 @@ func TestHistory_Events_MasksTokens(t *testing.T) {
 
 func TestHistory_Events_NotFound(t *testing.T) {
 	api, _, _ := historySetup(t)
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history/PVTI_missing-1/events")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
@@ -328,7 +328,7 @@ func TestHistory_List_FlowSource_WorktreePath(t *testing.T) {
 	seedMetricsWorktreePath(t, ms, "PVTI_xxx", "/home/u/.symphony/symphony/symphony--feat-issue-9-abc123")
 	api.Metrics = ms
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)
@@ -346,7 +346,7 @@ func TestHistory_List_FlowSource_MetricsMiss(t *testing.T) {
 	seedMetricsWorktreePath(t, ms, "PVTI_other", "/home/u/.symphony/symphony/symphony--feat-issue-9-abc123")
 	api.Metrics = ms
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)
@@ -360,7 +360,7 @@ func TestHistory_List_FlowSource_MetricsNil(t *testing.T) {
 	writeHistoryFlowLog(t, logsDir, "PVTI_zzz-1778444000", "log\n", t0)
 	// api.Metrics stays nil
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)
@@ -376,7 +376,7 @@ func TestHistory_List_AttemptField_InResponse(t *testing.T) {
 	writeHistoryFlowLog(t, logsDir, "PVTI_abc-1778444000", "log\n", t0)
 	writeHistoryFlowLog(t, logsDir, "PVTI_abc_attempt-2-1778444100", "log\n", t0.Add(100*time.Second))
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)
@@ -403,7 +403,7 @@ func TestHistory_List_GroupByItem_Sort(t *testing.T) {
 	writeHistoryFlowLog(t, logsDir, "PVTI_abc-1778444050", "log\n", t0.Add(50*time.Second))
 	writeHistoryFlowLog(t, logsDir, "PVTI_abc_attempt-2-1778444100", "log\n", t0.Add(100*time.Second))
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history?group_by=item")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)
@@ -424,7 +424,7 @@ func TestHistory_List_GroupByItem_MultipleItems(t *testing.T) {
 	writeHistoryFlowLog(t, logsDir, "PVTI_aaa_attempt-2-1778444030", "log\n", t0.Add(30*time.Second))
 	writeHistoryFlowLog(t, logsDir, "PVTI_bbb_attempt-2-1778444040", "log\n", t0.Add(40*time.Second))
 
-	h := Routes(staticStub(), nil, api, nil)
+	h := Routes(staticStub(), nil, api, nil, nil)
 	rec := mustGET(t, h, "/api/runs/history?group_by=item")
 	require.Equal(t, http.StatusOK, rec.Code)
 	rows := decode(t, rec)["data"].([]any)

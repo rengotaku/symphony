@@ -86,6 +86,8 @@ type TasksRunner struct {
 
 	newSessionID func() string
 	runFn        func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
+
+	events *EventRecorder
 }
 
 // NewTasksRunner creates a TasksRunner.
@@ -117,6 +119,14 @@ func (r *TasksRunner) WithRunFn(fn func(ctx context.Context, opts runner.BotRunO
 	return r
 }
 
+// WithEventRecorder attaches a bot_events recorder so Tasks lifecycle events
+// (skip / start / complete / status.transition) land in the per-issue
+// timeline alongside the existing slog lines.
+func (r *TasksRunner) WithEventRecorder(ev *EventRecorder) *TasksRunner {
+	r.events = ev
+	return r
+}
+
 // Dispatch implements TasksDispatcher for Tasks-status items.
 //
 // Re-entry detection (#145 案 P): last_seen_status is compared with the
@@ -140,6 +150,7 @@ func (r *TasksRunner) Dispatch(ctx context.Context, item Item) error {
 	if lastSeenStatus == r.cfg.StatusTasksID {
 		slog.InfoContext(ctx, "tasks: already in Tasks on previous tick, skipping",
 			"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.tasks.skip")
+		r.events.Record(ctx, item.Thread, "bot.tasks.skip", WithEventActor("system"))
 		return nil
 	}
 
@@ -148,6 +159,10 @@ func (r *TasksRunner) Dispatch(ctx context.Context, item Item) error {
 		"thread", item.Thread.String(),
 		"event", "bot.tasks.start",
 		"last_seen_status", lastSeenStatus,
+	)
+	r.events.Record(ctx, item.Thread, "bot.tasks.start",
+		WithEventActor("bot"),
+		WithEventBody(fmt.Sprintf("last_seen_status=%s", lastSeenStatus)),
 	)
 
 	issuePayload, err := r.fetchIssue(ctx, owner, repo, item.Thread.Number)
@@ -195,6 +210,10 @@ func (r *TasksRunner) RecordStatus(ctx context.Context, item Item) error {
 			"event", "status.transition",
 			"status_from", prev,
 			"status_to", item.StatusOptionID,
+		)
+		r.events.Record(ctx, item.Thread, "status.transition",
+			WithEventActor("system"),
+			WithEventBody(fmt.Sprintf("%s → %s", prev, item.StatusOptionID)),
 		)
 	}
 	return nil
@@ -315,6 +334,10 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 		"comment_id", commentID,
 		"input_tokens", res.InputTokens,
 		"output_tokens", res.OutputTokens,
+	)
+	r.events.Record(ctx, item.Thread, "bot.tasks.complete",
+		WithEventActor("bot"),
+		WithEventCommentID(commentID),
 	)
 	return nil
 }

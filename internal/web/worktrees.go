@@ -68,11 +68,19 @@ func (a *WorktreesAPI) register(r *gin.Engine) {
 }
 
 // WorktreeRow is the JSON shape returned for a single worktree.
+//
+// CreatedAt is the worktree directory mtime (RFC3339, UTC). It is the
+// best proxy we have for "when was this worktree created" without
+// re-running `git log` per row — `git worktree add` creates the
+// directory at attach time, and operators do not touch the directory
+// after that. Empty when os.Stat fails (e.g. the directory disappeared
+// between worktree.List and our Stat call).
 type WorktreeRow struct {
-	Repo   string `json:"repo"`
-	Path   string `json:"path"`
-	Branch string `json:"branch"`
-	Head   string `json:"head"`
+	Repo      string `json:"repo"`
+	Path      string `json:"path"`
+	Branch    string `json:"branch"`
+	Head      string `json:"head"`
+	CreatedAt string `json:"created_at"`
 }
 
 // list walks WorkspaceDir for `<repo>/main/.git` markers, then asks
@@ -119,10 +127,11 @@ func (a *WorktreesAPI) scanWorktrees(ctx context.Context, repoFilter string) ([]
 		}
 		for _, info := range infos {
 			out = append(out, WorktreeRow{
-				Repo:   repo,
-				Path:   info.Path,
-				Branch: info.Branch,
-				Head:   info.Head,
+				Repo:      repo,
+				Path:      info.Path,
+				Branch:    info.Branch,
+				Head:      info.Head,
+				CreatedAt: worktreeCreatedAt(info.Path),
 			})
 		}
 	}

@@ -102,6 +102,10 @@ type WorktreeManager struct {
 	lastOrphanComment     map[ThreadKey]time.Time
 	orphanCommentCooldown time.Duration
 	orphanClock           func() time.Time // overridable for tests
+
+	// events persists worktree-related timeline events for the Issues UI.
+	// Optional — nil disables persistence (slog still fires).
+	events *EventRecorder
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -181,6 +185,13 @@ func (m *WorktreeManager) WithOrphanClock(fn func() time.Time) *WorktreeManager 
 	return m
 }
 
+// WithEventRecorder wires the bot_events persistence layer. When unset
+// the manager only emits slog events; nothing is written to SQLite.
+func (m *WorktreeManager) WithEventRecorder(r *EventRecorder) *WorktreeManager {
+	m.events = r
+	return m
+}
+
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
 // Under #89's unification, Backlog, First thing, Discussion, and In Review
@@ -239,6 +250,10 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			"path", st.WorktreePath,
 			"working_dir_exists", dirExists(st.WorktreePath),
 		)
+		m.events.Record(ctx, key, "worktree.orphan_detected",
+			WithEventActor("system"),
+			WithEventBody(st.WorktreePath),
+		)
 		clearedPath := st.WorktreePath
 		clearedSession := st.SessionID
 		st.WorktreePath = ""
@@ -251,6 +266,10 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			"event", "worktree.invalidated",
 			"cleared_path", clearedPath,
 			"cleared_session", clearedSession != "",
+		)
+		m.events.Record(ctx, key, "worktree.invalidated",
+			WithEventActor("system"),
+			WithEventBody(clearedPath),
 		)
 		m.maybePostOrphanComment(ctx, key, clearedPath)
 	} else {
@@ -467,6 +486,10 @@ func (m *WorktreeManager) maybePostOrphanComment(ctx context.Context, key Thread
 	slog.InfoContext(ctx, "orphan comment posted",
 		"thread", key.String(),
 		"event", "worktree.orphan_comment_posted",
+	)
+	m.events.Record(ctx, key, "worktree.orphan_comment_posted",
+		WithEventActor("bot"),
+		WithEventBody(clearedPath),
 	)
 }
 
