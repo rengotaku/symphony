@@ -2,8 +2,10 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
+	"symphony/internal/config"
 	"symphony/internal/metrics"
 )
 
@@ -75,4 +77,20 @@ func (r *EventRecorder) Record(ctx context.Context, key ThreadKey, event string,
 			"err", err,
 		)
 	}
+}
+
+// RecordStatusTransition is the adapter that satisfies symphony.EventLogger
+// from the symphony pipeline (Ready → In progress → In review / Failed,
+// plus Failed → Ready on retry re-queue). The body is formatted with the
+// human-readable labels from config.StatusName so the timeline reads
+// "Ready → In progress" rather than the raw option IDs.
+func (r *EventRecorder) RecordStatusTransition(ctx context.Context, nameWithOwner string, number int, from, to string) {
+	if r == nil || r.store == nil || nameWithOwner == "" || number <= 0 {
+		return
+	}
+	key := ThreadKey{NameWithOwner: nameWithOwner, Number: number}
+	r.Record(ctx, key, "status.transition",
+		WithEventActor("system"),
+		WithEventBody(fmt.Sprintf("%s → %s", config.StatusName(from), config.StatusName(to))),
+	)
 }

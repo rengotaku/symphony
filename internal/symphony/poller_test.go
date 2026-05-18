@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -353,4 +354,149 @@ func TestPoller_Retry_CapExceeded_NoReQueue(t *testing.T) {
 	err := poller.processFailedForRetry(context.Background())
 	require.NoError(t, err)
 	assert.Empty(t, client.updateHistory, "capped item must not be re-queued")
+}
+
+// recordedTransition captures one EventLogger.RecordStatusTransition call.
+type recordedTransition struct {
+	nameWithOwner string
+	number        int
+	from          string
+	to            string
+}
+
+// mockEventLogger records every RecordStatusTransition call so the poller
+// test can assert the exact sequence of main-pipeline transitions emitted.
+type mockEventLogger struct {
+	mu    sync.Mutex
+	calls []recordedTransition
+}
+
+func (m *mockEventLogger) RecordStatusTransition(_ context.Context, nameWithOwner string, number int, from, to string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, recordedTransition{
+		nameWithOwner: nameWithOwner,
+		number:        number,
+		from:          from,
+		to:            to,
+	})
+}
+
+func (m *mockEventLogger) snapshot() []recordedTransition {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]recordedTransition, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+// TestPoller_RecordsStatusTransitions_SuccessPath verifies that a happy-path
+// run emits Ready → In progress and In progress → In review through the
+// wired EventLogger (#167).
+func TestPoller_RecordsStatusTransitions_SuccessPath(t *testing.T) {
+	item := projects.Item{
+		ID:            "item1",
+		URL:           "https://github.com/owner/repo/issues/42",
+		NameWithOwner: "owner/repo",
+		Number:        42,
+		Title:         "task",
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	logger := &mockEventLogger{}
+	poller := NewPoller(client, &mockRunner{}, NewState(), testConfig()).WithEventLogger(logger)
+
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	calls := logger.snapshot()
+	require.Len(t, calls, 2)
+	assert.Equal(t, recordedTransition{
+		nameWithOwner: "owner/repo", number: 42,
+		from: config.StatusReady, to: config.StatusInProgress,
+	}, calls[0])
+	assert.Equal(t, recordedTransition{
+		nameWithOwner: "owner/repo", number: 42,
+		from: config.StatusInProgress, to: config.StatusInReview,
+	}, calls[1])
+}
+
+// TestPoller_RecordsStatusTransitions_FailurePath verifies that a runner
+// failure emits Ready → In progress and In progress → Failed.
+func TestPoller_RecordsStatusTransitions_FailurePath(t *testing.T) {
+	item := projects.Item{
+		ID:            "item1",
+		URL:           "https://github.com/owner/repo/issues/7",
+		NameWithOwner: "owner/repo",
+		Number:        7,
+		Title:         "broken",
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := &mockRunner{err: errors.New("runner exploded")}
+	logger := &mockEventLogger{}
+	poller := NewPoller(client, r, NewState(), testConfig()).WithEventLogger(logger)
+
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	calls := logger.snapshot()
+	require.Len(t, calls, 2)
+	assert.Equal(t, config.StatusReady, calls[0].from)
+	assert.Equal(t, config.StatusInProgress, calls[0].to)
+	assert.Equal(t, config.StatusInProgress, calls[1].from)
+	assert.Equal(t, config.StatusFailed, calls[1].to)
+}
+
+// TestPoller_RecordsStatusTransitions_FailedRetry verifies that the retry
+// scheduler path emits Failed → Ready when an item is re-queued.
+func TestPoller_RecordsStatusTransitions_FailedRetry(t *testing.T) {
+	store := openTestStore(t)
+	insertFailedRun(t, store, "item-auto", "heartbeat_killed", 1)
+
+	sched := retry.NewScheduler(store, config.RunnerRetry{
+		MaxAttempts:  2,
+		WindowSecs:   86400,
+		MaxPerWindow: 4,
+	})
+
+	client := &mockClient{
+		failedItems: []projects.Item{
+			{
+				ID:            "item-auto",
+				URL:           "https://github.com/owner/repo/issues/9",
+				NameWithOwner: "owner/repo",
+				Number:        9,
+				Title:         "retry me",
+			},
+		},
+	}
+	logger := &mockEventLogger{}
+	poller := NewPoller(client, &mockRunner{}, NewState(), testConfig()).
+		WithScheduler(sched).
+		WithEventLogger(logger)
+
+	require.NoError(t, poller.processFailedForRetry(context.Background()))
+
+	calls := logger.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, recordedTransition{
+		nameWithOwner: "owner/repo", number: 9,
+		from: config.StatusFailed, to: config.StatusReady,
+	}, calls[0])
+}
+
+// TestPoller_RecordTransition_DropsDraftItems guards against writing junk
+// thread keys when the item lacks repo coordinates (DraftIssue rows).
+func TestPoller_RecordTransition_DropsDraftItems(t *testing.T) {
+	logger := &mockEventLogger{}
+	poller := NewPoller(&mockClient{}, &mockRunner{}, NewState(), testConfig()).
+		WithEventLogger(logger)
+
+	poller.recordTransition(context.Background(),
+		projects.Item{ID: "draft", NameWithOwner: "", Number: 0},
+		config.StatusReady, config.StatusInProgress)
+	poller.recordTransition(context.Background(),
+		projects.Item{ID: "draft2", NameWithOwner: "owner/repo", Number: 0},
+		config.StatusReady, config.StatusInProgress)
+
+	assert.Empty(t, logger.snapshot(), "draft / repo-less items must not be recorded")
 }

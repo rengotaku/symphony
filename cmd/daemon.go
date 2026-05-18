@@ -105,9 +105,14 @@ func daemonCmd() *cobra.Command {
 			// the bot temporarily and previous rows still describe
 			// real sessions on disk.
 			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.DB())))
-			poller := symphony.NewPoller(client, r, state, cfg)
+			// #167: surface Ready / In progress / In review / Failed
+			// transitions on the Issues page timeline. The same recorder
+			// is shared with the bot subsystem below; nil store yields a
+			// nil recorder so the call sites stay no-op.
+			eventRec := bot.NewEventRecorder(store)
+			poller := symphony.NewPoller(client, r, state, cfg).WithEventLogger(eventRec)
 
-			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource)
+			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec)
 			if err != nil {
 				return err
 			}
@@ -239,7 +244,7 @@ func (f *flowSessionLookup) LookupSession(ctx context.Context, nameWithOwner str
 // hc and tokenSource are built once at the daemon level (#76: the same
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource) (<-chan struct{}, error) {
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder) (<-chan struct{}, error) {
 	if !cfg.BotEnabled {
 		return nil, nil
 	}
@@ -299,11 +304,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// the First thing runner so both paths resolve to the same on-disk
 	// worktree and Claude session (#136).
 	workspaceDir := cfg.ResolveWorkspaceDir(home)
-	// #154/#165: a single EventRecorder is fanned out to the four call
-	// sites that persist per-issue timeline events. Nil store yields a
-	// nil recorder so wiring stays forgiving when the metrics DB is
-	// absent on first daemon boot.
-	eventRec := bot.NewEventRecorder(store)
 	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir).
 		WithOrphanCommentPoster(poster).
 		WithEventRecorder(eventRec)

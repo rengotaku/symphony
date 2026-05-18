@@ -162,7 +162,7 @@ func (r *TasksRunner) Dispatch(ctx context.Context, item Item) error {
 	)
 	r.events.Record(ctx, item.Thread, "bot.tasks.start",
 		WithEventActor("bot"),
-		WithEventBody(fmt.Sprintf("last_seen_status=%s", lastSeenStatus)),
+		WithEventBody(fmt.Sprintf("last_seen_status=%s", config.StatusName(lastSeenStatus))),
 	)
 
 	issuePayload, err := r.fetchIssue(ctx, owner, repo, item.Thread.Number)
@@ -213,7 +213,7 @@ func (r *TasksRunner) RecordStatus(ctx context.Context, item Item) error {
 		)
 		r.events.Record(ctx, item.Thread, "status.transition",
 			WithEventActor("system"),
-			WithEventBody(fmt.Sprintf("%s → %s", prev, item.StatusOptionID)),
+			WithEventBody(fmt.Sprintf("%s → %s", config.StatusName(prev), config.StatusName(item.StatusOptionID))),
 		)
 	}
 	return nil

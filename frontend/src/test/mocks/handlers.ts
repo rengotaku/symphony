@@ -207,7 +207,6 @@ export interface MockIssueSummary {
   repo: string;
   number: number;
   last_seen_status: string;
-  worktree_path: string;
   last_response_at: string;
   updated_at: string;
   session_id: string;
@@ -221,8 +220,7 @@ export const mockIssues: MockIssueSummary[] = [
     owner: "rengotaku",
     repo: "symphony",
     number: 165,
-    last_seen_status: "in_progress",
-    worktree_path: "/home/u/Workspace/symphony/symphony--feat-issue-165-abc",
+    last_seen_status: "9df55632",
     last_response_at: "2026-05-18T10:00:00Z",
     updated_at: "2026-05-18T10:00:00Z",
     session_id: "sess-165",

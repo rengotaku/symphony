@@ -20,6 +20,15 @@ type ProjectClient interface {
 	UpdateStatus(ctx context.Context, projectID, itemID, fieldID, optionID string) error
 }
 
+// EventLogger records main-pipeline status transitions to the bot_events
+// table so the Issues page timeline includes Ready → In progress →
+// (In review | Failed) hops. Implemented in cmd/daemon.go by adapting
+// bot.EventRecorder; nil here is a valid no-op (used by tests / when
+// metrics is disabled).
+type EventLogger interface {
+	RecordStatusTransition(ctx context.Context, nameWithOwner string, number int, from, to string)
+}
+
 // Poller polls GitHub Projects v2 and dispatches ready items to the runner.
 type Poller struct {
 	client    ProjectClient
@@ -28,6 +37,7 @@ type Poller struct {
 	cfg       *config.Config
 	wg        sync.WaitGroup
 	scheduler *retry.Scheduler // nil means retry polling is disabled
+	events    EventLogger      // nil means do not persist transitions
 }
 
 func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config) *Poller {
@@ -44,6 +54,23 @@ func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config)
 func (p *Poller) WithScheduler(s *retry.Scheduler) *Poller {
 	p.scheduler = s
 	return p
+}
+
+// WithEventLogger wires the bot_events recorder so main-pipeline status
+// transitions surface on the Issues page timeline. Pass nil to disable.
+func (p *Poller) WithEventLogger(e EventLogger) *Poller {
+	p.events = e
+	return p
+}
+
+// recordTransition is a nil-safe helper that drops the call when item is
+// missing the repo/number coordinates needed to build a ThreadKey (e.g.
+// DraftIssue rows that slip through upstream filtering).
+func (p *Poller) recordTransition(ctx context.Context, item projects.Item, from, to string) {
+	if p.events == nil || item.NameWithOwner == "" || item.Number == 0 {
+		return
+	}
+	p.events.RecordStatusTransition(ctx, item.NameWithOwner, item.Number, from, to)
 }
 
 // Run starts the polling loop and blocks until ctx is cancelled.
@@ -104,6 +131,7 @@ func (p *Poller) poll(ctx context.Context) error {
 			slog.ErrorContext(ctx, "failed to update status to in-progress", "item", item.ID, "error", err)
 			continue
 		}
+		p.recordTransition(ctx, item, config.StatusReady, config.StatusInProgress)
 
 		opts := p.resolveRunOptions(ctx, item.ID)
 		p.wg.Add(1)
@@ -139,7 +167,9 @@ func (p *Poller) processFailedForRetry(ctx context.Context) error {
 			"item", item.ID, "cause", decision.PrevCause, "nextAttempt", decision.NextAttempt)
 		if updateErr := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusReady); updateErr != nil {
 			slog.ErrorContext(ctx, "failed to re-queue item", "item", item.ID, "error", updateErr)
+			continue
 		}
+		p.recordTransition(ctx, item, config.StatusFailed, config.StatusReady)
 	}
 	return nil
 }
@@ -170,12 +200,16 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 		slog.ErrorContext(ctx, "runner failed", "item", item.ID, "error", runErr)
 		if updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusFailed); updateErr != nil {
 			slog.ErrorContext(ctx, "failed to update status to failed", "item", item.ID, "error", updateErr)
+			return
 		}
+		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusFailed)
 		return
 	}
 
 	if updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusInReview); updateErr != nil {
 		slog.ErrorContext(ctx, "failed to update status to in-review", "item", item.ID, "error", updateErr)
+	} else {
+		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusInReview)
 	}
 	slog.InfoContext(ctx, "item completed", "id", item.ID, "title", item.Title)
 }

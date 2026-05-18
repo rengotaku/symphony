@@ -43,15 +43,16 @@ func (a *IssuesAPI) register(r *gin.Engine) {
 }
 
 // IssueSummary is one row in GET /api/issues. Mirrors metrics.ThreadSummary
-// 1:1 but with snake_case JSON keys plus the parsed owner/repo/number triple
-// so the SPA does not need to re-parse thread_key client-side.
+// with snake_case JSON keys plus the parsed owner/repo/number triple so the
+// SPA does not need to re-parse thread_key client-side. WorktreePath is
+// intentionally omitted (#167) — the persisted path drifts away from the
+// on-disk reality, and the Worktrees section already lists live entries.
 type IssueSummary struct {
 	ThreadKey         string `json:"thread_key"`
 	Owner             string `json:"owner"`
 	Repo              string `json:"repo"`
 	Number            int    `json:"number"`
 	LastSeenStatus    string `json:"last_seen_status"`
-	WorktreePath      string `json:"worktree_path"`
 	LastResponseAt    string `json:"last_response_at"`
 	UpdatedAt         string `json:"updated_at"`
 	SessionID         string `json:"session_id"`
@@ -263,7 +264,6 @@ func toIssueSummary(s metrics.ThreadSummary) (IssueSummary, bool) {
 		Repo:              repo,
 		Number:            number,
 		LastSeenStatus:    s.LastSeenStatus,
-		WorktreePath:      s.WorktreePath,
 		LastResponseAt:    s.LastResponseAt,
 		UpdatedAt:         s.UpdatedAt,
 		SessionID:         s.SessionID,
