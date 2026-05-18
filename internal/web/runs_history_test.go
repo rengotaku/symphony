@@ -101,6 +101,30 @@ func TestHistory_List_FlowAndBot_SortedByEndedDesc(t *testing.T) {
 	assert.True(t, rows[2].(map[string]any)["has_events"].(bool), "events.jsonl sibling must set has_events")
 }
 
+// TestHistory_List_SortByEndedAtOverStartedAt verifies that the list
+// sort uses EndedAt (= log mtime) — not StartedAt (parsed from the
+// filename) — when the two diverge. A long-running flow whose log file
+// keeps getting appended to should appear above a more recently
+// *started* run that has not produced new output. Mirrors the Issues
+// "最終アクション順" change (#171).
+func TestHistory_List_SortByEndedAtOverStartedAt(t *testing.T) {
+	api, logsDir, _ := historySetup(t)
+	t0 := time.Date(2026, 5, 13, 7, 0, 0, 0, time.UTC)
+
+	// older started_at (unix 1778444000) but newest mtime → should be #1
+	writeHistoryFlowLog(t, logsDir, "PVTI_old_start-1778444000", "x\n", t0.Add(30*time.Minute))
+	// newer started_at (unix 1778445000) but oldest mtime → should be #2
+	writeHistoryFlowLog(t, logsDir, "PVTI_new_start-1778445000", "x\n", t0)
+
+	h := Routes(staticStub(), nil, api, nil, nil)
+	rec := mustGET(t, h, "/api/runs/history")
+	require.Equal(t, http.StatusOK, rec.Code)
+	rows := decode(t, rec)["data"].([]any)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "PVTI_old_start-1778444000", rows[0].(map[string]any)["id"])
+	assert.Equal(t, "PVTI_new_start-1778445000", rows[1].(map[string]any)["id"])
+}
+
 func TestHistory_List_KindFilter(t *testing.T) {
 	api, logsDir, botDir := historySetup(t)
 	t0 := time.Date(2026, 5, 13, 7, 0, 0, 0, time.UTC)

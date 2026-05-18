@@ -98,6 +98,40 @@ func TestListMetrics_Pagination(t *testing.T) {
 	}
 }
 
+// TestListMetrics_SortByLastAction verifies that ListMetrics orders by
+// last action time DESC: finished_at when set, otherwise started_at.
+// A run that started earlier but finished later should appear above a
+// run that started later but finished earlier. A still-in-progress run
+// (empty finished_at) falls back to started_at so it does not disappear
+// to the bottom. Mirrors the Issues "最終アクション順" change (#171).
+func TestListMetrics_SortByLastAction(t *testing.T) {
+	s := openMemoryStore(t)
+	// started earlier, finished latest → expected #1
+	rA := sampleRow("itemA", "owner/repo", "feat", "In review", 0, 100, 0)
+	rA.StartedAt = "2025-05-04T10:00:00+09:00"
+	rA.FinishedAt = "2025-05-04T12:00:00+09:00"
+	// started latest, finished middle → expected #2
+	rB := sampleRow("itemB", "owner/repo", "feat", "In review", 0, 100, 0)
+	rB.StartedAt = "2025-05-04T11:00:00+09:00"
+	rB.FinishedAt = "2025-05-04T11:30:00+09:00"
+	// in-flight (empty finished_at) but started even later than B's finish
+	// → falls back to started_at = 11:45, between A's finish (12:00) and B's finish (11:30)
+	rC := sampleRow("itemC", "owner/repo", "feat", "In review", 0, 100, 0)
+	rC.StartedAt = "2025-05-04T11:45:00+09:00"
+	rC.FinishedAt = ""
+	seedRows(t, s, []Row{rA, rB, rC})
+
+	out, err := s.ListMetrics(context.Background(), ListFilter{})
+	if err != nil {
+		t.Fatalf("ListMetrics: %v", err)
+	}
+	got := []string{out[0].ItemID, out[1].ItemID, out[2].ItemID}
+	want := []string{"itemA", "itemC", "itemB"}
+	if got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("order=%v, want %v", got, want)
+	}
+}
+
 func TestListMetrics_Filters(t *testing.T) {
 	s := openMemoryStore(t)
 	rows := []Row{
