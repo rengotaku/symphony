@@ -128,6 +128,9 @@ type Dispatcher struct {
 	// URL as --append-system-prompt so In Progress runs have the task
 	// breakdown in their system context.
 	tasksStateReader TasksStateReader
+	// events persists timeline events for the Issues UI. Optional — nil
+	// disables persistence (slog still fires).
+	events *EventRecorder
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -171,6 +174,8 @@ type DispatcherDeps struct {
 	// #145: optional — when non-nil the dispatcher injects the Tasks comment
 	// URL as --append-system-prompt on In Progress turns.
 	TasksStateReader TasksStateReader
+	// Events persists timeline events for the Issues UI (#165). Optional.
+	Events *EventRecorder
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -197,6 +202,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		retryScheduler:   deps.RetryScheduler,
 		statusFlipper:    deps.StatusFlipper,
 		tasksStateReader: deps.TasksStateReader,
+		events:           deps.Events,
 	}
 }
 
@@ -292,6 +298,12 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return nil
 	}
 	defer mu.Unlock()
+
+	d.events.Record(ctx, ev.Thread, "bot.dispatch.received",
+		WithEventActor("user:"+ev.AuthorLogin),
+		WithEventCommentID(ev.CommentID),
+		WithEventBody(ev.Body),
+	)
 
 	// #78: slash-command early-route. `/codereset` is a host-side worktree
 	// reset — it does NOT spawn a sandbox or call claude (やってはいけ
@@ -480,6 +492,11 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		"exit_code", out.ExitCode,
 		"input_tokens", out.InputTokens,
 		"output_tokens", out.OutputTokens,
+	)
+	d.events.Record(ctx, ev.Thread, "bot.dispatch.replied",
+		WithEventActor("bot"),
+		WithEventCommentID(ev.CommentID),
+		WithEventBody(out.Reply),
 	)
 	return nil
 }
@@ -769,6 +786,11 @@ func (d *Dispatcher) tryReactCooldown(ctx context.Context, ev MentionEvent) {
 func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage string, cause error) {
 	slog.WarnContext(ctx, "bot dispatch: stage failed, posting fallback",
 		"thread", ev.Thread.String(), "event", "bot.dispatch.stage_failed", "stage", stage, "error", cause)
+	d.events.Record(ctx, ev.Thread, "bot.dispatch.stage_failed",
+		WithEventActor("system"),
+		WithEventCommentID(ev.CommentID),
+		WithEventBody(fmt.Sprintf("stage=%s err=%v", stage, cause)),
+	)
 	if d.poster == nil {
 		return
 	}

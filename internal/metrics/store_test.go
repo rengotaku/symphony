@@ -524,3 +524,127 @@ func TestStore_HasFirstThingRun_IsolatedByItemID(t *testing.T) {
 		t.Error("expected false for different itemID, got true")
 	}
 }
+
+// TestStore_InsertBotEvent_Validation rejects empty thread_key/event so
+// callers cannot accidentally write rows that the detail UI cannot
+// resolve back to an issue.
+func TestStore_InsertBotEvent_Validation(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	cases := []BotEventInsert{
+		{ThreadKey: "", Event: "x"},
+		{ThreadKey: "o/r#1", Event: ""},
+	}
+	for _, ev := range cases {
+		if err := s.InsertBotEvent(ctx, ev); err == nil {
+			t.Errorf("InsertBotEvent(%+v) returned nil, want validation error", ev)
+		}
+	}
+}
+
+// TestStore_InsertBotEvent_BodyTruncation ensures a noisy body is capped
+// at BotEventBodyMaxBytes with a `…` tail so an oversized comment
+// payload cannot blow up the DB file.
+func TestStore_InsertBotEvent_BodyTruncation(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	huge := make([]byte, BotEventBodyMaxBytes+2048)
+	for i := range huge {
+		huge[i] = 'x'
+	}
+	if err := s.InsertBotEvent(ctx, BotEventInsert{
+		ThreadKey: "o/r#1",
+		Event:     "bot.dispatch.replied",
+		Body:      string(huge),
+	}); err != nil {
+		t.Fatalf("InsertBotEvent: %v", err)
+	}
+
+	rows, err := s.ListBotEvents(ctx, "o/r#1", 0)
+	if err != nil {
+		t.Fatalf("ListBotEvents: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("len(rows) = %d, want 1", len(rows))
+	}
+	if len(rows[0].Body) != BotEventBodyMaxBytes {
+		t.Errorf("len(body) = %d, want %d", len(rows[0].Body), BotEventBodyMaxBytes)
+	}
+	if rows[0].Body[len(rows[0].Body)-len("…"):] != "…" {
+		t.Errorf("body does not end with '…': %q", rows[0].Body[len(rows[0].Body)-8:])
+	}
+}
+
+// TestStore_ListBotEvents_OrdersByAtDesc verifies that ListBotEvents
+// returns the most-recent event first (the timeline UI renders top→bottom
+// newest-first).
+func TestStore_ListBotEvents_OrdersByAtDesc(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	events := []BotEventInsert{
+		{ThreadKey: "o/r#1", Event: "bot.dispatch.received", At: "2026-05-01T10:00:00Z"},
+		{ThreadKey: "o/r#1", Event: "bot.dispatch.replied", At: "2026-05-01T10:00:02Z"},
+		{ThreadKey: "o/r#1", Event: "status.transition", At: "2026-05-01T10:00:01Z"},
+	}
+	for _, ev := range events {
+		if err := s.InsertBotEvent(ctx, ev); err != nil {
+			t.Fatalf("InsertBotEvent(%s): %v", ev.Event, err)
+		}
+	}
+
+	rows, err := s.ListBotEvents(ctx, "o/r#1", 0)
+	if err != nil {
+		t.Fatalf("ListBotEvents: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("len(rows) = %d, want 3", len(rows))
+	}
+	if rows[0].Event != "bot.dispatch.replied" {
+		t.Errorf("rows[0].Event = %q, want bot.dispatch.replied (latest first)", rows[0].Event)
+	}
+	if rows[2].Event != "bot.dispatch.received" {
+		t.Errorf("rows[2].Event = %q, want bot.dispatch.received (oldest last)", rows[2].Event)
+	}
+}
+
+// TestStore_ListBotEvents_FiltersByThreadKey checks one thread does not
+// see another thread's events.
+func TestStore_ListBotEvents_FiltersByThreadKey(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	for _, ev := range []BotEventInsert{
+		{ThreadKey: "o/r#1", Event: "bot.dispatch.received"},
+		{ThreadKey: "o/r#2", Event: "bot.dispatch.received"},
+	} {
+		if err := s.InsertBotEvent(ctx, ev); err != nil {
+			t.Fatalf("InsertBotEvent: %v", err)
+		}
+	}
+
+	rows, err := s.ListBotEvents(ctx, "o/r#1", 0)
+	if err != nil {
+		t.Fatalf("ListBotEvents: %v", err)
+	}
+	if len(rows) != 1 || rows[0].ThreadKey != "o/r#1" {
+		t.Errorf("got %d rows for o/r#1; want exactly 1 with thread o/r#1", len(rows))
+	}
+}
+
+// TestStore_GetThreadSummary_NotFound returns ok=false (not an error)
+// when the row does not exist so the API layer can map it to 404.
+func TestStore_GetThreadSummary_NotFound(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	_, ok, err := s.GetThreadSummary(ctx, "missing/repo#42")
+	if err != nil {
+		t.Fatalf("GetThreadSummary: %v", err)
+	}
+	if ok {
+		t.Error("ok = true on missing row, want false")
+	}
+}

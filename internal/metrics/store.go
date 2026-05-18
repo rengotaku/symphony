@@ -83,6 +83,18 @@ CREATE TABLE IF NOT EXISTS bot_quota (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     PRIMARY KEY (thread_key, mode)
 );
+
+CREATE TABLE IF NOT EXISTS bot_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_key TEXT NOT NULL,
+    event TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    comment_id INTEGER NOT NULL DEFAULT 0,
+    at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_bot_events_thread_at ON bot_events(thread_key, at DESC);
+CREATE INDEX IF NOT EXISTS idx_bot_events_event ON bot_events(event);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column
@@ -181,6 +193,50 @@ type RunStat struct {
 	DurationSec int64
 }
 
+// BotEventInsert is the input shape for a single bot_events row. `At` may
+// be left empty to use the SQL default (server `now`). `Body` is
+// truncated to BotEventBodyMaxBytes by InsertBotEvent so callers do not
+// have to police comment-sized payloads themselves.
+type BotEventInsert struct {
+	ThreadKey string
+	Event     string
+	Body      string
+	Actor     string
+	CommentID int64
+	At        string
+}
+
+// BotEvent is one bot_events row as returned by ListBotEvents.
+type BotEvent struct {
+	ID        int64
+	ThreadKey string
+	Event     string
+	Body      string
+	Actor     string
+	CommentID int64
+	At        string
+}
+
+// BotEventBodyMaxBytes caps each bot_events.body payload so a single
+// noisy Q&A reply (multi-KB body) cannot blow up DB size. Long bodies
+// are truncated; the UI can still resolve the full content via the
+// captured comment_id (= GitHub comment URL).
+const BotEventBodyMaxBytes = 4096
+
+// ThreadSummary is one row of GET /api/issues — the per-thread snapshot
+// the UI lists. All fields come from bot_threads except the worktree
+// counts, which are filled by the API layer when needed.
+type ThreadSummary struct {
+	ThreadKey         string
+	LastSeenStatus    string
+	WorktreePath      string
+	LastResponseAt    string
+	UpdatedAt         string
+	SessionID         string
+	TotalInputTokens  int64
+	TotalOutputTokens int64
+}
+
 // Store は SQLite ラッパー。
 type Store struct {
 	db *sql.DB
@@ -264,6 +320,124 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		return fmt.Errorf("insert metrics row: %w", err)
 	}
 	return nil
+}
+
+// InsertBotEvent appends one event row used by the Issues page. The
+// caller should pass an empty At to let SQL fill `strftime('now')`; a
+// non-empty At (RFC3339 / RFC3339Nano) wins so tests can pin time.
+// Bodies longer than BotEventBodyMaxBytes are truncated with a "…" tail
+// so a noisy comment cannot blow up DB size.
+func (s *Store) InsertBotEvent(ctx context.Context, ev BotEventInsert) error {
+	if ev.ThreadKey == "" || ev.Event == "" {
+		return fmt.Errorf("bot_events: thread_key and event are required")
+	}
+	body := ev.Body
+	if len(body) > BotEventBodyMaxBytes {
+		// `…` is 3 bytes in UTF-8; trim head accordingly so the final
+		// string is exactly BotEventBodyMaxBytes bytes long.
+		const ellipsis = "…"
+		body = body[:BotEventBodyMaxBytes-len(ellipsis)] + ellipsis
+	}
+	if ev.At == "" {
+		const q = `INSERT INTO bot_events (thread_key, event, body, actor, comment_id) VALUES (?, ?, ?, ?, ?)`
+		_, err := s.db.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID)
+		if err != nil {
+			return fmt.Errorf("insert bot_events: %w", err)
+		}
+		return nil
+	}
+	const q = `INSERT INTO bot_events (thread_key, event, body, actor, comment_id, at) VALUES (?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID, ev.At)
+	if err != nil {
+		return fmt.Errorf("insert bot_events: %w", err)
+	}
+	return nil
+}
+
+// ListBotEvents returns the latest events for the given thread_key,
+// ordered by at DESC then id DESC (stable for events that share a
+// millisecond timestamp). limit <= 0 means "no cap". Callers that need
+// pagination should use ListBotEventsBefore.
+func (s *Store) ListBotEvents(ctx context.Context, threadKey string, limit int) ([]BotEvent, error) {
+	if threadKey == "" {
+		return nil, nil
+	}
+	q := `SELECT id, thread_key, event, body, actor, comment_id, at
+	      FROM bot_events WHERE thread_key = ?
+	      ORDER BY at DESC, id DESC`
+	args := []any{threadKey}
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query bot_events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []BotEvent
+	for rows.Next() {
+		var e BotEvent
+		if scanErr := rows.Scan(&e.ID, &e.ThreadKey, &e.Event, &e.Body, &e.Actor, &e.CommentID, &e.At); scanErr != nil {
+			return nil, fmt.Errorf("scan bot_events: %w", scanErr)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ListThreadSummaries returns one row per known bot_thread for the
+// Issues list page. Ordering: last_response_at DESC (most recently
+// active threads first), with empty timestamps sorted last so brand-new
+// threads do not displace the active ones.
+func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSummary, error) {
+	q := `SELECT thread_key, last_seen_status, worktree_path, last_response_at,
+	             updated_at, session_id, total_input_tokens, total_output_tokens
+	      FROM bot_threads
+	      ORDER BY CASE WHEN last_response_at = '' THEN 1 ELSE 0 END,
+	               last_response_at DESC,
+	               updated_at DESC`
+	args := []any{}
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query bot_threads: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ThreadSummary
+	for rows.Next() {
+		var t ThreadSummary
+		if scanErr := rows.Scan(&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
+			&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens); scanErr != nil {
+			return nil, fmt.Errorf("scan bot_threads: %w", scanErr)
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// GetThreadSummary returns the bot_threads row for a single thread_key
+// or (zero, false, nil) when no row exists. Used by the Issues detail
+// API so it can return 404 instead of an empty 200.
+func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadSummary, bool, error) {
+	const q = `SELECT thread_key, last_seen_status, worktree_path, last_response_at,
+	                  updated_at, session_id, total_input_tokens, total_output_tokens
+	           FROM bot_threads WHERE thread_key = ?`
+	var t ThreadSummary
+	err := s.db.QueryRowContext(ctx, q, threadKey).Scan(
+		&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
+		&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens,
+	)
+	if err == sql.ErrNoRows {
+		return ThreadSummary{}, false, nil
+	}
+	if err != nil {
+		return ThreadSummary{}, false, fmt.Errorf("query bot_threads row: %w", err)
+	}
+	return t, true, nil
 }
 
 // LastRunForItem は指定 item の最新 run の cause / attempt / rate_limit_reset_at /
