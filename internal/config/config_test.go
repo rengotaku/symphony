@@ -463,6 +463,58 @@ bot_name = "from-toml-bot"
 // TestLoad_BotAllowedAuthors_Default asserts there is no built-in
 // allowlist value — the resolution-time fallback to repo owner is the
 // fail-secure default (#75) and lives in internal/bot, not in config.
+func TestLoad_BotTimeout_Default(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_TIMEOUT"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Zero(t, cfg.BotTimeout, "BotTimeout must be zero when not configured — caller falls back to DefaultBotTimeout")
+}
+
+func TestLoad_BotTimeout_FromToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\ntimeout = \"10m\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_TIMEOUT"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Minute, cfg.BotTimeout)
+}
+
+func TestLoad_BotTimeout_FromEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_BOT_TIMEOUT", "15m")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 15*time.Minute, cfg.BotTimeout)
+}
+
+func TestLoad_BotTimeout_EnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\ntimeout = \"10m\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_BOT_TIMEOUT", "20m")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 20*time.Minute, cfg.BotTimeout, "env should override toml")
+}
+
 func TestLoad_BotAllowedAuthors_Default(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")

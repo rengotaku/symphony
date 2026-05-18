@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"symphony/internal/bot"
+	"symphony/internal/config"
 	"symphony/internal/daemonsock"
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
@@ -311,7 +312,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
 		Sessions:         bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
 		Worktrees:        worktreeResolver,
-		Runner:           bot.NewBotRunner(cfg, home).WithTokenSource(tokenSource),
+		Runner:           newBotRunner(cfg, home, tokenSource),
 		Poster:           poster,
 		Reactor:          poster,
 		Guard:            threads,
@@ -362,4 +363,16 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	slog.InfoContext(ctx, "bot poller starting in parallel", "interval", cfg.BotPollInterval, "project", cfg.ProjectID)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (interval=%s)\n", cfg.BotPollInterval)
 	return done, nil
+}
+
+// newBotRunner constructs a BotRunner wired with the given token source.
+// When cfg.BotTimeout is positive it overrides the built-in DefaultBotTimeout,
+// letting operators tune the per-turn Q&A wall-clock cap via config.toml or
+// SYMPHONY_BOT_TIMEOUT without touching source code.
+func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSource) *bot.BotRunner {
+	r := bot.NewBotRunner(cfg, home).WithTokenSource(ts)
+	if cfg.BotTimeout > 0 {
+		r = r.WithTimeout(cfg.BotTimeout)
+	}
+	return r
 }
