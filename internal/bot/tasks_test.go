@@ -302,6 +302,266 @@ func TestTasksRunner_RunError_PostsErrorComment(t *testing.T) {
 	assert.Equal(t, "error", metricsStore.rows[0].Status)
 }
 
+// TestTasksWarningOnUnsynced verifies that when the issue body has a
+// sync-checkpoint marker and there are human comments after it,
+// HandleCommand posts a warning without running Claude.
+func TestTasksWarningOnUnsynced(t *testing.T) {
+	checkpointTS := "2026-05-01T00:00:00Z"
+	issueBody := "## Title\n\nBody content.\n<!-- symphony:sync-checkpoint ts=" + checkpointTS + " -->"
+
+	// Two endpoints: GET /issues/:n returns body, GET /issues/:n/comments returns one human comment.
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
+			return
+		}
+		if r.Method == http.MethodGet {
+			// comments endpoint
+			comments := []ghIssueComment{
+				{ID: 1, Body: "some comment", User: &commentUser{Login: "alice", Type: "User"}},
+			}
+			_ = json.NewEncoder(w).Encode(comments)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{}
+	poster := &fakeTasksPoster{getIDReply: 1}
+	runCalled := false
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			runCalled = true
+			return runner.BotRunResult{Reply: "tasks"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:    "@symphony:opus tasks",
+		SlashCmd: "tasks",
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	// Claude must NOT have run.
+	assert.False(t, runCalled, "Claude must not run when there are unsynced comments")
+
+	// A warning comment must have been posted.
+	require.NotEmpty(t, poster.posts)
+	assert.Contains(t, poster.posts[0], "未同期コメント")
+}
+
+// TestTasksForceFlag verifies that with --force the unsynced-comments warning
+// is skipped and Claude runs normally.
+func TestTasksForceFlag(t *testing.T) {
+	checkpointTS := "2026-05-01T00:00:00Z"
+	issueBody := "## Title\n\nBody.\n<!-- symphony:sync-checkpoint ts=" + checkpointTS + " -->"
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" {
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
+			case http.MethodPatch:
+				var p struct{ Body string `json:"body"` }
+				_ = json.NewDecoder(r.Body).Decode(&p)
+				_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: p.Body})
+			}
+			return
+		}
+		// comments endpoint (should not be called with --force)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{tasksCommentID: 55}
+	poster := &fakeTasksPoster{getIDReply: 55}
+	runCalled := false
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			runCalled = true
+			return runner.BotRunResult{Reply: "- [ ] forced task"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:    "@symphony:opus tasks --force",
+		SlashCmd: "tasks",
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	assert.True(t, runCalled, "Claude must run when --force flag is present")
+}
+
+// TestTasksLinkMarkerUpsert verifies that after running HandleCommand twice,
+// the issue body contains exactly one tasks-link marker.
+func TestTasksLinkMarkerUpsert(t *testing.T) {
+	// Track what body the server holds so the second call reads the updated body.
+	currentBody := "## Title\n\nSome body."
+	var mu struct{ body string }
+	mu.body = currentBody
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" {
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: mu.body})
+			case http.MethodPatch:
+				var p struct{ Body string `json:"body"` }
+				_ = json.NewDecoder(r.Body).Decode(&p)
+				mu.body = p.Body
+				_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: p.Body})
+			}
+			return
+		}
+		// comments endpoint (no checkpoint, so no comments check)
+		_ = json.NewEncoder(w).Encode([]ghIssueComment{})
+	}))
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	commentIDCounter := int64(100)
+	store := &fakeTasksStore{}
+	poster := &fakeTasksPoster{}
+	poster.getIDReply = commentIDCounter
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "- [ ] a task"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:   ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:     "@symphony:opus tasks",
+		SlashCmd: "tasks",
+	}
+
+	// First run.
+	store.tasksCommentID = 100
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	// Second run (body now has the marker from first run).
+	store.tasksCommentID = 101
+	poster.getIDReply = 101
+	err = r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	markerCount := countSubstring(mu.body, "symphony:tasks-link")
+	assert.Equal(t, 1, markerCount, "exactly one tasks-link marker must exist after two HandleCommand runs; body:\n%s", mu.body)
+}
+
+// TestTasksFromBodyOnly verifies that the prompt passed to Claude contains only
+// the issue body and not any comment threads.
+func TestTasksFromBodyOnly(t *testing.T) {
+	issueBody := "## Implementation plan\n\nDo things A, B, and C."
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" {
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
+			case http.MethodPatch:
+				var p struct{ Body string `json:"body"` }
+				_ = json.NewDecoder(r.Body).Decode(&p)
+				_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: p.Body})
+			}
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]ghIssueComment{})
+	}))
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{tasksCommentID: 77}
+	poster := &fakeTasksPoster{getIDReply: 77}
+
+	var capturedOpts runner.BotRunOptions
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			capturedOpts = opts
+			return runner.BotRunResult{Reply: "- [ ] task from body"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:   ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:     "@symphony:opus tasks",
+		SlashCmd: "tasks",
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	// The prompt must contain the issue body.
+	assert.Contains(t, capturedOpts.Prompt, "Do things A, B, and C.", "prompt must include issue body")
+	// The prompt must NOT contain raw comment noise (no comment API fields).
+	assert.NotContains(t, capturedOpts.Prompt, `"created_at"`, "prompt must not include raw comment JSON")
+}
+
 // TestTasksRunner_EmptyReply_PostsFallbackMessage verifies that an empty Claude
 // reply posts the "could not generate" fallback instead of an empty comment.
 func TestTasksRunner_EmptyReply_PostsFallbackMessage(t *testing.T) {

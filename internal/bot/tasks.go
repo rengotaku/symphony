@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -339,6 +340,109 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 		WithEventActor("bot"),
 		WithEventCommentID(commentID),
 	)
+	return nil
+}
+
+// HandleCommand handles @symphony:opus tasks or @symphony:opus tasks --force
+// from a mention event. Unlike Dispatch (which is auto-fired by the poller),
+// HandleCommand is explicitly triggered by the user.
+func (r *TasksRunner) HandleCommand(ctx context.Context, ev MentionEvent, hc *http.Client) error {
+	owner, repo, ok := splitNameWithOwner(ev.Thread.NameWithOwner)
+	if !ok {
+		return fmt.Errorf("tasks command: invalid NameWithOwner %q", ev.Thread.NameWithOwner)
+	}
+
+	forced := strings.HasSuffix(strings.TrimSpace(ev.Body), " tasks --force")
+
+	issuePayload, err := r.fetchIssue(ctx, owner, repo, ev.Thread.Number)
+	if err != nil {
+		slog.WarnContext(ctx, "tasks command: issue fetch failed", "thread", ev.Thread.String(), "error", err)
+		issuePayload = &ghIssuePayload{
+			Number: ev.Thread.Number,
+			Title:  ev.IssueTitle,
+		}
+	}
+
+	// If not forced, check for recent comments since last sync-checkpoint.
+	if !forced {
+		if ts, ok := ParseSyncCheckpoint(issuePayload.Body); ok {
+			comments, fetchErr := FetchIssueCommentsSince(ctx, hc, owner, repo, ev.Thread.Number, ts)
+			if fetchErr != nil {
+				slog.WarnContext(ctx, "tasks command: fetch comments since checkpoint failed", "error", fetchErr)
+			} else if len(comments) > 0 {
+				// Filter bot comments.
+				var humanComments []ghIssueComment
+				for _, c := range comments {
+					if c.User != nil && (c.User.Type == "Bot" || strings.HasSuffix(c.User.Login, "[bot]")) {
+						continue
+					}
+					humanComments = append(humanComments, c)
+				}
+				if len(humanComments) > 0 {
+					msg := fmt.Sprintf("%d 件の未同期コメントがあります。`--force` フラグを付けて実行するか、先に `@symphony:opus sync` を実行して同期してください。", len(humanComments))
+					return r.poster.Post(ctx, ev.Thread, msg)
+				}
+			}
+		}
+	}
+
+	fakeItem := Item{
+		ProjectItemID:  ev.ProjectItemID,
+		URL:            fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, ev.Thread.Number),
+		Title:          ev.IssueTitle,
+		StatusOptionID: ev.ItemStatusOptionID,
+		Thread:         ev.Thread,
+	}
+
+	input := runner.TasksInput{
+		IssueOwner:  owner,
+		IssueRepo:   repo,
+		IssueNumber: ev.Thread.Number,
+		IssueTitle:  ev.IssueTitle,
+		IssueBody:   issuePayload.Body,
+	}
+
+	return r.runBreakdownWithIssueUpdate(ctx, fakeItem, input, hc)
+}
+
+// runBreakdownWithIssueUpdate runs the breakdown and updates the issue body
+// with the tasks-link marker and ## Tasks section after success.
+func (r *TasksRunner) runBreakdownWithIssueUpdate(ctx context.Context, item Item, input runner.TasksInput, writeHC *http.Client) error {
+	err := r.runBreakdown(ctx, item, input)
+	if err != nil {
+		return err
+	}
+
+	// After successful breakdown, refresh tasks_comment_id from DB.
+	_, tasksCommentID, dbErr := r.store.GetTasksState(ctx, item.Thread)
+	if dbErr != nil || tasksCommentID == 0 {
+		// Not fatal — just skip the body update.
+		return nil
+	}
+
+	owner, repo, _ := splitNameWithOwner(item.Thread.NameWithOwner)
+
+	// Fetch current issue body.
+	currentBody, etag, fetchErr := FetchIssueWithETag(ctx, r.hc, owner, repo, item.Thread.Number)
+	if fetchErr != nil {
+		slog.WarnContext(ctx, "tasks command: fetch issue for marker update failed", "thread", item.Thread.String(), "error", fetchErr)
+		return nil
+	}
+
+	// Upsert tasks-link marker and ## Tasks section.
+	const tasksModelAlias = "opus"
+	resolvedModel := runner.ResolveModel(r.cfg, tasksModelAlias)
+	newBody := UpsertTasksLink(currentBody, tasksCommentID, time.Now().UTC(), resolvedModel)
+	newBody = UpsertTasksSection(newBody, owner, repo, item.Thread.Number, tasksCommentID)
+
+	hcToUse := writeHC
+	if hcToUse == nil {
+		hcToUse = r.hc
+	}
+
+	if patchErr := PatchIssueBody(ctx, hcToUse, owner, repo, item.Thread.Number, newBody, etag); patchErr != nil {
+		slog.WarnContext(ctx, "tasks command: patch issue body failed", "thread", item.Thread.String(), "error", patchErr)
+	}
 	return nil
 }
 

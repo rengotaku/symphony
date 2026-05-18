@@ -72,6 +72,9 @@ type Config struct {
 	// StatusTasksID is the Project v2 Status option ID for "Tasks".
 	// Override via SYMPHONY_STATUS_TASKS_ID when the board uses a different ID.
 	StatusTasksID string `env:"SYMPHONY_STATUS_TASKS_ID,default=ecacfb03"`
+	// StatusReadyID is the Project v2 Status option ID for "Ready".
+	// Override via SYMPHONY_STATUS_READY_ID when the board uses a different ID.
+	StatusReadyID string `env:"SYMPHONY_STATUS_READY_ID,default=61e5a76f"`
 	// BotEnabled gates the GitHub bot feature (issue/PR mention reply).
 	// Default is off so existing users see no behavior change; flip on once
 	// GithubApp credentials are configured.

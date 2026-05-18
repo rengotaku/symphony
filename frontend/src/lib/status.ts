@@ -6,7 +6,7 @@ const STATUS_NAMES: Record<string, string> = {
   "132beccd": "Backlog",
   eb310bc8: "First thing",
   "4cc7ec45": "Discussion",
-  ecacfb03: "Tasks",
+  // ecacfb03: "Tasks", // removed in #159 — Tasks is no longer an active flow status
   "61e5a76f": "Ready",
   "9df55632": "In progress",
   "5f7caced": "In review",
