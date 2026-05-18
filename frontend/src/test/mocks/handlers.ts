@@ -181,6 +181,7 @@ export interface MockWorktree {
   path: string;
   branch: string;
   head: string;
+  created_at: string;
 }
 
 export const mockWorktrees: MockWorktree[] = [
@@ -189,14 +190,76 @@ export const mockWorktrees: MockWorktree[] = [
     path: "/home/u/Workspace/symphony/main",
     branch: "main",
     head: "deadbeef0000000000000000000000000000feed",
+    created_at: "2026-05-01T08:00:00Z",
   },
   {
     repo: "symphony",
     path: "/home/u/Workspace/symphony/symphony--feat-issue-9-abc123",
     branch: "feat/issue-9-abc123",
     head: "cafebabe0000000000000000000000000000beef",
+    created_at: "2026-05-10T12:34:00Z",
   },
 ];
+
+export interface MockIssueSummary {
+  thread_key: string;
+  owner: string;
+  repo: string;
+  number: number;
+  last_seen_status: string;
+  worktree_path: string;
+  last_response_at: string;
+  updated_at: string;
+  session_id: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+}
+
+export const mockIssues: MockIssueSummary[] = [
+  {
+    thread_key: "rengotaku/symphony#165",
+    owner: "rengotaku",
+    repo: "symphony",
+    number: 165,
+    last_seen_status: "in_progress",
+    worktree_path: "/home/u/Workspace/symphony/symphony--feat-issue-165-abc",
+    last_response_at: "2026-05-18T10:00:00Z",
+    updated_at: "2026-05-18T10:00:00Z",
+    session_id: "sess-165",
+    total_input_tokens: 12345,
+    total_output_tokens: 678,
+  },
+];
+
+export const mockIssueDetail = {
+  summary: mockIssues[0],
+  worktrees: [
+    {
+      path: "/home/u/Workspace/symphony/symphony--feat-issue-165-abc",
+      branch: "feat/issue-165-abc",
+      head: "1234567890abcdef0000000000000000beefcafe",
+      created_at: "2026-05-15T09:00:00Z",
+    },
+  ],
+  events: [
+    {
+      id: 2,
+      event: "bot.dispatch.replied",
+      actor: "bot",
+      comment_id: 999,
+      body: "ok",
+      at: "2026-05-18T10:00:02Z",
+    },
+    {
+      id: 1,
+      event: "bot.dispatch.received",
+      actor: "user:alice",
+      comment_id: 998,
+      body: "?",
+      at: "2026-05-18T10:00:00Z",
+    },
+  ],
+};
 
 export const handlers = [
   http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: mockActiveRuns })),
@@ -307,4 +370,20 @@ export const handlers = [
       meta: { impl_count: 0, qa_count: 0, truncated: false },
     })
   ),
+
+  http.get(`${API_BASE}/api/issues`, () => HttpResponse.json({ data: mockIssues })),
+
+  http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, ({ params }) => {
+    const { owner, repo, number } = params;
+    const match = mockIssues.find(
+      (i) => i.owner === owner && i.repo === repo && String(i.number) === String(number)
+    );
+    if (!match) {
+      return HttpResponse.json(
+        { error: { code: "NOT_FOUND", message: "issue not tracked" } },
+        { status: 404 }
+      );
+    }
+    return HttpResponse.json({ ...mockIssueDetail, summary: match });
+  }),
 ];

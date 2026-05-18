@@ -13,6 +13,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { addWorktree, cloneWorktree, listWorktrees, removeWorktree } from "@/api";
+import { formatAbsoluteTime } from "@/lib/format";
 import type { WorktreeRow } from "@/schemas";
 
 const QUERY_KEY = ["worktrees"];
@@ -117,6 +118,7 @@ export function WorktreesPage() {
                   <TableHead>Branch</TableHead>
                   <TableHead>Path</TableHead>
                   <TableHead className="w-28">Head</TableHead>
+                  <TableHead className="w-40">作成日</TableHead>
                   <TableHead className="w-20" aria-label="actions" />
                 </TableRow>
               </TableHeader>
@@ -130,6 +132,9 @@ export function WorktreesPage() {
                     </TableCell>
                     <TableCell className="font-mono text-xs">
                       {wt.head.slice(0, 7)}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {wt.created_at ? formatAbsoluteTime(wt.created_at) : "—"}
                     </TableCell>
                     <TableCell>
                       <Button

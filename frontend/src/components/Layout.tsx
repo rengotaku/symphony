@@ -31,6 +31,9 @@ export function Layout() {
             <NavLink to="/worktrees" className={navLinkClass}>
               Worktrees
             </NavLink>
+            <NavLink to="/issues" className={navLinkClass}>
+              Issues
+            </NavLink>
           </nav>
         </div>
       </header>
