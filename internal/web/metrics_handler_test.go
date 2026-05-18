@@ -72,7 +72,7 @@ func decode(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 func TestList_NilStore_Returns200EmptyArray(t *testing.T) {
 	// DoD: "DB が存在しない / 空の場合に 200 + 空配列を返す"
 	api := &MetricsAPI{Store: nil, LogsDir: ""}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics?limit=10")
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -99,7 +99,7 @@ func TestList_Limit10_ReturnsRecent10(t *testing.T) {
 		))
 	}
 	api := &MetricsAPI{Store: seedStore(t, rows)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics?limit=10")
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -126,7 +126,7 @@ func TestList_FiltersAppliedToWhere(t *testing.T) {
 		newRow("c", "owner/y", "feat", "claude-opus-4-7", "2025-05-05T10:00:00Z", 300, 0),
 	}
 	api := &MetricsAPI{Store: seedStore(t, rows)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	cases := []struct {
 		name, q string
@@ -156,7 +156,7 @@ func TestList_FiltersAppliedToWhere(t *testing.T) {
 
 func TestList_InvalidLimit_Returns400(t *testing.T) {
 	api := &MetricsAPI{Store: seedStore(t, nil)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics?limit=abc")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
@@ -168,7 +168,7 @@ func TestList_InvalidLimit_Returns400(t *testing.T) {
 
 func TestList_InvalidFrom_Returns400(t *testing.T) {
 	api := &MetricsAPI{Store: seedStore(t, nil)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics?from=not-a-time")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
@@ -176,7 +176,7 @@ func TestList_InvalidFrom_Returns400(t *testing.T) {
 
 func TestList_LimitClampedToMax(t *testing.T) {
 	api := &MetricsAPI{Store: seedStore(t, nil)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics?limit=99999")
 	assert.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -194,7 +194,7 @@ func TestAggregate_GroupByDay_SumsTokens(t *testing.T) {
 	r3 := newRow("c", "owner/r", "feat", "claude-sonnet-4-6", "2025-05-05T10:00:00Z", 300, 150)
 	r3.CacheRead = 10
 	api := &MetricsAPI{Store: seedStore(t, []metrics.Row{r1, r2, r3})}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics/aggregate?groupBy=day&from=2025-05-01T00:00:00Z&to=2025-06-01T00:00:00Z")
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -221,14 +221,14 @@ func TestAggregate_GroupByDay_SumsTokens(t *testing.T) {
 
 func TestAggregate_InvalidGroupBy_Returns400(t *testing.T) {
 	api := &MetricsAPI{Store: seedStore(t, nil)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/aggregate?groupBy=year")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
 func TestAggregate_NilStore_Returns200Empty(t *testing.T) {
 	api := &MetricsAPI{Store: nil}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/aggregate?groupBy=day")
 	assert.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -243,7 +243,7 @@ func TestDetail_ReturnsRowAndLogFile(t *testing.T) {
 
 	rows := []metrics.Row{newRow("item1", "owner/r", "feat", "claude-sonnet-4-6", "2025-05-04T10:00:00Z", 100, 50)}
 	api := &MetricsAPI{Store: seedStore(t, rows), LogsDir: logsDir}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics/item1")
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -257,7 +257,7 @@ func TestDetail_ReturnsRowAndLogFile(t *testing.T) {
 func TestDetail_LogMissing_LogFileNull(t *testing.T) {
 	rows := []metrics.Row{newRow("item1", "owner/r", "feat", "claude-sonnet-4-6", "2025-05-04T10:00:00Z", 100, 50)}
 	api := &MetricsAPI{Store: seedStore(t, rows), LogsDir: t.TempDir()}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics/item1")
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -269,7 +269,7 @@ func TestDetail_LogMissing_LogFileNull(t *testing.T) {
 
 func TestDetail_NotFound_Returns404(t *testing.T) {
 	api := &MetricsAPI{Store: seedStore(t, nil)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/absent")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 	body := decode(t, rec)
@@ -279,7 +279,7 @@ func TestDetail_NotFound_Returns404(t *testing.T) {
 
 func TestDetail_NilStore_Returns404(t *testing.T) {
 	api := &MetricsAPI{Store: nil}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/anything")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
@@ -289,7 +289,7 @@ func TestAggregateBeats_DetailRoute(t *testing.T) {
 	// gin's tree must route the static segment to aggregate, not treat
 	// "aggregate" as an item_id.
 	api := &MetricsAPI{Store: seedStore(t, nil)}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics/aggregate?groupBy=day")
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -315,7 +315,7 @@ func TestDetail_PicksLatestLogByMtime(t *testing.T) {
 
 	rows := []metrics.Row{newRow("item1", "owner/r", "feat", "claude-sonnet-4-6", "2025-05-04T10:00:00Z", 1, 1)}
 	api := &MetricsAPI{Store: seedStore(t, rows), LogsDir: logsDir}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics/item1")
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -335,7 +335,7 @@ func TestDetail_IgnoresProxyAndDebug(t *testing.T) {
 
 	rows := []metrics.Row{newRow("item1", "owner/r", "feat", "claude-sonnet-4-6", "2025-05-04T10:00:00Z", 1, 1)}
 	api := &MetricsAPI{Store: seedStore(t, rows), LogsDir: logsDir}
-	h := Routes(staticStub(), api, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/metrics/item1")
 	body := decode(t, rec)

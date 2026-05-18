@@ -299,8 +299,14 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// the First thing runner so both paths resolve to the same on-disk
 	// worktree and Claude session (#136).
 	workspaceDir := cfg.ResolveWorkspaceDir(home)
+	// #154/#165: a single EventRecorder is fanned out to the four call
+	// sites that persist per-issue timeline events. Nil store yields a
+	// nil recorder so wiring stays forgiving when the metrics DB is
+	// absent on first daemon boot.
+	eventRec := bot.NewEventRecorder(store)
 	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir).
-		WithOrphanCommentPoster(poster)
+		WithOrphanCommentPoster(poster).
+		WithEventRecorder(eventRec)
 	worktreeResolver := bot.NewWorktreeResolver(worktreeMgr)
 	sink := bot.NewDispatcher(bot.DispatcherDeps{
 		Sessions:         bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
@@ -316,6 +322,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		CostCaps:         bot.CostCapsByMode(cfg),
 		BotName:          cfg.BotName,
 		TasksStateReader: threads,
+		Events:           eventRec,
 	})
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
@@ -336,13 +343,15 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		fieldID:   cfg.StatusFieldID,
 	}
 	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource, worktreeResolver).
-		WithProjectUpdater(ftProjectUpdater)
+		WithProjectUpdater(ftProjectUpdater).
+		WithEventRecorder(eventRec)
 
 	// #145: Tasks breakdown runner. Uses the classic token for GitHub REST reads
 	// and the App installation token for the Claude sandbox. Re-entry detection
 	// uses last_seen_status in bot_threads; re-generation triggers on Discussion
 	// → Tasks status transition.
-	tasksRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource)
+	tasksRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
+		WithEventRecorder(eventRec)
 	// #137: enable PR review submission body polling. The same CommentClient
 	// that drives /issues/comments and /pulls/comments also implements
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
