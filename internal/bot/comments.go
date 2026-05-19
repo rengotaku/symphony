@@ -37,6 +37,8 @@ const (
 // notices, not be misrouted to Q&A.
 var KnownSlashCommands = map[string]bool{
 	"codereset": true,
+	"sync":      true,
+	"tasks":     true,
 }
 
 // ParseMention is the structured form of the #29 first-line-only trigger
@@ -120,6 +122,10 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 				switch {
 				case rest == "retry" || strings.HasPrefix(rest, "retry "):
 					return true, m, "", CommandRetry
+				case rest == "sync" || strings.HasPrefix(rest, "sync "):
+					return true, m, "sync", CommandQuery
+				case rest == "tasks" || rest == "tasks --force":
+					return true, m, "tasks", CommandQuery
 				default:
 					// Unknown suffix after model alias — silent-drop.
 					return false, "", "", CommandQuery

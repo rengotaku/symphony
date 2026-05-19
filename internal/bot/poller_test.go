@@ -505,3 +505,83 @@ func (s *captureRepoStore) wasQueried(repo string) bool {
 	}
 	return false
 }
+
+// --- #159: Tasks auto-fire removal and Ready flip tests ---
+
+// fakeReadyFlipDispatcher records Dispatch calls.
+type fakeReadyFlipDispatcher struct {
+	dispatched []Item
+	err        error
+}
+
+func (f *fakeReadyFlipDispatcher) Dispatch(_ context.Context, item Item) error {
+	f.dispatched = append(f.dispatched, item)
+	return f.err
+}
+
+// TestDiscussionToTasksAutoFireRemoved verifies that items in Tasks status are
+// no longer auto-dispatched by the poller — they remain in the comment polling
+// scope but processTasksItems is NOT called.
+func TestDiscussionToTasksAutoFireRemoved(t *testing.T) {
+	tasksItem := projects.Item{
+		ID:             "PVTI_tasks_1",
+		URL:            "https://github.com/owner/repo/issues/30",
+		NameWithOwner:  "owner/repo",
+		Number:         30,
+		Title:          "tasks item",
+		StatusOptionID: config.StatusTasks,
+	}
+	client := &fakeProjectClient{all: []projects.Item{tasksItem}}
+	cfg := botTestConfig()
+	cfg.StatusTasksID = config.StatusTasks
+
+	// Wire a tasks dispatcher (to check it's NOT called for auto-fire).
+	fakeTasksDisp := &fakeTasksDispatcherSpy{}
+	p := NewPoller(client, cfg).WithTasksDispatcher(fakeTasksDisp)
+
+	require.NoError(t, p.tick(context.Background()))
+
+	// processTasksItems is no longer called in #159 — Dispatch must NOT be called.
+	assert.Zero(t, fakeTasksDisp.dispatchCount,
+		"Tasks auto-fire must be removed: Dispatch must not be called for Tasks-status items")
+}
+
+// fakeTasksDispatcherSpy records calls to Dispatch and RecordStatus.
+type fakeTasksDispatcherSpy struct {
+	dispatchCount    int
+	recordStatusArgs []Item
+}
+
+func (f *fakeTasksDispatcherSpy) Dispatch(_ context.Context, _ Item) error {
+	f.dispatchCount++
+	return nil
+}
+
+func (f *fakeTasksDispatcherSpy) RecordStatus(_ context.Context, item Item) error {
+	f.recordStatusArgs = append(f.recordStatusArgs, item)
+	return nil
+}
+
+// TestReadyFlipTriggersDaemon verifies that when a ReadyFlipDispatcher is wired,
+// items in Ready status trigger a Dispatch call.
+func TestReadyFlipTriggersDaemon(t *testing.T) {
+	readyItem := projects.Item{
+		ID:             "PVTI_ready_1",
+		URL:            "https://github.com/owner/repo/issues/31",
+		NameWithOwner:  "owner/repo",
+		Number:         31,
+		Title:          "ready item",
+		StatusOptionID: config.StatusReady,
+	}
+	client := &fakeProjectClient{all: []projects.Item{readyItem}}
+	cfg := botTestConfig()
+	cfg.StatusReadyID = config.StatusReady
+
+	dispatcher := &fakeReadyFlipDispatcher{}
+	p := NewPoller(client, cfg).WithReadyFlipDispatcher(dispatcher)
+
+	require.NoError(t, p.tick(context.Background()))
+
+	require.Len(t, dispatcher.dispatched, 1, "ReadyFlipDispatcher.Dispatch must be called for Ready items")
+	assert.Equal(t, "PVTI_ready_1", dispatcher.dispatched[0].ProjectItemID)
+}

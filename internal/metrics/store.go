@@ -95,6 +95,15 @@ CREATE TABLE IF NOT EXISTS bot_events (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_events_thread_at ON bot_events(thread_key, at DESC);
 CREATE INDEX IF NOT EXISTS idx_bot_events_event ON bot_events(event);
+
+CREATE TABLE IF NOT EXISTS bot_sync_proposals (
+    thread_key TEXT NOT NULL PRIMARY KEY,
+    proposal_id TEXT NOT NULL DEFAULT '',
+    comment_id INTEGER NOT NULL DEFAULT 0,
+    points TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -131,6 +132,9 @@ type Dispatcher struct {
 	// events persists timeline events for the Issues UI. Optional — nil
 	// disables persistence (slog still fires).
 	events *EventRecorder
+	// #159: optional command runners for sync and tasks.
+	syncRunner         *SyncRunner
+	tasksCommandRunner *TasksRunner
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -176,6 +180,9 @@ type DispatcherDeps struct {
 	TasksStateReader TasksStateReader
 	// Events persists timeline events for the Issues UI (#165). Optional.
 	Events *EventRecorder
+	// #159: optional — sync and tasks command runners.
+	SyncRunner         *SyncRunner
+	TasksCommandRunner *TasksRunner
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -187,22 +194,24 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:         deps.Sessions,
-		worktrees:        deps.Worktrees,
-		runner:           deps.Runner,
-		poster:           deps.Poster,
-		reactor:          deps.Reactor,
-		guard:            deps.Guard,
-		tokenSource:      deps.TokenSource,
-		throttles:        throttles,
-		costCaps:         costCaps,
-		botName:          deps.BotName,
-		now:              time.Now,
-		retryStore:       deps.RetryStore,
-		retryScheduler:   deps.RetryScheduler,
-		statusFlipper:    deps.StatusFlipper,
-		tasksStateReader: deps.TasksStateReader,
-		events:           deps.Events,
+		sessions:           deps.Sessions,
+		worktrees:          deps.Worktrees,
+		runner:             deps.Runner,
+		poster:             deps.Poster,
+		reactor:            deps.Reactor,
+		guard:              deps.Guard,
+		tokenSource:        deps.TokenSource,
+		throttles:          throttles,
+		costCaps:           costCaps,
+		botName:            deps.BotName,
+		now:                time.Now,
+		retryStore:         deps.RetryStore,
+		retryScheduler:     deps.RetryScheduler,
+		statusFlipper:      deps.StatusFlipper,
+		tasksStateReader:   deps.TasksStateReader,
+		events:             deps.Events,
+		syncRunner:         deps.SyncRunner,
+		tasksCommandRunner: deps.TasksCommandRunner,
 	}
 }
 
@@ -312,6 +321,25 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// pipeline so codereset stays a pure side effect.
 	if ev.SlashCmd == "codereset" {
 		return d.handleCodereset(ctx, ev)
+	}
+
+	// #159: sync command — issue body sync from discussion.
+	if ev.SlashCmd == "sync" && d.syncRunner != nil {
+		return d.syncRunner.Handle(ctx, ev)
+	}
+
+	// #159: tasks command — explicit task generation (not auto-fired).
+	if ev.SlashCmd == "tasks" && d.tasksCommandRunner != nil {
+		var writeHC *http.Client
+		if d.tokenSource != nil {
+			tok, mintErr := d.tokenSource.InstallationTokenWithMinTTL(ctx, botWorktreeTokenMinTTL)
+			if mintErr != nil {
+				d.postFallback(ctx, ev, "installation token mint", mintErr)
+				return fmt.Errorf("tasks command token mint %s: %w", ev.Thread.String(), mintErr)
+			}
+			writeHC = &http.Client{Transport: &classicTokenTransport{token: tok}}
+		}
+		return d.tasksCommandRunner.HandleCommand(ctx, ev, writeHC)
 	}
 
 	// #119: retry-command early-route. `retry` flips the item status Failed → Ready.

@@ -91,9 +91,8 @@ type PRReviewCommenter interface {
 //
 // firstThingDispatcher is added by #124: when non-nil the poller dispatches
 // First thing verification runs for items whose Status is First thing.
-// tasksDispatcher is added by #145: when non-nil the poller dispatches Tasks
-// breakdown runs for items whose Status is Tasks, and records observed statuses
-// for non-Tasks items to enable Discussion → Tasks re-entry detection.
+// readyFlipDispatcher is added by #159: when non-nil the poller dispatches
+// Ready flip daemon runs for items whose Status is Ready.
 type Poller struct {
 	client               ProjectClient
 	cfg                  *config.Config
@@ -106,6 +105,7 @@ type Poller struct {
 	prParentCache        map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
 	firstThingDispatcher FirstThingDispatcher
 	tasksDispatcher      TasksDispatcher
+	readyFlipDispatcher  ReadyFlipDispatcher
 	// Worker pool for concurrent mention dispatch (#138).
 	// workerSem is a counting semaphore: its capacity = BotMaxConcurrentRuns.
 	// inFlightWg tracks all in-flight sink.Handle calls globally so Run() can
@@ -174,15 +174,21 @@ func (p *Poller) WithTasksDispatcher(d TasksDispatcher) *Poller {
 	return p
 }
 
-// Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, and
+// WithReadyFlipDispatcher wires the Ready flip daemon runner (#159). When non-nil
+// the poller dispatches a daemon run for every item that transitions into Ready status.
+func (p *Poller) WithReadyFlipDispatcher(d ReadyFlipDispatcher) *Poller {
+	p.readyFlipDispatcher = d
+	return p
+}
+
+// Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, Ready, and
 // Discussion items.
 //
 // Per parent #12 Decision Log #2 the bot scope is limited to those statuses,
 // so Poll passes all option IDs to the GraphQL layer rather than fetching
 // everything and post-filtering. First thing items (#124) are dispatched for
-// verification and excluded from comment-polling scope. Tasks items (#145) are
-// dispatched for breakdown generation. Discussion items are fetched so their
-// observed status can be recorded for Discussion → Tasks re-entry detection;
+// verification. Ready items (#159) are dispatched for the Ready flip daemon.
+// Discussion items are fetched so their observed status can be recorded;
 // they also participate in the comment-polling scope so clarification mentions
 // are dispatched. Items whose content has no repo/number coordinates (DraftIssue
 // or unexpected schema rows) are dropped defensively.
@@ -190,6 +196,7 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	filter := nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
 		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
+		p.cfg.StatusReadyID,
 	)
 	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, filter...)
 	if err != nil {
@@ -334,13 +341,13 @@ func (p *Poller) tick(ctx context.Context) error {
 	// dispatcher (verification and Q&A share the same worktree).
 	p.processFirstThingItems(ctx, filterFirstThing(items, p.cfg.StatusFirstThingID))
 
-	// Separate Tasks items (#145). Tasks items get a breakdown run and are
-	// excluded from the comment-polling scope so mention connections do not
-	// reach the regular dispatcher while a breakdown is being generated.
-	// RecordStatus is called for non-Tasks items so Discussion → Tasks
-	// re-entry is detected correctly on the next Tasks tick.
-	tasksItems, commentItems := partitionTasks(items, p.cfg.StatusTasksID)
-	p.processTasksItems(ctx, tasksItems)
+	// Dispatch Ready flip daemon (#159). Ready items remain in the
+	// comment-polling scope so @-mentions still reach the mention dispatcher.
+	p.processReadyFlipItems(ctx, items)
+
+	// For backward compat: record non-Tasks status if tasksDispatcher is wired.
+	// Tasks auto-fire is intentionally NOT triggered (removed in #159).
+	commentItems := items
 	p.recordNonTasksStatus(ctx, commentItems)
 
 	if !p.commentPollingEnabled() {
@@ -418,30 +425,21 @@ func (p *Poller) processFirstThingItems(ctx context.Context, items []Item) {
 	}
 }
 
-// partitionTasks splits items into Tasks items and all others.
-func partitionTasks(items []Item, tasksID string) (tasks, others []Item) {
-	for _, it := range items {
-		if it.StatusOptionID == tasksID {
-			tasks = append(tasks, it)
-		} else {
-			others = append(others, it)
-		}
-	}
-	return tasks, others
-}
-
-// processTasksItems dispatches Tasks breakdown runs for each item in Tasks
-// status. Errors are logged at warn level so one failing item does not block
-// the rest.
-func (p *Poller) processTasksItems(ctx context.Context, items []Item) {
-	if p.tasksDispatcher == nil || len(items) == 0 {
+// processReadyFlipItems dispatches Ready flip daemon runs for each item in Ready
+// status. The ReadyFlipRunner itself handles re-entry guard via last_seen_status.
+// Errors are logged at warn level so one failing item does not block the rest.
+func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
+	if p.readyFlipDispatcher == nil {
 		return
 	}
 	for _, it := range items {
-		slog.InfoContext(ctx, "bot poller: dispatching tasks breakdown",
+		if it.StatusOptionID != p.cfg.StatusReadyID {
+			continue
+		}
+		slog.InfoContext(ctx, "bot poller: dispatching ready flip",
 			"thread", it.Thread.String(), "item", it.ProjectItemID)
-		if err := p.tasksDispatcher.Dispatch(ctx, it); err != nil {
-			slog.WarnContext(ctx, "bot poller: tasks dispatch failed",
+		if err := p.readyFlipDispatcher.Dispatch(ctx, it); err != nil {
+			slog.WarnContext(ctx, "bot poller: ready flip dispatch failed",
 				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
 		}
 	}
@@ -1055,6 +1053,14 @@ func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *co
 // submission bodies and dispatches them as SourceKindPRReviewBody events.
 // Pass nil to keep the pre-#137 behaviour.
 func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil)
+}
+
+// StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
+// that also wires the Ready flip daemon dispatcher (#159). When readyFlipDispatcher is
+// non-nil the poller triggers a daemon run when an item enters Ready status.
+// Pass nil to keep the pre-#159 behaviour.
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1073,6 +1079,9 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if tasksDispatcher != nil {
 		p.WithTasksDispatcher(tasksDispatcher)
+	}
+	if readyFlipDispatcher != nil {
+		p.WithReadyFlipDispatcher(readyFlipDispatcher)
 	}
 	exited := make(chan struct{})
 	go func() {
