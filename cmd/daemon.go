@@ -106,6 +106,7 @@ func daemonCmd() *cobra.Command {
 			// the bot temporarily and previous rows still describe
 			// real sessions on disk.
 			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.DB())))
+			r = r.WithImplSessionStore(newFlowImplSessionStore(bot.NewThreadStore(store.DB())))
 			// #167: surface Ready / In progress / In review / Failed
 			// transitions on the Issues page timeline. The same recorder
 			// is shared with the bot subsystem below; nil store yields a
@@ -236,6 +237,22 @@ func (f *flowSessionLookup) LookupSession(ctx context.Context, nameWithOwner str
 		return "", err
 	}
 	return st.SessionID, nil
+}
+
+// flowImplSessionStore adapts *bot.ThreadStore onto runner.ImplSessionStore
+// so the impl runner can persist the newly issued session UUID to
+// bot_threads.impl_session_id (#175). Kept in cmd/daemon to avoid the
+// runner → bot import cycle.
+type flowImplSessionStore struct {
+	store *bot.ThreadStore
+}
+
+func newFlowImplSessionStore(store *bot.ThreadStore) *flowImplSessionStore {
+	return &flowImplSessionStore{store: store}
+}
+
+func (f *flowImplSessionStore) UpsertImplSession(ctx context.Context, nameWithOwner string, issueNumber int, implSessionID string) error {
+	return f.store.UpsertImplSession(ctx, nameWithOwner, issueNumber, implSessionID)
 }
 
 // startBotIfEnabled spins up the bot poller in parallel with the main poller.

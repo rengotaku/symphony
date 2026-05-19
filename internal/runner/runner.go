@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"symphony/internal/config"
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
@@ -31,6 +33,21 @@ const codingInstallTokenMinTTL = 10 * time.Minute
 // tests can assert against the exact string without duplicating it.
 const NoPRCreatedPrepend = "前回の run では commit 忘れまたは PR 未作成で失敗しています。必ず `git commit` の後に `gh pr create` を実行してください。\n\n"
 
+// Phase identifies which pipeline is driving the run.
+type Phase uint8
+
+const (
+	// PhaseImpl is the symphony poller's implementation path (Ready → In progress).
+	// resolveClaudeRunOptions always issues a fresh --session-id UUID; the Q&A
+	// session is never resumed. Existing QA worktrees are archived before the
+	// impl worktree is created. Context is limited to issue body + Tasks comment.
+	PhaseImpl Phase = iota
+	// PhaseQA is the bot Q&A path. resolveClaudeRunOptions may --resume an
+	// existing session. This is kept for completeness; runner.Run is only ever
+	// called by the symphony poller (PhaseImpl).
+	PhaseQA
+)
+
 // RunOptions configures optional per-run behaviour on top of the fixed
 // stream-json / sandbox pipeline.
 type RunOptions struct {
@@ -39,6 +56,9 @@ type RunOptions struct {
 	// PrevCause is the cause of the immediately preceding run (empty if first run).
 	// Used to decide whether to prepend the no_pr_created reminder.
 	PrevCause string
+	// Phase identifies whether this is an impl run (PhaseImpl, the default) or a
+	// Q&A run (PhaseQA). The symphony poller always uses PhaseImpl.
+	Phase Phase
 }
 
 // installTokenSource is the slice of bot.InstallationTokenSource the coding
@@ -63,6 +83,10 @@ type Runner struct {
 	// allowed: the flow then runs with a fresh session, as it did
 	// pre-#89.
 	sessions SessionLookup
+	// implSessions persists the impl-phase session UUID to bot_threads so the
+	// 401 retry path can reference it. nil is allowed (observability only;
+	// the retry still works via claudeOpts.SessionID held in memory).
+	implSessions ImplSessionStore
 }
 
 // NewRunner creates a Runner.
@@ -95,6 +119,16 @@ func NewRunner(cfg *config.Config, recorder *metrics.Recorder, tokenSrc installT
 // claude with a fresh, anonymous session.
 func (r *Runner) WithSessionLookup(s SessionLookup) *Runner {
 	r.sessions = s
+	return r
+}
+
+// WithImplSessionStore wires the impl-phase session persistence. When set,
+// Run writes the newly issued impl UUID to bot_threads.impl_session_id before
+// calling claude, so the 401 retry path has a durable reference even across
+// daemon restarts. Nil (the default) skips the DB write; the retry still
+// works via the in-memory claudeOpts.SessionID.
+func (r *Runner) WithImplSessionStore(s ImplSessionStore) *Runner {
+	r.implSessions = s
 	return r
 }
 
@@ -159,6 +193,16 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		r.postPreClaudeFailureComment(ctx, item, "worktree_ensure_clone", ensureErr, attempt)
 		return fmt.Errorf("ensure main worktree: %w", ensureErr)
 	}
+	// For the impl phase, archive any existing QA worktrees before creating a
+	// fresh impl worktree. Dirty worktrees are a hard fail (user must clean up
+	// before proceeding); clean ones are renamed to <path>_archive_qa_<ts>.
+	if opts.Phase == PhaseImpl {
+		if archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number); archiveErr != nil {
+			r.postPreClaudeFailureComment(ctx, item, "worktree_qa_dirty", archiveErr, attempt)
+			return fmt.Errorf("archive QA worktrees: %w", archiveErr)
+		}
+	}
+
 	worktreePath, branchName, err := worktree.AddIssueWorktree(ctx, worktree.AddOptions{
 		IssueURL:     item.URL,
 		WorkspaceDir: r.cfg.ResolveWorkspaceDir(r.home),
@@ -187,11 +231,18 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		}
 	}
 
-	// 3. Fetch issue context (comments + related issues/PRs) into a temp file.
+	// 3. Fetch issue context into a temp file.
+	// For impl phase: only issue body + Tasks comment (no discussion history).
+	// For QA phase: full comments + related issues/PRs.
 	// Context file is required; failure aborts the run so Claude always has full context.
-	contextFile, fetchErr := newContextFetcher(r.cfg.GHClassicToken).WriteContext(
-		ctx, owner, repo, item.Number, item.Body, r.cfg.Runner,
-	)
+	fetcher := newContextFetcher(r.cfg.GHClassicToken)
+	var contextFile string
+	var fetchErr error
+	if opts.Phase == PhaseImpl {
+		contextFile, fetchErr = fetcher.WriteImplContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner)
+	} else {
+		contextFile, fetchErr = fetcher.WriteContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner)
+	}
 	if fetchErr != nil {
 		r.postPreClaudeFailureComment(ctx, item, "context_fetch", fetchErr, attempt)
 		return fmt.Errorf("fetch issue context: %w", fetchErr)
@@ -320,13 +371,13 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 
 	// 6. Run claude in sandbox.
 	//
-	// #89: if a bot mention has already opened a session in this worktree
-	// (1 issue = 1 worktree), the flow runs `--resume <sid>` so it picks
-	// up the Q&A history rather than starting a parallel conversation.
-	// A /compact preflight summarizes the inherited context first when
-	// usage.input_tokens crosses CompactThresholdTokens, keeping the
-	// resumed prompt within budget.
-	claudeOpts := r.resolveClaudeRunOptions(ctx, item.NameWithOwner, item.Number, worktreePath)
+	// Impl phase (#175): always issues a fresh --session-id UUID; never
+	// --resumes the Q&A session, so compactPreflight is skipped.
+	//
+	// QA phase (#89): if a bot mention has already opened a session in this
+	// worktree, the flow runs `--resume <sid>` with a /compact preflight when
+	// the inherited context exceeds CompactThresholdTokens.
+	claudeOpts := r.resolveClaudeRunOptions(ctx, item.NameWithOwner, item.Number, worktreePath, opts.Phase)
 	if claudeOpts.SessionID != "" && claudeOpts.Resume {
 		if err := compactPreflight(ctx, r.cfg.Runner, r.home, worktreePath, claudeOpts.SessionID, sbCfg); err != nil {
 			slog.WarnContext(ctx, "compact preflight failed; proceeding without compaction", "error", err)
@@ -416,16 +467,29 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 }
 
 // resolveClaudeRunOptions returns the session-related claude flags for
-// the current item. Without a SessionLookup wired the result is the
-// zero value — the pre-#89 anonymous-fresh-session behaviour. With a
-// lookup, an existing session_id triggers `--resume`; otherwise the
-// flow uses no session flag, letting claude mint its own session UUID
-// for the run.
+// the current item.
 //
+// Impl phase (#175): always issues a fresh UUID via --session-id (never
+// --resume). The UUID is written to bot_threads.impl_session_id via
+// implSessions so the 401 retry path has a durable reference.
+//
+// QA phase (#89): without a SessionLookup wired the result is the zero
+// value (pre-#89 anonymous-fresh-session). With a lookup, an existing
+// session_id triggers --resume; otherwise the flow uses --session-id.
 // Lookup failure is logged and treated as "no session" so a transient
-// SQLite hiccup cannot break the main run — the flow continues with a
-// fresh session, just as it did before #89.
-func (r *Runner) resolveClaudeRunOptions(ctx context.Context, nameWithOwner string, issueNumber int, worktreePath string) claudeRunOptions {
+// SQLite hiccup cannot break the main run.
+func (r *Runner) resolveClaudeRunOptions(ctx context.Context, nameWithOwner string, issueNumber int, worktreePath string, phase Phase) claudeRunOptions {
+	if phase == PhaseImpl {
+		sid := uuid.NewString()
+		if r.implSessions != nil {
+			if err := r.implSessions.UpsertImplSession(ctx, nameWithOwner, issueNumber, sid); err != nil {
+				slog.WarnContext(ctx, "impl session write failed; proceeding without persistence",
+					"issue", issueNumber, "repo", nameWithOwner, "error", err)
+			}
+		}
+		return claudeRunOptions{SessionID: sid, Resume: false}
+	}
+	// PhaseQA: existing --resume behaviour.
 	if r.sessions == nil {
 		return claudeRunOptions{}
 	}

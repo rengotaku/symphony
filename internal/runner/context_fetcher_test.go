@@ -287,6 +287,71 @@ func TestContextFetcher_WriteContext(t *testing.T) {
 	}
 }
 
+// TestRunner_ImplPhase_PromptOmitsHistory verifies that WriteImplContext
+// produces a context file containing only the Tasks comment and NOT any
+// past discussion comments (#175 DoD: "prompt に過去コメント grep が含まれないこと").
+func TestRunner_ImplPhase_PromptOmitsHistory(t *testing.T) {
+	const tasksCommentID = 999
+	const tasksBody = "- [ ] Implement feature A\n- [ ] Write tests"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only the specific tasks comment endpoint should be called.
+		if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/issues/comments/%d", tasksCommentID)) {
+			c := ghComment{Body: tasksBody}
+			c.User.Login = "symphony-bot"
+			_ = json.NewEncoder(w).Encode(c)
+			return
+		}
+		// Any other endpoint (e.g. /issues/42/comments) must not be called.
+		http.Error(w, "unexpected endpoint: "+r.URL.Path, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+
+	issueBody := fmt.Sprintf("issue body\n\n<!-- symphony:tasks-link comment_id=%d generated_at=2026-01-01T00:00:00Z model=opus -->", tasksCommentID)
+
+	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 42, issueBody, defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteImplContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read impl context file: %v", err)
+	}
+	got := string(content)
+
+	// Must contain the Tasks comment.
+	if !strings.Contains(got, tasksBody) {
+		t.Errorf("WriteImplContext: missing tasks body in:\n%s", got)
+	}
+	if !strings.Contains(got, "## Tasks") {
+		t.Errorf("WriteImplContext: missing '## Tasks' section in:\n%s", got)
+	}
+	// Must NOT contain past discussion comment history.
+	if strings.Contains(got, "Issue コメント") {
+		t.Errorf("WriteImplContext: must not include discussion history ('Issue コメント') in:\n%s", got)
+	}
+	if strings.Contains(got, "関連 Issue") {
+		t.Errorf("WriteImplContext: must not include related issues ('関連 Issue') in:\n%s", got)
+	}
+}
+
+// TestWriteImplContext_NoMarkerFails verifies that WriteImplContext returns an
+// error when no tasks-link marker is present in the issue body (#175).
+func TestWriteImplContext_NoMarkerFails(t *testing.T) {
+	f := &contextFetcher{client: &http.Client{}, baseURL: "http://unused.invalid"}
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, "no marker here", defaultCfg())
+	if err == nil {
+		t.Fatal("expected error when no tasks-link marker is present")
+	}
+	if !strings.Contains(err.Error(), "tasks-link marker") {
+		t.Errorf("error should mention 'tasks-link marker', got: %v", err)
+	}
+}
+
 func TestFetchAll_pagination(t *testing.T) {
 	page := 0
 	var srv *httptest.Server

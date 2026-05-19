@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS bot_threads (
     cost_cap_notified_at TEXT NOT NULL DEFAULT '',
     last_seen_status TEXT NOT NULL DEFAULT '',
     tasks_comment_id INTEGER NOT NULL DEFAULT 0,
+    impl_session_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -135,6 +136,7 @@ var botThreadsAlters = []string{
 	`ALTER TABLE bot_threads ADD COLUMN cost_cap_notified_at TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE bot_threads ADD COLUMN last_seen_status TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE bot_threads ADD COLUMN tasks_comment_id INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE bot_threads ADD COLUMN impl_session_id TEXT NOT NULL DEFAULT ''`,
 }
 
 // Row は metrics テーブルへの挿入データ。
