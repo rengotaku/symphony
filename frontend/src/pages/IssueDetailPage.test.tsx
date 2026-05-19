@@ -25,6 +25,31 @@ function renderPage(path: string) {
   );
 }
 
+const API_BASE_HISTORY = "http://localhost:8080";
+
+function useDetailWithItemId(itemId = "PVTI_1") {
+  server.use(
+    http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, ({ params }) => {
+      const { owner, repo, number } = params;
+      const match = mockIssueDetail.summary;
+      if (
+        String(owner) !== match.owner ||
+        String(repo) !== match.repo ||
+        String(number) !== String(match.number)
+      ) {
+        return HttpResponse.json(
+          { error: { code: "NOT_FOUND", message: "issue not tracked" } },
+          { status: 404 }
+        );
+      }
+      return HttpResponse.json({
+        ...mockIssueDetail,
+        summary: { ...match, item_id: itemId },
+      });
+    })
+  );
+}
+
 describe("IssueDetailPage", () => {
   it("renders summary, worktrees, and events for the issue", async () => {
     renderPage("/issues/rengotaku/symphony/165");
@@ -81,6 +106,76 @@ describe("IssueDetailPage", () => {
     );
     renderPage("/issues/owner/repo/999");
     expect(await screen.findByText(/取得に失敗しました/i)).toBeInTheDocument();
+  });
+
+  describe("PastRunsSection", () => {
+    it("shows 'No past runs yet.' when item_id is absent", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+      // default mock has no item_id, so PastRunsSection renders the no-item empty state
+      expect(await screen.findByText("feat/issue-165-abc")).toBeInTheDocument();
+      expect(await screen.findByText("No past runs yet.")).toBeInTheDocument();
+    });
+
+    it("shows 'No past runs yet.' when history returns 0 rows", async () => {
+      useDetailWithItemId("PVTI_1");
+      // default history handler returns 0 rows
+      renderPage("/issues/rengotaku/symphony/165");
+      expect(await screen.findByText("feat/issue-165-abc")).toBeInTheDocument();
+      expect(await screen.findByText("No past runs yet.")).toBeInTheDocument();
+    });
+
+    it("renders past run rows and shows count in heading", async () => {
+      useDetailWithItemId("PVTI_1");
+      server.use(
+        http.get(`${API_BASE_HISTORY}/api/metrics/:itemId/history`, () =>
+          HttpResponse.json({
+            data: [
+              {
+                kind: "impl",
+                run_id: "PVTI_1-1777611600",
+                started_at: "2026-05-01T05:00:00Z",
+                ended_at: "2026-05-01T05:40:00Z",
+                status: "Done",
+                cause: "",
+                duration_sec: 2400,
+                attempt: 1,
+                source: "symphony--feat",
+              },
+              {
+                kind: "qa",
+                run_id: "owner_repo_9-1777618800",
+                started_at: "2026-05-01T07:00:00Z",
+                ended_at: "2026-05-01T07:20:00Z",
+                status: "log only",
+                cause: "",
+                duration_sec: 0,
+                attempt: 1,
+                source: "owner/repo#9",
+              },
+            ],
+            meta: { impl_count: 1, qa_count: 1, truncated: false },
+          })
+        )
+      );
+      renderPage("/issues/rengotaku/symphony/165");
+      expect(await screen.findByText("Past runs (2)")).toBeInTheDocument();
+      const links = screen.getAllByRole("link", { name: "View logs" });
+      expect(links).toHaveLength(2);
+    });
+
+    it("shows truncated banner when meta.truncated is true", async () => {
+      useDetailWithItemId("PVTI_1");
+      server.use(
+        http.get(`${API_BASE_HISTORY}/api/metrics/:itemId/history`, () =>
+          HttpResponse.json({
+            data: [],
+            meta: { impl_count: 0, qa_count: 0, truncated: true },
+          })
+        )
+      );
+      renderPage("/issues/rengotaku/symphony/165");
+      expect(await screen.findByText(/showing first 100/i)).toBeInTheDocument();
+    });
   });
 
   describe("EventsTimeline — consecutive duplicate grouping", () => {

@@ -213,6 +213,7 @@ export interface MockIssueSummary {
   total_input_tokens: number;
   total_output_tokens: number;
   last_action_at: string;
+  item_id?: string;
   pr_number: number;
   pr_url: string;
 }

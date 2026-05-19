@@ -20,8 +20,8 @@ export function Layout() {
             className="mr-6 h-8 w-8 rounded-full"
           />
           <nav className="flex items-center gap-1">
-            <NavLink to="/" end className={navLinkClass}>
-              Home
+            <NavLink to="/issues" className={navLinkClass}>
+              Issues
             </NavLink>
             <NavLink to="/runs" className={navLinkClass}>
               Runs
@@ -31,9 +31,6 @@ export function Layout() {
             </NavLink>
             <NavLink to="/worktrees" className={navLinkClass}>
               Worktrees
-            </NavLink>
-            <NavLink to="/issues" className={navLinkClass}>
-              Issues
             </NavLink>
             <NavLink to="/system-log" className={navLinkClass}>
               System Log

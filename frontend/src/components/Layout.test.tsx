@@ -11,8 +11,8 @@ describe("Layout", () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByRole("link", { name: "Home" })).toBeInTheDocument();
-    // "Live" and "Logs" are replaced by a single "Runs" link (G4)
+    expect(screen.queryByRole("link", { name: "Home" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Issues" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Runs" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Live" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Logs" })).not.toBeInTheDocument();

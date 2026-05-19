@@ -23,6 +23,7 @@ type issuesStore interface {
 	ListThreadSummaries(ctx context.Context, limit int) ([]metrics.ThreadSummary, error)
 	GetThreadSummary(ctx context.Context, threadKey string) (metrics.ThreadSummary, bool, error)
 	ListBotEvents(ctx context.Context, threadKey string, limit int) ([]metrics.BotEvent, error)
+	ItemIDForIssueURL(ctx context.Context, issueURL string) (string, error)
 }
 
 // IssuesAPI wires the `/api/issues*` endpoints (#154 / #165).
@@ -59,6 +60,7 @@ type IssueSummary struct {
 	TotalInputTokens  int64  `json:"total_input_tokens"`
 	TotalOutputTokens int64  `json:"total_output_tokens"`
 	LastActionAt      string `json:"last_action_at"`
+	ItemID            string `json:"item_id,omitempty"`
 	PRNumber          int    `json:"pr_number"`
 	PRURL             string `json:"pr_url"`
 }
@@ -158,6 +160,15 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 			if rowOK {
 				summary = row
 			}
+		}
+	}
+
+	// Resolve the most recent item_id for this issue so the SPA can load
+	// the past-runs history (#187). Missing entry → empty string (not an error).
+	issueURL := fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, number)
+	if a.Store != nil {
+		if id, idErr := a.Store.ItemIDForIssueURL(c.Request.Context(), issueURL); idErr == nil && id != "" {
+			summary.ItemID = id
 		}
 	}
 

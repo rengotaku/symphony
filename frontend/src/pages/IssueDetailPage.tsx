@@ -12,12 +12,20 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { KindBadge } from "@/components/KindBadge";
+import { StatusBadge } from "@/components/StatusBadge";
 import { getIssueDetail } from "@/api";
-import { formatAbsoluteTime, formatRelativeTime, formatTokens } from "@/lib/format";
+import {
+  formatAbsoluteTime,
+  formatDuration,
+  formatRelativeTime,
+  formatTokens,
+} from "@/lib/format";
 import { groupConsecutiveEvents } from "@/lib/events";
 import type { GroupedEventItem } from "@/lib/events";
 import { statusLabel } from "@/lib/status";
-import type { IssueDetail, IssueEvent } from "@/schemas";
+import { useItemRunsHistory } from "@/hooks";
+import type { IssueDetail, IssueEvent, ItemHistoryEntry } from "@/schemas";
 
 export function IssueDetailPage() {
   const params = useParams<{ owner: string; repo: string; number: string }>();
@@ -88,6 +96,7 @@ export function IssueDetailPage() {
           <SummaryCard detail={query.data} />
           <PullRequestSection detail={query.data} />
           <WorktreesTable detail={query.data} />
+          <PastRunsSection itemId={query.data.summary.item_id} />
           <EventsTimeline detail={query.data} />
         </>
       )}
@@ -227,6 +236,119 @@ function WorktreesTable({ detail }: { detail: IssueDetail }) {
         </div>
       )}
     </section>
+  );
+}
+
+function PastRunsSection({ itemId }: { itemId: string | undefined }) {
+  const query = useItemRunsHistory(itemId);
+  const total = query.data ? query.data.meta.impl_count + query.data.meta.qa_count : 0;
+
+  return (
+    <section className="space-y-2">
+      <h2 className="text-lg font-medium">
+        Past runs{query.data ? ` (${total})` : ""}
+        {query.data?.meta.truncated && (
+          <span className="ml-2 text-xs font-normal text-muted-foreground">
+            — showing first 100; older runs not displayed
+          </span>
+        )}
+      </h2>
+      {!itemId ? (
+        <p
+          className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
+          role="status"
+        >
+          No past runs yet.
+        </p>
+      ) : query.isPending ? (
+        <p className="text-sm text-muted-foreground" role="status">
+          Loading…
+        </p>
+      ) : query.isError ? (
+        <p className="text-sm text-destructive">Failed to load past runs.</p>
+      ) : query.data.data.length === 0 ? (
+        <p
+          className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
+          role="status"
+        >
+          No past runs yet.
+        </p>
+      ) : (
+        <div className="overflow-x-auto rounded-md border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-16">Kind</TableHead>
+                <TableHead>Run ID</TableHead>
+                <TableHead>Source</TableHead>
+                <TableHead className="w-20">Attempt</TableHead>
+                <TableHead>Started</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Cause</TableHead>
+                <TableHead>Duration</TableHead>
+                <TableHead className="w-24" aria-label="actions" />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {query.data.data.map((entry) => (
+                <PastRunRow key={entry.run_id} entry={entry} />
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function PastRunRow({ entry }: { entry: ItemHistoryEntry }) {
+  return (
+    <TableRow>
+      <TableCell>
+        <KindBadge kind={entry.kind} />
+      </TableCell>
+      <TableCell className="font-mono text-xs">{entry.run_id}</TableCell>
+      <TableCell className="whitespace-nowrap">{entry.source || "—"}</TableCell>
+      <TableCell>
+        {entry.attempt >= 2 ? (
+          <span
+            className="inline-flex rounded-md border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+            aria-label={`attempt ${entry.attempt}`}
+          >
+            {entry.attempt}
+          </span>
+        ) : null}
+      </TableCell>
+      <TableCell
+        className="whitespace-nowrap"
+        title={formatRelativeTime(entry.started_at)}
+      >
+        {entry.started_at ? formatAbsoluteTime(entry.started_at) : "—"}
+      </TableCell>
+      <TableCell>
+        {entry.status === "log only" ? (
+          <span className="inline-flex rounded-md border border-slate-400/40 bg-slate-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
+            log only
+          </span>
+        ) : (
+          <StatusBadge status={entry.status} />
+        )}
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        {entry.cause || "—"}
+      </TableCell>
+      <TableCell className="whitespace-nowrap text-xs">
+        {entry.duration_sec > 0 ? formatDuration(entry.duration_sec) : "—"}
+      </TableCell>
+      <TableCell>
+        <Link
+          to={`/runs/history/${encodeURIComponent(entry.run_id)}`}
+          className="text-primary underline-offset-2 hover:underline"
+        >
+          View logs
+        </Link>
+      </TableCell>
+    </TableRow>
   );
 }
 
