@@ -14,7 +14,11 @@ export function Layout() {
     <div className="flex min-h-screen flex-col bg-background">
       <header className="bg-primary text-primary-foreground shadow">
         <div className="mx-auto flex h-14 max-w-5xl items-center px-4">
-          <span className="mr-6 text-lg font-semibold">Symphony</span>
+          <img
+            src="/symphony-icon.png"
+            alt="Symphony"
+            className="mr-6 h-8 w-8 rounded-full"
+          />
           <nav className="flex items-center gap-1">
             <NavLink to="/" end className={navLinkClass}>
               Home
