@@ -14,6 +14,7 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
+	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
 	"symphony/internal/runner/retry"
 )
@@ -499,4 +500,104 @@ func TestPoller_RecordTransition_DropsDraftItems(t *testing.T) {
 		config.StatusReady, config.StatusInProgress)
 
 	assert.Empty(t, logger.snapshot(), "draft / repo-less items must not be recorded")
+}
+
+func newTestRateLimitState() *ratelimit.State {
+	return ratelimit.NewState(5*time.Minute, 3, 10*time.Second, 10*time.Minute)
+}
+
+// TestPoller_SkipsDispatchOnWarning verifies that when the rate-limit state is
+// in warning mode (≥ threshold warnings in the window), the poller does not
+// dispatch new Ready items.
+func TestPoller_SkipsDispatchOnWarning(t *testing.T) {
+	item := projects.Item{
+		ID:    "item1",
+		URL:   "https://github.com/owner/repo/issues/1",
+		Title: "task",
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := &mockRunner{}
+
+	rlState := newTestRateLimitState()
+	now := time.Now()
+	// Record 3 warnings to reach the threshold.
+	rlState.RecordWarning(now)
+	rlState.RecordWarning(now)
+	rlState.RecordWarning(now)
+
+	poller := NewPoller(client, r, NewState(), testConfig()).WithRateLimitState(rlState)
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	assert.Empty(t, r.calls, "dispatch must be suppressed in warning mode")
+	assert.Empty(t, client.updateHistory, "status must not be updated in warning mode")
+}
+
+// TestPoller_BlocksUntilResetAt verifies that after a rate_limit_exceeded event,
+// the poller suppresses new dispatch until reset_at + buffer elapses.
+func TestPoller_BlocksUntilResetAt(t *testing.T) {
+	item := projects.Item{
+		ID:    "item1",
+		URL:   "https://github.com/owner/repo/issues/1",
+		Title: "task",
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := &mockRunner{}
+
+	rlState := newTestRateLimitState()
+	now := time.Now()
+	resetAt := now.Add(5 * time.Minute) // reset_at is in the future
+	rlState.RecordExceeded(now, resetAt)
+
+	poller := NewPoller(client, r, NewState(), testConfig()).WithRateLimitState(rlState)
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	assert.Empty(t, r.calls, "dispatch must be blocked until reset_at + buffer")
+	assert.Empty(t, client.updateHistory, "status must not be updated during exceeded cooldown")
+}
+
+// TestPoller_ResumesAfterCooldown verifies that dispatch resumes once the
+// exceeded cooldown has elapsed.
+func TestPoller_ResumesAfterCooldown(t *testing.T) {
+	item := projects.Item{
+		ID:    "item1",
+		URL:   "https://github.com/owner/repo/issues/1",
+		Title: "task",
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := &mockRunner{}
+
+	rlState := newTestRateLimitState()
+	// Record an exceeded event whose cooldown has already expired.
+	pastResetAt := time.Now().Add(-5 * time.Minute)
+	rlState.RecordExceeded(time.Now().Add(-10*time.Minute), pastResetAt)
+
+	poller := NewPoller(client, r, NewState(), testConfig()).WithRateLimitState(rlState)
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	// Cooldown expired → dispatch should proceed.
+	require.Len(t, r.calls, 1, "dispatch must resume after cooldown expires")
+	assert.Equal(t, "item1", r.calls[0].itemID)
+}
+
+// TestPoller_NoRateLimitState_NormalDispatch verifies that when no
+// RateLimitState is wired, the poller behaves exactly as before.
+func TestPoller_NoRateLimitState_NormalDispatch(t *testing.T) {
+	item := projects.Item{
+		ID:    "item1",
+		URL:   "https://github.com/owner/repo/issues/1",
+		Title: "task",
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := &mockRunner{}
+
+	// No WithRateLimitState — backward-compatible default.
+	poller := NewPoller(client, r, NewState(), testConfig())
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	require.Len(t, r.calls, 1)
+	assert.Equal(t, "item1", r.calls[0].itemID)
 }

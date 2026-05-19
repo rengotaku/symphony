@@ -124,7 +124,7 @@ type claudeRunOptions struct {
 // runnerCfg supplies all timeout/heartbeat thresholds (configurable via env or
 // config.toml; see config.RunnerConfig). The previous compile-time defaults are
 // reproduced when no overrides are set.
-func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath, prompt, logPath, debugPath string, sbCfg WorkSandboxConfig, opts claudeRunOptions) (claudeOutput, error) {
+func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath, prompt, logPath, debugPath string, sbCfg WorkSandboxConfig, opts claudeRunOptions, rateLimitNotify func(string, time.Time)) (claudeOutput, error) {
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return claudeOutput{}, fmt.Errorf("mkdir log dir: %w", err)
 	}
@@ -171,6 +171,7 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 		worktreePath:    worktreePath,
 		pm:              newPatternMonitor(runnerCfg),
 		eventsJSONLPath: sbCfg.EventsLogPath,
+		rateLimitNotify: rateLimitNotify,
 	})
 
 	runErr := cmd.Wait()
@@ -202,6 +203,10 @@ type streamingLoopOptions struct {
 	worktreePath    string
 	pm              *patternMonitor
 	eventsJSONLPath string
+	// rateLimitNotify is called for every rate_limit_event observed in the
+	// stream. status is "allowed", "allowed_warning", or "rejected";
+	// resetAt is when the rate limit resets (may be zero). nil is a no-op.
+	rateLimitNotify func(status string, resetAt time.Time)
 }
 
 // streamingLoopResult captures every signal the scanner+watchdog produced.
@@ -474,6 +479,16 @@ scanLoop:
 					Status:        rl.Status,
 					WaitSec:       waitSec,
 				})
+
+				// Notify the shared rate-limit state so the poller can suppress
+				// new dispatch. resetsAt is zero when the payload omits resetsAt.
+				if opts.rateLimitNotify != nil {
+					var notifyResetAt time.Time
+					if rl.ResetsAt > 0 {
+						notifyResetAt = resetsAt
+					}
+					opts.rateLimitNotify(rl.Status, notifyResetAt)
+				}
 
 				switch evaluateRateLimit(rl, time.Now(), runnerCfg.RateLimitMaxWait) {
 				case rateLimitActionWait:

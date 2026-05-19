@@ -17,6 +17,7 @@ import (
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
 	"symphony/internal/proxy"
+	"symphony/internal/ratelimit"
 	"symphony/internal/workflow"
 	"symphony/internal/worktree"
 )
@@ -87,6 +88,10 @@ type Runner struct {
 	// 401 retry path can reference it. nil is allowed (observability only;
 	// the retry still works via claudeOpts.SessionID held in memory).
 	implSessions ImplSessionStore
+	// rateLimitState is the shared rate-limit posture state. When set, the
+	// runner notifies it on every rate_limit_event so the poller can suppress
+	// new dispatch during warning/exceeded periods. nil disables notification.
+	rateLimitState *ratelimit.State
 }
 
 // NewRunner creates a Runner.
@@ -129,6 +134,14 @@ func (r *Runner) WithSessionLookup(s SessionLookup) *Runner {
 // works via the in-memory claudeOpts.SessionID.
 func (r *Runner) WithImplSessionStore(s ImplSessionStore) *Runner {
 	r.implSessions = s
+	return r
+}
+
+// WithRateLimitState wires the shared rate-limit posture state. When set,
+// every rate_limit_event observed in the claude stream is forwarded to s so
+// the poller can suppress new dispatch during warning/exceeded periods.
+func (r *Runner) WithRateLimitState(s *ratelimit.State) *Runner {
+	r.rateLimitState = s
 	return r
 }
 
@@ -386,7 +399,12 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	if n := countClaudeProcesses(ctx); n > 0 {
 		slog.WarnContext(ctx, "other claude processes detected, may compete for rate limit quota", "count", n)
 	}
-	res, runErr := runClaude(ctx, r.cfg.Runner, worktreePath, prompt, logPath, debugPath, sbCfg, claudeOpts)
+
+	// Build the rate-limit notify callback once per Run so both the initial
+	// call and any 401 retry share the same function closure.
+	rlNotify := r.buildRateLimitNotify()
+
+	res, runErr := runClaude(ctx, r.cfg.Runner, worktreePath, prompt, logPath, debugPath, sbCfg, claudeOpts, rlNotify)
 	finishedAt := time.Now()
 
 	// 401 retry loop: token refresh race recovery (#158).
@@ -416,7 +434,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		retryLogBase := logBase + fmt.Sprintf("_auth401retry%d", auth401Retry+1)
 		retryOpts := claudeRunOptions{SessionID: resumeSessionID, Resume: true}
 		res, runErr = runClaude(ctx, r.cfg.Runner, worktreePath, prompt,
-			retryLogBase+".log", retryLogBase+"-debug.txt", sbCfg, retryOpts)
+			retryLogBase+".log", retryLogBase+"-debug.txt", sbCfg, retryOpts, rlNotify)
 		finishedAt = time.Now()
 	}
 
@@ -629,6 +647,23 @@ func (r *Runner) postSuccessComment(ctx context.Context, item projects.Item, prU
 func splitNameWithOwner(nameWithOwner string) (owner, repo string) {
 	owner, repo, _ = strings.Cut(nameWithOwner, "/")
 	return
+}
+
+// buildRateLimitNotify returns a callback function that forwards rate-limit
+// events to r.rateLimitState. Returns nil when rateLimitState is not wired.
+func (r *Runner) buildRateLimitNotify() func(string, time.Time) {
+	if r.rateLimitState == nil {
+		return nil
+	}
+	s := r.rateLimitState
+	return func(status string, resetAt time.Time) {
+		switch status {
+		case "allowed_warning":
+			s.RecordWarning(time.Now())
+		case "rejected":
+			s.RecordExceeded(time.Now(), resetAt)
+		}
+	}
 }
 
 // postWarningComment posts a non-fatal warning on the issue when the PR is missing

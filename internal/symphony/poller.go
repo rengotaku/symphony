@@ -10,6 +10,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/projects"
+	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
 	"symphony/internal/runner/retry"
 )
@@ -31,13 +32,14 @@ type EventLogger interface {
 
 // Poller polls GitHub Projects v2 and dispatches ready items to the runner.
 type Poller struct {
-	client    ProjectClient
-	runner    Runner
-	state     *State
-	cfg       *config.Config
-	wg        sync.WaitGroup
-	scheduler *retry.Scheduler // nil means retry polling is disabled
-	events    EventLogger      // nil means do not persist transitions
+	client         ProjectClient
+	runner         Runner
+	state          *State
+	cfg            *config.Config
+	wg             sync.WaitGroup
+	scheduler      *retry.Scheduler // nil means retry polling is disabled
+	events         EventLogger      // nil means do not persist transitions
+	rateLimitState *ratelimit.State // nil means no rate-limit suppression
 }
 
 func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config) *Poller {
@@ -60,6 +62,15 @@ func (p *Poller) WithScheduler(s *retry.Scheduler) *Poller {
 // transitions surface on the Issues page timeline. Pass nil to disable.
 func (p *Poller) WithEventLogger(e EventLogger) *Poller {
 	p.events = e
+	return p
+}
+
+// WithRateLimitState wires the shared rate-limit posture state. When set,
+// poll checks ShouldSkipDispatch before fetching Ready items: if the runner
+// is in warning or exceeded cooldown mode, new dispatch is suppressed while
+// in-flight runners are left to complete.
+func (p *Poller) WithRateLimitState(s *ratelimit.State) *Poller {
+	p.rateLimitState = s
 	return p
 }
 
@@ -107,6 +118,17 @@ func (p *Poller) poll(ctx context.Context) error {
 	if p.scheduler != nil {
 		if err := p.processFailedForRetry(ctx); err != nil {
 			slog.ErrorContext(ctx, "retry re-queue error", "error", err)
+		}
+	}
+
+	// Suppress new Ready item pickup when rate-limit warning/exceeded is active.
+	// In-flight runners are not affected: they continue to completion.
+	if p.rateLimitState != nil {
+		if skip, reason, until := p.rateLimitState.ShouldSkipDispatch(time.Now()); skip {
+			slog.InfoContext(ctx, "[rate_limit] dispatch suppressed, skipping new pickup",
+				"reason", reason,
+				"until", until.Format(time.RFC3339))
+			return nil
 		}
 	}
 
