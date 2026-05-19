@@ -17,13 +17,10 @@ export function Layout() {
           <span className="mr-6 text-lg font-semibold">Symphony</span>
           <nav className="flex items-center gap-1">
             <NavLink to="/" end className={navLinkClass}>
+              Home
+            </NavLink>
+            <NavLink to="/runs" className={navLinkClass}>
               Runs
-            </NavLink>
-            <NavLink to="/runs/live" className={navLinkClass}>
-              Live
-            </NavLink>
-            <NavLink to="/runs/history" className={navLinkClass}>
-              Logs
             </NavLink>
             <NavLink to="/charts" className={navLinkClass}>
               Charts

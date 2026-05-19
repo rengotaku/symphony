@@ -1,4 +1,6 @@
 export { useUIStore } from "./useUIStore";
+export { useUnifiedRuns } from "./useUnifiedRuns";
+export type { UnifiedRun, UnifiedRunsParams } from "./useUnifiedRuns";
 export {
   useMetricsList,
   useMetric,
