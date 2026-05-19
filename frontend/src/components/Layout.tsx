@@ -16,8 +16,8 @@ export function Layout() {
         <div className="mx-auto flex h-14 max-w-5xl items-center px-4">
           <span className="mr-6 text-lg font-semibold">Symphony</span>
           <nav className="flex items-center gap-1">
-            <NavLink to="/" end className={navLinkClass}>
-              Home
+            <NavLink to="/issues" className={navLinkClass}>
+              Issues
             </NavLink>
             <NavLink to="/runs" className={navLinkClass}>
               Runs
@@ -27,9 +27,6 @@ export function Layout() {
             </NavLink>
             <NavLink to="/worktrees" className={navLinkClass}>
               Worktrees
-            </NavLink>
-            <NavLink to="/issues" className={navLinkClass}>
-              Issues
             </NavLink>
           </nav>
         </div>

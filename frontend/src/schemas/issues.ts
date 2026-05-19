@@ -11,7 +11,8 @@ export const issueSummarySchema = z.object({
   session_id: z.string(),
   total_input_tokens: z.number().int().nonnegative(),
   total_output_tokens: z.number().int().nonnegative(),
-  last_action_at: z.string(),
+  last_action_at: z.string().optional(),
+  item_id: z.string().optional(),
 });
 
 export type IssueSummary = z.infer<typeof issueSummarySchema>;

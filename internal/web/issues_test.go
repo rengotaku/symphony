@@ -20,6 +20,7 @@ type fakeIssuesStore struct {
 	summaries []metrics.ThreadSummary
 	threads   map[string]metrics.ThreadSummary // key = thread_key
 	events    map[string][]metrics.BotEvent    // key = thread_key
+	itemIDs   map[string]string                // key = issue_url
 	getErr    error
 	listErr   error
 	eventsErr error
@@ -45,6 +46,15 @@ func (f *fakeIssuesStore) ListBotEvents(_ context.Context, key string, _ int) ([
 		return nil, f.eventsErr
 	}
 	return f.events[key], nil
+}
+
+func (f *fakeIssuesStore) ItemIDForIssueURL(_ context.Context, issueURL string) (string, error) {
+	if f.itemIDs != nil {
+		if id, ok := f.itemIDs[issueURL]; ok {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 func newIssuesHandler(t *testing.T, api *IssuesAPI) http.Handler {

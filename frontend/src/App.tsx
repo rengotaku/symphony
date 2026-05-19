@@ -6,8 +6,6 @@ import {
   HistoryRunDetailPage,
   IssueDetailPage,
   IssuesPage,
-  MetricsListPage,
-  MetricsDetailPage,
   RunLivePage,
   UnifiedRunsPage,
   WorktreesPage,
@@ -29,14 +27,15 @@ function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<Layout />}>
-            <Route index element={<MetricsListPage />} />
+            <Route index element={<Navigate to="/issues" replace />} />
             <Route path="runs" element={<UnifiedRunsPage />} />
             {/* Legacy list URLs redirect to the unified Runs page (G4) */}
             <Route path="runs/live" element={<Navigate to="/runs" replace />} />
             <Route path="runs/live/:runId" element={<RunLivePage />} />
             <Route path="runs/history" element={<Navigate to="/runs" replace />} />
             <Route path="runs/history/:id" element={<HistoryRunDetailPage />} />
-            <Route path="runs/:itemId" element={<MetricsDetailPage />} />
+            {/* /runs/:itemId was the item-unit aggregate page; redirects to Issues (#187 B plan) */}
+            <Route path="runs/:itemId" element={<Navigate to="/issues" replace />} />
             <Route path="charts" element={<ChartsPage />} />
             <Route path="worktrees" element={<WorktreesPage />} />
             <Route path="issues" element={<IssuesPage />} />
