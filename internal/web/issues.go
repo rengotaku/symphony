@@ -59,6 +59,8 @@ type IssueSummary struct {
 	TotalInputTokens  int64  `json:"total_input_tokens"`
 	TotalOutputTokens int64  `json:"total_output_tokens"`
 	LastActionAt      string `json:"last_action_at"`
+	PRNumber          int    `json:"pr_number"`
+	PRURL             string `json:"pr_url"`
 }
 
 // IssueWorktreeRow is a single worktree shown on the detail page. It is a
@@ -251,6 +253,17 @@ func worktreeCreatedAt(path string) string {
 	return st.ModTime().UTC().Format("2006-01-02T15:04:05Z")
 }
 
+// buildPRURL constructs the full GitHub PR URL from owner, repo and PR number.
+// Returns "" when prNumber is 0 (no PR created yet). Owner/repo resolution
+// is intentionally kept in the backend so the frontend never has to interpret
+// thread_key or owner/repo itself.
+func buildPRURL(owner, repo string, prNumber int) string {
+	if prNumber <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, repo, prNumber)
+}
+
 // toIssueSummary parses a ThreadSummary.ThreadKey back into owner/repo/number
 // and re-attaches the persisted fields. Malformed keys are dropped (returns
 // ok=false) so a corrupt row cannot 500 the list endpoint.
@@ -271,6 +284,8 @@ func toIssueSummary(s metrics.ThreadSummary) (IssueSummary, bool) {
 		TotalInputTokens:  s.TotalInputTokens,
 		TotalOutputTokens: s.TotalOutputTokens,
 		LastActionAt:      s.LastActionAt,
+		PRNumber:          s.PRNumber,
+		PRURL:             buildPRURL(owner, repo, s.PRNumber),
 	}, true
 }
 

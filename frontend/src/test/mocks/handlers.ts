@@ -212,6 +212,9 @@ export interface MockIssueSummary {
   session_id: string;
   total_input_tokens: number;
   total_output_tokens: number;
+  last_action_at: string;
+  pr_number: number;
+  pr_url: string;
 }
 
 export const mockIssues: MockIssueSummary[] = [
@@ -226,6 +229,9 @@ export const mockIssues: MockIssueSummary[] = [
     session_id: "sess-165",
     total_input_tokens: 12345,
     total_output_tokens: 678,
+    last_action_at: "2026-05-18T10:00:02Z",
+    pr_number: 42,
+    pr_url: "https://github.com/rengotaku/symphony/pull/42",
   },
 ];
 
