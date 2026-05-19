@@ -22,13 +22,22 @@ type RetryDecision struct {
 
 // Scheduler implements retry quota and timing checks backed by the metrics store.
 type Scheduler struct {
-	store *metrics.Store
-	cfg   config.RunnerRetry
+	store       *metrics.Store
+	cfg         config.RunnerRetry
+	resetBuffer time.Duration // override for rateLimitResetBuffer; zero uses the constant
 }
 
 // NewScheduler creates a Scheduler.
 func NewScheduler(store *metrics.Store, cfg config.RunnerRetry) *Scheduler {
 	return &Scheduler{store: store, cfg: cfg}
+}
+
+// WithResetBuffer overrides the buffer added to reset_at for rate_limit_exceeded
+// retries. Use this to keep the retry scheduler in sync with the poller's
+// RateLimitResetBuffer config value. Defaults to rateLimitResetBuffer (10s).
+func (s *Scheduler) WithResetBuffer(d time.Duration) *Scheduler {
+	s.resetBuffer = d
+	return s
 }
 
 // DecideRetry returns whether the given item should be auto-retried now.
@@ -64,11 +73,15 @@ func (s *Scheduler) DecideRetry(ctx context.Context, itemID string, now time.Tim
 }
 
 // NextRetryAt returns the earliest time at which a retry may fire.
-// For rate_limit_exceeded, it uses rateLimitResetAt + buffer.
+// For rate_limit_exceeded, it uses rateLimitResetAt + buffer (config or default).
 // For other auto causes, it uses finishedAt + fixed cooldown.
 func (s *Scheduler) NextRetryAt(cause string, rateLimitResetAt int64, finishedAt time.Time, cooldownSecs int) time.Time {
 	if cause == "rate_limit_exceeded" && rateLimitResetAt > 0 {
-		return time.Unix(rateLimitResetAt, 0).Add(rateLimitResetBuffer)
+		buf := s.resetBuffer
+		if buf <= 0 {
+			buf = rateLimitResetBuffer
+		}
+		return time.Unix(rateLimitResetAt, 0).Add(buf)
 	}
 	return finishedAt.Add(time.Duration(cooldownSecs) * time.Second)
 }

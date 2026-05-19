@@ -216,6 +216,9 @@ type RunnerConfig struct {
 	ToolIdleTimeout            time.Duration `env:"SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT,default=15m"`
 	HeartbeatCheckInterval     time.Duration `env:"SYMPHONY_RUNNER_HEARTBEAT_CHECK_INTERVAL,default=30s"`
 	RateLimitMaxWait           time.Duration `env:"SYMPHONY_RUNNER_RATE_LIMIT_MAX_WAIT,default=10m"`
+	RateLimitWarningWindow     time.Duration `env:"SYMPHONY_RUNNER_RATE_LIMIT_WARNING_WINDOW,default=5m"`
+	RateLimitWarningThreshold  int           `env:"SYMPHONY_RUNNER_RATE_LIMIT_WARNING_THRESHOLD,default=3"`
+	RateLimitResetBuffer       time.Duration `env:"SYMPHONY_RUNNER_RATE_LIMIT_RESET_BUFFER,default=10s"`
 	CIPushGrace                time.Duration `env:"SYMPHONY_RUNNER_CI_PUSH_GRACE,default=10m"`
 	StopMaxAttempts            int           `env:"SYMPHONY_RUNNER_STOP_MAX_ATTEMPTS,default=3"`
 	PatternExploreWindow       int           `env:"SYMPHONY_RUNNER_PATTERN_EXPLORE_WINDOW,default=10"`
@@ -250,6 +253,9 @@ type tomlFile struct {
 		ToolIdleTimeout            string `toml:"tool_idle_timeout"`
 		HeartbeatCheckInterval     string `toml:"heartbeat_check_interval"`
 		RateLimitMaxWait           string `toml:"rate_limit_max_wait"`
+		RateLimitWarningWindow     string `toml:"rate_limit_warning_window"`
+		RateLimitWarningThreshold  int    `toml:"rate_limit_warning_threshold"`
+		RateLimitResetBuffer       string `toml:"rate_limit_reset_buffer"`
 		CIPushGrace                string `toml:"ci_push_grace"`
 		StopMaxAttempts            int    `toml:"stop_max_attempts"`
 		PatternExploreWindow       int    `toml:"pattern_explore_window"`
@@ -369,6 +375,9 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlDuration("SYMPHONY_RUNNER_TOOL_IDLE_TIMEOUT", tf.Runner.ToolIdleTimeout, &cfg.Runner.ToolIdleTimeout)
 	applyTomlDuration("SYMPHONY_RUNNER_HEARTBEAT_CHECK_INTERVAL", tf.Runner.HeartbeatCheckInterval, &cfg.Runner.HeartbeatCheckInterval)
 	applyTomlDuration("SYMPHONY_RUNNER_RATE_LIMIT_MAX_WAIT", tf.Runner.RateLimitMaxWait, &cfg.Runner.RateLimitMaxWait)
+	applyTomlDuration("SYMPHONY_RUNNER_RATE_LIMIT_WARNING_WINDOW", tf.Runner.RateLimitWarningWindow, &cfg.Runner.RateLimitWarningWindow)
+	applyTomlInt("SYMPHONY_RUNNER_RATE_LIMIT_WARNING_THRESHOLD", tf.Runner.RateLimitWarningThreshold, &cfg.Runner.RateLimitWarningThreshold)
+	applyTomlDuration("SYMPHONY_RUNNER_RATE_LIMIT_RESET_BUFFER", tf.Runner.RateLimitResetBuffer, &cfg.Runner.RateLimitResetBuffer)
 	applyTomlDuration("SYMPHONY_RUNNER_CI_PUSH_GRACE", tf.Runner.CIPushGrace, &cfg.Runner.CIPushGrace)
 	applyTomlInt("SYMPHONY_RUNNER_STOP_MAX_ATTEMPTS", tf.Runner.StopMaxAttempts, &cfg.Runner.StopMaxAttempts)
 	applyTomlInt("SYMPHONY_RUNNER_PATTERN_EXPLORE_WINDOW", tf.Runner.PatternExploreWindow, &cfg.Runner.PatternExploreWindow)

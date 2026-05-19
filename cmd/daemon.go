@@ -19,6 +19,7 @@ import (
 	"symphony/internal/daemonsock"
 	"symphony/internal/metrics"
 	"symphony/internal/projects"
+	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
 	"symphony/internal/runner/skillcache"
 	"symphony/internal/symphony"
@@ -107,12 +108,24 @@ func daemonCmd() *cobra.Command {
 			// real sessions on disk.
 			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.DB())))
 			r = r.WithImplSessionStore(newFlowImplSessionStore(bot.NewThreadStore(store.DB())))
+
+			// #178: shared rate-limit state lets the runner notify the poller of
+			// warning/exceeded events so new dispatch is suppressed before
+			// rate_limit_exceeded kills the running item.
+			rlState := ratelimit.NewState(
+				cfg.Runner.RateLimitWarningWindow,
+				cfg.Runner.RateLimitWarningThreshold,
+				cfg.Runner.RateLimitResetBuffer,
+				cfg.Runner.RateLimitMaxWait,
+			)
+			r = r.WithRateLimitState(rlState)
+
 			// #167: surface Ready / In progress / In review / Failed
 			// transitions on the Issues page timeline. The same recorder
 			// is shared with the bot subsystem below; nil store yields a
 			// nil recorder so the call sites stay no-op.
 			eventRec := bot.NewEventRecorder(store)
-			poller := symphony.NewPoller(client, r, state, cfg).WithEventLogger(eventRec)
+			poller := symphony.NewPoller(client, r, state, cfg).WithEventLogger(eventRec).WithRateLimitState(rlState)
 
 			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec)
 			if err != nil {
