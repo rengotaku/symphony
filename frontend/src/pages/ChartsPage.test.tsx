@@ -48,11 +48,9 @@ describe("ChartsPage", () => {
     });
   });
 
-  it("disables the chart type toggle when groupBy is not day", async () => {
-    renderChartsPage(["/charts?groupBy=model"]);
-    await screen.findByTestId("token-chart");
-    expect(screen.getByRole("radio", { name: "Bar" })).toBeDisabled();
-    expect(screen.getByRole("radio", { name: "Line" })).toBeDisabled();
+  it("renders the composite chart for ?type=line without crashing", async () => {
+    renderChartsPage(["/charts?type=line"]);
+    expect(await screen.findByTestId("token-chart")).toBeInTheDocument();
   });
 
   it("renders the empty state when the aggregate response is empty", async () => {

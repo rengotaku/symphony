@@ -2,7 +2,6 @@ import { useEffect, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { ChartTypeToggle, type ChartType } from "@/components/ChartTypeToggle";
 import { GroupByTabs } from "@/components/GroupByTabs";
 import { PeriodPicker } from "@/components/PeriodPicker";
 import {
@@ -16,7 +15,6 @@ import { aggregateGroupBySchema, type AggregateGroupBy } from "@/schemas";
 
 const DEFAULT_PRESET: PeriodPreset = "7d";
 const DEFAULT_GROUP_BY: AggregateGroupBy = "day";
-const DEFAULT_CHART_TYPE: ChartType = "stacked-bar";
 
 const PRESET_VALUES: PeriodPreset[] = ["7d", "30d", "90d", "custom"];
 
@@ -32,16 +30,11 @@ function parsePreset(raw: string | null): PeriodPreset {
   return DEFAULT_PRESET;
 }
 
-function parseChartType(raw: string | null): ChartType {
-  return raw === "line" ? "line" : DEFAULT_CHART_TYPE;
-}
-
 export function ChartsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const groupBy = parseGroupBy(searchParams.get("groupBy"));
   const preset = parsePreset(searchParams.get("preset"));
-  const chartType = parseChartType(searchParams.get("type"));
   const fromParam = searchParams.get("from") ?? "";
   const toParam = searchParams.get("to") ?? "";
 
@@ -92,10 +85,6 @@ export function ChartsPage() {
     updateParams({ groupBy: next });
   };
 
-  const handleChartTypeChange = (next: ChartType) => {
-    updateParams({ type: next === DEFAULT_CHART_TYPE ? undefined : next });
-  };
-
   const handlePeriodChange = (next: PeriodValue) => {
     updateParams({
       preset: next.preset,
@@ -103,8 +92,6 @@ export function ChartsPage() {
       to: next.to || undefined,
     });
   };
-
-  const chartTypeDisabled = groupBy !== "day";
 
   return (
     <div className="space-y-6">
@@ -129,21 +116,6 @@ export function ChartsPage() {
             </span>
             <PeriodPicker value={period} onChange={handlePeriodChange} />
           </div>
-        </div>
-        <div className="flex flex-col gap-1">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Chart type
-          </span>
-          <ChartTypeToggle
-            value={chartType}
-            onChange={handleChartTypeChange}
-            disabled={chartTypeDisabled}
-          />
-          {chartTypeDisabled && (
-            <span className="text-xs text-muted-foreground">
-              Bar chart is used for category groupings.
-            </span>
-          )}
         </div>
       </section>
 
@@ -170,11 +142,7 @@ export function ChartsPage() {
           Loading…
         </p>
       ) : (
-        <TokenChart
-          rows={aggregateQuery.data.data}
-          groupBy={groupBy}
-          chartType={groupBy === "day" ? chartType : "stacked-bar"}
-        />
+        <TokenChart rows={aggregateQuery.data.data} groupBy={groupBy} />
       )}
     </div>
   );

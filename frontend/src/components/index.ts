@@ -5,8 +5,6 @@ export type { MetricsFiltersValue } from "./MetricsFilters";
 export { MetricsTable } from "./MetricsTable";
 export { Pagination } from "./Pagination";
 export { GroupByTabs } from "./GroupByTabs";
-export { ChartTypeToggle } from "./ChartTypeToggle";
-export type { ChartType } from "./ChartTypeToggle";
 export { PeriodPicker } from "./PeriodPicker";
 export { presetRange } from "./PeriodPicker.helpers";
 export type { PeriodPreset, PeriodValue } from "./PeriodPicker.helpers";
