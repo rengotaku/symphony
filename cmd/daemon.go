@@ -51,6 +51,8 @@ func daemonCmd() *cobra.Command {
 				return fmt.Errorf("open metrics db: %w", err)
 			}
 			defer func() { _ = store.Close() }()
+			// #180 Phase 3: detect stale binary at startup.
+			store.CheckSchemaCompatibility(ctx)
 			rec := metrics.NewRecorder(metricsDir, store)
 
 			// #76: the GitHub App installation token now powers the

@@ -47,6 +47,9 @@ func (a *IssuesAPI) register(r *gin.Engine) {
 // SPA does not need to re-parse thread_key client-side. WorktreePath is
 // intentionally omitted (#167) — the persisted path drifts away from the
 // on-disk reality, and the Worktrees section already lists live entries.
+//
+// Token fields: total_* is the combined Q&A+impl sum (backward-compatible).
+// qa_* and impl_* expose the breakdown for the detail page (#180).
 type IssueSummary struct {
 	ThreadKey         string `json:"thread_key"`
 	Owner             string `json:"owner"`
@@ -58,6 +61,10 @@ type IssueSummary struct {
 	SessionID         string `json:"session_id"`
 	TotalInputTokens  int64  `json:"total_input_tokens"`
 	TotalOutputTokens int64  `json:"total_output_tokens"`
+	QAInputTokens     int64  `json:"qa_input_tokens"`
+	QAOutputTokens    int64  `json:"qa_output_tokens"`
+	ImplInputTokens   int64  `json:"impl_input_tokens"`
+	ImplOutputTokens  int64  `json:"impl_output_tokens"`
 	LastActionAt      string `json:"last_action_at"`
 }
 
@@ -270,6 +277,10 @@ func toIssueSummary(s metrics.ThreadSummary) (IssueSummary, bool) {
 		SessionID:         s.SessionID,
 		TotalInputTokens:  s.TotalInputTokens,
 		TotalOutputTokens: s.TotalOutputTokens,
+		QAInputTokens:     s.QAInputTokens,
+		QAOutputTokens:    s.QAOutputTokens,
+		ImplInputTokens:   s.ImplInputTokens,
+		ImplOutputTokens:  s.ImplOutputTokens,
 		LastActionAt:      s.LastActionAt,
 	}, true
 }

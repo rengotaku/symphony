@@ -108,6 +108,20 @@ function SummaryCard({ detail }: { detail: IssueDetail }) {
             summary.total_output_tokens
           )}`}
         />
+        {(summary.qa_input_tokens !== undefined ||
+          summary.impl_input_tokens !== undefined) && (
+          <Field
+            label="Q&A tokens (in / out)"
+            value={`${formatTokens(summary.qa_input_tokens ?? 0)} / ${formatTokens(summary.qa_output_tokens ?? 0)}`}
+          />
+        )}
+        {(summary.qa_input_tokens !== undefined ||
+          summary.impl_input_tokens !== undefined) && (
+          <Field
+            label="Impl tokens (in / out)"
+            value={`${formatTokens(summary.impl_input_tokens ?? 0)} / ${formatTokens(summary.impl_output_tokens ?? 0)}`}
+          />
+        )}
         <Field
           label="最終レスポンス"
           value={

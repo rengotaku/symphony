@@ -1,8 +1,12 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -748,5 +752,515 @@ func TestStore_GetThreadSummary_LastActionAt(t *testing.T) {
 	}
 	if ts.LastActionAt != "2026-05-02T12:00:00Z" {
 		t.Errorf("LastActionAt = %q, want 2026-05-02T12:00:00Z (MAX of bot_events.at)", ts.LastActionAt)
+	}
+}
+
+// sampleImplRow returns a Row that represents an impl run (non-Q&A kind).
+func sampleImplRow(itemID, threadKey, issueKind string, inputTokens, outputTokens int64) Row {
+	// Derive the repo part from the thread key ("owner/repo#N" → "owner/repo")
+	repo, _, _ := strings.Cut(threadKey, "#")
+	issueURL, _ := threadKeyToIssueURL(threadKey)
+	return Row{
+		ItemID:       itemID,
+		IssueURL:     issueURL,
+		Repo:         repo,
+		IssueKind:    issueKind,
+		Model:        "claude-sonnet-4-6",
+		InputTokens:  inputTokens,
+		OutputTokens: outputTokens,
+		DurationSec:  60,
+		ExitCode:     0,
+		Status:       "success",
+		StartedAt:    "2026-05-14T10:00:00Z",
+		FinishedAt:   "2026-05-14T10:01:00Z",
+	}
+}
+
+// TestStore_ListThreadSummaries_AggregatesImplTokens verifies that
+// ListThreadSummaries adds impl-run tokens from the metrics table on top of
+// bot_quota Q&A tokens, and that Total* equals the sum.
+func TestStore_ListThreadSummaries_AggregatesImplTokens(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	// Seed bot_threads row.
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
+		VALUES (?, ?)`, "owner/repo#1", "2026-05-14T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert bot_threads: %v", err)
+	}
+
+	// Seed bot_quota Q&A rows (issue_ops + pr_ops).
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens)
+		 VALUES (?, ?, ?, ?)`, "owner/repo#1", "issue_ops", 100, 200)
+	if err != nil {
+		t.Fatalf("insert issue_ops: %v", err)
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens)
+		 VALUES (?, ?, ?, ?)`, "owner/repo#1", "pr_ops", 50, 75)
+	if err != nil {
+		t.Fatalf("insert pr_ops: %v", err)
+	}
+
+	// Seed metrics impl runs (two runs).
+	for _, r := range []Row{
+		sampleImplRow("item-a", "owner/repo#1", "feat", 300, 600),
+		sampleImplRow("item-b", "owner/repo#1", "fix", 200, 400),
+	} {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert metrics: %v", err)
+		}
+	}
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len = %d, want 1", len(summaries))
+	}
+	got := summaries[0]
+
+	// Q&A: issue_ops(100,200) + pr_ops(50,75)
+	if got.QAInputTokens != 150 {
+		t.Errorf("QAInputTokens = %d, want 150", got.QAInputTokens)
+	}
+	if got.QAOutputTokens != 275 {
+		t.Errorf("QAOutputTokens = %d, want 275", got.QAOutputTokens)
+	}
+	// Impl: feat(300,600) + fix(200,400)
+	if got.ImplInputTokens != 500 {
+		t.Errorf("ImplInputTokens = %d, want 500", got.ImplInputTokens)
+	}
+	if got.ImplOutputTokens != 1000 {
+		t.Errorf("ImplOutputTokens = %d, want 1000", got.ImplOutputTokens)
+	}
+	// Total = QA + Impl
+	if got.TotalInputTokens != 650 {
+		t.Errorf("TotalInputTokens = %d, want 650 (150+500)", got.TotalInputTokens)
+	}
+	if got.TotalOutputTokens != 1275 {
+		t.Errorf("TotalOutputTokens = %d, want 1275 (275+1000)", got.TotalOutputTokens)
+	}
+}
+
+// TestStore_GetThreadSummary_AggregatesImplTokens verifies the single-thread
+// variant aggregates Q&A + impl tokens and exposes the breakdown.
+func TestStore_GetThreadSummary_AggregatesImplTokens(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
+		VALUES (?, ?)`, "owner/repo#2", "2026-05-14T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert bot_threads: %v", err)
+	}
+
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens)
+		 VALUES (?, ?, ?, ?)`, "owner/repo#2", "issue_ops", 70, 500)
+	if err != nil {
+		t.Fatalf("insert bot_quota: %v", err)
+	}
+
+	if err := s.Insert(ctx, sampleImplRow("item-c", "owner/repo#2", "feat", 150, 300)); err != nil {
+		t.Fatalf("Insert metrics: %v", err)
+	}
+
+	ts, ok, err := s.GetThreadSummary(ctx, "owner/repo#2")
+	if err != nil {
+		t.Fatalf("GetThreadSummary: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+
+	if ts.QAInputTokens != 70 {
+		t.Errorf("QAInputTokens = %d, want 70", ts.QAInputTokens)
+	}
+	if ts.QAOutputTokens != 500 {
+		t.Errorf("QAOutputTokens = %d, want 500", ts.QAOutputTokens)
+	}
+	if ts.ImplInputTokens != 150 {
+		t.Errorf("ImplInputTokens = %d, want 150", ts.ImplInputTokens)
+	}
+	if ts.ImplOutputTokens != 300 {
+		t.Errorf("ImplOutputTokens = %d, want 300", ts.ImplOutputTokens)
+	}
+	if ts.TotalInputTokens != 220 {
+		t.Errorf("TotalInputTokens = %d, want 220 (70+150)", ts.TotalInputTokens)
+	}
+	if ts.TotalOutputTokens != 800 {
+		t.Errorf("TotalOutputTokens = %d, want 800 (500+300)", ts.TotalOutputTokens)
+	}
+}
+
+// TestStore_ListThreadSummaries_ZeroImplTokensForMissingMetrics verifies that
+// a thread with no metrics rows gets ImplInputTokens=0, ImplOutputTokens=0.
+func TestStore_ListThreadSummaries_ZeroImplTokensForMissingMetrics(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
+		VALUES (?, ?)`, "owner/repo#3", "2026-05-14T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert bot_threads: %v", err)
+	}
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len = %d, want 1", len(summaries))
+	}
+	got := summaries[0]
+	if got.ImplInputTokens != 0 || got.ImplOutputTokens != 0 {
+		t.Errorf("impl tokens = (%d, %d), want (0, 0) for thread with no metrics",
+			got.ImplInputTokens, got.ImplOutputTokens)
+	}
+	if got.TotalInputTokens != 0 || got.TotalOutputTokens != 0 {
+		t.Errorf("total tokens = (%d, %d), want (0, 0)", got.TotalInputTokens, got.TotalOutputTokens)
+	}
+}
+
+// TestStore_ListThreadSummaries_ExcludesNonImplMetrics verifies the op_kind
+// exclusion filter: first_thing, tasks, ready_flip rows must not be counted
+// as impl tokens, even if they share the same issue_url.
+func TestStore_ListThreadSummaries_ExcludesNonImplMetrics(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
+		VALUES (?, ?)`, "owner/repo#4", "2026-05-14T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert bot_threads: %v", err)
+	}
+
+	// Non-impl rows that must be excluded.
+	for _, r := range []Row{
+		sampleImplRow("ft-1", "owner/repo#4", "first_thing", 999, 999),
+		sampleImplRow("t-1", "owner/repo#4", "tasks", 888, 888),
+		sampleImplRow("rf-1", "owner/repo#4", "ready_flip", 777, 777),
+	} {
+		if err := s.Insert(ctx, r); err != nil {
+			t.Fatalf("Insert non-impl: %v", err)
+		}
+	}
+
+	// One real impl run.
+	if err := s.Insert(ctx, sampleImplRow("impl-1", "owner/repo#4", "feat", 100, 200)); err != nil {
+		t.Fatalf("Insert impl: %v", err)
+	}
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len = %d, want 1", len(summaries))
+	}
+	got := summaries[0]
+	if got.ImplInputTokens != 100 {
+		t.Errorf("ImplInputTokens = %d, want 100 (non-impl kinds must be excluded)", got.ImplInputTokens)
+	}
+	if got.ImplOutputTokens != 200 {
+		t.Errorf("ImplOutputTokens = %d, want 200", got.ImplOutputTokens)
+	}
+}
+
+// TestStore_ListThreadSummaries_ExcludesNonQABotQuota verifies that a
+// hypothetical non-Q&A mode in bot_quota is not counted in QA totals
+// (decision #3: mode filter IN ('issue_ops', 'pr_ops')).
+func TestStore_ListThreadSummaries_ExcludesNonQABotQuota(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
+		VALUES (?, ?)`, "owner/repo#5", "2026-05-14T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert bot_threads: %v", err)
+	}
+
+	// A legitimate Q&A row.
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens)
+		 VALUES (?, ?, ?, ?)`, "owner/repo#5", "issue_ops", 50, 100)
+	if err != nil {
+		t.Fatalf("insert issue_ops: %v", err)
+	}
+
+	// A non-Q&A mode that must be excluded.
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens)
+		 VALUES (?, ?, ?, ?)`, "owner/repo#5", "impl_run", 9999, 9999)
+	if err != nil {
+		t.Fatalf("insert impl_run mode: %v", err)
+	}
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len = %d, want 1", len(summaries))
+	}
+	got := summaries[0]
+	if got.QAInputTokens != 50 {
+		t.Errorf("QAInputTokens = %d, want 50 (impl_run mode must not be counted as Q&A)", got.QAInputTokens)
+	}
+	if got.QAOutputTokens != 100 {
+		t.Errorf("QAOutputTokens = %d, want 100", got.QAOutputTokens)
+	}
+}
+
+// TestStore_issueURLToThreadKey covers the URL→thread_key conversion helper.
+func TestStore_issueURLToThreadKey(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantOK  bool
+	}{
+		{"https://github.com/owner/repo/issues/1", "owner/repo#1", true},
+		{"https://github.com/rengotaku/symphony/issues/146", "rengotaku/symphony#146", true},
+		{"https://github.com/owner/repo/issues/0", "", false},      // zero number
+		{"https://github.com/owner/repo/issues/abc", "", false},    // non-numeric
+		{"https://github.com/owner/repo/issues/1/extra", "", false}, // trailing path
+		{"https://github.com/owner/repo/pull/1", "", false},        // PR URL, no /issues/
+		{"http://github.com/owner/repo/issues/1", "", false},       // wrong scheme
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got, ok := issueURLToThreadKey(tc.in)
+			if ok != tc.wantOK {
+				t.Errorf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if got != tc.want {
+				t.Errorf("got = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStore_threadKeyToIssueURL covers the thread_key→URL conversion helper.
+func TestStore_threadKeyToIssueURL(t *testing.T) {
+	cases := []struct {
+		in     string
+		want   string
+		wantOK bool
+	}{
+		{"owner/repo#1", "https://github.com/owner/repo/issues/1", true},
+		{"rengotaku/symphony#146", "https://github.com/rengotaku/symphony/issues/146", true},
+		{"nohash", "", false},
+		{"owner/repo#0", "", false},
+		{"noslash#1", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got, ok := threadKeyToIssueURL(tc.in)
+			if ok != tc.wantOK {
+				t.Errorf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if got != tc.want {
+				t.Errorf("got = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStore_implTokensByThreadKey_UnknownURL_Warns verifies that an
+// issue_url that cannot be converted to a thread_key is skipped and a
+// slog.Warn is emitted (unknown-bucket policy — decision #4).
+func TestStore_implTokensByThreadKey_UnknownURL_Warns(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	// Insert a metrics row whose issue_url cannot be parsed (non-github host).
+	badURL := "https://not-github.com/owner/repo/issues/1"
+	_, err := s.DB().ExecContext(ctx,
+		`INSERT INTO metrics (item_id, issue_url, repo, issue_kind, model,
+		                      input_tokens, output_tokens, cache_read, cache_write,
+		                      duration_sec, exit_code, status, started_at, finished_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 60, 0, 'success', '2026-05-14T10:00:00Z', '2026-05-14T10:01:00Z')`,
+		"bad-item", badURL, "owner/repo", "feat", "claude-sonnet-4-6", 100, 200)
+	if err != nil {
+		t.Fatalf("insert bad metrics row: %v", err)
+	}
+
+	// Redirect global slog to a buffer so we can inspect Warn output.
+	var buf bytes.Buffer
+	testLogger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	orig := slog.Default()
+	slog.SetDefault(testLogger)
+	defer slog.SetDefault(orig)
+
+	m, err := s.implTokensByThreadKey(ctx)
+	if err != nil {
+		t.Fatalf("implTokensByThreadKey: %v", err)
+	}
+	if len(m) != 0 {
+		t.Errorf("map len = %d, want 0 (bad URL must be skipped)", len(m))
+	}
+	if !strings.Contains(buf.String(), "unknown thread_key in metrics") {
+		t.Errorf("expected slog.Warn for unknown thread_key, got log output: %s", buf.String())
+	}
+}
+
+// TestStore_DBSchemaVersion_MatchesBinaryVersion verifies that a freshly
+// opened store reports a DB schema version equal to the binary's expected
+// version (no warning should fire at daemon startup for a current binary).
+func TestStore_DBSchemaVersion_MatchesBinaryVersion(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	v, err := s.DBSchemaVersion(ctx)
+	if err != nil {
+		t.Fatalf("DBSchemaVersion: %v", err)
+	}
+	if v != SchemaVersion {
+		t.Errorf("DBSchemaVersion = %d, want %d (binary SchemaVersion)", v, SchemaVersion)
+	}
+}
+
+// TestStore_DBSchemaVersion_DetectsStaleBinary simulates the stale-binary
+// scenario: a DB whose user_version is higher than the binary's expected
+// version. In production this triggers a slog.Warn; here we only verify
+// that DBSchemaVersion returns a value > SchemaVersion so the caller can
+// decide to warn.
+func TestStore_DBSchemaVersion_DetectsStaleBinary(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	// Simulate a newer binary having migrated the DB to a higher version.
+	futureVersion := SchemaVersion + 1
+	if _, err := s.DB().ExecContext(ctx,
+		fmt.Sprintf("PRAGMA user_version = %d", futureVersion)); err != nil {
+		t.Fatalf("set future user_version: %v", err)
+	}
+
+	v, err := s.DBSchemaVersion(ctx)
+	if err != nil {
+		t.Fatalf("DBSchemaVersion: %v", err)
+	}
+	if v <= SchemaVersion {
+		t.Errorf("DBSchemaVersion = %d, want > %d (stale binary should see a higher DB version)",
+			v, SchemaVersion)
+	}
+}
+
+// TestStore_CheckSchemaCompatibility_WarnsStaleBinary simulates the stale-
+// binary scenario at the daemon layer: the DB user_version is higher than
+// the binary's expected SchemaVersion, so CheckSchemaCompatibility must
+// emit a slog.Warn and return false (DoD: PR-B).
+func TestStore_CheckSchemaCompatibility_WarnsStaleBinary(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	// Simulate a newer binary having migrated the DB.
+	if _, err := s.DB().ExecContext(ctx,
+		fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion+1)); err != nil {
+		t.Fatalf("set future user_version: %v", err)
+	}
+
+	var buf bytes.Buffer
+	testLogger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	orig := slog.Default()
+	slog.SetDefault(testLogger)
+	defer slog.SetDefault(orig)
+
+	compat := s.CheckSchemaCompatibility(ctx)
+	if compat {
+		t.Error("CheckSchemaCompatibility = true, want false (DB is newer than binary)")
+	}
+	if !strings.Contains(buf.String(), "daemon binary may be older than DB schema") {
+		t.Errorf("expected stale-binary warn log, got: %q", buf.String())
+	}
+}
+
+// TestStore_CheckSchemaCompatibility_PassesCurrentBinary verifies that a
+// freshly opened store (DB version == binary version) returns true without
+// emitting any warnings.
+func TestStore_CheckSchemaCompatibility_PassesCurrentBinary(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	var buf bytes.Buffer
+	testLogger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	orig := slog.Default()
+	slog.SetDefault(testLogger)
+	defer slog.SetDefault(orig)
+
+	compat := s.CheckSchemaCompatibility(ctx)
+	if !compat {
+		t.Errorf("CheckSchemaCompatibility = false, want true (DB and binary are in sync), log: %q", buf.String())
+	}
+	if buf.Len() != 0 {
+		t.Errorf("expected no warnings for current binary, got: %q", buf.String())
+	}
+}
+
+// TestStore_ThreadSummary_TotalsEqualQAPlusImpl verifies the arithmetic
+// invariant: Total* == QA* + Impl* for both List and Get.
+func TestStore_ThreadSummary_TotalsEqualQAPlusImpl(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	db := s.DB()
+
+	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
+		VALUES (?, ?)`, "owner/repo#6", "2026-05-14T10:00:00Z")
+	if err != nil {
+		t.Fatalf("insert bot_threads: %v", err)
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens)
+		 VALUES (?, ?, ?, ?)`, "owner/repo#6", "issue_ops", 67, 50778)
+	if err != nil {
+		t.Fatalf("insert bot_quota: %v", err)
+	}
+	if err := s.Insert(ctx, sampleImplRow("impl-x", "owner/repo#6", "feat", 156, 67932)); err != nil {
+		t.Fatalf("Insert metrics: %v", err)
+	}
+
+	// via List
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len = %d, want 1", len(summaries))
+	}
+	ts := summaries[0]
+	if ts.TotalInputTokens != ts.QAInputTokens+ts.ImplInputTokens {
+		t.Errorf("List: TotalInput %d != QAInput %d + ImplInput %d",
+			ts.TotalInputTokens, ts.QAInputTokens, ts.ImplInputTokens)
+	}
+	if ts.TotalOutputTokens != ts.QAOutputTokens+ts.ImplOutputTokens {
+		t.Errorf("List: TotalOutput %d != QAOutput %d + ImplOutput %d",
+			ts.TotalOutputTokens, ts.QAOutputTokens, ts.ImplOutputTokens)
+	}
+
+	// via Get
+	ts2, ok, err := s.GetThreadSummary(ctx, "owner/repo#6")
+	if err != nil {
+		t.Fatalf("GetThreadSummary: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if ts2.TotalInputTokens != ts2.QAInputTokens+ts2.ImplInputTokens {
+		t.Errorf("Get: TotalInput %d != QAInput %d + ImplInput %d",
+			ts2.TotalInputTokens, ts2.QAInputTokens, ts2.ImplInputTokens)
+	}
+	if ts2.TotalOutputTokens != ts2.QAOutputTokens+ts2.ImplOutputTokens {
+		t.Errorf("Get: TotalOutput %d != QAOutput %d + ImplOutput %d",
+			ts2.TotalOutputTokens, ts2.QAOutputTokens, ts2.ImplOutputTokens)
 	}
 }

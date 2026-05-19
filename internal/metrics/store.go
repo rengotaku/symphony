@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -237,6 +239,11 @@ const BotEventBodyMaxBytes = 4096
 // ThreadSummary is one row of GET /api/issues — the per-thread snapshot
 // the UI lists. All fields come from bot_threads except the worktree
 // counts, which are filled by the API layer when needed.
+//
+// Token breakdown:
+//   - QA*     — aggregated from bot_quota (issue_ops + pr_ops modes only)
+//   - Impl*   — aggregated from metrics (impl runs only, non-Q&A kinds excluded)
+//   - Total*  — QA* + Impl* (the sum exposed to the API)
 type ThreadSummary struct {
 	ThreadKey         string
 	LastSeenStatus    string
@@ -244,10 +251,20 @@ type ThreadSummary struct {
 	LastResponseAt    string
 	UpdatedAt         string
 	SessionID         string
+	QAInputTokens     int64
+	QAOutputTokens    int64
+	ImplInputTokens   int64
+	ImplOutputTokens  int64
 	TotalInputTokens  int64
 	TotalOutputTokens int64
 	LastActionAt      string // MAX(bot_events.at) or updated_at when no events
 }
+
+// SchemaVersion is the monotonically increasing migration epoch embedded
+// in every binary. Open writes this value to PRAGMA user_version after
+// applying all migrations; the daemon compares it at startup to detect a
+// stale binary (#180 Phase 3).
+const SchemaVersion = 1
 
 // Store は SQLite ラッパー。
 type Store struct {
@@ -283,7 +300,42 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("alter bot_threads: %w", err)
 		}
 	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set schema version: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// DBSchemaVersion returns the user_version PRAGMA stored in the DB.
+// A value higher than SchemaVersion means the DB was created or last
+// migrated by a newer binary — the daemon should warn about this.
+func (s *Store) DBSchemaVersion(ctx context.Context) (int, error) {
+	var v int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		return 0, fmt.Errorf("read schema version: %w", err)
+	}
+	return v, nil
+}
+
+// CheckSchemaCompatibility reads the DB schema version and emits a
+// slog.Warn if it is higher than SchemaVersion (stale binary). Returns
+// false when a warning was emitted so the caller can take additional
+// action. Errors reading the version are also logged as warnings.
+func (s *Store) CheckSchemaCompatibility(ctx context.Context) bool {
+	v, err := s.DBSchemaVersion(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "could not read DB schema version", "err", err)
+		return false
+	}
+	if v > SchemaVersion {
+		slog.WarnContext(ctx, "daemon binary may be older than DB schema; rebuild recommended",
+			"binary_schema_version", SchemaVersion,
+			"db_schema_version", v,
+		)
+		return false
+	}
+	return true
 }
 
 // isDuplicateColumnErr は SQLite が "duplicate column name" を返したかを判定する。
@@ -398,23 +450,120 @@ func (s *Store) ListBotEvents(ctx context.Context, threadKey string, limit int) 
 	return out, rows.Err()
 }
 
+// implKindsExcluded lists the issue_kind values that are NOT impl runs.
+// Rows with these kinds are excluded from the impl token aggregation so that
+// Q&A-adjacent bot work (first_thing verification, tasks generation, ready
+// flips) is not double-counted alongside bot_quota.
+var implKindsExcluded = [3]string{"first_thing", "tasks", "ready_flip"}
+
+// issueURLToThreadKey converts "https://github.com/owner/repo/issues/N"
+// to "owner/repo#N". Returns ("", false) for unrecognised URLs.
+func issueURLToThreadKey(issueURL string) (string, bool) {
+	const prefix = "https://github.com/"
+	if !strings.HasPrefix(issueURL, prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(issueURL, prefix)
+	idx := strings.Index(rest, "/issues/")
+	if idx < 0 {
+		return "", false
+	}
+	ownerRepo := rest[:idx]
+	numStr := rest[idx+len("/issues/"):]
+	if strings.ContainsRune(numStr, '/') {
+		return "", false
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n <= 0 {
+		return "", false
+	}
+	return fmt.Sprintf("%s#%d", ownerRepo, n), true
+}
+
+// threadKeyToIssueURL converts "owner/repo#N" to
+// "https://github.com/owner/repo/issues/N". Returns ("", false) for
+// unrecognised keys.
+func threadKeyToIssueURL(threadKey string) (string, bool) {
+	repoPart, numPart, found := strings.Cut(threadKey, "#")
+	if !found {
+		return "", false
+	}
+	n, err := strconv.Atoi(numPart)
+	if err != nil || n <= 0 {
+		return "", false
+	}
+	if !strings.ContainsRune(repoPart, '/') {
+		return "", false
+	}
+	return fmt.Sprintf("https://github.com/%s/issues/%d", repoPart, n), true
+}
+
+// implTokensByThreadKey queries metrics for impl-run token totals grouped by
+// the derived thread_key. issue_url values that cannot be converted are
+// skipped with slog.Warn (unknown-bucket policy — decision #4).
+func (s *Store) implTokensByThreadKey(ctx context.Context) (map[string][2]int64, error) {
+	const q = `SELECT issue_url,
+	                  COALESCE(SUM(input_tokens), 0),
+	                  COALESCE(SUM(output_tokens), 0)
+	           FROM metrics
+	           WHERE issue_kind NOT IN (?, ?, ?)
+	           GROUP BY issue_url`
+	rows, err := s.db.QueryContext(ctx, q,
+		implKindsExcluded[0], implKindsExcluded[1], implKindsExcluded[2])
+	if err != nil {
+		return nil, fmt.Errorf("query impl tokens: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string][2]int64)
+	for rows.Next() {
+		var issueURL string
+		var in, out2 int64
+		if scanErr := rows.Scan(&issueURL, &in, &out2); scanErr != nil {
+			return nil, fmt.Errorf("scan impl tokens: %w", scanErr)
+		}
+		key, ok := issueURLToThreadKey(issueURL)
+		if !ok {
+			slog.WarnContext(ctx, "unknown thread_key in metrics", "issue_url", issueURL)
+			continue
+		}
+		existing := out[key]
+		out[key] = [2]int64{existing[0] + in, existing[1] + out2}
+	}
+	return out, rows.Err()
+}
+
+// implTokensForThread returns the impl-run token totals for a single thread
+// identified by its canonical issue_url.
+func (s *Store) implTokensForThread(ctx context.Context, issueURL string) (in, out int64, err error) {
+	const q = `SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+	           FROM metrics
+	           WHERE issue_url = ? AND issue_kind NOT IN (?, ?, ?)`
+	err = s.db.QueryRowContext(ctx, q, issueURL,
+		implKindsExcluded[0], implKindsExcluded[1], implKindsExcluded[2]).Scan(&in, &out)
+	if err != nil {
+		return 0, 0, fmt.Errorf("query impl tokens for thread: %w", err)
+	}
+	return
+}
+
 // ListThreadSummaries returns one row per known bot_thread for the
 // Issues list page. Ordering: last_action_at DESC, where last_action_at is
 // MAX(bot_events.at) — the most recent recorded event for the thread. Falls
 // back to updated_at when no bot_events row exists so brand-new threads still
 // sort by their creation time.
 //
-// Token totals are aggregated from bot_quota (LEFT JOIN + GROUP BY) so the
-// summary reflects actual usage. The legacy bot_threads.total_*_tokens
-// columns are never written and stay 0 — see #167.
+// Token totals combine bot_quota (Q&A, mode IN ('issue_ops','pr_ops')) and
+// metrics (impl runs). Two queries run concurrently; results are merged in
+// memory. Legacy bot_threads.total_*_tokens columns are never read (#167).
 func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSummary, error) {
 	q := `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
 	             t.updated_at, t.session_id,
-	             COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
-	             COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens,
+	             COALESCE(SUM(q.total_input_tokens), 0)  AS qa_input_tokens,
+	             COALESCE(SUM(q.total_output_tokens), 0) AS qa_output_tokens,
 	             MAX(COALESCE(e.at, t.updated_at))       AS last_action_at
 	      FROM bot_threads t
 	      LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
+	                             AND q.mode IN ('issue_ops', 'pr_ops')
 	      LEFT JOIN bot_events e ON e.thread_key = t.thread_key
 	      GROUP BY t.thread_key
 	      ORDER BY last_action_at DESC`
@@ -423,6 +572,7 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 		q += ` LIMIT ?`
 		args = append(args, limit)
 	}
+
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query bot_threads: %w", err)
@@ -432,35 +582,53 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 	for rows.Next() {
 		var t ThreadSummary
 		if scanErr := rows.Scan(&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
-			&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens, &t.LastActionAt); scanErr != nil {
+			&t.UpdatedAt, &t.SessionID, &t.QAInputTokens, &t.QAOutputTokens, &t.LastActionAt); scanErr != nil {
 			return nil, fmt.Errorf("scan bot_threads: %w", scanErr)
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	implMap, err := s.implTokensByThreadKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range out {
+		if tokens, ok := implMap[out[i].ThreadKey]; ok {
+			out[i].ImplInputTokens = tokens[0]
+			out[i].ImplOutputTokens = tokens[1]
+		}
+		out[i].TotalInputTokens = out[i].QAInputTokens + out[i].ImplInputTokens
+		out[i].TotalOutputTokens = out[i].QAOutputTokens + out[i].ImplOutputTokens
+	}
+	return out, nil
 }
 
 // GetThreadSummary returns the bot_threads row for a single thread_key
 // or (zero, false, nil) when no row exists. Used by the Issues detail
 // API so it can return 404 instead of an empty 200.
 //
-// Token totals are aggregated from bot_quota — same rationale as
-// ListThreadSummaries.
+// Token totals combine bot_quota (Q&A) and metrics (impl runs) — same
+// rationale as ListThreadSummaries.
 func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadSummary, bool, error) {
 	const q = `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
 	                  t.updated_at, t.session_id,
-	                  COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
-	                  COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens,
+	                  COALESCE(SUM(q.total_input_tokens), 0)  AS qa_input_tokens,
+	                  COALESCE(SUM(q.total_output_tokens), 0) AS qa_output_tokens,
 	                  MAX(COALESCE(e.at, t.updated_at))       AS last_action_at
 	           FROM bot_threads t
 	           LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
+	                                  AND q.mode IN ('issue_ops', 'pr_ops')
 	           LEFT JOIN bot_events e ON e.thread_key = t.thread_key
 	           WHERE t.thread_key = ?
 	           GROUP BY t.thread_key`
 	var t ThreadSummary
 	err := s.db.QueryRowContext(ctx, q, threadKey).Scan(
 		&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
-		&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens, &t.LastActionAt,
+		&t.UpdatedAt, &t.SessionID, &t.QAInputTokens, &t.QAOutputTokens, &t.LastActionAt,
 	)
 	if err == sql.ErrNoRows {
 		return ThreadSummary{}, false, nil
@@ -468,6 +636,18 @@ func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadS
 	if err != nil {
 		return ThreadSummary{}, false, fmt.Errorf("query bot_threads row: %w", err)
 	}
+
+	issueURL, ok := threadKeyToIssueURL(threadKey)
+	if ok {
+		implIn, implOut, implErr := s.implTokensForThread(ctx, issueURL)
+		if implErr != nil {
+			return ThreadSummary{}, false, implErr
+		}
+		t.ImplInputTokens = implIn
+		t.ImplOutputTokens = implOut
+	}
+	t.TotalInputTokens = t.QAInputTokens + t.ImplInputTokens
+	t.TotalOutputTokens = t.QAOutputTokens + t.ImplOutputTokens
 	return t, true, nil
 }
 

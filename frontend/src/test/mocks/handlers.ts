@@ -212,6 +212,11 @@ export interface MockIssueSummary {
   session_id: string;
   total_input_tokens: number;
   total_output_tokens: number;
+  qa_input_tokens?: number;
+  qa_output_tokens?: number;
+  impl_input_tokens?: number;
+  impl_output_tokens?: number;
+  last_action_at: string;
 }
 
 export const mockIssues: MockIssueSummary[] = [
@@ -225,7 +230,12 @@ export const mockIssues: MockIssueSummary[] = [
     updated_at: "2026-05-18T10:00:00Z",
     session_id: "sess-165",
     total_input_tokens: 12345,
-    total_output_tokens: 678,
+    total_output_tokens: 67890,
+    qa_input_tokens: 67,
+    qa_output_tokens: 50778,
+    impl_input_tokens: 12278,
+    impl_output_tokens: 17112,
+    last_action_at: "2026-05-18T10:00:00Z",
   },
 ];
 
