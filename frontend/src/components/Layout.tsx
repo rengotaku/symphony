@@ -28,6 +28,9 @@ export function Layout() {
             <NavLink to="/worktrees" className={navLinkClass}>
               Worktrees
             </NavLink>
+            <NavLink to="/system-log" className={navLinkClass}>
+              System Log
+            </NavLink>
           </nav>
         </div>
       </header>

@@ -9,6 +9,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/projects"
+	"symphony/internal/sysevent"
 )
 
 // ProjectClient is the subset of GitHub Projects v2 operations the bot poller
@@ -112,6 +113,8 @@ type Poller struct {
 	// wait for them on shutdown.
 	workerSem  chan struct{}
 	inFlightWg sync.WaitGroup
+	// sysev records lifecycle events for the /system-log UI (#169).
+	sysev *sysevent.Recorder
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -181,6 +184,13 @@ func (p *Poller) WithReadyFlipDispatcher(d ReadyFlipDispatcher) *Poller {
 	return p
 }
 
+// WithSysEventRecorder wires the sysevent lifecycle recorder (#169). When non-nil
+// the poller records FetchItems calls as 1-minute heartbeats in sys_events.
+func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
+	p.sysev = r
+	return p
+}
+
 // Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, Ready, and
 // Discussion items.
 //
@@ -198,7 +208,9 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
 		p.cfg.StatusReadyID,
 	)
+	sysevEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
 	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, filter...)
+	sysevEnd(err)
 	if err != nil {
 		return nil, fmt.Errorf("fetch items: %w", err)
 	}
@@ -1053,18 +1065,22 @@ func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *co
 // submission bodies and dispatches them as SourceKindPRReviewBody events.
 // Pass nil to keep the pre-#137 behaviour.
 func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil)
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil)
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
 // that also wires the Ready flip daemon dispatcher (#159). When readyFlipDispatcher is
 // non-nil the poller triggers a daemon run when an item enters Ready status.
-// Pass nil to keep the pre-#159 behaviour.
-func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher) (started bool, done <-chan struct{}) {
+// Pass nil to keep the pre-#159 behaviour. sysevRec is optional — nil disables
+// sys_events recording for FetchItems on the bot poller.
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, sysevRec *sysevent.Recorder) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
 	p := NewPoller(client, cfg)
+	if sysevRec != nil {
+		p.WithSysEventRecorder(sysevRec)
+	}
 	if repos != nil && comments != nil {
 		p.WithCommentPolling(repos, comments, sink)
 	}

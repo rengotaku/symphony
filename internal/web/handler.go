@@ -14,13 +14,12 @@ import (
 
 // Routes builds the HTTP handler stack: logger / recovery middleware, the
 // /healthz health endpoint, the /api/metrics* + /api/runs* + /api/worktrees*
-// endpoints, and an SPA fallback that delegates unmatched routes to the
-// embedded static handler.
+// + /api/sys-events endpoints, and an SPA fallback that delegates unmatched
+// routes to the embedded static handler.
 //
-// Any of metricsAPI, runsAPI, worktreesAPI may be nil for tests that only
-// exercise a subset of the surface; production code passes populated
-// structs from Run.
-func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI) http.Handler {
+// Any API struct may be nil for tests that only exercise a subset of the
+// surface; production code passes populated structs from Run.
+func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI) http.Handler {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
@@ -37,6 +36,9 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 	}
 	if issuesAPI != nil {
 		issuesAPI.register(r)
+	}
+	if sysEventsAPI != nil {
+		sysEventsAPI.register(r)
 	}
 
 	r.NoRoute(gin.WrapH(staticHandler))

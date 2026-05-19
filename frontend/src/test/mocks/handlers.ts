@@ -214,6 +214,8 @@ export interface MockIssueSummary {
   total_output_tokens: number;
   last_action_at: string;
   item_id?: string;
+  pr_number: number;
+  pr_url: string;
 }
 
 export const mockIssues: MockIssueSummary[] = [
@@ -229,6 +231,8 @@ export const mockIssues: MockIssueSummary[] = [
     total_input_tokens: 12345,
     total_output_tokens: 678,
     last_action_at: "2026-05-18T10:00:02Z",
+    pr_number: 42,
+    pr_url: "https://github.com/rengotaku/symphony/pull/42",
   },
 ];
 
@@ -369,6 +373,42 @@ export const handlers = [
     HttpResponse.json({
       data: [],
       meta: { impl_count: 0, qa_count: 0, truncated: false },
+    })
+  ),
+
+  http.get(`${API_BASE}/api/sys-events`, () =>
+    HttpResponse.json({
+      data: [
+        {
+          id: 2,
+          ts: "2026-05-19T10:01:00Z",
+          op: "projects.UpdateStatus",
+          phase: "ok",
+          op_id: "uuid-2",
+          scope: "issue",
+          target_repo: "owner/repo",
+          target_number: 42,
+          duration_ms: 120,
+          level: "INFO",
+          error: "",
+          attrs: "{}",
+        },
+        {
+          id: 1,
+          ts: "2026-05-19T10:00:00Z",
+          op: "projects.FetchItems",
+          phase: "heartbeat",
+          op_id: "uuid-1",
+          scope: "daemon",
+          target_repo: "",
+          duration_ms: 50,
+          level: "INFO",
+          error: "",
+          attrs:
+            '{"count":10,"avg_duration_ms":50,"window_start":"2026-05-19T10:00:00Z"}',
+        },
+      ],
+      total: 2,
     })
   ),
 

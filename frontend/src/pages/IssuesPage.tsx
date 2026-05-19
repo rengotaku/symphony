@@ -68,6 +68,7 @@ export function IssuesPage() {
               <TableRow>
                 <TableHead className="w-72">Issue</TableHead>
                 <TableHead className="w-32">Status</TableHead>
+                <TableHead className="w-24">PR</TableHead>
                 <TableHead>最終アクション</TableHead>
                 <TableHead className="w-32 text-right">入力 tokens</TableHead>
                 <TableHead className="w-32 text-right">出力 tokens</TableHead>
@@ -84,6 +85,20 @@ export function IssuesPage() {
                     <span className="text-xs">
                       {statusLabel(row.last_seen_status) || "—"}
                     </span>
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    {row.pr_number > 0 ? (
+                      <a
+                        href={row.pr_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-primary hover:underline"
+                      >
+                        #{row.pr_number}
+                      </a>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
                   </TableCell>
                   <TableCell className="text-xs">
                     <div>{formatAbsoluteTime(row.last_action_at)}</div>

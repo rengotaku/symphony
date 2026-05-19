@@ -94,6 +94,7 @@ export function IssueDetailPage() {
       ) : (
         <>
           <SummaryCard detail={query.data} />
+          <PullRequestSection detail={query.data} />
           <WorktreesTable detail={query.data} />
           <PastRunsSection itemId={query.data.summary.item_id} />
           <EventsTimeline detail={query.data} />
@@ -164,6 +165,29 @@ function Field({
         {value}
       </div>
     </div>
+  );
+}
+
+function PullRequestSection({ detail }: { detail: IssueDetail }) {
+  const { pr_number, pr_url } = detail.summary;
+  return (
+    <section className="space-y-2" aria-label="Pull Request">
+      <h2 className="text-lg font-medium">Pull Request</h2>
+      <div className="rounded-md border p-4 text-sm">
+        {pr_number > 0 ? (
+          <a
+            href={pr_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-mono text-primary hover:underline"
+          >
+            #{pr_number} — {pr_url}
+          </a>
+        ) : (
+          <p className="text-muted-foreground">PR 未作成</p>
+        )}
+      </div>
+    </section>
   );
 }
 

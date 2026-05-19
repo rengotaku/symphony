@@ -6,4 +6,5 @@ export { HistoryRunDetailPage } from "./HistoryRunDetailPage";
 export { WorktreesPage } from "./WorktreesPage";
 export { IssuesPage } from "./IssuesPage";
 export { IssueDetailPage } from "./IssueDetailPage";
+export { SystemLogPage } from "./SystemLogPage";
 export { NotFoundPage } from "./NotFoundPage";

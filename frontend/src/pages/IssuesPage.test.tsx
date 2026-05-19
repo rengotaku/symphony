@@ -36,10 +36,8 @@ describe("IssuesPage", () => {
 
   it("links to the detail page using owner/repo/number", async () => {
     renderPage();
-    const row = (await screen.findByText("rengotaku/symphony#165")).closest("tr");
-    expect(row).not.toBeNull();
-    const link = (row as HTMLElement).querySelector("a");
-    expect(link?.getAttribute("href")).toBe("/issues/rengotaku/symphony/165");
+    const detailLink = await screen.findByRole("link", { name: "詳細" });
+    expect(detailLink.getAttribute("href")).toBe("/issues/rengotaku/symphony/165");
   });
 
   it("renders the empty state when no issues exist", async () => {

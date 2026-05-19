@@ -13,6 +13,8 @@ export const issueSummarySchema = z.object({
   total_output_tokens: z.number().int().nonnegative(),
   last_action_at: z.string().optional(),
   item_id: z.string().optional(),
+  pr_number: z.number().int().nonnegative(),
+  pr_url: z.string(),
 });
 
 export type IssueSummary = z.infer<typeof issueSummarySchema>;

@@ -23,6 +23,7 @@ import (
 	"symphony/internal/runner"
 	"symphony/internal/runner/skillcache"
 	"symphony/internal/symphony"
+	"symphony/internal/sysevent"
 )
 
 // worktreeSnapshotInterval is how often the daemon-side
@@ -53,6 +54,15 @@ func daemonCmd() *cobra.Command {
 			}
 			defer func() { _ = store.Close() }()
 			rec := metrics.NewRecorder(metricsDir, store)
+
+			// #169: sys_events lifecycle recorder. Mark any orphaned start rows
+			// from the previous daemon run as abandoned (crash / OOM / SIGKILL).
+			sysRec := sysevent.NewRecorder(store)
+			if n, aErr := store.MarkAbandonedSysEvents(ctx); aErr != nil {
+				slog.WarnContext(ctx, "daemon: MarkAbandonedSysEvents failed (non-fatal)", "err", aErr)
+			} else if n > 0 {
+				slog.InfoContext(ctx, "daemon: marked abandoned sys_events from previous run", "count", n)
+			}
 
 			// #76: the GitHub App installation token now powers the
 			// sandbox GH_TOKEN for both coding and bot flows. Build the
@@ -125,9 +135,12 @@ func daemonCmd() *cobra.Command {
 			// is shared with the bot subsystem below; nil store yields a
 			// nil recorder so the call sites stay no-op.
 			eventRec := bot.NewEventRecorder(store)
-			poller := symphony.NewPoller(client, r, state, cfg).WithEventLogger(eventRec).WithRateLimitState(rlState)
+			poller := symphony.NewPoller(client, r, state, cfg).
+				WithEventLogger(eventRec).
+				WithRateLimitState(rlState).
+				WithSysEventRecorder(sysRec)
 
-			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec)
+			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec)
 			if err != nil {
 				return err
 			}
@@ -275,7 +288,7 @@ func (f *flowImplSessionStore) UpsertImplSession(ctx context.Context, nameWithOw
 // hc and tokenSource are built once at the daemon level (#76: the same
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder) (<-chan struct{}, error) {
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder) (<-chan struct{}, error) {
 	if !cfg.BotEnabled {
 		return nil, nil
 	}
@@ -337,7 +350,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	workspaceDir := cfg.ResolveWorkspaceDir(home)
 	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir).
 		WithOrphanCommentPoster(poster).
-		WithEventRecorder(eventRec)
+		WithEventRecorder(eventRec).
+		WithSysEventRecorder(sysRec)
 	worktreeResolver := bot.NewWorktreeResolver(worktreeMgr)
 	syncStore := bot.NewSyncProposalStore(store.DB())
 	syncRunner := bot.NewSyncRunner(cfg, home, syncStore, poster, tokenSource).
@@ -361,6 +375,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		Events:             eventRec,
 		SyncRunner:         syncRunner,
 		TasksCommandRunner: tasksCommandRunner,
+		SysEventRecorder:   sysRec,
 	})
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
@@ -394,7 +409,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// #137: enable PR review submission body polling. The same CommentClient
 	// that drives /issues/comments and /pulls/comments also implements
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
-	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner)
+	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, sysRec)
 	if !started {
 		return nil, nil
 	}
