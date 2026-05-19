@@ -176,12 +176,14 @@ func (p *Poller) processFailedForRetry(ctx context.Context) error {
 
 // resolveRunOptions computes RunOptions for the next execution of itemID.
 // Falls back to first-run defaults if the scheduler is not wired or lookup fails.
+// Always sets Phase=PhaseImpl because the symphony poller is exclusively the
+// implementation path (Ready → In progress → PR creation).
 func (p *Poller) resolveRunOptions(ctx context.Context, itemID string) runner.RunOptions {
 	if p.scheduler == nil {
-		return runner.RunOptions{Attempt: 1}
+		return runner.RunOptions{Attempt: 1, Phase: runner.PhaseImpl}
 	}
 	prevCause, nextAttempt := p.scheduler.NextRunOptions(ctx, itemID)
-	return runner.RunOptions{Attempt: nextAttempt, PrevCause: prevCause}
+	return runner.RunOptions{Attempt: nextAttempt, PrevCause: prevCause, Phase: runner.PhaseImpl}
 }
 
 // runItem executes the runner for one item, updating GitHub status on completion.
@@ -232,7 +234,7 @@ func Once(ctx context.Context, client ProjectClient, cfg *config.Config, r Runne
 		return items, fmt.Errorf("update status: %w", err)
 	}
 
-	runErr := r.Run(ctx, item, runner.RunOptions{Attempt: 1})
+	runErr := r.Run(ctx, item, runner.RunOptions{Attempt: 1, Phase: runner.PhaseImpl})
 	if runErr != nil {
 		updateErr := client.UpdateStatus(ctx, cfg.ProjectID, item.ID, cfg.StatusFieldID, config.StatusFailed)
 		return items, errors.Join(fmt.Errorf("runner: %w", runErr), updateErr)

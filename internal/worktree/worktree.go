@@ -27,12 +27,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // AddOptions configures a single AddIssueWorktree call.
@@ -478,6 +480,75 @@ func RecreateIssueWorktree(ctx context.Context, repo string, issueNumber int, op
 	}
 
 	return worktreePath, branch, nil
+}
+
+// ErrDirtyWorktree is returned by ArchiveQAWorktrees when a QA worktree
+// contains uncommitted changes or untracked files. The impl run is refused
+// until the user cleans up the working tree.
+var ErrDirtyWorktree = errors.New("worktree has uncommitted changes")
+
+// ArchiveQAWorktrees locates all existing worktrees for the given issue
+// (pattern <workspaceDir>/<repo>/<repo>--feat-issue-<N>-*), checks each for
+// uncommitted changes, and renames clean ones to <path>_archive_qa_<unix-ts>.
+//
+// Called before AddIssueWorktree in the impl phase (#175) to ensure the impl
+// worktree starts from a clean state without Q&A residue.
+//
+// Returns ErrDirtyWorktree when any worktree is dirty (caller should abort
+// and post a comment). Returns nil when no existing worktrees are found
+// (first impl run) or when all clean ones have been archived.
+func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int) error {
+	pattern := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-*", repo, issueNumber))
+	matches, globErr := filepath.Glob(pattern)
+	if globErr != nil {
+		return fmt.Errorf("glob %q: %w", pattern, globErr)
+	}
+	if len(matches) == 0 {
+		return nil
+	}
+
+	// First pass: refuse if any worktree is dirty.
+	for _, p := range matches {
+		dirty, checkErr := isDirtyWorktree(ctx, p)
+		if checkErr != nil {
+			// Cannot determine state → skip archiving for this entry but continue.
+			slog.WarnContext(ctx, "worktree dirty check failed; skipping archive for this path",
+				"path", p, "error", checkErr)
+			continue
+		}
+		if dirty {
+			return fmt.Errorf("%w: %s", ErrDirtyWorktree, p)
+		}
+	}
+
+	// Second pass: rename clean worktrees to archive paths.
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	for _, p := range matches {
+		archivePath := p + "_archive_qa_" + ts
+		if renameErr := os.Rename(p, archivePath); renameErr != nil {
+			// Non-fatal: log and continue so the impl run is not blocked by a rename error.
+			slog.WarnContext(ctx, "worktree archive rename failed",
+				"path", p, "archive", archivePath, "error", renameErr)
+		}
+	}
+	return nil
+}
+
+// isDirtyWorktree reports whether the git working tree at path has any
+// uncommitted changes or untracked files (non-empty `git status --porcelain`
+// output). Returns (false, error) when git cannot be run or the path is empty.
+func isDirtyWorktree(ctx context.Context, path string) (bool, error) {
+	if path == "" {
+		return false, errors.New("worktree: path is empty")
+	}
+	var buf bytes.Buffer
+	cmd := exec.CommandContext(ctx, "git", "-C", path, "status", "--porcelain")
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err != nil {
+		return false, fmt.Errorf("git status: %w: %s", err, buf.String())
+	}
+	return strings.TrimSpace(buf.String()) != "", nil
 }
 
 // sanitizeErr scrubs any accidental occurrence of token from err's

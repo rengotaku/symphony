@@ -278,6 +278,40 @@ func (s *ThreadStore) GetTasksCommentID(ctx context.Context, key ThreadKey) (int
 	return id, nil
 }
 
+// UpsertImplSession persists the impl-phase Claude session UUID for a thread.
+// The row is created if absent. Only impl_session_id is updated so the Q&A
+// session_id and other cursor columns are preserved. Used by the symphony
+// poller runner before the impl run starts (401 retry path references it).
+func (s *ThreadStore) UpsertImplSession(ctx context.Context, nameWithOwner string, issueNumber int, implSessionID string) error {
+	key := ThreadKey{NameWithOwner: nameWithOwner, Number: issueNumber}
+	const q = `
+INSERT INTO bot_threads (thread_key, impl_session_id, created_at, updated_at)
+VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key) DO UPDATE SET
+    impl_session_id = excluded.impl_session_id,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q, key.String(), implSessionID); err != nil {
+		return fmt.Errorf("upsert impl session: %w", err)
+	}
+	return nil
+}
+
+// LookupImplSession returns the persisted impl-phase Claude session UUID for
+// the given thread, or "" when no impl run has been recorded yet.
+func (s *ThreadStore) LookupImplSession(ctx context.Context, nameWithOwner string, issueNumber int) (string, error) {
+	key := ThreadKey{NameWithOwner: nameWithOwner, Number: issueNumber}
+	const q = `SELECT impl_session_id FROM bot_threads WHERE thread_key = ?`
+	var sid string
+	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(&sid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lookup impl session: %w", err)
+	}
+	return sid, nil
+}
+
 // formatStoredTime renders a time as RFC3339Nano UTC, returning the empty
 // string for the zero value so the column round-trips through Get.
 func formatStoredTime(t time.Time) string {

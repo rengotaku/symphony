@@ -19,6 +19,10 @@ import (
 
 var issueRefRe = regexp.MustCompile(`#(\d+)`)
 
+// implTasksLinkRe matches <!-- symphony:tasks-link comment_id=<N> ... -->.
+// Mirrors bot.ParseTasksLinkMarker without importing the bot package (import cycle).
+var implTasksLinkRe = regexp.MustCompile(`<!-- symphony:tasks-link comment_id=(\d+)[^>]* -->`)
+
 // Default limits — overridable via config.toml or SYMPHONY_RUNNER_CONTEXT_* env vars.
 const (
 	defaultCommentLimit        = 5
@@ -276,6 +280,84 @@ func capComments(comments []ghComment, n int) []ghComment {
 		return comments[len(comments)-n:]
 	}
 	return comments
+}
+
+// parseImplTasksLinkMarker extracts comment_id from a
+// <!-- symphony:tasks-link comment_id=NNN ... --> marker in body.
+// Returns (0, false) when no such marker exists.
+func parseImplTasksLinkMarker(body string) (commentID int64, ok bool) {
+	m := implTasksLinkRe.FindStringSubmatch(body)
+	if m == nil {
+		return 0, false
+	}
+	var id int64
+	if _, err := fmt.Sscanf(m[1], "%d", &id); err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// fetchComment fetches a single issue comment by its numeric ID.
+func (f *contextFetcher) fetchComment(ctx context.Context, owner, repo string, commentID int64) (string, error) {
+	url := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", f.baseURL, owner, repo, commentID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var c ghComment
+	if err := json.NewDecoder(resp.Body).Decode(&c); err != nil {
+		return "", err
+	}
+	return c.Body, nil
+}
+
+// WriteImplContext writes a context file for the impl phase containing only
+// the Tasks comment referenced by the tasks-link marker in issueBody. The
+// file intentionally omits past discussion comments so the impl runner starts
+// with a clean context derived from issue body + Tasks SoT (#175).
+//
+// Returns an error when no tasks-link marker is found in issueBody — the
+// operator must run `@symphony:opus tasks` first to generate the marker.
+func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo string, issueNumber int, issueBody string, _ config.RunnerConfig) (string, error) {
+	commentID, ok := parseImplTasksLinkMarker(issueBody)
+	if !ok {
+		return "", fmt.Errorf("no tasks-link marker found in issue body; run `@symphony:opus tasks` first (#159)")
+	}
+	tasksBody, err := f.fetchComment(ctx, owner, repo, commentID)
+	if err != nil {
+		return "", fmt.Errorf("fetch tasks comment %d: %w", commentID, err)
+	}
+
+	content := buildImplContextMarkdown(tasksBody)
+
+	repoSlug := strings.ReplaceAll(fmt.Sprintf("%s-%s", owner, repo), "/", "-")
+	path := fmt.Sprintf("%s/symphony-impl-context-%s-%d-%d.md",
+		os.TempDir(), repoSlug, issueNumber, time.Now().Unix())
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", fmt.Errorf("write impl context file: %w", err)
+	}
+	return path, nil
+}
+
+// buildImplContextMarkdown assembles the markdown for impl-phase context.
+// Only includes the Tasks comment; discussion history is intentionally omitted.
+func buildImplContextMarkdown(tasksCommentBody string) string {
+	var sb strings.Builder
+	sb.WriteString("# Issue Context (Impl Phase)\n\n")
+	fmt.Fprintf(&sb, "_Symphony が %s に生成_\n\n", time.Now().UTC().Format("2006-01-02 15:04:05 UTC"))
+	sb.WriteString("## Tasks\n\n")
+	sb.WriteString(tasksCommentBody)
+	sb.WriteString("\n")
+	return sb.String()
 }
 
 // filterComments removes Symphony auto-comments and returns the most recent n.

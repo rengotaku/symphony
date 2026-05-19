@@ -17,6 +17,19 @@ import (
 	"symphony/internal/config"
 )
 
+// ImplSessionStore persists and retrieves the impl-phase Claude session UUID
+// for a given thread. Implementations live outside this package (typically a
+// thin wrapper around bot.ThreadStore in cmd/daemon.go) to avoid a runner →
+// bot import cycle.
+//
+// The impl runner generates a fresh UUID (--session-id, never --resume) for
+// each impl run and writes it here before calling claude. The 401 retry loop
+// can then reference it if res.sessionID is empty and claudeOpts.SessionID
+// needs a fallback from persistent storage across daemon restarts.
+type ImplSessionStore interface {
+	UpsertImplSession(ctx context.Context, nameWithOwner string, issueNumber int, implSessionID string) error
+}
+
 // SessionLookup returns the persisted Claude session UUID a thread already
 // holds, if any. The flow runner uses it to detect when a bot mention has
 // already opened a conversation in the same worktree (#89: 1 issue = 1

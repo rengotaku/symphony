@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +138,70 @@ func TestClaudeAuth401_PRGuard_SkipsRetryWhenSessionEmpty(t *testing.T) {
 	}
 	assert.Empty(t, resumeSessionID,
 		"retry must be skipped when no session_id is available")
+}
+
+// stubSessionLookup satisfies SessionLookup and returns a fixed session ID.
+type stubSessionLookup struct{ sid string }
+
+func (s *stubSessionLookup) LookupSession(_ context.Context, _ string, _ int) (string, error) {
+	return s.sid, nil
+}
+
+// stubImplSessionStore records the last UpsertImplSession call for assertion.
+type stubImplSessionStore struct {
+	called    bool
+	sessionID string
+}
+
+func (s *stubImplSessionStore) UpsertImplSession(_ context.Context, _ string, _ int, sid string) error {
+	s.called = true
+	s.sessionID = sid
+	return nil
+}
+
+// TestRunner_ImplPhase_StartsFreshSession verifies that resolveClaudeRunOptions
+// with PhaseImpl never issues --resume (even when a Q&A session exists) and
+// always emits a fresh non-empty session UUID (#175 DoD).
+func TestRunner_ImplPhase_StartsFreshSession(t *testing.T) {
+	store := &stubImplSessionStore{}
+	r := &Runner{
+		sessions:     &stubSessionLookup{sid: "qa-session-abc123"},
+		implSessions: store,
+	}
+
+	opts := r.resolveClaudeRunOptions(context.Background(), "owner/repo", 42, "/some/worktree", PhaseImpl)
+
+	assert.False(t, opts.Resume, "impl phase must not --resume the Q&A session")
+	assert.NotEmpty(t, opts.SessionID, "impl phase must issue a fresh session UUID")
+	assert.NotEqual(t, "qa-session-abc123", opts.SessionID,
+		"impl phase must not reuse the Q&A session ID")
+	assert.True(t, store.called, "impl session store must be written before run")
+	assert.Equal(t, opts.SessionID, store.sessionID,
+		"stored impl_session_id must match the issued UUID")
+}
+
+// TestRunner_ImplPhase_QAPathStillResumes verifies that resolveClaudeRunOptions
+// with PhaseQA still issues --resume when a Q&A session transcript exists
+// (regression: impl-phase change must not break Q&A path).
+func TestRunner_ImplPhase_QAPathStillResumes(t *testing.T) {
+	// Create a fake transcript so the code takes the --resume branch.
+	tmp := t.TempDir()
+	worktreePath := filepath.Join(tmp, "worktree")
+	sid := "qa-existing-session"
+	transcriptDir := filepath.Join(tmp, ".claude", "projects",
+		strings.ReplaceAll(strings.ReplaceAll(worktreePath, "/", "-"), ".", "-"))
+	require.NoError(t, os.MkdirAll(transcriptDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(transcriptDir, sid+".jsonl"), []byte("{}"), 0o600))
+
+	r := &Runner{
+		home:     tmp,
+		sessions: &stubSessionLookup{sid: sid},
+	}
+
+	opts := r.resolveClaudeRunOptions(context.Background(), "owner/repo", 42, worktreePath, PhaseQA)
+
+	assert.True(t, opts.Resume, "QA phase must --resume when transcript exists")
+	assert.Equal(t, sid, opts.SessionID)
 }
 
 // openTestStore opens a temp-file SQLite store for use in runner tests.
