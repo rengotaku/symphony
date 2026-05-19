@@ -264,7 +264,10 @@ function GroupedEventRow({ item }: { item: GroupedEventItem }) {
       {expanded && (
         <ol className="divide-y border-t" aria-label="展開されたイベント一覧">
           {events.map((ev) => (
-            <li key={ev.id} className="flex items-baseline justify-between gap-3 px-3 py-2">
+            <li
+              key={ev.id}
+              className="flex items-baseline justify-between gap-3 px-3 py-2"
+            >
               <span className="font-mono text-xs text-muted-foreground">#{ev.id}</span>
               <span className="text-xs text-muted-foreground" title={ev.at}>
                 {formatAbsoluteTime(ev.at)}

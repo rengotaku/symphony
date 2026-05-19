@@ -111,7 +111,9 @@ describe("IssueDetailPage", () => {
       renderPage("/issues/rengotaku/symphony/165");
 
       expect(await screen.findByText("× 3")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /bot\.tasks\.skip/i })).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /bot\.tasks\.skip/i })
+      ).toBeInTheDocument();
       expect(screen.queryByLabelText("展開されたイベント一覧")).not.toBeInTheDocument();
     });
 
