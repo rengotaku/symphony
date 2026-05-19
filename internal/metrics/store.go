@@ -247,6 +247,7 @@ type ThreadSummary struct {
 	TotalInputTokens  int64
 	TotalOutputTokens int64
 	LastActionAt      string // MAX(bot_events.at) or updated_at when no events
+	PRNumber          int
 }
 
 // Store は SQLite ラッパー。
@@ -412,7 +413,8 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 	             t.updated_at, t.session_id,
 	             COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
 	             COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens,
-	             MAX(COALESCE(e.at, t.updated_at))       AS last_action_at
+	             MAX(COALESCE(e.at, t.updated_at))       AS last_action_at,
+	             t.pr_number
 	      FROM bot_threads t
 	      LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
 	      LEFT JOIN bot_events e ON e.thread_key = t.thread_key
@@ -432,7 +434,8 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 	for rows.Next() {
 		var t ThreadSummary
 		if scanErr := rows.Scan(&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
-			&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens, &t.LastActionAt); scanErr != nil {
+			&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens, &t.LastActionAt,
+			&t.PRNumber); scanErr != nil {
 			return nil, fmt.Errorf("scan bot_threads: %w", scanErr)
 		}
 		out = append(out, t)
@@ -451,7 +454,8 @@ func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadS
 	                  t.updated_at, t.session_id,
 	                  COALESCE(SUM(q.total_input_tokens), 0)  AS total_input_tokens,
 	                  COALESCE(SUM(q.total_output_tokens), 0) AS total_output_tokens,
-	                  MAX(COALESCE(e.at, t.updated_at))       AS last_action_at
+	                  MAX(COALESCE(e.at, t.updated_at))       AS last_action_at,
+	                  t.pr_number
 	           FROM bot_threads t
 	           LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
 	           LEFT JOIN bot_events e ON e.thread_key = t.thread_key
@@ -461,6 +465,7 @@ func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadS
 	err := s.db.QueryRowContext(ctx, q, threadKey).Scan(
 		&t.ThreadKey, &t.LastSeenStatus, &t.WorktreePath, &t.LastResponseAt,
 		&t.UpdatedAt, &t.SessionID, &t.TotalInputTokens, &t.TotalOutputTokens, &t.LastActionAt,
+		&t.PRNumber,
 	)
 	if err == sql.ErrNoRows {
 		return ThreadSummary{}, false, nil

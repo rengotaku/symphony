@@ -41,6 +41,35 @@ describe("IssueDetailPage", () => {
     expect(screen.getByText("bot.dispatch.received")).toBeInTheDocument();
   });
 
+  describe("PullRequestSection", () => {
+    it("shows PR number and link when pr_number > 0", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+
+      // mockIssues[0] has pr_number=42 and pr_url=".../pull/42"
+      const link = await screen.findByRole("link", { name: /#42/ });
+      expect(link).toBeInTheDocument();
+      expect(link).toHaveAttribute(
+        "href",
+        "https://github.com/rengotaku/symphony/pull/42"
+      );
+    });
+
+    it("shows 'PR 未作成' when pr_number is 0", async () => {
+      server.use(
+        http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, () =>
+          HttpResponse.json({
+            ...mockIssueDetail,
+            summary: { ...mockIssueDetail.summary, pr_number: 0, pr_url: "" },
+          })
+        )
+      );
+      renderPage("/issues/rengotaku/symphony/165");
+
+      expect(await screen.findByText("PR 未作成")).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /#\d+/ })).toBeNull();
+    });
+  });
+
   it("shows the 404 error UI when the issue is not tracked", async () => {
     server.use(
       http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, () =>

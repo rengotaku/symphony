@@ -207,6 +207,74 @@ func TestIssuesAPI_Detail_RejectsInvalidNumber(t *testing.T) {
 	}
 }
 
+// TestIssuesAPI_List_ExposePRNumber verifies that pr_number and the
+// backend-assembled pr_url are included in the list response, so the
+// SPA never has to construct the URL itself.
+func TestIssuesAPI_List_ExposePRNumber(t *testing.T) {
+	store := &fakeIssuesStore{
+		summaries: []metrics.ThreadSummary{
+			{ThreadKey: "owner/repo#7", PRNumber: 42},
+			{ThreadKey: "owner/repo#8", PRNumber: 0},
+		},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data []IssueSummary `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Len(t, body.Data, 2)
+
+	withPR := body.Data[0]
+	assert.Equal(t, 42, withPR.PRNumber)
+	assert.Equal(t, "https://github.com/owner/repo/pull/42", withPR.PRURL)
+
+	noPR := body.Data[1]
+	assert.Equal(t, 0, noPR.PRNumber)
+	assert.Equal(t, "", noPR.PRURL)
+}
+
+// TestIssuesAPI_Detail_ExposePRNumber verifies that pr_number and pr_url
+// are included in the detail response for both the PR-created and
+// PR-not-yet-created cases.
+func TestIssuesAPI_Detail_ExposePRNumber(t *testing.T) {
+	cases := []struct {
+		name     string
+		prNumber int
+		wantURL  string
+	}{
+		{"pr created", 99, "https://github.com/owner/repo/pull/99"},
+		{"no pr yet", 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "owner/repo#5"
+			store := &fakeIssuesStore{
+				threads: map[string]metrics.ThreadSummary{
+					key: {ThreadKey: key, PRNumber: tc.prNumber},
+				},
+				events: map[string][]metrics.BotEvent{},
+			}
+			h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+
+			req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/5", http.NoBody)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+			var detail IssueDetail
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+			assert.Equal(t, tc.prNumber, detail.Summary.PRNumber)
+			assert.Equal(t, tc.wantURL, detail.Summary.PRURL)
+		})
+	}
+}
+
 // TestParseIssueThreadKey covers the small parser inline — the API
 // silently drops malformed rows from list, but the unit test pins the
 // exact accept/reject set so future edits do not loosen the contract.
