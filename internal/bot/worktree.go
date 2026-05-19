@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/sysevent"
 	"symphony/internal/worktree"
 )
 
@@ -106,6 +107,9 @@ type WorktreeManager struct {
 	// events persists worktree-related timeline events for the Issues UI.
 	// Optional — nil disables persistence (slog still fires).
 	events *EventRecorder
+
+	// sysev records worktree lifecycle events to sys_events. nil is a no-op.
+	sysev *sysevent.Recorder
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -189,6 +193,13 @@ func (m *WorktreeManager) WithOrphanClock(fn func() time.Time) *WorktreeManager 
 // the manager only emits slog events; nothing is written to SQLite.
 func (m *WorktreeManager) WithEventRecorder(r *EventRecorder) *WorktreeManager {
 	m.events = r
+	return m
+}
+
+// WithSysEventRecorder wires the sysevent recorder for worktree lifecycle
+// events. When unset (or nil), sys_events recording is skipped.
+func (m *WorktreeManager) WithSysEventRecorder(r *sysevent.Recorder) *WorktreeManager {
+	m.sysev = r
 	return m
 }
 
@@ -308,11 +319,15 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			return "", fmt.Errorf("worktree ensure clone: %w", ensureErr)
 		}
 		issueURL := buildIssueURL(key)
+		addTarget := int64(key.Number)
+		sysevAddEnd := m.sysev.Start(ctx, "worktree.AddIssueWorktree", sysevent.ScopeIssue,
+			key.NameWithOwner, &addTarget, nil)
 		p, _, addErr := m.addWorktree(ctx, worktree.AddOptions{
 			IssueURL:     issueURL,
 			WorkspaceDir: m.workspaceDir,
 			Token:        token,
 		})
+		sysevAddEnd(addErr)
 		if addErr != nil {
 			return "", fmt.Errorf("worktree create: %w", addErr)
 		}

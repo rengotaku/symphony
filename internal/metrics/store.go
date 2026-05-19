@@ -105,6 +105,24 @@ CREATE TABLE IF NOT EXISTS bot_sync_proposals (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS sys_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    op TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    op_id TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    target_repo TEXT NOT NULL DEFAULT '',
+    target_number INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    level TEXT NOT NULL DEFAULT 'INFO',
+    error TEXT NOT NULL DEFAULT '',
+    attrs TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_sys_events_ts ON sys_events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_sys_events_target ON sys_events(target_repo, target_number, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_sys_events_op ON sys_events(op, ts DESC);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column
@@ -233,6 +251,49 @@ type BotEvent struct {
 // are truncated; the UI can still resolve the full content via the
 // captured comment_id (= GitHub comment URL).
 const BotEventBodyMaxBytes = 4096
+
+// SysEventInsert is the input shape for a single sys_events row.
+type SysEventInsert struct {
+	Op           string
+	Phase        string
+	OpID         string
+	Scope        string
+	TargetRepo   string
+	TargetNumber *int64
+	DurationMs   int64
+	Level        string
+	Error        string
+	Attrs        string // JSON, defaults to "{}"
+}
+
+// SysEvent is one sys_events row as returned by ListSysEvents.
+type SysEvent struct {
+	ID           int64
+	Ts           string
+	Op           string
+	Phase        string
+	OpID         string
+	Scope        string
+	TargetRepo   string
+	TargetNumber *int64
+	DurationMs   int64
+	Level        string
+	Error        string
+	Attrs        string
+}
+
+// SysEventsFilter holds query parameters for the /api/sys-events endpoint.
+type SysEventsFilter struct {
+	Since        string // RFC3339 inclusive lower bound
+	Until        string // RFC3339 exclusive upper bound
+	Op           string
+	Scope        string
+	TargetRepo   string
+	TargetNumber *int64
+	Level        string
+	Limit        int
+	Offset       int
+}
 
 // ThreadSummary is one row of GET /api/issues — the per-thread snapshot
 // the UI lists. All fields come from bot_threads except the worktree
@@ -644,6 +705,122 @@ func (s *Store) ItemIDForIssueNumber(ctx context.Context, issueNumber string) (s
 		return "", err
 	}
 	return itemID, nil
+}
+
+// InsertSysEvent appends one row to sys_events. Ts is set by SQL default when empty.
+// Attrs defaults to "{}" when empty.
+func (s *Store) InsertSysEvent(ctx context.Context, ev SysEventInsert) error {
+	attrs := ev.Attrs
+	if attrs == "" {
+		attrs = "{}"
+	}
+	const q = `INSERT INTO sys_events
+	    (op, phase, op_id, scope, target_repo, target_number, duration_ms, level, error, attrs)
+	    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q,
+		ev.Op, ev.Phase, ev.OpID, ev.Scope, ev.TargetRepo, ev.TargetNumber,
+		ev.DurationMs, ev.Level, ev.Error, attrs,
+	)
+	if err != nil {
+		return fmt.Errorf("insert sys_events: %w", err)
+	}
+	return nil
+}
+
+// MarkAbandonedSysEvents sets phase='abandoned' on any sys_events rows that
+// are still in phase='start' — i.e., orphaned by a daemon restart before
+// their end() callback fired. Called once at daemon startup.
+func (s *Store) MarkAbandonedSysEvents(ctx context.Context) (int64, error) {
+	const q = `UPDATE sys_events SET phase = 'abandoned' WHERE phase = 'start'`
+	res, err := s.db.ExecContext(ctx, q)
+	if err != nil {
+		return 0, fmt.Errorf("mark abandoned sys_events: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// ListSysEvents returns rows matching f ordered by ts DESC, id DESC.
+func (s *Store) ListSysEvents(ctx context.Context, f SysEventsFilter) ([]SysEvent, error) {
+	where, args := sysEventsWhere(f)
+	q := `SELECT id, ts, op, phase, op_id, scope, target_repo, target_number,
+	             duration_ms, level, error, attrs
+	      FROM sys_events` + where + ` ORDER BY ts DESC, id DESC`
+	if f.Limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, f.Limit)
+		if f.Offset > 0 {
+			q += " OFFSET ?"
+			args = append(args, f.Offset)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list sys_events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []SysEvent
+	for rows.Next() {
+		var e SysEvent
+		if scanErr := rows.Scan(
+			&e.ID, &e.Ts, &e.Op, &e.Phase, &e.OpID, &e.Scope,
+			&e.TargetRepo, &e.TargetNumber, &e.DurationMs, &e.Level, &e.Error, &e.Attrs,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan sys_events: %w", scanErr)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// CountSysEvents returns the total row count matching f (ignoring Limit/Offset).
+func (s *Store) CountSysEvents(ctx context.Context, f SysEventsFilter) (int64, error) {
+	cf := f
+	cf.Limit = 0
+	cf.Offset = 0
+	where, args := sysEventsWhere(cf)
+	q := `SELECT COUNT(*) FROM sys_events` + where
+	var n int64
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count sys_events: %w", err)
+	}
+	return n, nil
+}
+
+func sysEventsWhere(f SysEventsFilter) (where string, args []any) {
+	var clauses []string
+	if f.Since != "" {
+		clauses = append(clauses, "ts >= ?")
+		args = append(args, f.Since)
+	}
+	if f.Until != "" {
+		clauses = append(clauses, "ts < ?")
+		args = append(args, f.Until)
+	}
+	if f.Op != "" {
+		clauses = append(clauses, "op = ?")
+		args = append(args, f.Op)
+	}
+	if f.Scope != "" {
+		clauses = append(clauses, "scope = ?")
+		args = append(args, f.Scope)
+	}
+	if f.TargetRepo != "" {
+		clauses = append(clauses, "target_repo = ?")
+		args = append(args, f.TargetRepo)
+	}
+	if f.TargetNumber != nil {
+		clauses = append(clauses, "target_number = ?")
+		args = append(args, *f.TargetNumber)
+	}
+	if f.Level != "" {
+		clauses = append(clauses, "level = ?")
+		args = append(args, f.Level)
+	}
+	if len(clauses) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(clauses, " AND "), args
 }
 
 // HasFirstThingRun reports whether a first_thing verification run has already

@@ -11,6 +11,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/runner"
+	"symphony/internal/sysevent"
 )
 
 // SessionResolver assigns a stable session_id to a thread and reports
@@ -135,6 +136,8 @@ type Dispatcher struct {
 	// #159: optional command runners for sync and tasks.
 	syncRunner         *SyncRunner
 	tasksCommandRunner *TasksRunner
+	// #169: sysevent lifecycle recorder.
+	sysev *sysevent.Recorder
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -183,6 +186,8 @@ type DispatcherDeps struct {
 	// #159: optional — sync and tasks command runners.
 	SyncRunner         *SyncRunner
 	TasksCommandRunner *TasksRunner
+	// #169: optional — sysevent lifecycle recorder.
+	SysEventRecorder *sysevent.Recorder
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -212,6 +217,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		events:             deps.Events,
 		syncRunner:         deps.SyncRunner,
 		tasksCommandRunner: deps.TasksCommandRunner,
+		sysev:              deps.SysEventRecorder,
 	}
 }
 
@@ -437,6 +443,9 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		}
 	}
 
+	runnerTarget := int64(ev.Thread.Number)
+	sysevRunnerEnd := d.sysev.Start(ctx, "runner.Run", sysevent.ScopeIssue,
+		ev.Thread.NameWithOwner, &runnerTarget, nil)
 	out, err := d.runner.Run(ctx, BotRunInput{
 		Thread:             ev.Thread,
 		WorktreePath:       worktreePath,
@@ -447,6 +456,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		ModelAlias:         ev.ModelAlias,
 		AppendSystemPrompt: appendSystemPrompt,
 	})
+	sysevRunnerEnd(err)
 	if err != nil {
 		switch {
 		case errors.Is(err, runner.ErrClaudeAuth401):
@@ -624,7 +634,12 @@ func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source Thre
 			return rp.PostReviewReply(ctx, source, ev.CommentID, body)
 		}
 	}
-	return d.poster.Post(ctx, source, body)
+	target := int64(source.Number)
+	sysevEnd := d.sysev.Start(ctx, "issues.PostComment", sysevent.ScopeIssue,
+		source.NameWithOwner, &target, nil)
+	postErr := d.poster.Post(ctx, source, body)
+	sysevEnd(postErr)
+	return postErr
 }
 
 // threadMutex returns the per-thread *sync.Mutex for the given key,

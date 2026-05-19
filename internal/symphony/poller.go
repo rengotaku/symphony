@@ -13,6 +13,7 @@ import (
 	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
 	"symphony/internal/runner/retry"
+	"symphony/internal/sysevent"
 )
 
 // ProjectClient abstracts GitHub Projects v2 operations for testability.
@@ -40,6 +41,7 @@ type Poller struct {
 	scheduler      *retry.Scheduler // nil means retry polling is disabled
 	events         EventLogger      // nil means do not persist transitions
 	rateLimitState *ratelimit.State // nil means no rate-limit suppression
+	sysev          *sysevent.Recorder
 }
 
 func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config) *Poller {
@@ -71,6 +73,12 @@ func (p *Poller) WithEventLogger(e EventLogger) *Poller {
 // in-flight runners are left to complete.
 func (p *Poller) WithRateLimitState(s *ratelimit.State) *Poller {
 	p.rateLimitState = s
+	return p
+}
+
+// WithSysEventRecorder wires the sysevent recorder for poller lifecycle events.
+func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
+	p.sysev = r
 	return p
 }
 
@@ -132,7 +140,9 @@ func (p *Poller) poll(ctx context.Context) error {
 		}
 	}
 
+	sysevFetchEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
 	items, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusReady)
+	sysevFetchEnd(err)
 	if err != nil {
 		return fmt.Errorf("fetch ready items: %w", err)
 	}
@@ -148,9 +158,14 @@ func (p *Poller) poll(ctx context.Context) error {
 
 		slog.InfoContext(ctx, "dispatching item", "id", item.ID, "title", item.Title, "url", item.URL)
 
-		if err := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusInProgress); err != nil {
+		itemNum := int64(item.Number)
+		sysevUpdEnd := p.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
+			item.NameWithOwner, &itemNum, nil)
+		updErr := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusInProgress)
+		sysevUpdEnd(updErr)
+		if updErr != nil {
 			p.state.Release(item.ID)
-			slog.ErrorContext(ctx, "failed to update status to in-progress", "item", item.ID, "error", err)
+			slog.ErrorContext(ctx, "failed to update status to in-progress", "item", item.ID, "error", updErr)
 			continue
 		}
 		p.recordTransition(ctx, item, config.StatusReady, config.StatusInProgress)
@@ -164,7 +179,9 @@ func (p *Poller) poll(ctx context.Context) error {
 
 // processFailedForRetry fetches Failed items and transitions eligible ones to Ready.
 func (p *Poller) processFailedForRetry(ctx context.Context) error {
+	sysevFailedEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
 	failedItems, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusFailed)
+	sysevFailedEnd(err)
 	if err != nil {
 		return fmt.Errorf("fetch failed items: %w", err)
 	}
@@ -187,7 +204,12 @@ func (p *Poller) processFailedForRetry(ctx context.Context) error {
 		}
 		slog.InfoContext(ctx, "re-queuing failed item for auto retry",
 			"item", item.ID, "cause", decision.PrevCause, "nextAttempt", decision.NextAttempt)
-		if updateErr := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusReady); updateErr != nil {
+		requeueNum := int64(item.Number)
+		sysevRequeueEnd := p.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
+			item.NameWithOwner, &requeueNum, nil)
+		updateErr := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusReady)
+		sysevRequeueEnd(updateErr)
+		if updateErr != nil {
 			slog.ErrorContext(ctx, "failed to re-queue item", "item", item.ID, "error", updateErr)
 			continue
 		}
@@ -220,9 +242,14 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	runItemNum := int64(item.Number)
 	if runErr != nil {
 		slog.ErrorContext(ctx, "runner failed", "item", item.ID, "error", runErr)
-		if updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusFailed); updateErr != nil {
+		sysevFailEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
+			item.NameWithOwner, &runItemNum, nil)
+		updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusFailed)
+		sysevFailEnd(updateErr)
+		if updateErr != nil {
 			slog.ErrorContext(ctx, "failed to update status to failed", "item", item.ID, "error", updateErr)
 			return
 		}
@@ -230,7 +257,11 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 		return
 	}
 
-	if updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusInReview); updateErr != nil {
+	sysevReviewEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
+		item.NameWithOwner, &runItemNum, nil)
+	updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusInReview)
+	sysevReviewEnd(updateErr)
+	if updateErr != nil {
 		slog.ErrorContext(ctx, "failed to update status to in-review", "item", item.ID, "error", updateErr)
 	} else {
 		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusInReview)

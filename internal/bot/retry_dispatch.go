@@ -8,6 +8,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/runner/retry"
+	"symphony/internal/sysevent"
 )
 
 // RetryStore wraps the metrics store methods the retry handler needs.
@@ -108,9 +109,14 @@ func (d *Dispatcher) handleRetry(ctx context.Context, ev MentionEvent) error {
 	// Accepted: 👀 reaction first so the user gets immediate feedback.
 	d.tryReact(ctx, ev)
 
-	if err := d.statusFlipper.FlipStatus(ctx, itemID, config.StatusReady); err != nil {
-		d.postFallback(ctx, ev, "retry: status flip", err)
-		return fmt.Errorf("retry status flip %s: %w", itemID, err)
+	flipTarget := int64(ev.Thread.Number)
+	sysevFlipEnd := d.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
+		ev.Thread.NameWithOwner, &flipTarget, nil)
+	flipErr := d.statusFlipper.FlipStatus(ctx, itemID, config.StatusReady)
+	sysevFlipEnd(flipErr)
+	if flipErr != nil {
+		d.postFallback(ctx, ev, "retry: status flip", flipErr)
+		return fmt.Errorf("retry status flip %s: %w", itemID, flipErr)
 	}
 
 	// Record the turn to advance the cooldown cursor for subsequent retries.
