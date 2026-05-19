@@ -445,35 +445,6 @@ func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
 	}
 }
 
-// partitionTasks splits items into Tasks items and all others.
-func partitionTasks(items []Item, tasksID string) (tasks, others []Item) {
-	for _, it := range items {
-		if it.StatusOptionID == tasksID {
-			tasks = append(tasks, it)
-		} else {
-			others = append(others, it)
-		}
-	}
-	return tasks, others
-}
-
-// processTasksItems dispatches Tasks breakdown runs for each item in Tasks
-// status. Errors are logged at warn level so one failing item does not block
-// the rest.
-func (p *Poller) processTasksItems(ctx context.Context, items []Item) {
-	if p.tasksDispatcher == nil || len(items) == 0 {
-		return
-	}
-	for _, it := range items {
-		slog.InfoContext(ctx, "bot poller: dispatching tasks breakdown",
-			"thread", it.Thread.String(), "item", it.ProjectItemID)
-		if err := p.tasksDispatcher.Dispatch(ctx, it); err != nil {
-			slog.WarnContext(ctx, "bot poller: tasks dispatch failed",
-				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
-		}
-	}
-}
-
 // recordNonTasksStatus calls RecordStatus for every item NOT in Tasks status
 // so the Tasks runner can detect Discussion → Tasks re-entry on the next tick.
 // Errors are logged at warn level to avoid blocking comment polling.

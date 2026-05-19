@@ -192,19 +192,19 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 		status = "error"
 	}
 	_ = r.metricsStore.Insert(ctx, metrics.Row{
-		ItemID:      item.ProjectItemID,
-		IssueURL:    issueURL,
-		Repo:        item.Thread.NameWithOwner,
-		IssueKind:   "ready_flip",
-		Model:       resolvedModel,
-		InputTokens: res.InputTokens,
+		ItemID:       item.ProjectItemID,
+		IssueURL:     issueURL,
+		Repo:         item.Thread.NameWithOwner,
+		IssueKind:    "ready_flip",
+		Model:        resolvedModel,
+		InputTokens:  res.InputTokens,
 		OutputTokens: res.OutputTokens,
-		DurationSec: int64(finishedAt.Sub(startedAt).Seconds()),
-		ExitCode:    res.ExitCode,
-		Status:      status,
-		StartedAt:   startedAt.Format(time.RFC3339),
-		FinishedAt:  finishedAt.Format(time.RFC3339),
-		Attempt:     1,
+		DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
+		ExitCode:     res.ExitCode,
+		Status:       status,
+		StartedAt:    startedAt.Format(time.RFC3339),
+		FinishedAt:   finishedAt.Format(time.RFC3339),
+		Attempt:      1,
 	})
 
 	if runErr != nil {

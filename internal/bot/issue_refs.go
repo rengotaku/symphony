@@ -93,7 +93,7 @@ func UpsertTasksLink(body string, commentID int64, generatedAt time.Time, model 
 
 // UpsertTasksSection replaces or appends the ## Tasks section in body,
 // pointing to the given commentID on the issue.
-func UpsertTasksSection(body string, owner, repo string, issueNumber int, commentID int64) string {
+func UpsertTasksSection(body, owner, repo string, issueNumber int, commentID int64) string {
 	commentURL := fmt.Sprintf("https://github.com/%s/%s/issues/%d#issuecomment-%d",
 		owner, repo, issueNumber, commentID)
 	section := fmt.Sprintf("## Tasks\n[Tasks コメント](%s)", commentURL)
@@ -126,7 +126,7 @@ type ghIssueBodyPayload struct {
 
 // FetchIssueWithETag retrieves the current body of a GitHub issue and the
 // ETag for optimistic-concurrency PATCH calls.
-func FetchIssueWithETag(ctx context.Context, hc *http.Client, owner, repo string, number int) (body string, etag string, err error) {
+func FetchIssueWithETag(ctx context.Context, hc *http.Client, owner, repo string, number int) (body, etag string, err error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {

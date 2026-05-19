@@ -18,14 +18,14 @@ import (
 
 // fakeSyncStore implements SyncStore for tests.
 type fakeSyncStore struct {
-	proposalID string
-	commentID  int64
-	points     []SyncPoint
-	setErr     error
+	proposalID  string
+	commentID   int64
+	points      []SyncPoint
+	setErr      error
 	clearCalled bool
 }
 
-func (f *fakeSyncStore) GetSyncProposal(_ context.Context, _ ThreadKey) (string, int64, []SyncPoint, error) {
+func (f *fakeSyncStore) GetSyncProposal(_ context.Context, _ ThreadKey) (proposalID string, commentID int64, points []SyncPoint, err error) {
 	return f.proposalID, f.commentID, f.points, nil
 }
 
@@ -166,8 +166,8 @@ func TestPartialApproval(t *testing.T) {
 	}
 
 	ev := MentionEvent{
-		Thread:  syncTestThread(),
-		Body:    "@symphony:opus sync approve 1,3",
+		Thread:   syncTestThread(),
+		Body:     "@symphony:opus sync approve 1,3",
 		SlashCmd: "sync",
 	}
 
@@ -226,8 +226,8 @@ func TestSyncEditConflict(t *testing.T) {
 	}
 
 	ev := MentionEvent{
-		Thread:  syncTestThread(),
-		Body:    "@symphony:opus sync approve all",
+		Thread:   syncTestThread(),
+		Body:     "@symphony:opus sync approve all",
 		SlashCmd: "sync",
 	}
 

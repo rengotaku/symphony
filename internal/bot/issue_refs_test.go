@@ -40,7 +40,7 @@ func TestUpsertTasksLink_AppendsWhenAbsent(t *testing.T) {
 	// Only one marker.
 	count := 0
 	for _, line := range splitLines(result) {
-		if len(line) > 0 && line[0] == '<' {
+		if line != "" && line[0] == '<' {
 			count++
 		}
 	}

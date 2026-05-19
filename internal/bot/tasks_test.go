@@ -353,8 +353,8 @@ func TestTasksWarningOnUnsynced(t *testing.T) {
 
 	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
 	ev := MentionEvent{
-		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 20},
-		Body:    "@symphony:opus tasks",
+		Thread:   ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:     "@symphony:opus tasks",
 		SlashCmd: "tasks",
 	}
 
@@ -382,7 +382,9 @@ func TestTasksForceFlag(t *testing.T) {
 			case http.MethodGet:
 				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
 			case http.MethodPatch:
-				var p struct{ Body string `json:"body"` }
+				var p struct {
+					Body string `json:"body"`
+				}
 				_ = json.NewDecoder(r.Body).Decode(&p)
 				_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: p.Body})
 			}
@@ -418,8 +420,8 @@ func TestTasksForceFlag(t *testing.T) {
 
 	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
 	ev := MentionEvent{
-		Thread:  ThreadKey{NameWithOwner: "owner/repo", Number: 20},
-		Body:    "@symphony:opus tasks --force",
+		Thread:   ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:     "@symphony:opus tasks --force",
 		SlashCmd: "tasks",
 	}
 
@@ -444,7 +446,9 @@ func TestTasksLinkMarkerUpsert(t *testing.T) {
 			case http.MethodGet:
 				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: mu.body})
 			case http.MethodPatch:
-				var p struct{ Body string `json:"body"` }
+				var p struct {
+					Body string `json:"body"`
+				}
 				_ = json.NewDecoder(r.Body).Decode(&p)
 				mu.body = p.Body
 				_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: p.Body})
@@ -513,7 +517,9 @@ func TestTasksFromBodyOnly(t *testing.T) {
 			case http.MethodGet:
 				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
 			case http.MethodPatch:
-				var p struct{ Body string `json:"body"` }
+				var p struct {
+					Body string `json:"body"`
+				}
 				_ = json.NewDecoder(r.Body).Decode(&p)
 				_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: p.Body})
 			}

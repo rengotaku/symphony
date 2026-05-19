@@ -20,9 +20,6 @@ import (
 	"symphony/internal/runner"
 )
 
-// syncKind is the issue_kind stored in metrics for sync runs.
-const syncKind = "sync"
-
 // SyncRunner handles the @symphony:opus sync command — it generates a proposal
 // from the current issue discussion and applies approved changes to the issue body.
 type SyncRunner struct {
@@ -124,7 +121,7 @@ func (r *SyncRunner) Handle(ctx context.Context, ev MentionEvent) error {
 //   - approveNums=[1,3], isRejectAll=false, ok=true for "approve 1,3"
 //   - approveNums=nil, isRejectAll=true, ok=true for "reject all"
 //   - ok=false for non-matching bodies
-func ParseApprovalCommand(body string, aliases []string, validModelAliases []string) (approveNums []int, isRejectAll bool, ok bool) {
+func ParseApprovalCommand(body string, aliases, validModelAliases []string) (approveNums []int, isRejectAll, ok bool) {
 	stripped := strings.TrimSpace(body)
 	// Must be a single line.
 	if strings.Contains(stripped, "\n") {
@@ -364,13 +361,6 @@ func formatSyncProposal(ev MentionEvent, points []SyncPoint, aliases, models []s
 	fmt.Fprintf(&sb, "- 全却下: `%s reject all`\n", prefix)
 
 	return sb.String()
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 // applyApproval applies approved sync points to the issue body.
