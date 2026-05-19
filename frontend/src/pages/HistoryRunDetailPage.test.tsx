@@ -11,11 +11,11 @@ import { HistoryRunDetailPage } from "./HistoryRunDetailPage";
 
 const API_BASE = "http://localhost:8080";
 
-function renderPage(id = "PVTI_old-1778000000") {
+function renderPage(id = "PVTI_old-1778000000", searchParams = "") {
   const queryClient = createTestQueryClient();
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[`/runs/history/${id}`]}>
+      <MemoryRouter initialEntries={[`/runs/history/${id}${searchParams}`]}>
         <Routes>
           <Route path="/runs/history/:id" element={<HistoryRunDetailPage />} />
         </Routes>
@@ -25,42 +25,35 @@ function renderPage(id = "PVTI_old-1778000000") {
 }
 
 describe("HistoryRunDetailPage", () => {
-  it("renders Log tab in raw mode without a toggle button", async () => {
+  it("events tab is the default (no raw-log shown on initial render)", async () => {
     server.use(
       http.get(`${API_BASE}/api/runs/history/:id/log`, () =>
         HttpResponse.text("[bot] stderr line\n")
-      )
+      ),
+      http.get(`${API_BASE}/api/runs/history/:id/events`, () => HttpResponse.text(""))
     );
     renderPage();
+    await screen.findByText(/events.jsonl がありません/);
+    expect(screen.queryByTestId("raw-log")).not.toBeInTheDocument();
+  });
+
+  it("renders Raw tab in raw mode without a toggle button", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs/history/:id/log`, () =>
+        HttpResponse.text("[bot] stderr line\n")
+      ),
+      http.get(`${API_BASE}/api/runs/history/:id/events`, () => HttpResponse.text(""))
+    );
+    renderPage();
+    const rawTab = await screen.findByRole("button", { name: "Raw" });
+    await userEvent.click(rawTab);
     expect(await screen.findByTestId("raw-log")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /Raw 表示|整形表示/ })
     ).not.toBeInTheDocument();
   });
 
-  it("Events tab toggle switches between parsed and raw views", async () => {
-    server.use(
-      http.get(`${API_BASE}/api/runs/history/:id/log`, () => HttpResponse.text("")),
-      http.get(`${API_BASE}/api/runs/history/:id/events`, () =>
-        HttpResponse.text(
-          JSON.stringify({
-            ts: "2026-05-16T11:58:03Z",
-            hook: "PreToolUse",
-            data: { tool_name: "Read" },
-          }) + "\n"
-        )
-      )
-    );
-    renderPage();
-    const eventsTab = await screen.findByRole("button", { name: /Events/ });
-    await userEvent.click(eventsTab);
-    await screen.findByRole("button", { name: /Raw 表示/ });
-    const toggleBtn = screen.getByRole("button", { name: /Raw 表示/ });
-    await userEvent.click(toggleBtn);
-    expect(screen.getByTestId("raw-log")).toBeInTheDocument();
-  });
-
-  it("switches to events tab and fetches events.jsonl", async () => {
+  it("events tab is the default and fetches events.jsonl on initial render", async () => {
     let calledEvents = false;
     server.use(
       http.get(`${API_BASE}/api/runs/history/:id/log`, () =>
@@ -74,9 +67,6 @@ describe("HistoryRunDetailPage", () => {
       })
     );
     renderPage();
-    await screen.findByTestId("raw-log");
-    const eventsTab = screen.getByRole("button", { name: /Events/ });
-    await userEvent.click(eventsTab);
     await waitFor(() => expect(calledEvents).toBe(true));
   });
 
@@ -89,7 +79,9 @@ describe("HistoryRunDetailPage", () => {
         )
       )
     );
-    renderPage();
+    // Render on Raw tab so the log panel (and its 404) is visible;
+    // eventsQuery is disabled when tab=raw, so no events mock needed.
+    renderPage("PVTI_old-1778000000", "?tab=raw");
     expect(await screen.findByText(/Not found/i)).toBeInTheDocument();
   });
 
@@ -111,8 +103,7 @@ describe("HistoryRunDetailPage", () => {
       )
     );
     renderPage();
-    const eventsTab = await screen.findByRole("button", { name: /Events/ });
-    await userEvent.click(eventsTab);
+    // Events is the default tab — no click needed
     await waitFor(() => {
       expect(screen.getByTestId("event-timeline")).toBeInTheDocument();
     });
@@ -128,8 +119,7 @@ describe("HistoryRunDetailPage", () => {
       http.get(`${API_BASE}/api/runs/history/:id/events`, () => HttpResponse.text(""))
     );
     renderPage();
-    const eventsTab = await screen.findByRole("button", { name: /Events/ });
-    await userEvent.click(eventsTab);
+    // Events is the default tab — no click needed
     await waitFor(() =>
       expect(screen.getByText(/events.jsonl がありません/)).toBeInTheDocument()
     );
