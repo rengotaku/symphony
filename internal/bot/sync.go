@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,25 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/runner"
 )
+
+//go:embed sync_prompt.md
+var syncPromptTemplate string
+
+// BuildSyncPrompt constructs the Claude prompt for a sync proposal generation run.
+// The prompt prepends the instruction template so Claude knows the required output
+// format and rules before seeing the issue body and discussion comments.
+func BuildSyncPrompt(issueBody string, humanComments []ghIssueComment) string {
+	var sb strings.Builder
+	sb.WriteString(syncPromptTemplate)
+	sb.WriteString("\n\n---\n\n")
+	sb.WriteString("# Issue 本文\n\n")
+	sb.WriteString(issueBody)
+	sb.WriteString("\n\n# 最近のコメント\n\n")
+	for _, c := range humanComments {
+		fmt.Fprintf(&sb, "## コメント %d (%s)\n\n%s\n\n", c.ID, c.CreatedAt.Format(time.RFC3339), c.Body)
+	}
+	return sb.String()
+}
 
 // SyncRunner handles the @symphony:opus sync command — it generates a proposal
 // from the current issue discussion and applies approved changes to the issue body.
@@ -202,23 +222,29 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 	comments, err := FetchIssueCommentsSince(ctx, r.hc, owner, repo, ev.Thread.Number, since)
 	if err != nil {
 		slog.WarnContext(ctx, "sync: comments fetch failed", "thread", ev.Thread.String(), "error", err)
-		// Continue with empty comments list.
 		comments = nil
 	}
 
-	// Build context for Claude.
-	var sb strings.Builder
-	sb.WriteString("# Issue 本文\n\n")
-	sb.WriteString(issueBody)
-	sb.WriteString("\n\n# 最近のコメント\n\n")
+	// Filter bot comments.
+	var humanComments []ghIssueComment
 	for _, c := range comments {
 		if c.User != nil && (c.User.Type == "Bot" || strings.HasSuffix(c.User.Login, "[bot]")) {
-			continue // skip bot comments
+			continue
 		}
-		fmt.Fprintf(&sb, "## コメント %d (%s)\n\n%s\n\n", c.ID, c.CreatedAt.Format(time.RFC3339), c.Body)
+		humanComments = append(humanComments, c)
 	}
 
-	prompt := sb.String()
+	// Early return when no human comments since checkpoint (decision 5).
+	if len(humanComments) == 0 {
+		return r.poster.Post(ctx, ev.Thread, "checkpoint 以降の議論コメントがありません。コメントが増えてから再度 sync を実行してください。")
+	}
+
+	// Check for existing pending proposal before overwriting (decision 3).
+	_, prevCommentID, prevPoints, _ := r.store.GetSyncProposal(ctx, ev.Thread)
+	hasPending := len(prevPoints) > 0
+
+	// Build prompt with instruction template prepended.
+	prompt := BuildSyncPrompt(issueBody, humanComments)
 
 	// Run Claude.
 	workDir := filepath.Join(r.home, ".config", "symphony", "sync", safeFilename(ev.Thread.String()))
@@ -244,8 +270,15 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 	_ = os.MkdirAll(r.logDir, 0o700)
 
 	const syncModelAlias = "opus"
+	resolvedModel := runner.ResolveModel(r.cfg, syncModelAlias)
 
 	slog.InfoContext(ctx, "sync: running proposal generation", "thread", ev.Thread.String())
+
+	// Post progress comment before launching Claude (mirrors first_thing.go:295 pattern).
+	progressMsg := fmt.Sprintf("🔄 Sync 提案生成を開始しました (model: %s)。完了までしばらくお待ちください。", resolvedModel)
+	if progressErr := r.poster.Post(ctx, ev.Thread, progressMsg); progressErr != nil {
+		slog.WarnContext(ctx, "sync: progress comment post failed", "thread", ev.Thread.String(), "error", progressErr)
+	}
 
 	res, runErr := r.runFn(ctx, runner.BotRunOptions{
 		Cfg:               r.cfg,
@@ -268,13 +301,20 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 		return r.poster.Post(ctx, ev.Thread, "sync の実行結果が空でした。issue 本文とコメントを確認してください。")
 	}
 
+	// Check for NO SYNC NEEDED sentinel (decision 2).
+	if strings.Contains(res.Reply, "=== NO SYNC NEEDED ===") {
+		return r.poster.Post(ctx, ev.Thread, "議論内容は既に issue 本文に反映済みのため、sync 提案はありません。")
+	}
+
 	// Parse sync points from Claude output.
 	points := parseSyncPoints(res.Reply)
 	if len(points) == 0 {
-		return r.poster.Post(ctx, ev.Thread, "Claude の出力から同期ポイントを検出できませんでした。\n\n"+res.Reply)
+		// Improved fallback with <details> fold for full Claude response (decision 4).
+		msg := "Claude の出力から同期ポイントを検出できませんでした。\n\n<details><summary>Claude 応答全文</summary>\n\n" + res.Reply + "\n\n</details>"
+		return r.poster.Post(ctx, ev.Thread, msg)
 	}
 
-	// Store proposal.
+	// Store proposal (overwrites any pending one — decision 3).
 	proposalID := r.newSessionID()
 	if storeErr := r.store.SetSyncProposal(ctx, ev.Thread, proposalID, 0, points); storeErr != nil {
 		slog.WarnContext(ctx, "sync: store proposal failed", "thread", ev.Thread.String(), "error", storeErr)
@@ -282,6 +322,17 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 
 	// Format and post proposal comment.
 	commentBody := formatSyncProposal(ev, points, r.cfg.BotMentionAliases, r.cfg.BotModelAliases())
+	// Prepend overwrite notice when a pending proposal is being replaced (decision 3).
+	if hasPending {
+		var notice string
+		if prevCommentID > 0 {
+			notice = fmt.Sprintf("> ⚠️ 前回の提案（コメント #%d）は新しい提案で上書きされました。\n\n", prevCommentID)
+		} else {
+			notice = "> ⚠️ 前回の提案は新しい提案で上書きされました。\n\n"
+		}
+		commentBody = notice + commentBody
+	}
+
 	commentID, postErr := r.poster.PostGetID(ctx, ev.Thread, commentBody)
 	if postErr != nil {
 		return fmt.Errorf("post sync proposal: %w", postErr)
