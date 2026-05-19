@@ -110,9 +110,14 @@ export function useUnifiedRuns({
       runs = runs.filter((r) => r.status === "completed");
     }
 
-    return runs.sort(
-      (a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime()
-    );
+    return runs.sort((a, b) => {
+      const ta = new Date(a.updated_at).getTime();
+      const tb = new Date(b.updated_at).getTime();
+      if (isNaN(tb) && isNaN(ta)) return 0;
+      if (isNaN(tb)) return -1;
+      if (isNaN(ta)) return 1;
+      return tb - ta;
+    });
   }, [activeQuery.data, historyQuery.data, kind, q, status]);
 
   return {

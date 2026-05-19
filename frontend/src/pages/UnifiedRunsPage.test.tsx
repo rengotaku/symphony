@@ -399,4 +399,47 @@ describe("UnifiedRunsPage", () => {
     expect(await screen.findByText("PVTI_legacy-1778444770")).toBeInTheDocument();
     expect(await screen.findByText("impl")).toBeInTheDocument();
   });
+
+  // ─── Sort order ───────────────────────────────────────────────────────────
+
+  it("sorts runs by updated_at DESC — most recently updated appears first", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: [] })),
+      http.get(`${API_BASE}/api/runs/history`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              id: "run-older-1778000100",
+              item_id: "PVTI_older",
+              kind: "flow",
+              source: "PVTI_older",
+              attempt: 1,
+              started_at: "2026-05-01T00:00:00Z",
+              ended_at: "2026-05-01T00:10:00Z",
+              log_size_bytes: 100,
+              has_events: false,
+            },
+            {
+              id: "run-newer-1778000200",
+              item_id: "PVTI_newer",
+              kind: "flow",
+              source: "PVTI_newer",
+              attempt: 1,
+              started_at: "2026-05-01T00:05:00Z",
+              ended_at: "2026-05-01T00:20:00Z",
+              log_size_bytes: 200,
+              has_events: false,
+            },
+          ],
+          meta: { total: 2, limit: 200, offset: 0 },
+        })
+      )
+    );
+    renderPage();
+    const cells = await screen.findAllByRole("cell");
+    const ids = cells.map((c) => c.textContent ?? "").filter((t) => t.startsWith("run-"));
+    // run-newer has ended_at=00:20, run-older has ended_at=00:10 → newer comes first
+    expect(ids[0]).toBe("run-newer-1778000200");
+    expect(ids[1]).toBe("run-older-1778000100");
+  });
 });

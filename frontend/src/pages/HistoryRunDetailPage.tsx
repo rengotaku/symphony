@@ -1,5 +1,5 @@
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { EventTimeline } from "@/components";
@@ -12,7 +12,7 @@ import { parseLogLine, type ParsedLogEvent } from "@/schemas";
 // through the same `parseLogLine` the live view uses so heartbeats
 // and tool_use blocks get the familiar pill-and-summary treatment.
 
-type Tab = "log" | "events";
+type Tab = "events" | "raw";
 
 function parseAllLines(body: string): ParsedLogEvent[] {
   const lines = body.split(/\r?\n/);
@@ -29,8 +29,7 @@ export function HistoryRunDetailPage() {
   const id = rawId ? decodeURIComponent(rawId) : undefined;
 
   const [params, setParams] = useSearchParams();
-  const tab: Tab = params.get("tab") === "events" ? "events" : "log";
-  const [parsedMode, setParsedMode] = useState(true);
+  const tab: Tab = params.get("tab") === "raw" ? "raw" : "events";
 
   const logQuery = useHistoryLog(id);
   const eventsQuery = useHistoryEvents(id, tab === "events");
@@ -46,7 +45,7 @@ export function HistoryRunDetailPage() {
 
   const setTab = (next: Tab) => {
     const merged = new URLSearchParams(params);
-    if (next === "log") {
+    if (next === "events") {
       merged.delete("tab");
     } else {
       merged.set("tab", next);
@@ -76,17 +75,17 @@ export function HistoryRunDetailPage() {
           <h1 className="font-mono text-xl font-semibold tracking-tight">{id}</h1>
         </div>
         <div className="flex items-center gap-1 rounded-md border bg-card p-1">
-          <TabButton current={tab} value="log" onClick={() => setTab("log")}>
-            Log
-          </TabButton>
           <TabButton current={tab} value="events" onClick={() => setTab("events")}>
             Events
+          </TabButton>
+          <TabButton current={tab} value="raw" onClick={() => setTab("raw")}>
+            Raw
           </TabButton>
         </div>
       </header>
 
-      {tab === "log" ? (
-        // Log tab: always raw — the .log file is plain stderr text, not structured JSON.
+      {tab === "raw" ? (
+        // Raw tab: always raw — the .log file is plain stderr text, not structured JSON.
         // Forcing raw display prevents the EventTimeline from misclassifying plain-text lines.
         <LogPanel
           loading={logQuery.isPending}
@@ -108,8 +107,6 @@ export function HistoryRunDetailPage() {
           }
           raw={eventsQuery.data}
           parsed={parsedEvents}
-          parsedMode={parsedMode}
-          onToggle={() => setParsedMode((v) => !v)}
           emptyMessage="events.jsonl がありません。"
         />
       )}
@@ -123,10 +120,8 @@ interface LogPanelProps {
   notFound: boolean;
   raw: string | undefined;
   parsed: ParsedLogEvent[];
-  /** When true, always shows raw text and hides the parsed/raw toggle button. */
+  /** When true, always shows raw text. When false (default), shows parsed EventTimeline. */
   rawOnly?: boolean;
-  parsedMode?: boolean;
-  onToggle?: () => void;
   emptyMessage?: string;
 }
 
@@ -137,8 +132,6 @@ function LogPanel({
   raw,
   parsed,
   rawOnly = false,
-  parsedMode = false,
-  onToggle,
   emptyMessage = "ログがありません。",
 }: LogPanelProps) {
   if (loading) {
@@ -176,22 +169,12 @@ function LogPanel({
       </p>
     );
   }
-  const effectiveParsedMode = rawOnly ? false : parsedMode;
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between">
         <p className="text-xs text-muted-foreground">{parsed.length} 行</p>
-        {!rawOnly && (
-          <button
-            type="button"
-            onClick={onToggle}
-            className="rounded-md border border-input px-2 py-0.5 text-xs hover:bg-muted"
-          >
-            {parsedMode ? "Raw 表示" : "整形表示"}
-          </button>
-        )}
       </div>
-      {effectiveParsedMode ? (
+      {!rawOnly ? (
         <EventTimeline events={parsed} emptyMessage={emptyMessage} />
       ) : (
         <pre
