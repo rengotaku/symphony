@@ -3,10 +3,12 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -280,4 +282,306 @@ Another update
 	assert.Contains(t, points[0].NewContent, "Updated content here")
 	assert.Equal(t, 2, points[1].Num)
 	assert.Equal(t, "対応内容", points[1].Section)
+}
+
+// syncCommentUser is a helper to build commentUser for tests.
+func syncHumanUser() *commentUser { return &commentUser{Login: "alice", Type: "User"} }
+func syncBotUser() *commentUser   { return &commentUser{Login: "symphony-bot[bot]", Type: "Bot"} }
+
+// validSyncReply returns a Claude response with two SYNC POINTs.
+func validSyncReply() string {
+	return `=== SYNC POINT 1: 現状 ===
+---
+Updated 現状 content.
+---
+=== END ===
+
+=== SYNC POINT 2: スコープ ===
+---
+Updated スコープ content.
+---
+=== END ===`
+}
+
+// syncGHServer builds a test HTTP server returning issueBody for GET /issues/42
+// and comments for GET /issues/42/comments.
+func syncGHServer(t *testing.T, issueBody string, comments []ghIssueComment) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/comments") {
+			_ = json.NewEncoder(w).Encode(comments)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: issueBody})
+	}))
+}
+
+// syncRunnerForTest builds a minimal SyncRunner wired to the given server and mocks.
+func syncRunnerForTest(t *testing.T, srv *httptest.Server, store SyncStore, poster TasksCommentPoster, runFn func(context.Context, runner.BotRunOptions) (runner.BotRunResult, error)) *SyncRunner {
+	t.Helper()
+	return &SyncRunner{
+		cfg:  syncTestConfig(),
+		home: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: srv,
+		}},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn:        runFn,
+	}
+}
+
+// syncBareEv returns a bare "@symphony:opus sync" mention event.
+func syncBareEv() MentionEvent {
+	return MentionEvent{
+		Thread:   syncTestThread(),
+		Body:     "@symphony:opus sync",
+		SlashCmd: "sync",
+	}
+}
+
+// TestBuildSyncPrompt verifies that BuildSyncPrompt includes the template,
+// issue body, and comment bodies in the output.
+func TestBuildSyncPrompt(t *testing.T) {
+	issueBody := "## 現状\n\nSome current state.\n\n## スコープ\n\nScope content."
+	comments := []ghIssueComment{
+		{ID: 101, Body: "First discussion comment", User: syncHumanUser(), CreatedAt: time.Now()},
+		{ID: 102, Body: "Second discussion comment", User: syncHumanUser(), CreatedAt: time.Now()},
+	}
+
+	got := BuildSyncPrompt(issueBody, comments)
+
+	// Template instructions must be present.
+	assert.Contains(t, got, "=== NO SYNC NEEDED ===", "sentinel instruction must be in template")
+	assert.Contains(t, got, "SYNC POINT", "output format instruction must be in template")
+
+	// Issue body must be present.
+	assert.Contains(t, got, "Some current state.")
+	assert.Contains(t, got, "Scope content.")
+
+	// Comments must be present.
+	assert.Contains(t, got, "First discussion comment")
+	assert.Contains(t, got, "Second discussion comment")
+
+	// Template must come before the issue body.
+	templateEnd := strings.Index(got, "---")
+	issueBodyStart := strings.Index(got, "# Issue 本文")
+	assert.Greater(t, issueBodyStart, templateEnd, "template must precede issue body")
+}
+
+// TestSyncGenerateProposal_Progress verifies that a progress comment is posted
+// before Claude is invoked (mirrors first_thing.go:295 pattern).
+func TestSyncGenerateProposal_Progress(t *testing.T) {
+	srv := syncGHServer(t, "## 現状\n\nOld state.", []ghIssueComment{
+		{ID: 1, Body: "important discussion", User: syncHumanUser()},
+	})
+	defer srv.Close()
+
+	poster := &fakeTasksPoster{getIDReply: 100}
+	store := &fakeSyncStore{}
+
+	r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+		return runner.BotRunResult{Reply: validSyncReply()}, nil
+	})
+
+	require.NoError(t, r.Handle(ctx, syncBareEv()))
+
+	// First post must be the progress comment.
+	require.NotEmpty(t, poster.posts)
+	assert.Contains(t, poster.posts[0], "🔄 Sync 提案生成を開始しました")
+	assert.Contains(t, poster.posts[0], "model:")
+}
+
+// TestSyncGenerateProposal_Success verifies that a valid SYNC POINT response
+// results in a "📝 Sync 提案" comment posted via PostGetID, and the proposal
+// is persisted in the store.
+func TestSyncGenerateProposal_Success(t *testing.T) {
+	srv := syncGHServer(t, "## 現状\n\nOld state.", []ghIssueComment{
+		{ID: 1, Body: "let's update the section", User: syncHumanUser()},
+	})
+	defer srv.Close()
+
+	poster := &fakeTasksPoster{getIDReply: 555}
+	store := &fakeSyncStore{}
+
+	r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+		return runner.BotRunResult{Reply: validSyncReply()}, nil
+	})
+
+	require.NoError(t, r.Handle(ctx, syncBareEv()))
+
+	// Proposal comment posted via PostGetID.
+	require.Len(t, poster.getIDCalls, 1)
+	assert.Contains(t, poster.getIDCalls[0], "📝 Sync 提案")
+	assert.Contains(t, poster.getIDCalls[0], "現状")
+
+	// Store must have the points.
+	require.Len(t, store.points, 2)
+	assert.Equal(t, int64(555), store.commentID)
+}
+
+// TestSyncGenerateProposal_NoOpSentinel verifies that when Claude returns
+// "=== NO SYNC NEEDED ===" the runner posts a "反映済み" message and does NOT
+// post a proposal (decision 2).
+func TestSyncGenerateProposal_NoOpSentinel(t *testing.T) {
+	srv := syncGHServer(t, "## 現状\n\nUp to date.", []ghIssueComment{
+		{ID: 1, Body: "all good already", User: syncHumanUser()},
+	})
+	defer srv.Close()
+
+	poster := &fakeTasksPoster{}
+	store := &fakeSyncStore{}
+
+	r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+		return runner.BotRunResult{Reply: "=== NO SYNC NEEDED ==="}, nil
+	})
+
+	require.NoError(t, r.Handle(ctx, syncBareEv()))
+
+	// Must post the "反映済み" message.
+	require.NotEmpty(t, poster.posts)
+	found := false
+	for _, p := range poster.posts {
+		if strings.Contains(p, "反映済み") {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "expected 反映済み message; got: %v", poster.posts)
+
+	// No proposal must be stored or posted via PostGetID.
+	assert.Empty(t, poster.getIDCalls)
+	assert.Nil(t, store.points)
+}
+
+// TestSyncGenerateProposal_Malformed verifies that when Claude returns a
+// response without any SYNC POINT blocks, the fallback posts the raw response
+// inside a <details> fold (decision 4).
+func TestSyncGenerateProposal_Malformed(t *testing.T) {
+	srv := syncGHServer(t, "## 現状\n\nOld.", []ghIssueComment{
+		{ID: 1, Body: "some comment", User: syncHumanUser()},
+	})
+	defer srv.Close()
+
+	poster := &fakeTasksPoster{}
+	store := &fakeSyncStore{}
+	freeForm := "Here is my answer without any SYNC POINT blocks."
+
+	r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+		return runner.BotRunResult{Reply: freeForm}, nil
+	})
+
+	require.NoError(t, r.Handle(ctx, syncBareEv()))
+
+	// The fallback post must contain <details> and the raw response.
+	require.NotEmpty(t, poster.posts)
+	var fallback string
+	for _, p := range poster.posts {
+		if strings.Contains(p, "<details>") {
+			fallback = p
+			break
+		}
+	}
+	require.NotEmpty(t, fallback, "expected <details> fallback post; got: %v", poster.posts)
+	assert.Contains(t, fallback, freeForm)
+	assert.Contains(t, fallback, "</details>")
+}
+
+// TestSyncGenerateProposal_EarlyReturn verifies that when there are no human
+// comments since the last checkpoint, Claude is not called and a guidance
+// message is posted instead (decision 5).
+func TestSyncGenerateProposal_EarlyReturn(t *testing.T) {
+	t.Run("no comments at all", func(t *testing.T) {
+		srv := syncGHServer(t, "## 現状\n\nBody.", []ghIssueComment{})
+		defer srv.Close()
+
+		poster := &fakeTasksPoster{}
+		store := &fakeSyncStore{}
+		runCalled := false
+
+		r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			runCalled = true
+			return runner.BotRunResult{}, nil
+		})
+
+		require.NoError(t, r.Handle(ctx, syncBareEv()))
+
+		assert.False(t, runCalled, "Claude must not be called when no human comments")
+		assert.Empty(t, poster.getIDCalls, "no proposal should be posted")
+		require.NotEmpty(t, poster.posts)
+		assert.Contains(t, poster.posts[0], "コメントがありません")
+	})
+
+	t.Run("only bot comments", func(t *testing.T) {
+		srv := syncGHServer(t, "## 現状\n\nBody.", []ghIssueComment{
+			{ID: 1, Body: "bot response", User: syncBotUser()},
+		})
+		defer srv.Close()
+
+		poster := &fakeTasksPoster{}
+		store := &fakeSyncStore{}
+		runCalled := false
+
+		r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			runCalled = true
+			return runner.BotRunResult{}, nil
+		})
+
+		require.NoError(t, r.Handle(ctx, syncBareEv()))
+
+		assert.False(t, runCalled, "Claude must not be called when only bot comments exist")
+		require.NotEmpty(t, poster.posts)
+		assert.Contains(t, poster.posts[0], "コメントがありません")
+	})
+}
+
+// TestSyncGenerateProposal_OverwritePending verifies that when a pending
+// proposal already exists, the new proposal comment includes an overwrite
+// notice at the beginning (decision 3).
+func TestSyncGenerateProposal_OverwritePending(t *testing.T) {
+	srv := syncGHServer(t, "## 現状\n\nOld.", []ghIssueComment{
+		{ID: 1, Body: "new discussion", User: syncHumanUser()},
+	})
+	defer srv.Close()
+
+	poster := &fakeTasksPoster{getIDReply: 888}
+	// Pre-populate the store with a pending proposal (commentID=999).
+	store := &fakeSyncStore{
+		proposalID: "old-proposal-id",
+		commentID:  999,
+		points: []SyncPoint{
+			{Num: 1, Section: "現状", NewContent: "Old proposal content"},
+		},
+	}
+
+	r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+		return runner.BotRunResult{Reply: validSyncReply()}, nil
+	})
+
+	require.NoError(t, r.Handle(ctx, syncBareEv()))
+
+	// New proposal must be posted.
+	require.Len(t, poster.getIDCalls, 1)
+	newProposal := poster.getIDCalls[0]
+
+	// Overwrite notice must be at the beginning of the new proposal.
+	assert.True(t, strings.HasPrefix(newProposal, "> ⚠️"),
+		"new proposal must start with overwrite notice; got: %q", newProposal)
+	assert.Contains(t, newProposal, "上書き")
+	assert.Contains(t, newProposal, "999") // old comment ID must appear
+}
+
+// TestSyncGenerateProposal_Max5Points verifies that parseSyncPoints passes
+// through all blocks without capping (cap is enforced by prompt, not parser — decision 7).
+func TestSyncGenerateProposal_Max5Points(t *testing.T) {
+	var reply strings.Builder
+	for i := 1; i <= 7; i++ {
+		fmt.Fprintf(&reply, "=== SYNC POINT %d: セクション%d ===\n---\n内容%d\n---\n=== END ===\n\n", i, i, i)
+	}
+
+	points := parseSyncPoints(reply.String())
+	assert.Len(t, points, 7, "parser must not cap sync points; cap is Claude's responsibility")
 }
