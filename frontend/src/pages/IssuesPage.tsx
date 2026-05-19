@@ -68,7 +68,7 @@ export function IssuesPage() {
               <TableRow>
                 <TableHead className="w-72">Issue</TableHead>
                 <TableHead className="w-32">Status</TableHead>
-                <TableHead>最終レスポンス</TableHead>
+                <TableHead>最終アクション</TableHead>
                 <TableHead className="w-32 text-right">入力 tokens</TableHead>
                 <TableHead className="w-32 text-right">出力 tokens</TableHead>
                 <TableHead className="w-20" aria-label="actions" />
@@ -86,10 +86,10 @@ export function IssuesPage() {
                     </span>
                   </TableCell>
                   <TableCell className="text-xs">
-                    <div>{formatAbsoluteTime(row.last_response_at)}</div>
-                    {row.last_response_at ? (
+                    <div>{formatAbsoluteTime(row.last_action_at)}</div>
+                    {row.last_action_at ? (
                       <div className="text-muted-foreground">
-                        {formatRelativeTime(row.last_response_at)}
+                        {formatRelativeTime(row.last_action_at)}
                       </div>
                     ) : null}
                   </TableCell>

@@ -203,9 +203,16 @@ func (a *RunsAPI) scanHistoryRuns() ([]HistoryRun, error) {
 	}
 
 	sort.Slice(runs, func(i, j int) bool {
-		// Newest first. StartedAt is RFC3339; lexical compare matches
-		// time order. When unparseable (no -<unix> tail) fall back to
-		// the id so two unparseable rows still order deterministically.
+		// Newest first by EndedAt (= log file mtime). Mirrors the Issues
+		// list "最終アクション順" change (#171): a long-running flow that
+		// keeps appending to its log file should bubble up above runs
+		// that started later but have not produced new output. EndedAt
+		// is always set in scanHistoryDir from FileInfo.ModTime() so the
+		// primary key is never empty; StartedAt then ID act as
+		// deterministic tiebreakers.
+		if runs[i].EndedAt != runs[j].EndedAt {
+			return runs[i].EndedAt > runs[j].EndedAt
+		}
 		if runs[i].StartedAt != runs[j].StartedAt {
 			return runs[i].StartedAt > runs[j].StartedAt
 		}

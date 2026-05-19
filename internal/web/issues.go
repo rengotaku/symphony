@@ -58,6 +58,7 @@ type IssueSummary struct {
 	SessionID         string `json:"session_id"`
 	TotalInputTokens  int64  `json:"total_input_tokens"`
 	TotalOutputTokens int64  `json:"total_output_tokens"`
+	LastActionAt      string `json:"last_action_at"`
 }
 
 // IssueWorktreeRow is a single worktree shown on the detail page. It is a
@@ -106,8 +107,8 @@ func (a *IssuesAPI) list(c *gin.Context) {
 		return
 	}
 	out := make([]IssueSummary, 0, len(summaries))
-	for _, s := range summaries {
-		row, ok := toIssueSummary(s)
+	for i := range summaries {
+		row, ok := toIssueSummary(summaries[i])
 		if !ok {
 			continue
 		}
@@ -269,6 +270,7 @@ func toIssueSummary(s metrics.ThreadSummary) (IssueSummary, bool) {
 		SessionID:         s.SessionID,
 		TotalInputTokens:  s.TotalInputTokens,
 		TotalOutputTokens: s.TotalOutputTokens,
+		LastActionAt:      s.LastActionAt,
 	}, true
 }
 

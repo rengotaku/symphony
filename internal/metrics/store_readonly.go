@@ -134,11 +134,19 @@ const listSelectCols = `item_id, issue_url, repo, issue_kind, model,
     input_tokens, output_tokens, cache_read, cache_write,
     duration_sec, exit_code, status, started_at, finished_at, worktree_path`
 
-// ListMetrics returns rows matching f, ordered by started_at DESC.
+// ListMetrics returns rows matching f, ordered by "last action time" DESC.
+// Last action time uses finished_at when set, falling back to started_at
+// for runs still in flight, so an in-flight row does not vanish to the
+// bottom while a recently-finished run bubbles to the top. Mirrors the
+// Issues list change (#171) where "最終アクション順" replaced
+// "最終レスポンス順". started_at acts as a deterministic tiebreaker so two
+// runs that finished in the same second still order the same way the
+// live console did.
 // Limit ≤ 0 is treated as no limit; callers must clamp in the HTTP layer.
 func (s *Store) ListMetrics(ctx context.Context, f ListFilter) ([]ListRow, error) {
 	where, args := listWhere(f)
-	q := `SELECT ` + listSelectCols + ` FROM metrics ` + where + ` ORDER BY started_at DESC`
+	q := `SELECT ` + listSelectCols + ` FROM metrics ` + where +
+		` ORDER BY COALESCE(NULLIF(finished_at, ''), started_at) DESC, started_at DESC`
 	if f.Limit > 0 {
 		q += " LIMIT ?"
 		args = append(args, f.Limit)
