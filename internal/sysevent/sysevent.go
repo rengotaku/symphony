@@ -38,12 +38,12 @@ const (
 // botEventOps is the whitelist of ops whose ok/error events fan-out to
 // bot_events when scope=issue and target_number != nil (decision (4)).
 var botEventOps = map[string]bool{
-	"projects.UpdateStatus":      true,
-	"worktree.AddIssueWorktree":  true,
-	"worktree.Remove":            true,
-	"runner.Run":                 true,
-	"issues.PostComment":         true,
-	"issues.FetchComments":       true,
+	"projects.UpdateStatus":     true,
+	"worktree.AddIssueWorktree": true,
+	"worktree.Remove":           true,
+	"runner.Run":                true,
+	"issues.PostComment":        true,
+	"issues.FetchComments":      true,
 }
 
 // heartbeatWindow accumulates ok events for a single (op, targetRepo) key

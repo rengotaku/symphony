@@ -34,8 +34,8 @@ export function SystemLogPage() {
       </header>
 
       <p className="text-sm text-muted-foreground">
-        デーモンが記録した API 呼び出し・worktree
-        操作のライフサイクルログ（直近 {PAGE_LIMIT} 件）。
+        デーモンが記録した API 呼び出し・worktree 操作のライフサイクルログ（直近{" "}
+        {PAGE_LIMIT} 件）。
       </p>
 
       {query.isError ? (
@@ -43,9 +43,7 @@ export function SystemLogPage() {
           <AlertTitle>System Log の取得に失敗しました</AlertTitle>
           <AlertDescription className="flex items-center justify-between gap-3">
             <span className="break-all">
-              {query.error instanceof Error
-                ? query.error.message
-                : "Unknown error"}
+              {query.error instanceof Error ? query.error.message : "Unknown error"}
             </span>
             <Button size="sm" variant="outline" onClick={() => query.refetch()}>
               Retry

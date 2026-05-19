@@ -111,7 +111,8 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 	}
 
 	out := make([]SysEventRow, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, SysEventRow{
 			ID:           r.ID,
 			Ts:           r.Ts,

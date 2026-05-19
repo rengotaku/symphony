@@ -39,7 +39,7 @@ func newSysEventsHandler(api *SysEventsAPI) http.Handler {
 
 func TestSysEventsAPI_ListEmpty(t *testing.T) {
 	h := newSysEventsHandler(&SysEventsAPI{Store: nil})
-	req := httptest.NewRequest(http.MethodGet, "/api/sys-events", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/sys-events", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -74,7 +74,7 @@ func TestSysEventsAPI_ListRows(t *testing.T) {
 		},
 	}
 	h := newSysEventsHandler(&SysEventsAPI{Store: store})
-	req := httptest.NewRequest(http.MethodGet, "/api/sys-events", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/sys-events", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -92,7 +92,7 @@ func TestSysEventsAPI_ListRows(t *testing.T) {
 
 func TestSysEventsAPI_InvalidLimit(t *testing.T) {
 	h := newSysEventsHandler(&SysEventsAPI{Store: &fakeSysEventsStore{}})
-	req := httptest.NewRequest(http.MethodGet, "/api/sys-events?limit=bad", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/sys-events?limit=bad", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
@@ -101,7 +101,7 @@ func TestSysEventsAPI_InvalidLimit(t *testing.T) {
 func TestSysEventsAPI_StoreError(t *testing.T) {
 	store := &fakeSysEventsStore{listErr: assert.AnError}
 	h := newSysEventsHandler(&SysEventsAPI{Store: store})
-	req := httptest.NewRequest(http.MethodGet, "/api/sys-events", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/sys-events", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)

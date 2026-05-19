@@ -397,7 +397,8 @@ export const handlers = [
           duration_ms: 50,
           level: "INFO",
           error: "",
-          attrs: '{"count":10,"avg_duration_ms":50,"window_start":"2026-05-19T10:00:00Z"}',
+          attrs:
+            '{"count":10,"avg_duration_ms":50,"window_start":"2026-05-19T10:00:00Z"}',
         },
       ],
       total: 2,

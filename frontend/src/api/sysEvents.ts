@@ -1,8 +1,5 @@
 import { apiClient } from "./client";
-import {
-  sysEventsListResponseSchema,
-  type SysEventsListResponse,
-} from "@/schemas";
+import { sysEventsListResponseSchema, type SysEventsListResponse } from "@/schemas";
 
 export interface SysEventsParams {
   since?: string;

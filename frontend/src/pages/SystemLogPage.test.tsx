@@ -38,9 +38,7 @@ describe("SystemLogPage", () => {
     );
     renderPage();
     await waitFor(() =>
-      expect(
-        screen.getByText(/システムログがありません/i)
-      ).toBeInTheDocument()
+      expect(screen.getByText(/システムログがありません/i)).toBeInTheDocument()
     );
   });
 
