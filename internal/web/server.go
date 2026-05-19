@@ -49,6 +49,8 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
+	sysEventsAPI := &SysEventsAPI{Store: api.store}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		// WriteTimeout deliberately omitted from this handler chain: the
@@ -56,7 +58,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}

@@ -369,6 +369,41 @@ export const handlers = [
     })
   ),
 
+  http.get(`${API_BASE}/api/sys-events`, () =>
+    HttpResponse.json({
+      data: [
+        {
+          id: 2,
+          ts: "2026-05-19T10:01:00Z",
+          op: "projects.UpdateStatus",
+          phase: "ok",
+          op_id: "uuid-2",
+          scope: "issue",
+          target_repo: "owner/repo",
+          target_number: 42,
+          duration_ms: 120,
+          level: "INFO",
+          error: "",
+          attrs: "{}",
+        },
+        {
+          id: 1,
+          ts: "2026-05-19T10:00:00Z",
+          op: "projects.FetchItems",
+          phase: "heartbeat",
+          op_id: "uuid-1",
+          scope: "daemon",
+          target_repo: "",
+          duration_ms: 50,
+          level: "INFO",
+          error: "",
+          attrs: '{"count":10,"avg_duration_ms":50,"window_start":"2026-05-19T10:00:00Z"}',
+        },
+      ],
+      total: 2,
+    })
+  ),
+
   http.get(`${API_BASE}/api/issues`, () => HttpResponse.json({ data: mockIssues })),
 
   http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, ({ params }) => {

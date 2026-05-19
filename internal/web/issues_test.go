@@ -49,7 +49,7 @@ func (f *fakeIssuesStore) ListBotEvents(_ context.Context, key string, _ int) ([
 
 func newIssuesHandler(t *testing.T, api *IssuesAPI) http.Handler {
 	t.Helper()
-	return Routes(staticStub(), nil, nil, nil, api)
+	return Routes(staticStub(), nil, nil, nil, api, nil)
 }
 
 // TestIssuesAPI_List_NilStore_EmptyArray covers the fresh-install case:
