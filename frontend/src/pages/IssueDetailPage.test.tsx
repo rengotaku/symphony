@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 import { http, HttpResponse } from "msw";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClientProvider } from "@tanstack/react-query";
+import userEvent from "@testing-library/user-event";
 
 import { render, screen } from "@testing-library/react";
 import { createTestQueryClient } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
+import { mockIssueDetail } from "@/test/mocks/handlers";
 import { IssueDetailPage } from "./IssueDetailPage";
 
 const API_BASE = "http://localhost:8080";
@@ -50,5 +52,115 @@ describe("IssueDetailPage", () => {
     );
     renderPage("/issues/owner/repo/999");
     expect(await screen.findByText(/取得に失敗しました/i)).toBeInTheDocument();
+  });
+
+  describe("EventsTimeline — consecutive duplicate grouping", () => {
+    const skipEvents = [
+      {
+        id: 5,
+        event: "bot.tasks.skip",
+        actor: "system",
+        comment_id: 0,
+        body: "",
+        at: "2026-05-18T12:00:04Z",
+      },
+      {
+        id: 4,
+        event: "bot.tasks.skip",
+        actor: "system",
+        comment_id: 0,
+        body: "",
+        at: "2026-05-18T11:00:03Z",
+      },
+      {
+        id: 3,
+        event: "bot.tasks.skip",
+        actor: "system",
+        comment_id: 0,
+        body: "",
+        at: "2026-05-18T10:00:02Z",
+      },
+      {
+        id: 2,
+        event: "bot.dispatch.replied",
+        actor: "bot",
+        comment_id: 999,
+        body: "ok",
+        at: "2026-05-18T10:00:01Z",
+      },
+      {
+        id: 1,
+        event: "bot.dispatch.received",
+        actor: "user:alice",
+        comment_id: 998,
+        body: "?",
+        at: "2026-05-18T10:00:00Z",
+      },
+    ];
+
+    function useDetailWithSkipEvents() {
+      server.use(
+        http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, () =>
+          HttpResponse.json({ ...mockIssueDetail, events: skipEvents })
+        )
+      );
+    }
+
+    it("shows grouped row collapsed by default with × N count", async () => {
+      useDetailWithSkipEvents();
+      renderPage("/issues/rengotaku/symphony/165");
+
+      expect(await screen.findByText("× 3")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /bot\.tasks\.skip/i })
+      ).toBeInTheDocument();
+      expect(screen.queryByLabelText("展開されたイベント一覧")).not.toBeInTheDocument();
+    });
+
+    it("shows the time range on the grouped row", async () => {
+      useDetailWithSkipEvents();
+      renderPage("/issues/rengotaku/symphony/165");
+
+      await screen.findByText("× 3");
+      // oldest event (id=3) 〜 newest event (id=5)
+      expect(screen.getByText(/10:00:02.*〜.*12:00:04/)).toBeInTheDocument();
+    });
+
+    it("expands individual events on click", async () => {
+      useDetailWithSkipEvents();
+      renderPage("/issues/rengotaku/symphony/165");
+
+      const button = await screen.findByRole("button", { name: /bot\.tasks\.skip/i });
+      expect(screen.queryByLabelText("展開されたイベント一覧")).not.toBeInTheDocument();
+
+      await userEvent.click(button);
+
+      const list = screen.getByLabelText("展開されたイベント一覧");
+      expect(list).toBeInTheDocument();
+      expect(list).toHaveTextContent("#5");
+      expect(list).toHaveTextContent("#4");
+      expect(list).toHaveTextContent("#3");
+    });
+
+    it("collapses back when clicked again", async () => {
+      useDetailWithSkipEvents();
+      renderPage("/issues/rengotaku/symphony/165");
+
+      const button = await screen.findByRole("button", { name: /bot\.tasks\.skip/i });
+      await userEvent.click(button);
+      expect(screen.getByLabelText("展開されたイベント一覧")).toBeInTheDocument();
+
+      await userEvent.click(button);
+      expect(screen.queryByLabelText("展開されたイベント一覧")).not.toBeInTheDocument();
+    });
+
+    it("still renders non-grouped events as individual rows", async () => {
+      useDetailWithSkipEvents();
+      renderPage("/issues/rengotaku/symphony/165");
+
+      await screen.findByText("× 3");
+      expect(screen.getByText("bot.dispatch.replied")).toBeInTheDocument();
+      expect(screen.getByText("bot.dispatch.received")).toBeInTheDocument();
+    });
   });
 });

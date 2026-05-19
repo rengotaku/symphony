@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
@@ -13,6 +14,8 @@ import {
 } from "@/components/ui/table";
 import { getIssueDetail } from "@/api";
 import { formatAbsoluteTime, formatRelativeTime, formatTokens } from "@/lib/format";
+import { groupConsecutiveEvents } from "@/lib/events";
+import type { GroupedEventItem } from "@/lib/events";
 import { statusLabel } from "@/lib/status";
 import type { IssueDetail, IssueEvent } from "@/schemas";
 
@@ -204,6 +207,7 @@ function WorktreesTable({ detail }: { detail: IssueDetail }) {
 }
 
 function EventsTimeline({ detail }: { detail: IssueDetail }) {
+  const grouped = groupConsecutiveEvents(detail.events);
   return (
     <section className="space-y-2">
       <h2 className="text-lg font-medium">イベント</h2>
@@ -216,12 +220,63 @@ function EventsTimeline({ detail }: { detail: IssueDetail }) {
         </p>
       ) : (
         <ol className="space-y-3">
-          {detail.events.map((ev) => (
-            <EventRow key={ev.id} ev={ev} />
-          ))}
+          {grouped.map((item) =>
+            item.type === "single" ? (
+              <EventRow key={item.event.id} ev={item.event} />
+            ) : (
+              <GroupedEventRow key={item.events[0].id} item={item} />
+            )
+          )}
         </ol>
       )}
     </section>
+  );
+}
+
+function GroupedEventRow({ item }: { item: GroupedEventItem }) {
+  const [expanded, setExpanded] = useState(false);
+  const { events } = item;
+  // events are ordered newest-first (desc by at)
+  const newestAt = events[0].at;
+  const oldestAt = events[events.length - 1].at;
+  const count = events.length;
+  const representative = events[0];
+
+  return (
+    <li className="rounded-md border">
+      <button
+        type="button"
+        className="w-full rounded-md p-3 text-left hover:bg-muted/40"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+      >
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="font-mono text-sm">{representative.event}</span>
+          <span className="text-xs text-muted-foreground">× {count}</span>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+          <span>{representative.actor || "—"}</span>
+          <span>
+            {formatAbsoluteTime(oldestAt)} 〜 {formatAbsoluteTime(newestAt)}
+          </span>
+        </div>
+      </button>
+      {expanded && (
+        <ol className="divide-y border-t" aria-label="展開されたイベント一覧">
+          {events.map((ev) => (
+            <li
+              key={ev.id}
+              className="flex items-baseline justify-between gap-3 px-3 py-2"
+            >
+              <span className="font-mono text-xs text-muted-foreground">#{ev.id}</span>
+              <span className="text-xs text-muted-foreground" title={ev.at}>
+                {formatAbsoluteTime(ev.at)}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </li>
   );
 }
 
