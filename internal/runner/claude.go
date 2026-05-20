@@ -134,7 +134,10 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 	}
 	defer func() { _ = logFile.Close() }()
 
-	bwrapArgs := buildBwrapArgs(sbCfg)
+	bwrapArgs, err := buildBwrapArgs(sbCfg)
+	if err != nil {
+		return claudeOutput{}, fmt.Errorf("build bwrap args: %w", err)
+	}
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", runnerCfg.ClaudeTimeout.Seconds()),
 		"claude", "-p",

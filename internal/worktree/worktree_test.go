@@ -525,6 +525,79 @@ func TestArchiveQAWorktrees_DirtyFails(t *testing.T) {
 	assert.NoError(t, statErr, "dirty worktree must not be archived")
 }
 
+// TestArchiveQAWorktrees_SymphonyOwnedFilesIgnored verifies that an otherwise
+// clean QA worktree is archived successfully even if it contains the
+// Symphony-owned untracked file `.symphony-events.jsonl`. Before #201, the
+// log-event.sh fallback wrote this file into $PWD and left the worktree
+// dirty, which caused ArchiveQAWorktrees to refuse with ErrDirtyWorktree and
+// blocked the impl phase from starting (Symphony 自滅).
+func TestArchiveQAWorktrees_SymphonyOwnedFilesIgnored(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 11
+
+	qaPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-cafebabe", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(qaPath, 0o755))
+	mustRun(t, qaPath, "git", "init", "-b", "main")
+	mustRun(t, qaPath, "git", "commit", "--allow-empty", "-m", "init")
+
+	// Simulate the pre-#201 leak: log-event.sh fallback writes into $PWD.
+	require.NoError(t, os.WriteFile(
+		filepath.Join(qaPath, ".symphony-events.jsonl"),
+		[]byte(`{"event":"x"}`+"\n"),
+		0o600,
+	))
+
+	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+
+	// Original path must be archived.
+	_, err := os.Stat(qaPath)
+	assert.True(t, os.IsNotExist(err), "QA worktree must be archived despite symphony-owned untracked file")
+
+	matches, globErr := filepath.Glob(qaPath + "_archive_qa_*")
+	require.NoError(t, globErr)
+	assert.NotEmpty(t, matches, "archive directory must exist")
+}
+
+// TestArchiveQAWorktrees_SymphonyFilesRemovedBeforeArchive verifies that
+// `.symphony-events.jsonl` is physically deleted from the worktree before it
+// is renamed to the archive path, so the archived snapshot does not carry
+// Symphony's transient log state.
+func TestArchiveQAWorktrees_SymphonyFilesRemovedBeforeArchive(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 12
+
+	qaPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-feedface", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(qaPath, 0o755))
+	mustRun(t, qaPath, "git", "init", "-b", "main")
+	mustRun(t, qaPath, "git", "commit", "--allow-empty", "-m", "init")
+	require.NoError(t, os.WriteFile(
+		filepath.Join(qaPath, ".symphony-events.jsonl"),
+		[]byte(`{"event":"y"}`+"\n"),
+		0o600,
+	))
+
+	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+
+	matches, globErr := filepath.Glob(qaPath + "_archive_qa_*")
+	require.NoError(t, globErr)
+	require.NotEmpty(t, matches)
+	archived := matches[0]
+
+	_, statErr := os.Stat(filepath.Join(archived, ".symphony-events.jsonl"))
+	assert.True(t, os.IsNotExist(statErr),
+		".symphony-events.jsonl must be removed before archive (got statErr=%v)", statErr)
+}
+
 // TestArchiveQAWorktrees_NoExistingWorktrees verifies that ArchiveQAWorktrees
 // is a no-op when no QA worktrees exist (first impl run for an issue).
 func TestArchiveQAWorktrees_NoExistingWorktrees(t *testing.T) {

@@ -153,6 +153,12 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 	logPath := filepath.Join(r.logDir, fmt.Sprintf("ready-%s-%d.log",
 		safeFilename(item.Thread.String()), time.Now().Unix()))
 	_ = os.MkdirAll(r.logDir, 0o700)
+	// #201: same SYMPHONY_EVENT_LOG contract as the other dispatchers; the
+	// fallback would write `.symphony-events.jsonl` into the bot worktree.
+	eventsLogPath, eventsErr := ensureEventsLogPath(logPath)
+	if eventsErr != nil {
+		return r.postError(ctx, item, fmt.Errorf("ensure events log: %w", eventsErr))
+	}
 
 	const readyModelAlias = "opus"
 	resolvedModel := runner.ResolveModel(r.cfg, readyModelAlias)
@@ -181,6 +187,7 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 		Resume:            false,
 		Prompt:            prompt,
 		LogPath:           logPath,
+		EventsLogPath:     eventsLogPath,
 		Timeout:           DefaultBotTimeout,
 		InstallationToken: installToken,
 		ModelAlias:        readyModelAlias,

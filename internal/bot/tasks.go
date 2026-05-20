@@ -251,6 +251,12 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 	sessionID := r.newSessionID()
 	logPath := filepath.Join(r.logDir, fmt.Sprintf("tasks-%s-%d.log",
 		safeFilename(item.Thread.String()), time.Now().Unix()))
+	// #201: ensure SYMPHONY_EVENT_LOG so log-event.sh writes here instead of
+	// falling back to $PWD/.symphony-events.jsonl inside the worktree.
+	eventsLogPath, eventsErr := ensureEventsLogPath(logPath)
+	if eventsErr != nil {
+		return r.postError(ctx, item, fmt.Errorf("ensure events log: %w", eventsErr))
+	}
 
 	const tasksModelAlias = "opus"
 	resolvedModel := runner.ResolveModel(r.cfg, tasksModelAlias)
@@ -271,6 +277,7 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 		Resume:            false,
 		Prompt:            prompt,
 		LogPath:           logPath,
+		EventsLogPath:     eventsLogPath,
 		Timeout:           DefaultBotTimeout,
 		InstallationToken: installToken,
 		ModelAlias:        tasksModelAlias,

@@ -268,6 +268,12 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 	logPath := filepath.Join(r.logDir, fmt.Sprintf("sync-%s-%d.log",
 		safeFilename(ev.Thread.String()), time.Now().Unix()))
 	_ = os.MkdirAll(r.logDir, 0o700)
+	// #201: pre-create the per-run events.jsonl so log-event.sh has a target
+	// other than $PWD/.symphony-events.jsonl inside the worktree.
+	eventsLogPath, eventsErr := ensureEventsLogPath(logPath)
+	if eventsErr != nil {
+		return r.poster.Post(ctx, ev.Thread, fmt.Sprintf("⚠️ sync: events log の準備に失敗しました: %v", eventsErr))
+	}
 
 	const syncModelAlias = "opus"
 	resolvedModel := runner.ResolveModel(r.cfg, syncModelAlias)
@@ -289,6 +295,7 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 		Resume:            false,
 		Prompt:            prompt,
 		LogPath:           logPath,
+		EventsLogPath:     eventsLogPath,
 		Timeout:           DefaultBotTimeout,
 		InstallationToken: installToken,
 		ModelAlias:        syncModelAlias,
