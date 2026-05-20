@@ -212,6 +212,10 @@ export interface MockIssueSummary {
   session_id: string;
   total_input_tokens: number;
   total_output_tokens: number;
+  qa_input_tokens?: number;
+  qa_output_tokens?: number;
+  impl_input_tokens?: number;
+  impl_output_tokens?: number;
   last_action_at: string;
   item_id?: string;
   pr_number: number;

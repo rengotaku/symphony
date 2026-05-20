@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -748,5 +749,302 @@ func TestStore_GetThreadSummary_LastActionAt(t *testing.T) {
 	}
 	if ts.LastActionAt != "2026-05-02T12:00:00Z" {
 		t.Errorf("LastActionAt = %q, want 2026-05-02T12:00:00Z (MAX of bot_events.at)", ts.LastActionAt)
+	}
+}
+
+// seedBotThread inserts a minimal bot_threads row for testing.
+func seedBotThread(t *testing.T, s *Store, threadKey string) {
+	t.Helper()
+	_, err := s.DB().Exec(
+		`INSERT INTO bot_threads (thread_key, updated_at) VALUES (?, ?)`,
+		threadKey, "2026-05-01T00:00:00Z",
+	)
+	if err != nil {
+		t.Fatalf("seedBotThread %q: %v", threadKey, err)
+	}
+}
+
+// seedBotQuota inserts a bot_quota row for testing.
+func seedBotQuota(t *testing.T, s *Store, threadKey, mode string, inputTokens, outputTokens int64) {
+	t.Helper()
+	_, err := s.DB().Exec(
+		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens) VALUES (?, ?, ?, ?)`,
+		threadKey, mode, inputTokens, outputTokens,
+	)
+	if err != nil {
+		t.Fatalf("seedBotQuota %q mode=%q: %v", threadKey, mode, err)
+	}
+}
+
+// seedMetricsRow inserts a metrics row for testing.
+func seedMetricsRow(t *testing.T, s *Store, issueURL string, inputTokens, outputTokens int64) {
+	t.Helper()
+	_, err := s.DB().Exec(
+		`INSERT INTO metrics (item_id, issue_url, repo, issue_kind, model,
+		  input_tokens, output_tokens, cache_read, cache_write,
+		  duration_sec, exit_code, status, started_at, finished_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 60, 0, 'success', '2026-05-01T00:00:00Z', '2026-05-01T00:01:00Z')`,
+		"PVTI_test", issueURL, "owner/repo", "feat", "claude-sonnet-4-6",
+		inputTokens, outputTokens,
+	)
+	if err != nil {
+		t.Fatalf("seedMetricsRow %q: %v", issueURL, err)
+	}
+}
+
+// TestStore_ListThreadSummaries_AggregatesImplTokens verifies that both
+// bot_quota (Q&A) and metrics (impl) tokens are summed into the result.
+func TestStore_ListThreadSummaries_AggregatesImplTokens(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	seedBotThread(t, s, "owner/repo#1")
+	// Q&A tokens: issue_ops + pr_ops modes
+	seedBotQuota(t, s, "owner/repo#1", "issue_ops", 100, 200)
+	seedBotQuota(t, s, "owner/repo#1", "pr_ops", 50, 100)
+	// impl run tokens in metrics
+	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/1", 300, 600)
+	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/1", 150, 300)
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len(summaries) = %d, want 1", len(summaries))
+	}
+	ts := summaries[0]
+
+	wantQAIn := int64(150)    // 100 + 50
+	wantQAOut := int64(300)   // 200 + 100
+	wantImplIn := int64(450)  // 300 + 150
+	wantImplOut := int64(900) // 600 + 300
+
+	if ts.QAInputTokens != wantQAIn {
+		t.Errorf("QAInputTokens = %d, want %d", ts.QAInputTokens, wantQAIn)
+	}
+	if ts.QAOutputTokens != wantQAOut {
+		t.Errorf("QAOutputTokens = %d, want %d", ts.QAOutputTokens, wantQAOut)
+	}
+	if ts.ImplInputTokens != wantImplIn {
+		t.Errorf("ImplInputTokens = %d, want %d", ts.ImplInputTokens, wantImplIn)
+	}
+	if ts.ImplOutputTokens != wantImplOut {
+		t.Errorf("ImplOutputTokens = %d, want %d", ts.ImplOutputTokens, wantImplOut)
+	}
+	wantTotalIn := wantQAIn + wantImplIn
+	wantTotalOut := wantQAOut + wantImplOut
+	if ts.TotalInputTokens != wantTotalIn {
+		t.Errorf("TotalInputTokens = %d, want %d", ts.TotalInputTokens, wantTotalIn)
+	}
+	if ts.TotalOutputTokens != wantTotalOut {
+		t.Errorf("TotalOutputTokens = %d, want %d", ts.TotalOutputTokens, wantTotalOut)
+	}
+}
+
+// TestStore_GetThreadSummary_AggregatesImplTokens verifies the single-thread
+// version of the aggregation.
+func TestStore_GetThreadSummary_AggregatesImplTokens(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	seedBotThread(t, s, "owner/repo#2")
+	seedBotQuota(t, s, "owner/repo#2", "issue_ops", 67, 50778)
+	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/2", 156, 67932)
+
+	ts, ok, err := s.GetThreadSummary(ctx, "owner/repo#2")
+	if err != nil {
+		t.Fatalf("GetThreadSummary: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+
+	if ts.QAInputTokens != 67 || ts.QAOutputTokens != 50778 {
+		t.Errorf("QA tokens = %d/%d, want 67/50778", ts.QAInputTokens, ts.QAOutputTokens)
+	}
+	if ts.ImplInputTokens != 156 || ts.ImplOutputTokens != 67932 {
+		t.Errorf("Impl tokens = %d/%d, want 156/67932", ts.ImplInputTokens, ts.ImplOutputTokens)
+	}
+	if ts.TotalInputTokens != 223 || ts.TotalOutputTokens != 118710 {
+		t.Errorf("Total tokens = %d/%d, want 223/118710", ts.TotalInputTokens, ts.TotalOutputTokens)
+	}
+}
+
+// TestStore_ListThreadSummaries_ZeroImplWhenNoMetrics verifies that a thread
+// with only Q&A tokens (no metrics rows) returns the Q&A values correctly
+// without zeroing anything out.
+func TestStore_ListThreadSummaries_ZeroImplWhenNoMetrics(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	seedBotThread(t, s, "owner/repo#3")
+	seedBotQuota(t, s, "owner/repo#3", "issue_ops", 10, 4229)
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len(summaries) = %d, want 1", len(summaries))
+	}
+	ts := summaries[0]
+	if ts.QAInputTokens != 10 || ts.QAOutputTokens != 4229 {
+		t.Errorf("QA tokens = %d/%d, want 10/4229", ts.QAInputTokens, ts.QAOutputTokens)
+	}
+	if ts.ImplInputTokens != 0 || ts.ImplOutputTokens != 0 {
+		t.Errorf("Impl tokens = %d/%d, want 0/0 (no metrics rows)", ts.ImplInputTokens, ts.ImplOutputTokens)
+	}
+	if ts.TotalInputTokens != 10 || ts.TotalOutputTokens != 4229 {
+		t.Errorf("Total tokens = %d/%d, want 10/4229", ts.TotalInputTokens, ts.TotalOutputTokens)
+	}
+}
+
+// TestStore_ListThreadSummaries_QAModeExclusiveFilter verifies that impl-run
+// tokens accidentally written to bot_quota under a non-QA mode are NOT
+// double-counted (only issue_ops and pr_ops are summed as Q&A).
+func TestStore_ListThreadSummaries_QAModeExclusiveFilter(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	seedBotThread(t, s, "owner/repo#4")
+	// Legitimate Q&A bucket
+	seedBotQuota(t, s, "owner/repo#4", "issue_ops", 100, 200)
+	// Hypothetical impl-run row that landed in bot_quota under a different mode
+	seedBotQuota(t, s, "owner/repo#4", "qa", 9999, 9999)
+	// Actual impl tokens in metrics
+	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/4", 300, 600)
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len(summaries) = %d, want 1", len(summaries))
+	}
+	ts := summaries[0]
+	// Only issue_ops counts as Q&A (qa mode is excluded)
+	if ts.QAInputTokens != 100 || ts.QAOutputTokens != 200 {
+		t.Errorf("QA tokens = %d/%d, want 100/200 (qa mode must be excluded)", ts.QAInputTokens, ts.QAOutputTokens)
+	}
+	// Impl comes from metrics only
+	if ts.ImplInputTokens != 300 || ts.ImplOutputTokens != 600 {
+		t.Errorf("Impl tokens = %d/%d, want 300/600", ts.ImplInputTokens, ts.ImplOutputTokens)
+	}
+}
+
+// TestStore_ListThreadSummaries_UnknownIssueURL verifies that a metrics row
+// with a non-GitHub issue_url is silently skipped (not included in any thread)
+// and does not cause an error.
+func TestStore_ListThreadSummaries_UnknownIssueURL(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	seedBotThread(t, s, "owner/repo#5")
+	seedBotQuota(t, s, "owner/repo#5", "issue_ops", 10, 20)
+	// Insert a metrics row with a malformed issue_url that cannot be converted
+	_, err := s.DB().Exec(
+		`INSERT INTO metrics (item_id, issue_url, repo, issue_kind, model,
+		  input_tokens, output_tokens, cache_read, cache_write,
+		  duration_sec, exit_code, status, started_at, finished_at)
+		 VALUES ('x', 'not-a-github-url', 'r', 'feat', 'm', 999, 999, 0, 0, 1, 0, 'ok', '2026-05-01T00:00:00Z', '2026-05-01T00:01:00Z')`,
+	)
+	if err != nil {
+		t.Fatalf("seed bad metrics row: %v", err)
+	}
+
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries must not error on unknown issue_url: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len(summaries) = %d, want 1", len(summaries))
+	}
+	ts := summaries[0]
+	// Unknown URL must not bleed into any thread's impl tokens
+	if ts.ImplInputTokens != 0 {
+		t.Errorf("ImplInputTokens = %d, want 0 (unknown URL must be skipped)", ts.ImplInputTokens)
+	}
+}
+
+// TestStore_APIResponseTotalsEqualBreakdownSum verifies the invariant
+// total_* == qa_* + impl_* for both list and detail queries.
+func TestStore_APIResponseTotalsEqualBreakdownSum(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	seedBotThread(t, s, "owner/repo#6")
+	seedBotQuota(t, s, "owner/repo#6", "issue_ops", 100, 200)
+	seedBotQuota(t, s, "owner/repo#6", "pr_ops", 50, 100)
+	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/6", 300, 600)
+
+	// Test via ListThreadSummaries
+	summaries, err := s.ListThreadSummaries(ctx, 0)
+	if err != nil {
+		t.Fatalf("ListThreadSummaries: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("len(summaries) = %d, want 1", len(summaries))
+	}
+	ts := summaries[0]
+	if ts.TotalInputTokens != ts.QAInputTokens+ts.ImplInputTokens {
+		t.Errorf("TotalInput %d != QAInput %d + ImplInput %d",
+			ts.TotalInputTokens, ts.QAInputTokens, ts.ImplInputTokens)
+	}
+	if ts.TotalOutputTokens != ts.QAOutputTokens+ts.ImplOutputTokens {
+		t.Errorf("TotalOutput %d != QAOutput %d + ImplOutput %d",
+			ts.TotalOutputTokens, ts.QAOutputTokens, ts.ImplOutputTokens)
+	}
+
+	// Test via GetThreadSummary
+	detail, ok, err := s.GetThreadSummary(ctx, "owner/repo#6")
+	if err != nil {
+		t.Fatalf("GetThreadSummary: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if detail.TotalInputTokens != detail.QAInputTokens+detail.ImplInputTokens {
+		t.Errorf("detail TotalInput %d != QAInput %d + ImplInput %d",
+			detail.TotalInputTokens, detail.QAInputTokens, detail.ImplInputTokens)
+	}
+	if detail.TotalOutputTokens != detail.QAOutputTokens+detail.ImplOutputTokens {
+		t.Errorf("detail TotalOutput %d != QAOutput %d + ImplOutput %d",
+			detail.TotalOutputTokens, detail.QAOutputTokens, detail.ImplOutputTokens)
+	}
+}
+
+// TestStore_StaleSchemaVersion_Detection verifies that after a "newer binary"
+// writes a higher user_version, the stale condition (dbVer > BinarySchemaVersion)
+// is detectable for the warning in cmd/daemon.go.
+func TestStore_StaleSchemaVersion_Detection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+
+	// First open: simulates a newer binary that wrote a higher schema version.
+	s1, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open #1: %v", err)
+	}
+	newerVer := BinarySchemaVersion + 1
+	if _, execErr := s1.DB().Exec(fmt.Sprintf("PRAGMA user_version = %d", newerVer)); execErr != nil {
+		t.Fatalf("set user_version: %v", execErr)
+	}
+	_ = s1.Close()
+
+	// Second open: simulates the current (older) binary seeing the newer DB.
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open #2: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	dbVer, err := s2.SchemaVersion()
+	if err != nil {
+		t.Fatalf("SchemaVersion: %v", err)
+	}
+	// The stale condition must be detectable
+	if dbVer <= BinarySchemaVersion {
+		t.Errorf("dbVer = %d, want > BinarySchemaVersion (%d) to simulate stale binary detection",
+			dbVer, BinarySchemaVersion)
 	}
 }

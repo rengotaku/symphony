@@ -11,6 +11,11 @@ export const issueSummarySchema = z.object({
   session_id: z.string(),
   total_input_tokens: z.number().int().nonnegative(),
   total_output_tokens: z.number().int().nonnegative(),
+  // Breakdown fields (#180): optional for backward-compat with older frontends.
+  qa_input_tokens: z.number().int().nonnegative().optional(),
+  qa_output_tokens: z.number().int().nonnegative().optional(),
+  impl_input_tokens: z.number().int().nonnegative().optional(),
+  impl_output_tokens: z.number().int().nonnegative().optional(),
   last_action_at: z.string().optional(),
   item_id: z.string().optional(),
   pr_number: z.number().int().nonnegative(),
