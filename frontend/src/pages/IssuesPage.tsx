@@ -101,7 +101,11 @@ export function IssuesPage() {
                     )}
                   </TableCell>
                   <TableCell className="text-xs">
-                    <div>{formatAbsoluteTime(row.last_action_at)}</div>
+                    <div>
+                      {row.last_action_at
+                        ? formatAbsoluteTime(row.last_action_at)
+                        : "—"}
+                    </div>
                     {row.last_action_at ? (
                       <div className="text-muted-foreground">
                         {formatRelativeTime(row.last_action_at)}
