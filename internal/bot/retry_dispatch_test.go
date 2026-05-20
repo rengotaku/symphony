@@ -44,43 +44,44 @@ func (f *fakeStatusFlipper) FlipStatus(_ context.Context, _, optionID string) er
 
 // --- parser tests (#119 grammar) -------------------------------------------
 
-// TestParseMention_RetryVariants covers the @<alias>:<model> retry /
-// retry:force suffix grammar added by #119. The existing Q&A and slash-command
-// forms must keep working unchanged.
+// TestParseMention_RetryVariants covers the /retry slash command grammar
+// unified in #195. The old `@alias:model retry` form is now rejected
+// (legacyForm=true). The new `@alias /retry` and `@alias:model /retry`
+// forms are the only accepted shapes.
 func TestParseMention_RetryVariants(t *testing.T) {
 	aliases := []string{"s"}
 	models := []string{"opus", "sonnet"}
 
 	cases := []struct {
-		name         string
-		body         string
-		wantMatch    bool
-		wantModel    string
-		wantSlashCmd string
-		wantCmd      CommandKind
+		name           string
+		body           string
+		wantMatch      bool
+		wantModel      string
+		wantSlashCmd   string
+		wantLegacyForm bool
 	}{
-		{"bare alias → query", "@s", true, "", "", CommandQuery},
-		{"model alias only → query", "@s:opus", true, "opus", "", CommandQuery},
-		{"retry → CommandRetry", "@s:opus retry", true, "opus", "", CommandRetry},
-		{"retry with extra text → CommandRetry", "@s:opus retry please", true, "opus", "", CommandRetry},
-		{"retry on other model → CommandRetry", "@s:sonnet retry", true, "sonnet", "", CommandRetry},
-		// retry:force is deleted (#149) — all forms are now silently dropped
-		{"retry:force (deleted) → not matched", "@s:opus retry:force", false, "", "", CommandQuery},
-		{"retry:force with extra text (deleted) → not matched", "@s:opus retry:force extra", false, "", "", CommandQuery},
-		{"retry:force on other model (deleted) → not matched", "@s:sonnet retry:force", false, "", "", CommandQuery},
-		{"invalid suffix → not matched", "@s:opus retryyy", false, "", "", CommandQuery},
-		{"invalid model → not matched", "@s:haiku retry", false, "", "", CommandQuery},
-		{"retry without model → not matched", "@s retry", false, "", "", CommandQuery},
-		{"retry:force without model → not matched", "@s retry:force", false, "", "", CommandQuery},
+		{"bare alias → query", "@s", true, "", "", false},
+		{"model alias only → query", "@s:opus", true, "opus", "", false},
+		// New unified /retry forms
+		{"bare /retry → matched", "@s /retry", true, "", "retry", false},
+		{"model + /retry → matched", "@s:opus /retry", true, "opus", "retry", false},
+		{"sonnet + /retry → matched", "@s:sonnet /retry", true, "sonnet", "retry", false},
+		// Old forms are now legacy (rejected)
+		{"legacy: model+retry (no slash) → legacyForm", "@s:opus retry", false, "opus", "", true},
+		{"legacy: model+retry+extra → legacyForm", "@s:opus retry please", false, "opus", "", true},
+		{"legacy: sonnet+retry → legacyForm", "@s:sonnet retry", false, "sonnet", "", true},
+		// Truly unrecognized / never-valid forms
+		{"invalid model → not matched", "@s:haiku retry", false, "", "", false},
+		{"retry without model no slash → not matched", "@s retry", false, "", "", false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			matched, model, slashCmd, cmd := ParseMention(tc.body, aliases, models)
+			matched, model, slashCmd, _, lf := ParseMention(tc.body, aliases, models)
 			assert.Equal(t, tc.wantMatch, matched, "matched")
 			assert.Equal(t, tc.wantModel, model, "modelAlias")
 			assert.Equal(t, tc.wantSlashCmd, slashCmd, "slashCmd")
-			assert.Equal(t, tc.wantCmd, cmd, "CommandKind")
+			assert.Equal(t, tc.wantLegacyForm, lf, "legacyForm")
 		})
 	}
 }
@@ -94,11 +95,11 @@ func retryBaseEvent() MentionEvent {
 		SourceKind:         SourceKindIssueConversation,
 		CommentID:          500,
 		AuthorLogin:        "alice",
-		Body:               "@s:opus retry",
+		Body:               "@s:opus /retry",
 		IssueTitle:         "Fix the thing",
 		ItemStatusOptionID: config.StatusFailed,
 		ProjectItemID:      "PVTI_abc",
-		Command:            CommandRetry,
+		SlashCmd:           "retry",
 	}
 }
 

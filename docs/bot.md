@@ -11,9 +11,10 @@ comments on each item. A comment fires the bot when:
 
 1. The item is a tracked Project v2 entry.
 2. The item's **Status** is `Backlog` or `In Review`.
-3. The first line of the comment is exactly `@<alias>` or
-   `@<alias>:<model>` (alias matching is strict; aliases come from
-   `SYMPHONY_BOT_MENTION_ALIASES`, default `symphony`).
+3. The first line of the comment matches the unified mention grammar
+   `@<alias>[:<model>][ /<command> [args]]` (alias matching is strict;
+   aliases come from `SYMPHONY_BOT_MENTION_ALIASES`, default `symphony`).
+   See [`docs/bot-mentions.md`](bot-mentions.md) for the full grammar.
 4. The author is not the bot itself (bot-authored comments are filtered).
 5. The author is on the **author allowlist** (#75 — see below). Anyone
    off the list is silently dropped before any rate-limit-consuming
@@ -58,36 +59,41 @@ suffix (e.g. `@symphony:opsu` typo) is silently rejected so the user
 notices the silence and corrects it rather than paying for the wrong
 model.
 
+The `:<model>` suffix is **orthogonal** to the `/<command>` suffix: both,
+either, or neither may appear in a single mention. See
+[`docs/bot-mentions.md`](bot-mentions.md) for the full grammar and examples.
+
 | Mention | Model used |
 |---------|-----------|
 | `@symphony` | `claude-sonnet-4-6` (default) |
 | `@symphony:sonnet` | `claude-sonnet-4-6` |
 | `@symphony:opus` | `claude-opus-4-7` |
+| `@symphony:opus /retry` | `claude-opus-4-7` for the retry command |
 | `@symphony:haiku` | not matched — bot stays silent |
 | `@symphony:` | not matched — empty suffix is rejected |
-| `@symphony:opus please look` | not matched — extra text after the suffix |
 
 Operators can override or extend the alias → model map under `[bot.models]`
 in `~/.config/symphony/config.toml`. Setting an alias to the empty string
 removes it (the corresponding `@symphony:<alias>` mention will then be
 rejected like any unknown suffix).
 
-### Retry commands (#119)
+### Retry commands (#119, updated #195)
 
-Mentions on **Failed** items accept a retry suffix after the model alias.
-Unlike slash commands this _requires_ the `:<model>` form:
+Mentions on **Failed** items accept a `/retry` slash command. The model
+alias is optional — `/retry` works with or without `:<model>`:
 
 | Mention | Effect |
 |---------|--------|
-| `@symphony:opus retry` | Request retry — accepted for `auto` and `mention` class failure causes. |
-| `@symphony:opus retry extra text` | Accepted — trailing text after the command token is ignored. |
-| `@symphony retry` | **Not matched** — model alias is required for retry. |
+| `@symphony /retry` | Request retry with default model — accepted for `auto` and `mention` class failure causes. |
+| `@symphony:opus /retry` | Request retry with opus model. |
+| `@symphony:opus retry` | **Legacy form** (no slash) — unmatched; bot may post a one-time hint. |
+| `@symphony retry` | **Not matched** — missing `/` prefix. |
 
 On rejection the bot adds a 😕 reaction to the mention comment (same signal
 as the short-burst cooldown). On acceptance it adds 👀 and flips the item
 status **Failed → Ready** so the flow runner picks it up on the next poll.
 
-For `infra` class failures (e.g. `runtime_error`, `oauth_refresh`) `retry` is
+For `infra` class failures (e.g. `runtime_error`, `oauth_refresh`) `/retry` is
 rejected with 😕. Fix the underlying cause first, then move the item status to
 **Ready** manually.
 
@@ -107,23 +113,25 @@ successful retry records a turn in that bucket so a rapid second retry within
 the 60 s cooldown window is silently dropped with 😕. The per-item attempt cap
 and sliding-window cap from #117 are also applied.
 
-### Slash commands (#78)
+### Slash commands (#78, updated #195)
 
-The optional ` /<command>` suffix routes the mention to a dedicated
-host-side handler instead of the Q&A pipeline. The trigger shape is
-mutually exclusive with `:<model>` — pick one or the other:
+The optional ` /<command> [args]` suffix routes the mention to a dedicated
+host-side handler instead of the Q&A pipeline. Since #195 the `/<command>`
+suffix is **orthogonal** to `:<model>` — both may appear in the same mention:
 
 | Mention | Effect |
 |---------|--------|
-| `@symphony /codereset` | Reset the thread's worktree to `origin/<base>` and `git clean -fdx`. |
+| `@symphony /codereset` | Reset worktree to `origin/<base>` and `git clean -fdx`. |
+| `@symphony:opus /codereset` | Same, with opus model for any associated Q&A context. |
+| `@symphony /codereset some-arg` | `/codereset` with positional arg `some-arg` (passed as `SlashArgs`). |
 | `@symphony /unknown` | not matched — bot stays silent |
-| `@symphony /codereset please` | not matched — trailing text rejected |
 | `@symphony/codereset` | not matched — separator must be a single space |
 
 Unknown commands are **silently rejected** rather than falling back to
-Q&A — the same rationale as the `:<model>` rule: a typo'd command
-surfaces as silence so the author notices, instead of being misrouted
-to a regular run.
+Q&A — a typo'd command surfaces as silence so the author notices and
+corrects it. Arguments are space-separated tokens with **no `--` prefix**
+(e.g. `/tasks force`, not `/tasks --force`). See
+[`docs/bot-mentions.md`](bot-mentions.md) for the full grammar.
 
 The currently supported commands are:
 

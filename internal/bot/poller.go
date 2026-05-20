@@ -115,6 +115,12 @@ type Poller struct {
 	inFlightWg sync.WaitGroup
 	// sysev records lifecycle events for the /system-log UI (#169).
 	sysev *sysevent.Recorder
+	// #195: hint posting for unrecognized mentions (24h throttle per issue).
+	hintStore  HintStore
+	hintPoster CommentPoster
+	hintEvents *EventRecorder
+	// nowFn is time.Now in production; overridden in tests.
+	nowFn func() time.Time
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -125,7 +131,17 @@ type Poller struct {
 // keeps existing #17 callers compiling and lets daemon.go opt in once the
 // bot's GitHub App http client is plumbed through.
 func NewPoller(client ProjectClient, cfg *config.Config) *Poller {
-	return &Poller{client: client, cfg: cfg, sink: LogSink{}}
+	return &Poller{client: client, cfg: cfg, sink: LogSink{}, nowFn: time.Now}
+}
+
+// WithHintPosting enables 24h-throttled hint comments for unrecognized
+// mentions (#195). All three dependencies must be non-nil; pass nil to
+// disable hint posting (default — no hint comments will be sent).
+func (p *Poller) WithHintPosting(store HintStore, poster CommentPoster, events *EventRecorder) *Poller {
+	p.hintStore = store
+	p.hintPoster = poster
+	p.hintEvents = events
+	return p
 }
 
 // WithCommentPolling enables per-repo comment polling. All three
@@ -581,8 +597,24 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		if !ok {
 			continue
 		}
-		matched, modelAlias, slashCmd, cmd := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
+			// #195: hint mechanism — detect alias-recognized-but-invalid
+			// mentions and post a 24h-throttled hint comment.
+			var login string
+			if c.User != nil {
+				login = c.User.Login
+			}
+			if p.hintStore != nil && p.hintPoster != nil && authorAllowed(login, allowedAuthors) {
+				hintThread := ThreadKey{NameWithOwner: repo, Number: num}
+				if HandleMentionUnrecognized(ctx, p.hintEvents, hintThread, c, p.cfg.BotMentionAliases, legacyForm) {
+					if posted, hErr := MaybePostHint(ctx, p.hintStore, p.hintPoster, hintThread, login, p.nowFn()); hErr != nil {
+						slog.WarnContext(ctx, "bot hint post failed", "thread", hintThread.String(), "error", hErr)
+					} else if posted {
+						slog.InfoContext(ctx, "bot hint comment posted", "thread", hintThread.String(), "author", login)
+					}
+				}
+			}
 			continue
 		}
 		var login string
@@ -619,7 +651,8 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			ProjectItemID:      item.ProjectItemID,
 			ModelAlias:         modelAlias,
 			SlashCmd:           slashCmd,
-			Command:            cmd,
+			SlashArgs:          slashArgs,
+			LegacyForm:         legacyForm,
 		}
 		if !p.submitHandle(ctx, ev, tickWg) {
 			break // ctx cancelled; remaining events will be retried next tick
@@ -714,10 +747,11 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		if !ok {
 			continue
 		}
-		matched, modelAlias, slashCmd, cmd := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
 			continue
 		}
+		_ = legacyForm // PR review-line mentions don't trigger hint posting
 		var login string
 		if c.User != nil {
 			login = c.User.Login
@@ -757,7 +791,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			ProjectItemID:      item.ProjectItemID,
 			ModelAlias:         modelAlias,
 			SlashCmd:           slashCmd,
-			Command:            cmd,
+			SlashArgs:          slashArgs,
 		}
 		if !p.submitHandle(ctx, ev, tickWg) {
 			break // ctx cancelled
@@ -855,7 +889,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 					"repo", repo, "pr_number", prNumber, "review_id", r.ID)
 				continue
 			}
-			matched, modelAlias, slashCmd, cmd := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+			matched, modelAlias, slashCmd, slashArgs, _ := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 			if !matched {
 				continue
 			}
@@ -884,7 +918,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 				ProjectItemID:      item.ProjectItemID,
 				ModelAlias:         modelAlias,
 				SlashCmd:           slashCmd,
-				Command:            cmd,
+				SlashArgs:          slashArgs,
 			}
 			dispatched = true
 			if !p.submitHandle(ctx, ev, tickWg) {

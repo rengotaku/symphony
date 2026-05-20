@@ -28,16 +28,15 @@ type StatusFlipper interface {
 	FlipStatus(ctx context.Context, itemID, optionID string) error
 }
 
-// handleRetry processes CommandRetry mentions on Failed items. The caller (Handle)
-// must invoke this BEFORE quotaModeFromStatus because config.StatusFailed is not a
-// mapped quota mode.
+// handleRetry processes /retry slash command mentions on Failed items. The
+// caller (Handle) must invoke this BEFORE quotaModeFromStatus because
+// config.StatusFailed is not a mapped quota mode.
 //
 // Flow:
 //  1. Reject if retry dependencies are missing (config omission).
 //  2. Reject if ProjectItemID is empty (item not in project scope).
 //  3. Look up the last-run cause from the metrics store.
-//  4. Check cause class vs. CommandKind policy:
-//     - CommandRetry → auto + mention classes accepted; infra class rejected.
+//  4. Check cause class policy: auto + mention classes accepted; infra rejected.
 //  5. Check per-item attempt quota via RetryScheduler.RetryQuotaOK.
 //  6. Check cooldown via GuardStore + QuotaModeQA Throttle.
 //  7. Add 👀 reaction (accepted) then flip status Failed → Ready.
@@ -69,11 +68,11 @@ func (d *Dispatcher) handleRetry(ctx context.Context, ev MentionEvent) error {
 	}
 
 	policy := retry.ClassifyCause(cause)
-	allowed := ev.Command == CommandRetry &&
+	allowed := ev.SlashCmd == "retry" &&
 		(policy.Class == retry.PolicyClassAuto || policy.Class == retry.PolicyClassMention)
 	if !allowed {
 		slog.InfoContext(ctx, "bot retry: rejected (cause class not allowed)",
-			"thread", ev.Thread.String(), "cause", cause, "class", string(policy.Class), "command", ev.Command)
+			"thread", ev.Thread.String(), "cause", cause, "class", string(policy.Class), "slash_cmd", ev.SlashCmd)
 		d.tryReactCooldown(ctx, ev)
 		return nil
 	}
@@ -134,7 +133,6 @@ func (d *Dispatcher) handleRetry(ctx context.Context, ev MentionEvent) error {
 		"thread", ev.Thread.String(),
 		"item_id", itemID,
 		"cause", cause,
-		"command", ev.Command,
 	)
 	return nil
 }
