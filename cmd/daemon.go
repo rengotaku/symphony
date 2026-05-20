@@ -21,6 +21,7 @@ import (
 	"symphony/internal/projects"
 	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
+	"symphony/internal/runner/retry"
 	"symphony/internal/runner/skillcache"
 	"symphony/internal/symphony"
 	"symphony/internal/sysevent"
@@ -135,10 +136,7 @@ func daemonCmd() *cobra.Command {
 			// is shared with the bot subsystem below; nil store yields a
 			// nil recorder so the call sites stay no-op.
 			eventRec := bot.NewEventRecorder(store)
-			poller := symphony.NewPoller(client, r, state, cfg).
-				WithEventLogger(eventRec).
-				WithRateLimitState(rlState).
-				WithSysEventRecorder(sysRec)
+			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec)
 
 			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec)
 			if err != nil {
@@ -428,4 +426,34 @@ func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSourc
 		r = r.WithTimeout(cfg.BotTimeout)
 	}
 	return r
+}
+
+// buildPollerForDaemon creates a retry.Scheduler from the store + config and
+// wires it into a new Poller along with the other daemon-level collaborators.
+// Extracting this into a function makes it testable: the test asserts that the
+// returned Poller has a non-nil scheduler, catching any future accidental
+// de-wiring before it reaches production (#192).
+func buildPollerForDaemon(
+	ctx context.Context,
+	store *metrics.Store,
+	daemonCfg *config.Config,
+	client symphony.ProjectClient,
+	r symphony.Runner,
+	state *symphony.State,
+	eventRec symphony.EventLogger,
+	rlState *ratelimit.State,
+	sysRec *sysevent.Recorder,
+) *symphony.Poller {
+	sched := retry.NewScheduler(store, daemonCfg.Runner.Retry).
+		WithResetBuffer(daemonCfg.Runner.RateLimitResetBuffer)
+	slog.InfoContext(ctx, "retry scheduler enabled",
+		"max_attempts", daemonCfg.Runner.Retry.MaxAttempts,
+		"window_secs", daemonCfg.Runner.Retry.WindowSecs,
+		"max_per_window", daemonCfg.Runner.Retry.MaxPerWindow,
+	)
+	return symphony.NewPoller(client, r, state, daemonCfg).
+		WithScheduler(sched).
+		WithEventLogger(eventRec).
+		WithRateLimitState(rlState).
+		WithSysEventRecorder(sysRec)
 }
