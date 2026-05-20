@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -601,4 +602,186 @@ func TestTasksRunner_EmptyReply_PostsFallbackMessage(t *testing.T) {
 	require.NoError(t, r.Dispatch(context.Background(), tasksTestItem()))
 	require.Len(t, poster.getIDCalls, 1)
 	assert.Contains(t, poster.getIDCalls[0], "タスクリストを生成できませんでした")
+}
+
+// tasksGHServerWithPatchStatus builds a test server where PATCH /repos/owner/repo/issues/20
+// responds with the given HTTP status code, and GET returns the given issueBody.
+func tasksGHServerWithPatchStatus(t *testing.T, issueBody string, patchStatus int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" {
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
+			case http.MethodPatch:
+				w.WriteHeader(patchStatus)
+				_, _ = w.Write([]byte(`{"message":"simulated failure"}`))
+			}
+			return
+		}
+		// comments endpoint – no sync-checkpoint in body so no comments check needed
+		_ = json.NewEncoder(w).Encode([]ghIssueComment{})
+	}))
+}
+
+// TestTasksHandleCommand_PatchFail_PostsWarnComment verifies that when PatchIssueBody
+// fails in runBreakdownWithIssueUpdate, a user-visible WARN comment containing the
+// manual-recovery marker template is posted (G1, G2).
+func TestTasksHandleCommand_PatchFail_PostsWarnComment(t *testing.T) {
+	const commentID = int64(4498400293)
+	ghServer := tasksGHServerWithPatchStatus(t, "body", http.StatusBadRequest)
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{tasksCommentID: commentID}
+	poster := &fakeTasksPoster{getIDReply: commentID}
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "- [ ] task"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:   ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:     "@symphony:opus tasks",
+		SlashCmd: "tasks",
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err, "PatchIssueBody failure must not propagate as an error")
+
+	// Find the failure WARN comment among all Post calls.
+	var warnPost string
+	for _, p := range poster.posts {
+		if strings.Contains(p, "symphony:tasks-link") {
+			warnPost = p
+			break
+		}
+	}
+	require.NotEmpty(t, warnPost, "expected a WARN comment containing the tasks-link marker; got posts: %v", poster.posts)
+	assert.Contains(t, warnPost, "⚠️")
+	assert.Contains(t, warnPost, fmt.Sprintf("comment_id=%d", commentID))
+	assert.Contains(t, warnPost, "generated_at=")
+	assert.Contains(t, warnPost, "model=")
+}
+
+// TestTasksHandleCommand_PatchFail_PostFail_ReturnNil verifies that when both
+// PatchIssueBody and the failure-notice Post fail, HandleCommand still returns nil
+// and does not propagate the error (G3).
+func TestTasksHandleCommand_PatchFail_PostFail_ReturnNil(t *testing.T) {
+	ghServer := tasksGHServerWithPatchStatus(t, "body", http.StatusInternalServerError)
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{tasksCommentID: 99}
+	poster := &fakeTasksPoster{
+		getIDReply: 99,
+		postErr:    fmt.Errorf("network error"),
+	}
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "- [ ] task"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:   ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:     "@symphony:opus tasks",
+		SlashCmd: "tasks",
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err, "double failure (patch fail + post fail) must still return nil")
+}
+
+// TestTasksHandleCommand_PatchSuccess_NoWarnComment verifies that when PatchIssueBody
+// succeeds, no failure WARN comment is posted (regression guard for G1).
+func TestTasksHandleCommand_PatchSuccess_NoWarnComment(t *testing.T) {
+	var patchedBody string
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" {
+			switch r.Method {
+			case http.MethodGet:
+				_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: "body"})
+			case http.MethodPatch:
+				var p struct {
+					Body string `json:"body"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&p)
+				patchedBody = p.Body
+				_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{Body: p.Body})
+			}
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]ghIssueComment{})
+	}))
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{tasksCommentID: 42}
+	poster := &fakeTasksPoster{getIDReply: 42}
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "- [ ] task"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:   ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:     "@symphony:opus tasks",
+		SlashCmd: "tasks",
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	// Patch must have happened.
+	assert.NotEmpty(t, patchedBody, "PATCH must be called on success path")
+
+	// No failure WARN comment must exist.
+	for _, p := range poster.posts {
+		assert.NotContains(t, p, "symphony:tasks-link",
+			"no failure WARN comment expected on successful PATCH; got post: %q", p)
+	}
 }
