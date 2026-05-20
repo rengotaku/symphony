@@ -44,3 +44,13 @@ func TestClassifyCause_UnknownCauseIsInfra(t *testing.T) {
 	p := ClassifyCause("not_a_real_cause_xyz")
 	assert.Equal(t, PolicyClassInfra, p.Class)
 }
+
+// TestClassifyCause_TasksMarkerMissingIsMention guards the policy decision
+// that "no tasks-link marker" failures are operator-actionable (run
+// `@symphony:opus tasks` first) and must NOT be auto-retried — otherwise the
+// poller loops on a permanent condition and spams the issue.
+func TestClassifyCause_TasksMarkerMissingIsMention(t *testing.T) {
+	p := ClassifyCause("tasks_marker_missing")
+	assert.Equal(t, PolicyClassMention, p.Class,
+		"tasks_marker_missing must be PolicyClassMention; auto-retry would loop forever")
+}

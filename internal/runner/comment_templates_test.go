@@ -52,6 +52,15 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 			cause:       "worktree_ensure_clone",
 			wantContain: "worktree セットアップ失敗",
 		},
+		{
+			cause:       "tasks_marker_missing",
+			wantContain: "@symphony:opus tasks",
+			wantAbsent:  "自動で再走",
+		},
+		{
+			cause:       "tasks_marker_missing",
+			wantContain: "Ready",
+		},
 		// infra class — retry:force removed; guidance points to Ready 手動変更
 		{
 			cause:       "runtime_error",

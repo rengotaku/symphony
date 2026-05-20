@@ -355,6 +355,7 @@ func TestStageToSummary_knownStages(t *testing.T) {
 	}{
 		{"worktree", "worktree 作成に失敗しました"},
 		{"context_fetch", "Issue コンテキスト取得に失敗しました"},
+		{"tasks_marker_missing", "Tasks コメントが未生成のため実装をスキップしました"},
 		{"prompt_render", "prompt のレンダリングに失敗しました"},
 		{"proxy", "proxy の起動に失敗しました"},
 		{"setup_log_dir", "ログディレクトリ作成に失敗しました"},

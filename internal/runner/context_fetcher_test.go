@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -349,6 +350,21 @@ func TestWriteImplContext_NoMarkerFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "tasks-link marker") {
 		t.Errorf("error should mention 'tasks-link marker', got: %v", err)
+	}
+}
+
+// TestWriteImplContext_NoMarkerReturnsErrNoTasksLinkMarker verifies that the
+// "no marker" failure surfaces ErrNoTasksLinkMarker via errors.Is, so the
+// runner can route it to the dedicated `tasks_marker_missing` stage instead
+// of the generic `context_fetch` stage (which falsely promises auto-retry).
+func TestWriteImplContext_NoMarkerReturnsErrNoTasksLinkMarker(t *testing.T) {
+	f := &contextFetcher{client: &http.Client{}, baseURL: "http://unused.invalid"}
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, "no marker here", defaultCfg())
+	if err == nil {
+		t.Fatal("expected error when no tasks-link marker is present")
+	}
+	if !errors.Is(err, ErrNoTasksLinkMarker) {
+		t.Errorf("expected errors.Is(err, ErrNoTasksLinkMarker)=true, got: %v", err)
 	}
 }
 

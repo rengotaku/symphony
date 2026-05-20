@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,12 @@ import (
 
 	"symphony/internal/config"
 )
+
+// ErrNoTasksLinkMarker is returned by WriteImplContext when the issue body
+// lacks a `<!-- symphony:tasks-link comment_id=... -->` marker. Distinguished
+// from generic context_fetch failures because it is a permanent condition
+// until the operator runs `@symphony:opus tasks`, so retrying is futile.
+var ErrNoTasksLinkMarker = errors.New("no tasks-link marker found in issue body")
 
 var issueRefRe = regexp.MustCompile(`#(\d+)`)
 
@@ -330,7 +337,7 @@ func (f *contextFetcher) fetchComment(ctx context.Context, owner, repo string, c
 func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo string, issueNumber int, issueBody string, _ config.RunnerConfig) (string, error) {
 	commentID, ok := parseImplTasksLinkMarker(issueBody)
 	if !ok {
-		return "", fmt.Errorf("no tasks-link marker found in issue body; run `@symphony:opus tasks` first (#159)")
+		return "", fmt.Errorf("%w; run `@symphony:opus tasks` first (#159)", ErrNoTasksLinkMarker)
 	}
 	tasksBody, err := f.fetchComment(ctx, owner, repo, commentID)
 	if err != nil {
