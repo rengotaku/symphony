@@ -172,13 +172,11 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 	// 直接書き込む。SYMPHONY_EVENT_LOG が未設定だと log-event.sh が
 	// $PWD/.symphony-events.jsonl にフォールバックし、worktree 直下を汚す
 	// (rengotaku/symphony#86 で確認)。bot log と隣接させる:
-	// logs/bot/<id>.log → logs/bot/<id>-events.jsonl。
-	eventsLogPath := strings.TrimSuffix(logPath, filepath.Ext(logPath)) + "-events.jsonl"
-	if err := os.MkdirAll(filepath.Dir(eventsLogPath), 0o700); err != nil {
-		return BotRunOutput{}, fmt.Errorf("mkdir bot events log dir: %w", err)
-	}
-	if err := os.WriteFile(eventsLogPath, nil, 0o600); err != nil {
-		return BotRunOutput{}, fmt.Errorf("create bot events log: %w", err)
+	// logs/bot/<id>.log → logs/bot/<id>-events.jsonl。#201 で他の dispatcher
+	// (first_thing/tasks/sync/ready) も同じヘルパーで漏れなく設定する。
+	eventsLogPath, err := ensureEventsLogPath(logPath)
+	if err != nil {
+		return BotRunOutput{}, err
 	}
 
 	// Streaming runs use the watchdog inside runner.RunBot, which reads
@@ -306,6 +304,24 @@ func botLogName(in BotRunInput) string {
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	safe := safeFilename(in.Thread.String())
 	return fmt.Sprintf("%s-%s.log", safe, ts)
+}
+
+// ensureEventsLogPath pre-creates an empty events.jsonl file alongside
+// logPath (replacing the extension with "-events.jsonl"). The path is what
+// the dispatcher passes as BotRunOptions.EventsLogPath so log-event.sh
+// inside the sandbox writes here instead of falling back to
+// $PWD/.symphony-events.jsonl (#86 / #201). Returns the host path on
+// success; callers propagate any I/O error upward so the dispatcher can
+// surface a setup failure instead of leaking events into the worktree.
+func ensureEventsLogPath(logPath string) (string, error) {
+	eventsLogPath := strings.TrimSuffix(logPath, filepath.Ext(logPath)) + "-events.jsonl"
+	if err := os.MkdirAll(filepath.Dir(eventsLogPath), 0o700); err != nil {
+		return "", fmt.Errorf("mkdir events log dir: %w", err)
+	}
+	if err := os.WriteFile(eventsLogPath, nil, 0o600); err != nil {
+		return "", fmt.Errorf("create events log: %w", err)
+	}
+	return eventsLogPath, nil
 }
 
 // safeFilename collapses path separators and other shell-meaningful chars

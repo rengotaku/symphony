@@ -249,7 +249,10 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 // --output-format json` wrapped in `timeout(1)`. Reply / usage are parsed
 // from the single JSON envelope claude emits on stdout.
 func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg WorkSandboxConfig, resolvedModel string) (BotRunResult, error) {
-	bwrapArgs := buildBwrapArgs(sbCfg)
+	bwrapArgs, err := buildBwrapArgs(sbCfg)
+	if err != nil {
+		return BotRunResult{}, fmt.Errorf("build bwrap args: %w", err)
+	}
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", opts.Timeout.Seconds()),
 		"claude", "-p",
@@ -353,7 +356,10 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg WorkSandboxConfig, resolvedModel string) (BotRunResult, error) {
 	runnerCfg := opts.Cfg.Runner
 
-	bwrapArgs := buildBwrapArgs(sbCfg)
+	bwrapArgs, err := buildBwrapArgs(sbCfg)
+	if err != nil {
+		return BotRunResult{}, fmt.Errorf("build bwrap args: %w", err)
+	}
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", runnerCfg.ClaudeTimeout.Seconds()),
 		"claude", "-p",

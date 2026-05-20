@@ -124,7 +124,7 @@ func TestBuildBwrapArgs_GitIdentityEnv(t *testing.T) {
 		GitAuthorName:  "symphony-bot-acme[bot]",
 		GitAuthorEmail: "symphony-bot-acme[bot]@users.noreply.github.com",
 	}
-	args := buildBwrapArgs(cfg)
+	args := buildBwrapArgsForTest(t, cfg)
 	argStr := strings.Join(args, " ")
 
 	for _, want := range []string{
@@ -145,7 +145,7 @@ func TestBuildBwrapArgs_GitIdentityEnvOmittedWhenEmpty(t *testing.T) {
 		Home:         "/home/user",
 		ContextFile:  "/tmp/symphony-context-test.md",
 	}
-	args := buildBwrapArgs(cfg)
+	args := buildBwrapArgsForTest(t, cfg)
 	argStr := strings.Join(args, " ")
 
 	for _, banned := range []string{

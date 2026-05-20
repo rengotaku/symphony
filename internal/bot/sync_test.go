@@ -153,8 +153,9 @@ func TestPartialApproval(t *testing.T) {
 
 	cfg := syncTestConfig()
 	r := &SyncRunner{
-		cfg:  cfg,
-		home: t.TempDir(),
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
@@ -213,8 +214,9 @@ func TestSyncEditConflict(t *testing.T) {
 
 	cfg := syncTestConfig()
 	r := &SyncRunner{
-		cfg:  cfg,
-		home: t.TempDir(),
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: ghServer,
 		}},
@@ -321,8 +323,9 @@ func syncGHServer(t *testing.T, issueBody string, comments []ghIssueComment) *ht
 func syncRunnerForTest(t *testing.T, srv *httptest.Server, store SyncStore, poster TasksCommentPoster, runFn func(context.Context, runner.BotRunOptions) (runner.BotRunResult, error)) *SyncRunner {
 	t.Helper()
 	return &SyncRunner{
-		cfg:  syncTestConfig(),
-		home: t.TempDir(),
+		cfg:    syncTestConfig(),
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
 		hc: &http.Client{Transport: &testServerRedirectTransport{
 			server: srv,
 		}},

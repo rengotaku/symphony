@@ -285,6 +285,13 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 	sessionID := r.newSessionID()
 	logPath := filepath.Join(r.logDir, fmt.Sprintf("ft-%s-%d.log",
 		safeFilename(item.Thread.String()), time.Now().Unix()))
+	// #201: claude hook events を logPath と隣接した host path に書き出す。
+	// 未設定だと log-event.sh が $PWD/.symphony-events.jsonl にフォールバック
+	// して worktree を汚し、次回 impl の ArchiveQAWorktrees が落ちる。
+	eventsLogPath, eventsErr := ensureEventsLogPath(logPath)
+	if eventsErr != nil {
+		return r.rollbackToBacklog(ctx, item, fmt.Errorf("ensure events log: %w", eventsErr))
+	}
 
 	// First thing always runs on opus for thorough analysis.
 	const firstThingModelAlias = "opus"
@@ -308,6 +315,7 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		Resume:            false,
 		Prompt:            prompt,
 		LogPath:           logPath,
+		EventsLogPath:     eventsLogPath,
 		Timeout:           DefaultBotTimeout,
 		InstallationToken: installToken,
 		ModelAlias:        firstThingModelAlias,

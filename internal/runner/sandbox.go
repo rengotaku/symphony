@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,6 +10,13 @@ import (
 
 	"symphony/internal/config"
 )
+
+// ErrEventsLogPathRequired is returned by buildBwrapArgs when the caller did
+// not supply WorkSandboxConfig.EventsLogPath. The sandbox refuses to launch
+// rather than let log-event.sh fall back to `$PWD/.symphony-events.jsonl`,
+// which would litter the worktree and trip ArchiveQAWorktrees' dirty check
+// on the next impl tick (#201).
+var ErrEventsLogPathRequired = errors.New("sandbox: EventsLogPath must be set (#201)")
 
 // WorkSandboxConfig is the single data-driven sandbox spec used by both the
 // coding flow (Runner.Run) and the bot flow (RunBot). Empty fields skip the
@@ -106,7 +114,16 @@ type WorkSandboxConfig struct {
 //
 // Mount order matters: `--tmpfs /tmp` must precede the `--ro-bind ContextFile ContextFile`
 // that overlays the host context file path on top, otherwise the tmpfs would shadow the bind.
-func buildBwrapArgs(cfg WorkSandboxConfig) []string {
+func buildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
+	// #201: EventsLogPath is mandatory across all claude spawn paths.
+	// log-event.sh falls back to `$PWD/.symphony-events.jsonl` when
+	// SYMPHONY_EVENT_LOG is unset, which silently pollutes the worktree
+	// and trips ArchiveQAWorktrees' dirty check on the next impl tick.
+	// Fail-fast here so a forgotten EventsLogPath on a new claude spawn
+	// path can never silently regress this contract.
+	if cfg.EventsLogPath == "" {
+		return nil, ErrEventsLogPathRequired
+	}
 	args := []string{
 		"--unshare-all",
 		"--share-net", // network allowed; tinyproxy allow-list enforces FQDN restriction (DL12)
@@ -214,6 +231,10 @@ func buildBwrapArgs(cfg WorkSandboxConfig) []string {
 		args = append(args, "--bind", cfg.ClaudeProjectsDir, cfg.ClaudeProjectsDir)
 	}
 
+	// EventsLogPath: hook script が JSON Lines を追記するファイル。
+	// runner.go が run 開始前に空ファイルを作成し rw-bind することで、
+	// sandbox 内からホスト側の logs/ に直接書き込める（run 後のコピー不要）。
+	// #201 で空文字は ErrEventsLogPathRequired として上で reject 済み。
 	args = append(args,
 		// Working directory
 		"--chdir", cfg.WorktreePath,
@@ -224,17 +245,10 @@ func buildBwrapArgs(cfg WorkSandboxConfig) []string {
 		"--setenv", "PATH",
 		filepath.Join(cfg.Home, ".local", "share", "mise", "shims")+":"+filepath.Join(cfg.Home, ".local", "bin")+":/usr/local/bin:/usr/bin:/bin",
 		"--setenv", "GH_TOKEN", cfg.SandboxGHToken,
-	)
 
-	// EventsLogPath: hook script が JSON Lines を追記するファイル。
-	// runner.go が run 開始前に空ファイルを作成し rw-bind することで、
-	// sandbox 内からホスト側の logs/ に直接書き込める（run 後のコピー不要）。
-	if cfg.EventsLogPath != "" {
-		args = append(args,
-			"--bind", cfg.EventsLogPath, cfg.EventsLogPath,
-			"--setenv", "SYMPHONY_EVENT_LOG", cfg.EventsLogPath,
-		)
-	}
+		"--bind", cfg.EventsLogPath, cfg.EventsLogPath,
+		"--setenv", "SYMPHONY_EVENT_LOG", cfg.EventsLogPath,
+	)
 
 	// StopAttemptsPath: stop-ci-check hook が CI リトライカウントを記録するファイル。
 	// runner.go が run 開始前に "0" で初期化し rw-bind する。
@@ -335,7 +349,7 @@ func buildBwrapArgs(cfg WorkSandboxConfig) []string {
 		}
 	}
 
-	return args
+	return args, nil
 }
 
 // resolveSymlinkTargets reads symlink_candidates from .worktrees.json in the container

@@ -487,6 +487,21 @@ func RecreateIssueWorktree(ctx context.Context, repo string, issueNumber int, op
 // until the user cleans up the working tree.
 var ErrDirtyWorktree = errors.New("worktree has uncommitted changes")
 
+// symphonyOwnedUntracked is the set of relative-to-worktree paths that
+// Symphony itself can leak into a worktree. ArchiveQAWorktrees treats them
+// as if they were absent (whitelisted) and auto-removes them before
+// renaming the worktree to its archive path so the next impl tick is not
+// blocked by a Symphony-owned file (#201).
+//
+// Scope is intentionally narrow: only `.symphony-events.jsonl` is
+// confirmed today (the fallback target of log-event.sh when
+// SYMPHONY_EVENT_LOG is unset). Widen on a per-file basis as new leaks are
+// observed — a broader pattern (e.g. `^\.symphony-`) risks silently
+// ignoring a legitimate user-owned untracked file.
+var symphonyOwnedUntracked = map[string]struct{}{
+	".symphony-events.jsonl": {},
+}
+
 // ArchiveQAWorktrees locates all existing worktrees for the given issue
 // (pattern <workspaceDir>/<repo>/<repo>--feat-issue-<N>-*), checks each for
 // uncommitted changes, and renames clean ones to <path>_archive_qa_<unix-ts>.
@@ -497,6 +512,11 @@ var ErrDirtyWorktree = errors.New("worktree has uncommitted changes")
 // Returns ErrDirtyWorktree when any worktree is dirty (caller should abort
 // and post a comment). Returns nil when no existing worktrees are found
 // (first impl run) or when all clean ones have been archived.
+//
+// #201: Symphony-owned untracked files (see symphonyOwnedUntracked) are
+// auto-removed before the archive rename so a stale `.symphony-events.jsonl`
+// left over from an earlier claude spawn path does not trip the dirty check.
+// User-owned untracked files still block as before.
 func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int) error {
 	pattern := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-*", repo, issueNumber))
 	matches, globErr := filepath.Glob(pattern)
@@ -507,8 +527,14 @@ func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNum
 		return nil
 	}
 
-	// First pass: refuse if any worktree is dirty.
+	// First pass: refuse if any worktree is dirty AFTER ignoring
+	// Symphony-owned residue. The whitelisted files are physically removed
+	// here so the second pass renames a truly-clean directory.
 	for _, p := range matches {
+		if removeErr := removeSymphonyOwnedFiles(p); removeErr != nil {
+			slog.WarnContext(ctx, "worktree symphony-owned cleanup failed; proceeding to dirty check",
+				"path", p, "error", removeErr)
+		}
 		dirty, checkErr := isDirtyWorktree(ctx, p)
 		if checkErr != nil {
 			// Cannot determine state → skip archiving for this entry but continue.
@@ -534,9 +560,33 @@ func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNum
 	return nil
 }
 
+// removeSymphonyOwnedFiles deletes every entry under path that matches a
+// Symphony-owned untracked name in symphonyOwnedUntracked. Missing files
+// are not an error (os.Remove returns ENOENT, which we ignore). Any other
+// I/O error is returned so the caller can log it; ArchiveQAWorktrees then
+// continues to the dirty check rather than failing the whole archive run.
+func removeSymphonyOwnedFiles(path string) error {
+	if path == "" {
+		return errors.New("worktree: path is empty")
+	}
+	for name := range symphonyOwnedUntracked {
+		target := filepath.Join(path, name)
+		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s: %w", target, err)
+		}
+	}
+	return nil
+}
+
 // isDirtyWorktree reports whether the git working tree at path has any
 // uncommitted changes or untracked files (non-empty `git status --porcelain`
-// output). Returns (false, error) when git cannot be run or the path is empty.
+// output after filtering out Symphony-owned residue). Returns (false, error)
+// when git cannot be run or the path is empty.
+//
+// #201: Lines that name a file in symphonyOwnedUntracked are skipped so a
+// stale `.symphony-events.jsonl` left by a forgotten SYMPHONY_EVENT_LOG env
+// does not cause the impl run's archive guard to fire. User-owned untracked
+// files (any other entry) continue to mark the worktree dirty.
 func isDirtyWorktree(ctx context.Context, path string) (bool, error) {
 	if path == "" {
 		return false, errors.New("worktree: path is empty")
@@ -548,7 +598,31 @@ func isDirtyWorktree(ctx context.Context, path string) (bool, error) {
 	if err := cmd.Run(); err != nil {
 		return false, fmt.Errorf("git status: %w: %s", err, buf.String())
 	}
-	return strings.TrimSpace(buf.String()) != "", nil
+	for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		if isSymphonyOwnedPorcelainLine(line) {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// isSymphonyOwnedPorcelainLine returns true when a `git status --porcelain`
+// line refers exclusively to a Symphony-owned untracked file. The porcelain
+// format reserves the first two columns for the X/Y status and column 3 for
+// a space; the path begins at index 3. Symphony-owned residue always shows
+// up as "?? <name>" (untracked, no rename), so we restrict the match to that
+// shape to keep the whitelist as narrow as possible.
+func isSymphonyOwnedPorcelainLine(line string) bool {
+	if len(line) < 4 || !strings.HasPrefix(line, "?? ") {
+		return false
+	}
+	name := strings.TrimPrefix(line, "?? ")
+	_, ok := symphonyOwnedUntracked[name]
+	return ok
 }
 
 // sanitizeErr scrubs any accidental occurrence of token from err's

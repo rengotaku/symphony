@@ -175,7 +175,12 @@ func transcriptFilePath(home, worktreePath, sessionID string) string {
 // The grace period is short — /compact is a single non-tool turn so it
 // should never need the full ClaudeTimeout.
 func runCompact(ctx context.Context, runnerCfg config.RunnerConfig, sessionID string, sbCfg WorkSandboxConfig) error {
-	bwrapArgs := buildBwrapArgs(sbCfg)
+	bwrapArgs, err := buildBwrapArgs(sbCfg)
+	if err != nil {
+		slog.WarnContext(ctx, "compact preflight: build bwrap args failed; proceeding without compaction",
+			"session_id", sessionID, "error", err)
+		return nil
+	}
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", compactTimeoutFor(runnerCfg).Seconds()),
 		"claude", "-p", "/compact",
@@ -185,12 +190,12 @@ func runCompact(ctx context.Context, runnerCfg config.RunnerConfig, sessionID st
 	)
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
 		// Compact failure is best-effort: the main run can still proceed
 		// with the un-compacted session. Log and continue.
 		slog.WarnContext(ctx, "compact preflight: /compact invocation failed; proceeding without compaction",
-			"session_id", sessionID, "error", err, "output", strings.TrimSpace(string(out)))
+			"session_id", sessionID, "error", runErr, "output", strings.TrimSpace(string(out)))
 		return nil
 	}
 	return nil
