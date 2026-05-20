@@ -54,6 +54,18 @@ func daemonCmd() *cobra.Command {
 				return fmt.Errorf("open metrics db: %w", err)
 			}
 			defer func() { _ = store.Close() }()
+
+			// #180: detect a stale binary — if the DB schema version exceeds
+			// what this binary was compiled against, the binary needs a rebuild.
+			if dbVer, verErr := store.SchemaVersion(); verErr != nil {
+				slog.WarnContext(ctx, "daemon: cannot read DB schema version", "err", verErr)
+			} else if dbVer > metrics.BinarySchemaVersion {
+				slog.WarnContext(ctx, "daemon binary may be older than DB schema; rebuild recommended",
+					"binary_schema_version", metrics.BinarySchemaVersion,
+					"db_schema_version", dbVer,
+				)
+			}
+
 			rec := metrics.NewRecorder(metricsDir, store)
 
 			// #169: sys_events lifecycle recorder. Mark any orphaned start rows

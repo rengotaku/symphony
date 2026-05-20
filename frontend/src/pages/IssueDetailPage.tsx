@@ -118,6 +118,22 @@ function SummaryCard({ detail }: { detail: IssueDetail }) {
             summary.total_output_tokens
           )}`}
         />
+        {summary.qa_input_tokens !== undefined && (
+          <Field
+            label="Q&A"
+            value={`${formatTokens(summary.qa_input_tokens)} / ${formatTokens(
+              summary.qa_output_tokens ?? 0
+            )}`}
+          />
+        )}
+        {summary.impl_input_tokens !== undefined && (
+          <Field
+            label="impl"
+            value={`${formatTokens(summary.impl_input_tokens)} / ${formatTokens(
+              summary.impl_output_tokens ?? 0
+            )}`}
+          />
+        )}
         <Field
           label="最終レスポンス"
           value={

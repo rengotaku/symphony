@@ -48,6 +48,11 @@ func (a *IssuesAPI) register(r *gin.Engine) {
 // SPA does not need to re-parse thread_key client-side. WorktreePath is
 // intentionally omitted (#167) — the persisted path drifts away from the
 // on-disk reality, and the Worktrees section already lists live entries.
+//
+// Token fields:
+//   - total_*:  QA + impl combined (the canonical cost total)
+//   - qa_*:     bot Q&A turns only (bot_quota mode=issue_ops|pr_ops)
+//   - impl_*:   implementation runs only (metrics table)
 type IssueSummary struct {
 	ThreadKey         string `json:"thread_key"`
 	Owner             string `json:"owner"`
@@ -59,6 +64,10 @@ type IssueSummary struct {
 	SessionID         string `json:"session_id"`
 	TotalInputTokens  int64  `json:"total_input_tokens"`
 	TotalOutputTokens int64  `json:"total_output_tokens"`
+	QAInputTokens     int64  `json:"qa_input_tokens"`
+	QAOutputTokens    int64  `json:"qa_output_tokens"`
+	ImplInputTokens   int64  `json:"impl_input_tokens"`
+	ImplOutputTokens  int64  `json:"impl_output_tokens"`
 	LastActionAt      string `json:"last_action_at"`
 	ItemID            string `json:"item_id,omitempty"`
 	PRNumber          int    `json:"pr_number"`
@@ -294,6 +303,10 @@ func toIssueSummary(s metrics.ThreadSummary) (IssueSummary, bool) {
 		SessionID:         s.SessionID,
 		TotalInputTokens:  s.TotalInputTokens,
 		TotalOutputTokens: s.TotalOutputTokens,
+		QAInputTokens:     s.QAInputTokens,
+		QAOutputTokens:    s.QAOutputTokens,
+		ImplInputTokens:   s.ImplInputTokens,
+		ImplOutputTokens:  s.ImplOutputTokens,
 		LastActionAt:      s.LastActionAt,
 		PRNumber:          s.PRNumber,
 		PRURL:             buildPRURL(owner, repo, s.PRNumber),
