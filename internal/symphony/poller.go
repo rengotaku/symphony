@@ -82,6 +82,10 @@ func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
 	return p
 }
 
+// SchedulerEnabled reports whether the retry scheduler is wired.
+// A false return means processFailedForRetry will be skipped every poll cycle.
+func (p *Poller) SchedulerEnabled() bool { return p.scheduler != nil }
+
 // recordTransition is a nil-safe helper that drops the call when item is
 // missing the repo/number coordinates needed to build a ThreadKey (e.g.
 // DraftIssue rows that slip through upstream filtering).
