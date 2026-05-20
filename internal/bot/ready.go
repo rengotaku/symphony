@@ -116,7 +116,7 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	// Fetch issue body to try to get the tasks-link marker.
-	issueBody, _, fetchErr := FetchIssueWithETag(ctx, r.hc, owner, repo, item.Thread.Number)
+	issueBody, fetchErr := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
 	if fetchErr != nil {
 		slog.WarnContext(ctx, "ready flip: issue fetch failed, using stored tasks_comment_id",
 			"item", item.ProjectItemID, "error", fetchErr)

@@ -1,6 +1,11 @@
 package bot
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,6 +101,78 @@ func TestParseSyncCheckpoint(t *testing.T) {
 func TestParseSyncCheckpoint_NotFound(t *testing.T) {
 	_, ok := ParseSyncCheckpoint("no marker here")
 	assert.False(t, ok)
+}
+
+// TestPatchIssueBody_NoIfMatch verifies PatchIssueBody never sends an If-Match
+// header. GitHub's Issues update endpoint rejects conditional headers on PATCH
+// with HTTP 400 "Conditional request headers are not allowed in unsafe
+// requests", so this is the load-bearing invariant.
+func TestPatchIssueBody_NoIfMatch(t *testing.T) {
+	var capturedHeaders http.Header
+	var capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPatch, r.Method)
+		require.Equal(t, "/repos/o/r/issues/42", r.URL.Path)
+		capturedHeaders = r.Header.Clone()
+		b, _ := io.ReadAll(r.Body)
+		capturedBody = string(b)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	hc := &http.Client{Transport: &rewriteToServer{target: srv.URL}}
+
+	err := PatchIssueBody(context.Background(), hc, "o", "r", 42, "new body content")
+	require.NoError(t, err)
+	assert.Empty(t, capturedHeaders.Get("If-Match"), "If-Match must not be sent — GitHub rejects it with 400 on PATCH")
+	assert.Contains(t, capturedBody, `"body":"new body content"`)
+}
+
+// TestPatchIssueBody_PropagatesNon2xx verifies that non-2xx responses are
+// returned as errors with the response body included.
+func TestPatchIssueBody_PropagatesNon2xx(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"Bad Request"}`))
+	}))
+	defer srv.Close()
+
+	hc := &http.Client{Transport: &rewriteToServer{target: srv.URL}}
+	err := PatchIssueBody(context.Background(), hc, "o", "r", 1, "body")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "HTTP 400")
+}
+
+// TestFetchIssueBody verifies FetchIssueBody returns the parsed body string.
+func TestFetchIssueBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodGet, r.Method)
+		require.Equal(t, "/repos/o/r/issues/7", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"body":"hello world"}`))
+	}))
+	defer srv.Close()
+
+	hc := &http.Client{Transport: &rewriteToServer{target: srv.URL}}
+	body, err := FetchIssueBody(context.Background(), hc, "o", "r", 7)
+	require.NoError(t, err)
+	assert.Equal(t, "hello world", body)
+}
+
+// rewriteToServer is a RoundTripper that rewrites api.github.com requests to a
+// local httptest server so issue_refs tests can intercept them without depending
+// on the network.
+type rewriteToServer struct {
+	target string // e.g. "http://127.0.0.1:54321"
+}
+
+func (rt *rewriteToServer) RoundTrip(req *http.Request) (*http.Response, error) {
+	target := strings.TrimPrefix(rt.target, "http://")
+	target = strings.TrimPrefix(target, "https://")
+	req.URL.Scheme = "http"
+	req.URL.Host = target
+	req.Host = target
+	return http.DefaultTransport.RoundTrip(req)
 }
 
 // helpers

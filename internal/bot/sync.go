@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	_ "embed"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -208,7 +207,7 @@ var syncPointRe = regexp.MustCompile(`(?s)=== SYNC POINT (\d+): ([^\n]+) ===\n(.
 // posts the proposal comment.
 func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owner, repo string) error {
 	// Fetch issue body.
-	issueBody, _, err := FetchIssueWithETag(ctx, r.hc, owner, repo, ev.Thread.Number)
+	issueBody, err := FetchIssueBody(ctx, r.hc, owner, repo, ev.Thread.Number)
 	if err != nil {
 		slog.WarnContext(ctx, "sync: issue fetch failed", "thread", ev.Thread.String(), "error", err)
 		return r.poster.Post(ctx, ev.Thread, "⚠️ issue 本文の取得に失敗しました。しばらく待ってから再度お試しください。")
@@ -457,8 +456,8 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 		}
 	}
 
-	// Fetch current issue body with ETag.
-	currentBody, etag, fetchErr := FetchIssueWithETag(ctx, r.hc, owner, repo, ev.Thread.Number)
+	// Fetch current issue body.
+	currentBody, fetchErr := FetchIssueBody(ctx, r.hc, owner, repo, ev.Thread.Number)
 	if fetchErr != nil {
 		return r.poster.Post(ctx, ev.Thread, fmt.Sprintf("⚠️ issue 本文の取得に失敗しました: %v", fetchErr))
 	}
@@ -476,17 +475,13 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 	}
 
 	// PATCH the issue body.
-	if patchErr := PatchIssueBody(ctx, writeHC, owner, repo, ev.Thread.Number, newBody, etag); patchErr != nil {
-		if errors.Is(patchErr, ErrConflict) {
-			return r.poster.Post(ctx, ev.Thread, "body の編集競合が発生しました。再度 sync を実行してください。")
-		}
+	if patchErr := PatchIssueBody(ctx, writeHC, owner, repo, ev.Thread.Number, newBody); patchErr != nil {
 		return r.poster.Post(ctx, ev.Thread, fmt.Sprintf("⚠️ issue 本文の更新に失敗しました: %v", patchErr))
 	}
 
 	// Upsert sync-checkpoint in the body.
 	updatedBody := UpsertSyncCheckpoint(newBody, time.Now().UTC())
-	// Re-fetch ETag after successful PATCH (optimistic: skip If-Match for checkpoint upsert).
-	_ = PatchIssueBody(ctx, writeHC, owner, repo, ev.Thread.Number, updatedBody, "")
+	_ = PatchIssueBody(ctx, writeHC, owner, repo, ev.Thread.Number, updatedBody)
 
 	// Clear proposal from DB.
 	if clearErr := r.store.ClearSyncProposal(ctx, ev.Thread); clearErr != nil {

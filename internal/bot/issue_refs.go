@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,10 +11,6 @@ import (
 	"strings"
 	"time"
 )
-
-// ErrConflict is returned by PatchIssueBody when the server responds 412
-// (ETag mismatch / edit conflict). Callers can detect it with errors.Is.
-var ErrConflict = errors.New("issue body edit conflict (412 Precondition Failed)")
 
 // ghIssueComment is one entry from the GitHub Issues comments REST response.
 type ghIssueComment struct {
@@ -124,32 +119,34 @@ type ghIssueBodyPayload struct {
 	Body string `json:"body"`
 }
 
-// FetchIssueWithETag retrieves the current body of a GitHub issue and the
-// ETag for optimistic-concurrency PATCH calls.
-func FetchIssueWithETag(ctx context.Context, hc *http.Client, owner, repo string, number int) (body, etag string, err error) {
+// FetchIssueBody retrieves the current body of a GitHub issue.
+//
+// Note: GitHub's Issues update endpoint does not support conditional requests
+// (If-Match) on PATCH, so callers do not need an ETag for body updates.
+func FetchIssueBody(ctx context.Context, hc *http.Client, owner, repo string, number int) (string, error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
-		return "", "", fmt.Errorf("build request: %w", err)
+		return "", fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("fetch issue: %w", err)
+		return "", fmt.Errorf("fetch issue: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
-		return "", "", fmt.Errorf("GitHub API %d for %s/%s#%d: %s", resp.StatusCode, owner, repo, number, b)
+		return "", fmt.Errorf("GitHub API %d for %s/%s#%d: %s", resp.StatusCode, owner, repo, number, b)
 	}
 	var payload ghIssueBodyPayload
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return "", "", fmt.Errorf("decode issue: %w", err)
+		return "", fmt.Errorf("decode issue: %w", err)
 	}
-	return payload.Body, resp.Header.Get("ETag"), nil
+	return payload.Body, nil
 }
 
 // FetchIssueCommentsSince retrieves issue comments newer than since for the
@@ -184,9 +181,13 @@ func FetchIssueCommentsSince(ctx context.Context, hc *http.Client, owner, repo s
 	return comments, nil
 }
 
-// PatchIssueBody updates the body of a GitHub issue using optimistic
-// concurrency via If-Match. Returns ErrConflict when the server responds 412.
-func PatchIssueBody(ctx context.Context, hc *http.Client, owner, repo string, number int, newBody, etag string) error {
+// PatchIssueBody updates the body of a GitHub issue.
+//
+// GitHub's Issues update endpoint does not accept conditional headers
+// (If-Match) on PATCH — supplying them returns HTTP 400 "Conditional request
+// headers are not allowed in unsafe requests" — so this function never sends
+// one. Concurrency is therefore last-write-wins.
+func PatchIssueBody(ctx context.Context, hc *http.Client, owner, repo string, number int, newBody string) error {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
 
 	payload, err := json.Marshal(map[string]string{"body": newBody})
@@ -201,9 +202,6 @@ func PatchIssueBody(ctx context.Context, hc *http.Client, owner, repo string, nu
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("Content-Type", "application/json")
-	if etag != "" {
-		req.Header.Set("If-Match", etag)
-	}
 
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -211,9 +209,6 @@ func PatchIssueBody(ctx context.Context, hc *http.Client, owner, repo string, nu
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusPreconditionFailed {
-		return ErrConflict
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
 		return fmt.Errorf("patch issue %s/%s#%d: HTTP %d body=%s", owner, repo, number, resp.StatusCode, b)
