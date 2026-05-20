@@ -449,6 +449,13 @@ func (r *TasksRunner) runBreakdownWithIssueUpdate(ctx context.Context, item Item
 
 	if patchErr := PatchIssueBody(ctx, hcToUse, owner, repo, item.Thread.Number, newBody); patchErr != nil {
 		slog.WarnContext(ctx, "tasks command: patch issue body failed", "thread", item.Thread.String(), "error", patchErr)
+		msg := fmt.Sprintf(
+			"⚠️ tasks の issue 本文マーカー追加に失敗しました: %v\n\n手動で issue body 末尾に次を追記してください:\n```\n<!-- symphony:tasks-link comment_id=%d generated_at=%s model=%s -->\n```",
+			patchErr, tasksCommentID, time.Now().UTC().Format(time.RFC3339), resolvedModel,
+		)
+		if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
+			slog.WarnContext(ctx, "tasks command: failure notice post failed", "thread", item.Thread.String(), "error", postErr)
+		}
 	}
 	return nil
 }

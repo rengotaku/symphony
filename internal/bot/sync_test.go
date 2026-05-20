@@ -527,3 +527,54 @@ func TestSyncGenerateProposal_Max5Points(t *testing.T) {
 	points := parseSyncPoints(reply.String())
 	assert.Len(t, points, 7, "parser must not cap sync points; cap is Claude's responsibility")
 }
+
+// TestSyncApprove_PatchFail_WarnMessageFormat verifies that when PatchIssueBody
+// fails in the approve path, the user-visible message uses the "1行要約 + 再実行ヒント"
+// format (G4): HTTP status code extracted, no raw body, includes re-run hint.
+func TestSyncApprove_PatchFail_WarnMessageFormat(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{
+				Body: "## 採用方針\n\nOld content",
+			})
+		case http.MethodPatch:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"Validation Failed","errors":["very long raw github response that must not appear in user message"]}`))
+		}
+	}))
+	defer ghServer.Close()
+
+	poster := &fakeTasksPoster{}
+	store := &fakeSyncStore{
+		points: []SyncPoint{
+			{Num: 1, Section: "採用方針", NewContent: "New content"},
+		},
+	}
+
+	r := syncRunnerForTest(t, ghServer, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+		return runner.BotRunResult{}, nil
+	})
+
+	ev := MentionEvent{
+		Thread:   syncTestThread(),
+		Body:     "@symphony:opus sync approve all",
+		SlashCmd: "sync",
+	}
+
+	err := r.Handle(ctx, ev)
+	require.NoError(t, err)
+
+	// Must have posted the failure message.
+	require.NotEmpty(t, poster.posts, "expected a failure WARN comment")
+	warnPost := poster.posts[len(poster.posts)-1]
+
+	// New format: contains HTTP status code summary.
+	assert.Contains(t, warnPost, "400", "message must contain HTTP 400 status code")
+	assert.Contains(t, warnPost, "再適用", "message must contain re-run hint")
+
+	// Must NOT contain raw GitHub response body.
+	assert.NotContains(t, warnPost, "Validation Failed", "raw GitHub body must not appear in user message")
+	assert.NotContains(t, warnPost, "very long raw github response", "raw error details must not appear in user message")
+}

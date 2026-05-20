@@ -203,6 +203,21 @@ func parseAscendingInts(s string) ([]int, error) {
 // syncPointRe matches === SYNC POINT N: Section === ... === END === blocks.
 var syncPointRe = regexp.MustCompile(`(?s)=== SYNC POINT (\d+): ([^\n]+) ===\n(.*?)\n=== END ===`)
 
+// syncHTTPStatusRe extracts the HTTP status code from a PatchIssueBody error string.
+var syncHTTPStatusRe = regexp.MustCompile(`HTTP (\d+)`)
+
+// syncPatchFailureMsg formats a PatchIssueBody error into a user-visible 1-line
+// summary with a re-run hint, without including the raw HTTP response body.
+func syncPatchFailureMsg(err error) string {
+	if m := syncHTTPStatusRe.FindStringSubmatch(err.Error()); len(m) >= 2 {
+		return fmt.Sprintf(
+			"⚠️ issue 本文の更新に失敗しました (PATCH HTTP %s)。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus sync approve all` で再適用できます。",
+			m[1],
+		)
+	}
+	return "⚠️ issue 本文の更新に失敗しました。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus sync approve all` で再適用できます。"
+}
+
 // generateProposal fetches the issue body + recent comments, runs Claude, and
 // posts the proposal comment.
 func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owner, repo string) error {
@@ -476,7 +491,7 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 
 	// PATCH the issue body.
 	if patchErr := PatchIssueBody(ctx, writeHC, owner, repo, ev.Thread.Number, newBody); patchErr != nil {
-		return r.poster.Post(ctx, ev.Thread, fmt.Sprintf("⚠️ issue 本文の更新に失敗しました: %v", patchErr))
+		return r.poster.Post(ctx, ev.Thread, syncPatchFailureMsg(patchErr))
 	}
 
 	// Upsert sync-checkpoint in the body.
