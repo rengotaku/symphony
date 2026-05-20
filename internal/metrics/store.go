@@ -155,6 +155,7 @@ var botThreadsAlters = []string{
 	`ALTER TABLE bot_threads ADD COLUMN last_seen_status TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE bot_threads ADD COLUMN tasks_comment_id INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE bot_threads ADD COLUMN impl_session_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE bot_threads ADD COLUMN last_hint_at TEXT NOT NULL DEFAULT ''`,
 }
 
 // Row は metrics テーブルへの挿入データ。

@@ -312,6 +312,42 @@ func (s *ThreadStore) LookupImplSession(ctx context.Context, nameWithOwner strin
 	return sid, nil
 }
 
+// GetLastHintAt returns the last_hint_at timestamp for a thread, used by
+// the 24h hint throttle (#195). Returns (zero, false, nil) when the row
+// does not exist, and (zero, true, nil) when the column is empty (no hint
+// has been posted yet).
+func (s *ThreadStore) GetLastHintAt(ctx context.Context, key ThreadKey) (time.Time, bool, error) {
+	const q = `SELECT last_hint_at FROM bot_threads WHERE thread_key = ?`
+	var raw string
+	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("get last_hint_at: %w", err)
+	}
+	if raw == "" {
+		return time.Time{}, true, nil
+	}
+	t, perr := parseStoredTime(raw)
+	return t, true, perr
+}
+
+// SetLastHintAt upserts last_hint_at for a thread without disturbing other
+// columns. Creates the row if it does not exist.
+func (s *ThreadStore) SetLastHintAt(ctx context.Context, key ThreadKey, at time.Time) error {
+	const q = `
+INSERT INTO bot_threads (thread_key, last_hint_at, created_at, updated_at)
+VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key) DO UPDATE SET
+    last_hint_at = excluded.last_hint_at,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q, key.String(), formatStoredTime(at)); err != nil {
+		return fmt.Errorf("set last_hint_at: %w", err)
+	}
+	return nil
+}
+
 // formatStoredTime renders a time as RFC3339Nano UTC, returning the empty
 // string for the zero value so the column round-trips through Get.
 func formatStoredTime(t time.Time) string {

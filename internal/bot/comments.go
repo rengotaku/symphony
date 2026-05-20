@@ -12,157 +12,181 @@ import (
 	"time"
 )
 
-// CommandKind identifies the retry/query variant parsed from a mention suffix.
-// The zero value CommandQuery is the default — callers that do not need the
-// distinction can ignore this field. Using a typed int (not string) keeps the
-// dispatch switch exhaustive and typo-safe (#119 やってはいけないこと).
-type CommandKind int
-
-const (
-	// CommandQuery is the default: the mention is a Q&A request or slash
-	// command. All mentions that are not retry variants map here.
-	CommandQuery CommandKind = iota
-	// CommandRetry identifies an `@<alias>:<model> retry` suffix. The
-	// dispatcher applies it when the last failure cause is in the
-	// mention-required or auto policy class.
-	CommandRetry
-)
-
-// KnownSlashCommands is the set of `/<command>` words accepted as the
-// second token of a mention's first line, per #78. A mention whose first
-// line is `@<alias> /<command>` is parsed into SlashCmd=<command> and
+// KnownSlashCommands is the set of `/<command>` words accepted after the
+// alias (with or without a model suffix), per #78/#195. A mention whose
+// first line contains `/<command>` is parsed into SlashCmd=<command> and
 // dispatched to the dedicated command handler (NOT the Q&A run). Unknown
 // commands are silent-dropped — same rationale as the unknown-model-suffix
 // rule (#55): a typo'd command should surface as silence so the author
 // notices, not be misrouted to Q&A.
 var KnownSlashCommands = map[string]bool{
 	"codereset": true,
+	"retry":     true,
 	"sync":      true,
 	"tasks":     true,
 }
 
 // ParseMention is the structured form of the #29 first-line-only trigger
-// rule, extended by #55 to recognize an optional `:<model-alias>` suffix
-// that selects which Claude model handles the run, by #78 to recognize an
-// optional ` /<command>` suffix that routes the mention to a dedicated
-// host-side command handler, and by #119 to recognize a ` retry` suffix
-// after the model alias that triggers the retry dispatch path.
+// rule, extended by #55 (model alias), #78 (slash commands), and #195
+// (slash-only unification). All commands now use the `/<command>` form
+// regardless of whether a model alias is present, making slash and model
+// alias orthogonal.
 //
-// The comment's first line (trimmed, with trailing CR stripped) must match
-// exactly one of:
+// BNF (first line only; trailing lines are ignored):
 //
-//   - `@<alias>`                          → matched=true, modelAlias="", slashCmd="", cmd=CommandQuery
-//   - `@<alias>:<model-alias>`            → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandQuery
-//   - `@<alias>:<model-alias> retry`      → matched=true, modelAlias=<model>, slashCmd="", cmd=CommandRetry
-//     (trailing text after "retry" is ignored per #119 spec)
-//   - `@<alias> /<command>`               → matched=true, modelAlias="", slashCmd=<command>, cmd=CommandQuery
-//     where <command> appears in KnownSlashCommands.
+//	mention := "@" alias [":" model] [" /" command [" " args]]
 //
-// Any other shape returns matched=false. Unknown suffix / command rejection is
-// on purpose: silently falling back would burn billing on the wrong model or
-// misroute a typo'd command to Q&A.
+// Valid forms:
 //
-// aliases are bare names ("symphony", "s") or legacy "@symphony" forms;
-// both are accepted because the matcher always strips a leading "@".
+//   - `@<alias>`                              → Q&A, no model
+//   - `@<alias> /<command> [args]`            → slash command, no model
+//   - `@<alias>:<model>`                      → Q&A with model
+//   - `@<alias>:<model> /<command> [args]`    → slash command with model
+//
+// args are space-separated tokens passed verbatim to the command handler.
+// No `--` prefix is accepted (use `/tasks force`, not `/tasks --force`).
+//
+// legacyForm is true when the old `@<alias>:<model> command` (non-slash)
+// form is detected. These were valid before #195 and are now rejected so
+// callers can fire observability events and post hint comments.
+//
+// aliases are bare names ("symphony", "s") or "@symphony" forms; both are
+// accepted because the matcher always strips a leading "@".
 // validModelAliases is the set of suffix strings that count as valid —
-// production passes cfg.BotModelAliases(); legacy callers that don't care
-// about model selection pass nil, which makes any `:<suffix>` rejected.
-func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias, slashCmd string, cmd CommandKind) {
+// production passes cfg.BotModelAliases(); nil means no `:<suffix>` form
+// is accepted.
+func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias, slashCmd, slashArgs string, legacyForm bool) {
 	if len(aliases) == 0 {
-		return false, "", "", CommandQuery
+		return false, "", "", "", false
 	}
 	firstLine, _, _ := strings.Cut(s, "\n")
 	firstLine = strings.TrimSpace(firstLine)
 	firstLine = strings.TrimRight(firstLine, "\r")
+
 	for _, a := range aliases {
-		alias := strings.TrimSpace(a)
-		alias = strings.TrimPrefix(alias, "@")
+		alias := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(a), "@"))
 		if alias == "" {
 			continue
 		}
 		bare := "@" + alias
+
+		// Case 1: bare alias exactly → Q&A
 		if firstLine == bare {
-			return true, "", "", CommandQuery
+			return true, "", "", "", false
 		}
-		// `@<alias> /<command>` form (#78). The separator MUST be a
-		// single space; tab / multiple spaces / no space are all
-		// rejected to keep the first-line-strict rule consistent with
-		// the `:<model>` form.
-		if scmd, ok := matchCommandSuffix(firstLine, bare); ok {
-			if KnownSlashCommands[scmd] {
-				return true, "", scmd, CommandQuery
+
+		// Case 2: @alias /command [args] — bare alias + slash command
+		slashPfx := bare + " /"
+		if strings.HasPrefix(firstLine, slashPfx) {
+			rest := firstLine[len(slashPfx):]
+			if rest == "" {
+				// "@alias /" alone — empty command; reject
+				return false, "", "", "", false
 			}
-			// Unknown command — silent-drop, do NOT fall through to Q&A.
-			return false, "", "", CommandQuery
+			cmd, args, _ := strings.Cut(rest, " ")
+			if KnownSlashCommands[cmd] {
+				return true, "", cmd, args, false
+			}
+			// Unknown slash command — silent-drop (no legacyForm)
+			return false, "", "", "", false
 		}
-		// Only accept `@<alias>:<suffix>` when the prefix is exactly
-		// "@<alias>:" — no whitespace, no extra punctuation between the
-		// alias and the colon. This preserves the "strict first-line"
-		// rule for the bare form and just extends it with one optional
-		// suffix slot.
-		prefix := bare + ":"
-		if !strings.HasPrefix(firstLine, prefix) {
+
+		// Case 3: @alias:<model> or @alias:<model> /command [args]
+		colonPfx := bare + ":"
+		if !strings.HasPrefix(firstLine, colonPfx) {
 			continue
 		}
-		suffix := firstLine[len(prefix):]
+		suffix := firstLine[len(colonPfx):]
 		if suffix == "" {
-			// `@<alias>:` with no model-alias is rejected. We refuse to
-			// guess (default? error?) so the comment author is forced to
-			// either drop the colon or write a real suffix.
-			return false, "", "", CommandQuery
+			// "@alias:" with no model — reject
+			return false, "", "", "", false
 		}
+
 		for _, m := range validModelAliases {
+			// Exact model match: @alias:model → Q&A with model
 			if suffix == m {
-				return true, m, "", CommandQuery
+				return true, m, "", "", false
 			}
-			// `@<alias>:<model> retry` (#119). Trailing text after the
-			// command token is allowed (spec: "余剰文字 → CommandRetry, 残りは無視").
-			if strings.HasPrefix(suffix, m+" ") {
-				rest := strings.TrimSpace(suffix[len(m):])
-				switch {
-				case rest == "retry" || strings.HasPrefix(rest, "retry "):
-					return true, m, "", CommandRetry
-				case rest == "sync" || strings.HasPrefix(rest, "sync "):
-					return true, m, "sync", CommandQuery
-				case rest == "tasks" || rest == "tasks --force":
-					return true, m, "tasks", CommandQuery
-				default:
-					// Unknown suffix after model alias — silent-drop.
-					return false, "", "", CommandQuery
+			// @alias:model followed by space
+			if !strings.HasPrefix(suffix, m+" ") {
+				continue
+			}
+			rest := strings.TrimSpace(suffix[len(m):])
+			if strings.HasPrefix(rest, "/") {
+				// @alias:model /command [args] — new unified form
+				rest2 := rest[1:] // strip leading slash
+				if rest2 == "" {
+					return false, "", "", "", false
 				}
+				cmd, args, _ := strings.Cut(rest2, " ")
+				if KnownSlashCommands[cmd] {
+					return true, m, cmd, args, false
+				}
+				return false, "", "", "", false
 			}
+			// @alias:model command (non-slash) — legacy form (#195)
+			return false, m, "", "", true
 		}
-		// Suffix that is not in validModelAliases (typo or unconfigured
-		// model). Reject so the user notices the silence and fixes the
-		// suffix; falling back to a default would silently bill the
-		// wrong model.
-		return false, "", "", CommandQuery
+		// Unknown model suffix — reject (not legacyForm; user may have
+		// typo'd the model name)
+		return false, "", "", "", false
 	}
-	return false, "", "", CommandQuery
+	return false, "", "", "", false
 }
 
-// matchCommandSuffix reports whether firstLine is `<bare> /<cmd>` exactly
-// (single space, `/<cmd>` token, no trailing text). It returns the bare
-// command word (without the leading slash). The strictness mirrors the
-// `:<model>` form: any deviation rejects.
-func matchCommandSuffix(firstLine, bare string) (string, bool) {
-	prefix := bare + " /"
-	if !strings.HasPrefix(firstLine, prefix) {
-		return "", false
+// hasAliasPrefix reports whether the first line of s starts with
+// "@<alias>" followed by ":", " ", or end-of-string, indicating the alias
+// was at least partially recognized. Used to decide whether to fire
+// bot.mention.unrecognized hint events for unmatched comments.
+func hasAliasPrefix(firstLine string, aliases []string) bool {
+	for _, a := range aliases {
+		alias := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(a), "@"))
+		if alias == "" {
+			continue
+		}
+		pfx := "@" + alias
+		if firstLine == pfx ||
+			strings.HasPrefix(firstLine, pfx+":") ||
+			strings.HasPrefix(firstLine, pfx+" ") {
+			return true
+		}
 	}
-	rest := firstLine[len(prefix):]
-	if rest == "" {
-		// `@<alias> /` alone — empty command. Reject so the author
-		// notices and fixes.
-		return "", true
+	return false
+}
+
+// HandleMentionUnrecognized records observability events for a comment
+// where the alias was at least partially recognized but the mention form
+// was invalid. legacyForm must come from a prior ParseMention call on the
+// same comment (true when the old `@alias:model command` form was used).
+//
+// When aliasMatched: fires bot.mention.unrecognized for all cases, and
+// bot.mention.legacy_form additionally when legacyForm is true. Returns
+// true when events were fired (alias recognized), false for truly silent
+// drops (alias not recognized).
+//
+// Call only AFTER ParseMention returned matched=false so double-dispatch is
+// impossible.
+func HandleMentionUnrecognized(ctx context.Context, rec *EventRecorder, thread ThreadKey, c Comment, aliases []string, legacyForm bool) bool {
+	firstLine, _, _ := strings.Cut(c.Body, "\n")
+	firstLine = strings.TrimRight(strings.TrimSpace(firstLine), "\r")
+	if !hasAliasPrefix(firstLine, aliases) {
+		return false
 	}
-	// Reject anything after the command word: `/codereset please` is
-	// NOT a command (extra text would otherwise quietly drop important
-	// arguments).
-	if strings.ContainsAny(rest, " \t") {
-		return "", true
+	var login string
+	if c.User != nil {
+		login = c.User.Login
 	}
-	return rest, true
+	if legacyForm {
+		rec.Record(ctx, thread, "bot.mention.legacy_form",
+			WithEventActor("user:"+login),
+			WithEventCommentID(c.ID),
+		)
+	}
+	rec.Record(ctx, thread, "bot.mention.unrecognized",
+		WithEventActor("user:"+login),
+		WithEventCommentID(c.ID),
+	)
+	return true
 }
 
 // ContainsMention reports whether s is a bot trigger under #29's strict
@@ -175,7 +199,7 @@ func matchCommandSuffix(firstLine, bare string) (string, bool) {
 // — i.e. behaviorally identical to pre-#55 ContainsMention, where
 // `@symphony:opus` would have failed the exact-match check anyway.
 func ContainsMention(s string, aliases []string) bool {
-	matched, _, _, _ := ParseMention(s, aliases, nil)
+	matched, _, _, _, _ := ParseMention(s, aliases, nil)
 	return matched
 }
 
@@ -330,18 +354,26 @@ type MentionEvent struct {
 	// user-specified value and the actually-used value never diverge.
 	ModelAlias string
 
-	// SlashCmd is the optional `/<command>` token (e.g. "codereset")
-	// parsed by ParseMention per #78. Empty means a regular Q&A
-	// mention; non-empty routes the event to the dispatcher's
-	// dedicated command handler instead of the claude run. Only values
-	// in KnownSlashCommands ever reach this field — unknown commands
-	// are silent-dropped at parse time.
+	// SlashCmd is the optional `/<command>` token (e.g. "codereset",
+	// "retry") parsed by ParseMention per #78/#195. Empty means a
+	// regular Q&A mention; non-empty routes the event to the
+	// dispatcher's dedicated command handler instead of the claude run.
+	// Only values in KnownSlashCommands ever reach this field —
+	// unknown commands are silent-dropped at parse time.
 	SlashCmd string
 
-	// Command identifies whether this is a Q&A mention, a retry
-	// request, or a forced retry (#119). The zero value CommandQuery
-	// is backward-compatible with all pre-#119 producers.
-	Command CommandKind
+	// SlashArgs is the space-separated argument string following the
+	// slash command (e.g. "force" for `/tasks force`, "approve all"
+	// for `/sync approve all`). Empty when no args were provided.
+	// No `--` prefix is used — handlers receive raw tokens.
+	SlashArgs string
+
+	// LegacyForm is true when ParseMention detected the old
+	// `@alias:model command` (non-slash) form that was valid before
+	// #195. The event is never dispatched (matched=false), but the
+	// field lets the poller fire observability events and post hint
+	// comments for frequency monitoring.
+	LegacyForm bool
 }
 
 // SourceKind enumerates the GitHub surface a mention came from. Issue and
@@ -412,7 +444,7 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 		if c.IsBot() {
 			continue
 		}
-		matched, modelAlias, slashCmd, cmd := ParseMention(c.Body, aliases, validModelAliases)
+		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, aliases, validModelAliases)
 		if !matched {
 			continue
 		}
@@ -434,7 +466,8 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 			CreatedAt:   c.CreatedAt,
 			ModelAlias:  modelAlias,
 			SlashCmd:    slashCmd,
-			Command:     cmd,
+			SlashArgs:   slashArgs,
+			LegacyForm:  legacyForm,
 		})
 	}
 	return out

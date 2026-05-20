@@ -10,7 +10,22 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"symphony/internal/metrics"
 )
+
+// openTestMetricsStore opens an in-memory SQLite metrics store for testing
+// and registers cleanup. Used by hint-event tests that need to inspect
+// bot_events rows.
+func openTestMetricsStore(t *testing.T) (*metrics.Store, error) {
+	t.Helper()
+	ms, err := metrics.Open(":memory:")
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = ms.Close() })
+	return ms, nil
+}
 
 // TestContainsMention_Positive covers #29's strict rule: the comment's first
 // line, trimmed, equals "@" + one of the configured aliases exactly. Aliases
@@ -174,64 +189,65 @@ func TestExtractMentions_Filtering(t *testing.T) {
 	assert.Equal(t, "carol", events[1].AuthorLogin)
 }
 
-// TestParseMention_ModelAliasSuffix covers #55's `:<model-alias>` extension.
-// The bare `@<alias>` form still matches (no suffix → empty modelAlias). A
-// known suffix yields the resolved alias. Unknown / empty / extra-text
-// shapes all reject with matched=false so a typo'd suffix surfaces as
-// silence rather than billing the wrong model.
+// TestParseMention_ModelAliasSuffix covers #55's `:<model-alias>` extension
+// with the #195 slash-unified grammar. The bare `@<alias>` form still
+// matches (no suffix → empty modelAlias). Model-alias-only form (`@alias:opus`)
+// matches. `@alias:opus please` is now a legacy form (matched=false,
+// legacyForm=true). Unknown / empty suffixes reject.
 func TestParseMention_ModelAliasSuffix(t *testing.T) {
 	aliases := []string{"symphony"}
 	validModels := []string{"opus", "sonnet"}
 	cases := []struct {
-		name       string
-		body       string
-		wantMatch  bool
-		wantSuffix string
+		name           string
+		body           string
+		wantMatch      bool
+		wantSuffix     string
+		wantLegacyForm bool
 	}{
-		{"bare alias", "@symphony", true, ""},
-		{"opus suffix", "@symphony:opus", true, "opus"},
-		{"sonnet suffix", "@symphony:sonnet", true, "sonnet"},
-		{"opus suffix with body", "@symphony:opus\nplease review", true, "opus"},
-		{"unknown suffix rejected", "@symphony:haiku", false, ""},
-		{"empty suffix rejected", "@symphony:", false, ""},
-		{"trailing text after suffix rejected", "@symphony:opus please", false, ""},
-		{"whitespace before colon rejected", "@symphony :opus", false, ""},
+		{"bare alias", "@symphony", true, "", false},
+		{"opus suffix", "@symphony:opus", true, "opus", false},
+		{"sonnet suffix", "@symphony:sonnet", true, "sonnet", false},
+		{"opus suffix with body", "@symphony:opus\nplease review", true, "opus", false},
+		{"unknown suffix rejected", "@symphony:haiku", false, "", false},
+		{"empty suffix rejected", "@symphony:", false, "", false},
+		{"legacy: model+space+word", "@symphony:opus please", false, "opus", true},
+		{"whitespace before colon rejected", "@symphony :opus", false, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMatch, gotSuffix, gotSlashCmd, gotCmdKind := ParseMention(tc.body, aliases, validModels)
+			gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy := ParseMention(tc.body, aliases, validModels)
 			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
 			assert.Equal(t, tc.wantSuffix, gotSuffix, "suffix mismatch for %q", tc.body)
 			assert.Equal(t, "", gotSlashCmd, "model-alias suffix form must not populate slashCmd")
-			assert.Equal(t, CommandQuery, gotCmdKind, "model-alias suffix form must use CommandQuery")
+			assert.Equal(t, "", gotSlashArgs, "model-alias suffix form must not populate slashArgs")
+			assert.Equal(t, tc.wantLegacyForm, gotLegacy, "legacyForm mismatch for %q", tc.body)
 		})
 	}
 }
 
 // TestParseMention_NoValidModels confirms backward-compat: when callers
 // pass nil for validModelAliases, the bare `@<alias>` form still matches
-// but every `:<suffix>` form is rejected. This matches what
-// ContainsMention sees today.
+// but every `:<suffix>` form is rejected.
 func TestParseMention_NoValidModels(t *testing.T) {
 	aliases := []string{"symphony"}
-	gotMatch, gotSuffix, gotSlashCmd, gotCmdKind := ParseMention("@symphony", aliases, nil)
+	gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy := ParseMention("@symphony", aliases, nil)
 	assert.True(t, gotMatch)
 	assert.Equal(t, "", gotSuffix)
 	assert.Equal(t, "", gotSlashCmd)
-	assert.Equal(t, CommandQuery, gotCmdKind)
+	assert.Equal(t, "", gotSlashArgs)
+	assert.False(t, gotLegacy)
 
-	gotMatch, gotSuffix, gotSlashCmd, gotCmdKind = ParseMention("@symphony:opus", aliases, nil)
+	gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy = ParseMention("@symphony:opus", aliases, nil)
 	assert.False(t, gotMatch, "no validModels → :<suffix> form rejected")
 	assert.Equal(t, "", gotSuffix)
 	assert.Equal(t, "", gotSlashCmd)
-	assert.Equal(t, CommandQuery, gotCmdKind)
+	assert.Equal(t, "", gotSlashArgs)
+	assert.False(t, gotLegacy)
 }
 
-// TestParseMention_SlashCommand covers #78's `@<alias> /<command>` form.
-// The known `/codereset` command is accepted with a single-space
-// separator. Unknown commands, empty `/`, extra trailing text, and
-// invalid separators all reject so a typo'd command surfaces as silence
-// instead of being misrouted to Q&A.
+// TestParseMention_SlashCommand covers the `@<alias> /<command>` form (#78,
+// #195). Commands now accept trailing args. Unknown commands and malformed
+// separators still reject.
 func TestParseMention_SlashCommand(t *testing.T) {
 	aliases := []string{"symphony"}
 	cases := []struct {
@@ -239,26 +255,231 @@ func TestParseMention_SlashCommand(t *testing.T) {
 		body      string
 		wantMatch bool
 		wantCmd   string
+		wantArgs  string
 	}{
-		{"codereset", "@symphony /codereset", true, "codereset"},
-		{"codereset with body lines", "@symphony /codereset\nplease reset", true, "codereset"},
-		{"codereset crlf", "@symphony /codereset\r\nbody", true, "codereset"},
-		{"unknown command rejected", "@symphony /unknown", false, ""},
-		{"typo close to codereset rejected", "@symphony /codresete", false, ""},
-		{"empty command rejected", "@symphony /", false, ""},
-		{"trailing text rejected", "@symphony /codereset please", false, ""},
-		{"no space rejected", "@symphony/codereset", false, ""},
-		{"tab separator rejected", "@symphony\t/codereset", false, ""},
-		{"missing slash rejected", "@symphony codereset", false, ""},
+		{"codereset", "@symphony /codereset", true, "codereset", ""},
+		{"codereset with body lines", "@symphony /codereset\nplease reset", true, "codereset", ""},
+		{"codereset crlf", "@symphony /codereset\r\nbody", true, "codereset", ""},
+		{"codereset with trailing args", "@symphony /codereset please", true, "codereset", "please"},
+		{"unknown command rejected", "@symphony /unknown", false, "", ""},
+		{"typo close to codereset rejected", "@symphony /codresete", false, "", ""},
+		{"empty command rejected", "@symphony /", false, "", ""},
+		{"no space rejected", "@symphony/codereset", false, "", ""},
+		{"tab separator rejected", "@symphony\t/codereset", false, "", ""},
+		{"missing slash rejected", "@symphony codereset", false, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMatch, gotSuffix, gotSlashCmd, _ := ParseMention(tc.body, aliases, nil)
+			gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy := ParseMention(tc.body, aliases, nil)
 			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
 			assert.Equal(t, "", gotSuffix, "slash-command form must not populate model alias")
 			assert.Equal(t, tc.wantCmd, gotSlashCmd, "slash command mismatch for %q", tc.body)
+			assert.Equal(t, tc.wantArgs, gotSlashArgs, "slash args mismatch for %q", tc.body)
+			assert.False(t, gotLegacy, "bare slash-command form must not set legacyForm for %q", tc.body)
 		})
 	}
+}
+
+// TestParseMention_SlashUnified_BareAlias verifies #195: all commands work
+// as bare alias + slash form without a model suffix.
+func TestParseMention_SlashUnified_BareAlias(t *testing.T) {
+	aliases := []string{"symphony"}
+	validModels := []string{"opus", "sonnet"}
+	cases := []struct {
+		body    string
+		wantCmd string
+	}{
+		{"@symphony /tasks", "tasks"},
+		{"@symphony /sync", "sync"},
+		{"@symphony /codereset", "codereset"},
+		{"@symphony /retry", "retry"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.body, func(t *testing.T) {
+			matched, model, cmd, args, lf := ParseMention(tc.body, aliases, validModels)
+			assert.True(t, matched, "must match for %q", tc.body)
+			assert.Equal(t, "", model, "no model alias for %q", tc.body)
+			assert.Equal(t, tc.wantCmd, cmd, "slashCmd for %q", tc.body)
+			assert.Equal(t, "", args)
+			assert.False(t, lf)
+		})
+	}
+}
+
+// TestParseMention_SlashUnified_ModelAlias verifies #195: all commands work
+// with model alias + slash form.
+func TestParseMention_SlashUnified_ModelAlias(t *testing.T) {
+	aliases := []string{"symphony"}
+	validModels := []string{"opus", "sonnet"}
+	cases := []struct {
+		body      string
+		wantModel string
+		wantCmd   string
+	}{
+		{"@symphony:opus /tasks", "opus", "tasks"},
+		{"@symphony:opus /sync", "opus", "sync"},
+		{"@symphony:opus /codereset", "opus", "codereset"},
+		{"@symphony:opus /retry", "opus", "retry"},
+		{"@symphony:sonnet /tasks", "sonnet", "tasks"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.body, func(t *testing.T) {
+			matched, model, cmd, args, lf := ParseMention(tc.body, aliases, validModels)
+			assert.True(t, matched, "must match for %q", tc.body)
+			assert.Equal(t, tc.wantModel, model)
+			assert.Equal(t, tc.wantCmd, cmd)
+			assert.Equal(t, "", args)
+			assert.False(t, lf)
+		})
+	}
+}
+
+// TestParseMention_LegacyForm_Rejected verifies #195: the old
+// `@alias:model command` (non-slash) form is rejected with legacyForm=true.
+func TestParseMention_LegacyForm_Rejected(t *testing.T) {
+	aliases := []string{"symphony"}
+	validModels := []string{"opus", "sonnet"}
+	cases := []string{
+		"@symphony:opus tasks",
+		"@symphony:opus sync",
+		"@symphony:opus retry",
+		"@symphony:opus retry please",
+		"@symphony:sonnet tasks",
+	}
+	for _, body := range cases {
+		t.Run(body, func(t *testing.T) {
+			matched, _, _, _, legacyForm := ParseMention(body, aliases, validModels)
+			assert.False(t, matched, "legacy form must not match: %q", body)
+			assert.True(t, legacyForm, "legacy form must be detected: %q", body)
+		})
+	}
+}
+
+// TestParseMention_UnknownCommand_NoMatch verifies that an unknown slash
+// command is silent-dropped (no dispatch, no legacyForm flag).
+func TestParseMention_UnknownCommand_NoMatch(t *testing.T) {
+	aliases := []string{"symphony"}
+	validModels := []string{"opus"}
+	cases := []string{
+		"@symphony /foobar",
+		"@symphony:opus /foobar",
+	}
+	for _, body := range cases {
+		t.Run(body, func(t *testing.T) {
+			matched, _, _, _, lf := ParseMention(body, aliases, validModels)
+			assert.False(t, matched, "unknown command must not match: %q", body)
+			assert.False(t, lf, "unknown slash command must not set legacyForm: %q", body)
+		})
+	}
+}
+
+// TestParseMention_SlashArgs_NoDashPrefix verifies #195: slash command args
+// are passed as space-separated tokens without `--` prefix.
+func TestParseMention_SlashArgs_NoDashPrefix(t *testing.T) {
+	aliases := []string{"symphony"}
+	validModels := []string{"opus"}
+	cases := []struct {
+		body     string
+		wantCmd  string
+		wantArgs string
+	}{
+		{"@symphony /tasks force", "tasks", "force"},
+		{"@symphony /sync approve all", "sync", "approve all"},
+		{"@symphony:opus /tasks force", "tasks", "force"},
+		{"@symphony:opus /sync approve all", "sync", "approve all"},
+		{"@symphony /tasks", "tasks", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.body, func(t *testing.T) {
+			matched, _, cmd, args, _ := ParseMention(tc.body, aliases, validModels)
+			assert.True(t, matched, "must match for %q", tc.body)
+			assert.Equal(t, tc.wantCmd, cmd)
+			assert.Equal(t, tc.wantArgs, args)
+		})
+	}
+}
+
+// TestParseMention_HintEvent_LegacyForm verifies #195: the old
+// `@alias:model command` (non-slash) form fires both bot.mention.legacy_form
+// and bot.mention.unrecognized events via HandleMentionUnrecognized.
+func TestParseMention_HintEvent_LegacyForm(t *testing.T) {
+	ctx := context.Background()
+	aliases := []string{"symphony"}
+	validModels := []string{"opus"}
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 1}
+
+	ms, err := openTestMetricsStore(t)
+	require.NoError(t, err)
+	rec := NewEventRecorder(ms)
+
+	body := "@symphony:opus tasks"
+	_, _, _, _, legacyForm := ParseMention(body, aliases, validModels)
+	require.True(t, legacyForm, "precondition: legacyForm must be true for legacy input")
+
+	c := Comment{ID: 42, Body: body, User: &CommentUser{Login: "alice"}}
+	got := HandleMentionUnrecognized(ctx, rec, thread, c, aliases, legacyForm)
+	require.True(t, got, "alias must be recognized")
+
+	events, err := ms.ListBotEvents(ctx, thread.String(), 10)
+	require.NoError(t, err)
+
+	var names []string
+	for _, e := range events {
+		names = append(names, e.Event)
+	}
+	assert.Contains(t, names, "bot.mention.legacy_form", "legacy_form event must fire")
+	assert.Contains(t, names, "bot.mention.unrecognized", "unrecognized event must fire")
+}
+
+// TestParseMention_HintEvent_Typo verifies #195: a bare alias with a non-slash
+// command token fires bot.mention.unrecognized (but NOT bot.mention.legacy_form)
+// via HandleMentionUnrecognized.
+func TestParseMention_HintEvent_Typo(t *testing.T) {
+	ctx := context.Background()
+	aliases := []string{"symphony"}
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 2}
+
+	ms, err := openTestMetricsStore(t)
+	require.NoError(t, err)
+	rec := NewEventRecorder(ms)
+
+	body := "@symphony tasks"
+	_, _, _, _, legacyForm := ParseMention(body, aliases, nil)
+	require.False(t, legacyForm, "precondition: legacyForm must be false for typo input")
+
+	c := Comment{ID: 43, Body: body, User: &CommentUser{Login: "bob"}}
+	got := HandleMentionUnrecognized(ctx, rec, thread, c, aliases, legacyForm)
+	require.True(t, got, "alias must be recognized")
+
+	events, err := ms.ListBotEvents(ctx, thread.String(), 10)
+	require.NoError(t, err)
+
+	var names []string
+	for _, e := range events {
+		names = append(names, e.Event)
+	}
+	assert.Contains(t, names, "bot.mention.unrecognized", "unrecognized event must fire")
+	assert.NotContains(t, names, "bot.mention.legacy_form", "legacy_form event must NOT fire for typo")
+}
+
+// TestParseMention_HintEvent_TrulyUnrecognized verifies that a comment with
+// no alias prefix returns false from HandleMentionUnrecognized (truly silent).
+func TestParseMention_HintEvent_TrulyUnrecognized(t *testing.T) {
+	ctx := context.Background()
+	aliases := []string{"symphony"}
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 3}
+
+	ms, err := openTestMetricsStore(t)
+	require.NoError(t, err)
+	rec := NewEventRecorder(ms)
+
+	c := Comment{ID: 44, Body: "@symphonybot tasks", User: &CommentUser{Login: "carol"}}
+	got := HandleMentionUnrecognized(ctx, rec, thread, c, aliases, false)
+	assert.False(t, got, "non-alias prefix must return false (truly silent drop)")
+
+	events, err := ms.ListBotEvents(ctx, thread.String(), 10)
+	require.NoError(t, err)
+	assert.Empty(t, events, "no events for truly unrecognized mention")
 }
 
 // TestExtractMentions_ModelAlias verifies the per-event ModelAlias is
@@ -284,9 +505,9 @@ func TestExtractMentions_ModelAlias(t *testing.T) {
 	assert.Equal(t, "sonnet", events[2].ModelAlias)
 }
 
-// TestExtractMentions_Command verifies #78: the parsed slash command
-// is propagated to MentionEvent.Command so the dispatcher can route
-// `/codereset` to its dedicated handler. Bare `@symphony` keeps Command
+// TestExtractMentions_Command verifies #78/#195: the parsed slash command
+// is propagated to MentionEvent.SlashCmd so the dispatcher can route
+// `/codereset` to its dedicated handler. Bare `@symphony` keeps SlashCmd
 // empty (= Q&A). Unknown commands are silent-dropped by ParseMention
 // upstream, so they never reach MentionEvent.
 func TestExtractMentions_Command(t *testing.T) {
