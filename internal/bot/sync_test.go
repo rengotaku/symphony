@@ -189,67 +189,6 @@ func TestPartialApproval(t *testing.T) {
 // ctx is the background context used by sync tests.
 var ctx = context.Background()
 
-// TestSyncEditConflict verifies that a 412 response results in a conflict
-// message being posted.
-func TestSyncEditConflict(t *testing.T) {
-	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.Method {
-		case http.MethodGet:
-			_ = json.NewEncoder(w).Encode(ghIssueBodyPayload{
-				Body: "## セクション\n\nOld content",
-			})
-		case http.MethodPatch:
-			w.WriteHeader(http.StatusPreconditionFailed)
-		}
-	}))
-	defer ghServer.Close()
-
-	poster := &fakeTasksPoster{getIDReply: 1}
-	store := &fakeSyncStore{
-		points: []SyncPoint{
-			{Num: 1, Section: "セクション", NewContent: "New content"},
-		},
-	}
-
-	cfg := syncTestConfig()
-	r := &SyncRunner{
-		cfg:    cfg,
-		home:   t.TempDir(),
-		logDir: t.TempDir(),
-		hc: &http.Client{Transport: &testServerRedirectTransport{
-			server: ghServer,
-		}},
-		store:        store,
-		poster:       poster,
-		tokenSource:  stubTokenSource("tok"),
-		newSessionID: uuid.NewString,
-		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
-			return runner.BotRunResult{}, nil
-		},
-	}
-
-	ev := MentionEvent{
-		Thread:   syncTestThread(),
-		Body:     "@symphony:opus sync approve all",
-		SlashCmd: "sync",
-	}
-
-	err := r.Handle(ctx, ev)
-	require.NoError(t, err)
-
-	// A conflict message should have been posted.
-	require.NotEmpty(t, poster.posts)
-	found := false
-	for _, p := range poster.posts {
-		if strings.Contains(p, "編集競合") {
-			found = true
-			break
-		}
-	}
-	assert.True(t, found, "expected conflict message to be posted; got: %v", poster.posts)
-}
-
 // TestReplaceBodySection verifies the section replacement helper.
 func TestReplaceBodySection(t *testing.T) {
 	body := "## 採用方針\n\nOld content\n\n## 対応内容\n\nOther section"

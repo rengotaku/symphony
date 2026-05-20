@@ -430,7 +430,7 @@ func (r *TasksRunner) runBreakdownWithIssueUpdate(ctx context.Context, item Item
 	owner, repo, _ := splitNameWithOwner(item.Thread.NameWithOwner)
 
 	// Fetch current issue body.
-	currentBody, etag, fetchErr := FetchIssueWithETag(ctx, r.hc, owner, repo, item.Thread.Number)
+	currentBody, fetchErr := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
 	if fetchErr != nil {
 		slog.WarnContext(ctx, "tasks command: fetch issue for marker update failed", "thread", item.Thread.String(), "error", fetchErr)
 		return nil
@@ -447,7 +447,7 @@ func (r *TasksRunner) runBreakdownWithIssueUpdate(ctx context.Context, item Item
 		hcToUse = r.hc
 	}
 
-	if patchErr := PatchIssueBody(ctx, hcToUse, owner, repo, item.Thread.Number, newBody, etag); patchErr != nil {
+	if patchErr := PatchIssueBody(ctx, hcToUse, owner, repo, item.Thread.Number, newBody); patchErr != nil {
 		slog.WarnContext(ctx, "tasks command: patch issue body failed", "thread", item.Thread.String(), "error", patchErr)
 	}
 	return nil
