@@ -178,6 +178,8 @@ func stageToSummary(stage string) string {
 		return "worktree 作成に失敗しました"
 	case "context_fetch":
 		return "Issue コンテキスト取得に失敗しました"
+	case "tasks_marker_missing":
+		return "Tasks コメントが未生成のため実装をスキップしました"
 	case "prompt_render":
 		return "prompt のレンダリングに失敗しました"
 	case "proxy":

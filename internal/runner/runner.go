@@ -3,6 +3,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -257,7 +258,11 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		contextFile, fetchErr = fetcher.WriteContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner)
 	}
 	if fetchErr != nil {
-		r.postPreClaudeFailureComment(ctx, item, "context_fetch", fetchErr, attempt)
+		stage := "context_fetch"
+		if errors.Is(fetchErr, ErrNoTasksLinkMarker) {
+			stage = "tasks_marker_missing"
+		}
+		r.postPreClaudeFailureComment(ctx, item, stage, fetchErr, attempt)
 		return fmt.Errorf("fetch issue context: %w", fetchErr)
 	}
 	slog.InfoContext(ctx, "issue context written",

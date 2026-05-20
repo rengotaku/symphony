@@ -78,6 +78,8 @@ func mentionRetryGuidance(cause string) string {
 		return fmt.Sprintf("タイムアウトで停止しました。`%s` で再走可能ですが、タスクが大きい場合は粒度を分けてください。", MentionRetry)
 	case "worktree", "worktree_ensure_clone":
 		return fmt.Sprintf("worktree セットアップ失敗。`%s` で再走できます。git-crypt 等の host 側準備をご確認ください。", MentionRetry)
+	case "tasks_marker_missing":
+		return "Tasks コメントがまだありません。`@symphony:opus tasks` で Tasks を生成してから、status を `Ready` に戻してください。"
 	default:
 		return fmt.Sprintf("`%s` で再走できます。", MentionRetry)
 	}
