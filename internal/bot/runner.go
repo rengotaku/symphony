@@ -46,6 +46,14 @@ type BotRunInput struct {
 	// non-empty. The dispatcher populates this with the Tasks comment URL (#145)
 	// so In Progress runs have the task breakdown in their system context.
 	AppendSystemPrompt string
+
+	// ResumeFallback selects the #234 on-demand stream-json resume path
+	// inside runner.RunBot. The pool dispatcher (#221) sets this to true
+	// in the FallbackFunc closure so a pool-dead turn re-issues the
+	// mention via `--resume` against the dead process's session
+	// transcript. Default false preserves the classic Q&A / streaming
+	// behavior.
+	ResumeFallback bool
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
@@ -230,6 +238,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		GitAuthorName:      gitAuthorName,
 		GitAuthorEmail:     gitAuthorEmail,
 		AppendSystemPrompt: in.AppendSystemPrompt,
+		ResumeFallback:     in.ResumeFallback,
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,
