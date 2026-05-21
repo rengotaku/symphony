@@ -33,6 +33,11 @@ type pool struct {
 	lastActiveAt time.Time
 	destroyed    bool
 
+	// spawnedAt is the wall-clock time the underlying Process was
+	// handed to newPool. Immutable for the lifetime of the pool, so
+	// the sweeper reads it without taking mu.
+	spawnedAt time.Time
+
 	// drainTimeout bounds how long Destroy waits for the in-flight turn
 	// (if any) to finish before forcing shutdown. Configured via
 	// SYMPHONY_POOL_DRAIN_TIMEOUT_SEC (default 30s).
@@ -72,11 +77,13 @@ func newPool(
 	queueCap int,
 	drainTimeout, shutdownGrace time.Duration,
 ) *pool {
+	now := time.Now()
 	p := &pool{
 		key:           key,
 		proc:          proc,
 		queue:         make(chan Turn, queueCap),
-		lastActiveAt:  time.Now(),
+		lastActiveAt:  now,
+		spawnedAt:     now,
 		drainTimeout:  drainTimeout,
 		shutdownGrace: shutdownGrace,
 		workerDone:    make(chan struct{}),

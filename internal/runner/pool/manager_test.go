@@ -273,7 +273,7 @@ func TestManager_IdleTimeoutEvicts(t *testing.T) {
 	<-ch
 
 	// Wait for the sweep to (a) remove from the map AND (b) finish the
-	// underlying Process.Close — sweepIdle does delete-under-mu first and
+	// underlying Process.Close — sweep does delete-under-mu first and
 	// destroy outside mu, so Size()==0 alone doesn't guarantee the close
 	// has completed.
 	deadline := time.Now().Add(2 * time.Second)
@@ -290,6 +290,48 @@ func TestManager_IdleTimeoutEvicts(t *testing.T) {
 	fp := sp.procFor(key)
 	if fp == nil || !fp.isClosed() {
 		t.Errorf("idle-evicted process not closed")
+	}
+}
+
+func TestManager_MaxProcessAgeEvicts(t *testing.T) {
+	// MaxProcessAge must evict a pool even when it is actively touched
+	// (lastActive keeps refreshing). This protects against the GH App
+	// installation token in --setenv GH_TOKEN going stale on a chatty
+	// long-running pool.
+	cfg := testConfig()
+	cfg.IdleTimeout = 1 * time.Hour // disable idle eviction in this test
+	cfg.MaxProcessAge = 80 * time.Millisecond
+	cfg.IdleSweepInterval = 20 * time.Millisecond
+	sp := newFakeSpawner()
+	m := NewManager(cfg, sp)
+	defer m.Close(context.Background())
+
+	key := Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: PhaseQA}
+	ch, err := m.Enqueue(context.Background(), key, "p")
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	<-ch
+
+	// Keep touching the pool so lastActive stays fresh. The age-based
+	// sweep should still kick in.
+	deadline := time.Now().Add(2 * time.Second)
+	evicted := false
+	for time.Now().Before(deadline) {
+		ch, err := m.Enqueue(context.Background(), key, "ping")
+		if err != nil {
+			t.Fatalf("touch enqueue: %v", err)
+		}
+		<-ch
+		if sp.callCount() >= 2 {
+			// Eviction triggered respawn — that's the success signal.
+			evicted = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !evicted {
+		t.Errorf("expected MaxProcessAge to evict and respawn (spawn calls=%d)", sp.callCount())
 	}
 }
 

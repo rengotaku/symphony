@@ -294,6 +294,25 @@ type RunnerConfig struct {
 	// probe re-opens it and restarts the timer. Default 60s.
 	PoolCircuitBreakerRecoverySec int `env:"SYMPHONY_POOL_CB_RECOVERY_SEC,default=60"`
 
+	// PoolEnabled gates the dispatcher's #231 pool path. False (default)
+	// keeps every mention on the legacy on-demand RunBot flow; true
+	// routes through pool.Manager.DispatchWithFallback so the warm
+	// long-running claude handles the turn and the on-demand RunBot
+	// path is only reached when the pool process is dead/dying.
+	// Override via SYMPHONY_POOL_ENABLED or [runner].pool_enabled.
+	PoolEnabled bool `env:"SYMPHONY_POOL_ENABLED,default=false"`
+
+	// PoolMaxProcessAgeMin bounds the wall-clock lifetime of a single
+	// pool process. The sweeper retires any pool whose process is older
+	// than this even when it is actively touched. Required because the
+	// GH App installation token baked into --setenv GH_TOKEN cannot be
+	// refreshed in-place (bwrap freezes the env at exec time), so a
+	// chatty long-running pool eventually sees its `gh`/`git` token
+	// expire. With the GH installation token TTL fixed at 1h and
+	// botInstallTokenMinTTL (#73) demanding ≥10m, 50 minutes is the
+	// natural safety margin. Set to 0 to disable.
+	PoolMaxProcessAgeMin int `env:"SYMPHONY_POOL_MAX_PROCESS_AGE_MIN,default=50"`
+
 	Retry RunnerRetry
 }
 
@@ -327,6 +346,8 @@ type tomlFile struct {
 		PoolShutdownGraceSec          int    `toml:"pool_shutdown_grace_sec"`
 		PoolCircuitBreakerThreshold   int    `toml:"pool_circuit_breaker_threshold"`
 		PoolCircuitBreakerRecoverySec int    `toml:"pool_circuit_breaker_recovery_sec"`
+		PoolEnabled                   *bool  `toml:"pool_enabled"`
+		PoolMaxProcessAgeMin          int    `toml:"pool_max_process_age_min"`
 		Retry                         struct {
 			MaxAttempts  int `toml:"max_attempts"`
 			WindowSecs   int `toml:"window_secs"`
@@ -456,6 +477,10 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt("SYMPHONY_POOL_SHUTDOWN_GRACE_SEC", tf.Runner.PoolShutdownGraceSec, &cfg.Runner.PoolShutdownGraceSec)
 	applyTomlInt("SYMPHONY_POOL_CB_THRESHOLD", tf.Runner.PoolCircuitBreakerThreshold, &cfg.Runner.PoolCircuitBreakerThreshold)
 	applyTomlInt("SYMPHONY_POOL_CB_RECOVERY_SEC", tf.Runner.PoolCircuitBreakerRecoverySec, &cfg.Runner.PoolCircuitBreakerRecoverySec)
+	applyTomlInt("SYMPHONY_POOL_MAX_PROCESS_AGE_MIN", tf.Runner.PoolMaxProcessAgeMin, &cfg.Runner.PoolMaxProcessAgeMin)
+	if os.Getenv("SYMPHONY_POOL_ENABLED") == "" && tf.Runner.PoolEnabled != nil {
+		cfg.Runner.PoolEnabled = *tf.Runner.PoolEnabled
+	}
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_ATTEMPTS", tf.Runner.Retry.MaxAttempts, &cfg.Runner.Retry.MaxAttempts)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_WINDOW_SECS", tf.Runner.Retry.WindowSecs, &cfg.Runner.Retry.WindowSecs)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_PER_WINDOW", tf.Runner.Retry.MaxPerWindow, &cfg.Runner.Retry.MaxPerWindow)

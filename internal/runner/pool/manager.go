@@ -41,6 +41,20 @@ type ManagerConfig struct {
 	// IdleSweepInterval controls how often the background goroutine scans
 	// for idle pools. Should be << IdleTimeout. Default 30s.
 	IdleSweepInterval time.Duration
+
+	// MaxProcessAge bounds the wall-clock lifetime of a single pool
+	// process. The sweeper destroys any pool whose spawnedAt is older
+	// than (now - MaxProcessAge), independently of idle state, so the
+	// next Dispatch can spawn a fresh one. 0 disables the cap.
+	//
+	// The motivating constraint is GH App installation token TTL: the
+	// token baked into --setenv GH_TOKEN cannot be refreshed in-place
+	// (bwrap freezes the env at exec time), so a long-running pool
+	// process eventually sees its `gh`/`git` token expire. With the GH
+	// installation token TTL fixed at 1h and `botInstallTokenMinTTL`
+	// (#73) demanding ≥10m, 50m is the natural safety margin.
+	// Mapped from SYMPHONY_POOL_MAX_PROCESS_AGE_MIN.
+	MaxProcessAge time.Duration
 }
 
 // ErrPoolManagerClosed is returned by Enqueue / GetOrWarm once Close has been
@@ -301,12 +315,17 @@ func (m *Manager) pickLRULocked() (Key, *pool) {
 	return victimKey, victim
 }
 
-// runIdleSweeper periodically scans for pools that have been idle longer
-// than IdleTimeout and destroys them. IdleTimeout <= 0 disables the sweep
-// (the goroutine still runs so Close can join it cleanly).
+// runIdleSweeper periodically scans for pools that should be evicted:
+//   - idle longer than IdleTimeout (lazy warm gets cheap respawn next time)
+//   - spawnedAt older than MaxProcessAge (bound process lifetime so the
+//     GH App installation token baked into --setenv GH_TOKEN never goes
+//     stale; see ManagerConfig.MaxProcessAge for the 50m rationale).
+//
+// When both thresholds are <= 0 the loop has nothing to do, but the
+// goroutine still parks on m.stop so Close can join cleanly.
 func (m *Manager) runIdleSweeper() {
 	defer close(m.sweeperDone)
-	if m.cfg.IdleTimeout <= 0 {
+	if m.cfg.IdleTimeout <= 0 && m.cfg.MaxProcessAge <= 0 {
 		<-m.stop
 		return
 	}
@@ -317,19 +336,22 @@ func (m *Manager) runIdleSweeper() {
 		case <-m.stop:
 			return
 		case now := <-t.C:
-			m.sweepIdle(now)
+			m.sweep(now)
 		}
 	}
 }
 
-// sweepIdle snapshots the pool list under mu, picks ones idle longer than
-// IdleTimeout, drops them from the map, then destroys them outside mu so a
-// slow destroy does not stall the lock.
-func (m *Manager) sweepIdle(now time.Time) {
-	cutoff := now.Add(-m.cfg.IdleTimeout)
+// sweep snapshots the pool list under mu, picks ones that have been idle
+// longer than IdleTimeout OR whose process has been alive longer than
+// MaxProcessAge, drops them from the map, then destroys them outside mu so
+// a slow destroy does not stall the lock.
+func (m *Manager) sweep(now time.Time) {
+	idleCutoff := now.Add(-m.cfg.IdleTimeout)
+	ageCutoff := now.Add(-m.cfg.MaxProcessAge)
 	type victim struct {
-		key  Key
-		pool *pool
+		key    Key
+		pool   *pool
+		reason string
 	}
 	var victims []victim
 
@@ -347,8 +369,12 @@ func (m *Manager) sweepIdle(now time.Time) {
 	sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
 	for _, k := range keys {
 		p := m.pools[k]
-		if p.lastActive().Before(cutoff) {
-			victims = append(victims, victim{key: k, pool: p})
+		switch {
+		case m.cfg.MaxProcessAge > 0 && p.spawnedAt.Before(ageCutoff):
+			victims = append(victims, victim{key: k, pool: p, reason: "max-process-age"})
+			delete(m.pools, k)
+		case m.cfg.IdleTimeout > 0 && p.lastActive().Before(idleCutoff):
+			victims = append(victims, victim{key: k, pool: p, reason: "idle-timeout"})
 			delete(m.pools, k)
 		}
 	}
@@ -360,8 +386,9 @@ func (m *Manager) sweepIdle(now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.DrainTimeout+m.cfg.ShutdownGrace)
 	defer cancel()
 	for _, v := range victims {
-		slog.Info("pool: idle timeout, destroying",
-			"key", v.key, "idle_timeout", m.cfg.IdleTimeout)
-		v.pool.destroy(ctx, "idle-timeout")
+		slog.Info("pool: sweeper destroying",
+			"key", v.key, "reason", v.reason,
+			"idle_timeout", m.cfg.IdleTimeout, "max_process_age", m.cfg.MaxProcessAge)
+		v.pool.destroy(ctx, v.reason)
 	}
 }
