@@ -279,6 +279,21 @@ type RunnerConfig struct {
 	// Process.Close (#220 + PoC #229 measured ~50ms). Default 10s.
 	PoolShutdownGraceSec int `env:"SYMPHONY_POOL_SHUTDOWN_GRACE_SEC,default=10"`
 
+	// PoolCircuitBreakerThreshold is the number of consecutive fallback
+	// failures on a single (issue, phase) key that trips the per-key
+	// breaker (#235). On trip, the dispatcher skips the fallback path
+	// until the recovery timer elapses and posts a single user-visible
+	// outage comment. Counts only on-demand fallback *failures* —
+	// fallback success or OPEN-state skip do not advance the counter.
+	// Default 3.
+	PoolCircuitBreakerThreshold int `env:"SYMPHONY_POOL_CB_THRESHOLD,default=3"`
+
+	// PoolCircuitBreakerRecoverySec is how long a tripped breaker stays
+	// OPEN before transitioning to HALF_OPEN and admitting one probe
+	// call (#235). A successful probe closes the breaker; a failed
+	// probe re-opens it and restarts the timer. Default 60s.
+	PoolCircuitBreakerRecoverySec int `env:"SYMPHONY_POOL_CB_RECOVERY_SEC,default=60"`
+
 	Retry RunnerRetry
 }
 
@@ -288,29 +303,31 @@ type tomlFile struct {
 		Interval string `toml:"interval"`
 	} `toml:"poller"`
 	Runner struct {
-		ClaudeTimeout              string `toml:"claude_timeout"`
-		IdleTimeout                string `toml:"idle_timeout"`
-		ToolIdleTimeout            string `toml:"tool_idle_timeout"`
-		HeartbeatCheckInterval     string `toml:"heartbeat_check_interval"`
-		RateLimitMaxWait           string `toml:"rate_limit_max_wait"`
-		RateLimitWarningWindow     string `toml:"rate_limit_warning_window"`
-		RateLimitWarningThreshold  int    `toml:"rate_limit_warning_threshold"`
-		RateLimitResetBuffer       string `toml:"rate_limit_reset_buffer"`
-		CIPushGrace                string `toml:"ci_push_grace"`
-		StopMaxAttempts            int    `toml:"stop_max_attempts"`
-		PatternExploreWindow       int    `toml:"pattern_explore_window"`
-		PatternExploreMinMatch     int    `toml:"pattern_explore_min_match"`
-		ContextCommentLimit        int    `toml:"context_comment_limit"`
-		ContextCommentBodyMaxChars int    `toml:"context_comment_body_max_chars"`
-		ContextRelatedBodyMaxChars int    `toml:"context_related_body_max_chars"`
-		CompactThresholdTokens     int64  `toml:"compact_threshold_tokens"`
-		CompactGrace               string `toml:"compact_grace"`
-		PoolCompactThresholdTokens int64  `toml:"pool_compact_threshold_tokens"`
-		PoolIdleTimeoutMin         int    `toml:"pool_idle_timeout_min"`
-		PoolMaxSize                int    `toml:"pool_max_size"`
-		PoolDrainTimeoutSec        int    `toml:"pool_drain_timeout_sec"`
-		PoolShutdownGraceSec       int    `toml:"pool_shutdown_grace_sec"`
-		Retry                      struct {
+		ClaudeTimeout                 string `toml:"claude_timeout"`
+		IdleTimeout                   string `toml:"idle_timeout"`
+		ToolIdleTimeout               string `toml:"tool_idle_timeout"`
+		HeartbeatCheckInterval        string `toml:"heartbeat_check_interval"`
+		RateLimitMaxWait              string `toml:"rate_limit_max_wait"`
+		RateLimitWarningWindow        string `toml:"rate_limit_warning_window"`
+		RateLimitWarningThreshold     int    `toml:"rate_limit_warning_threshold"`
+		RateLimitResetBuffer          string `toml:"rate_limit_reset_buffer"`
+		CIPushGrace                   string `toml:"ci_push_grace"`
+		StopMaxAttempts               int    `toml:"stop_max_attempts"`
+		PatternExploreWindow          int    `toml:"pattern_explore_window"`
+		PatternExploreMinMatch        int    `toml:"pattern_explore_min_match"`
+		ContextCommentLimit           int    `toml:"context_comment_limit"`
+		ContextCommentBodyMaxChars    int    `toml:"context_comment_body_max_chars"`
+		ContextRelatedBodyMaxChars    int    `toml:"context_related_body_max_chars"`
+		CompactThresholdTokens        int64  `toml:"compact_threshold_tokens"`
+		CompactGrace                  string `toml:"compact_grace"`
+		PoolCompactThresholdTokens    int64  `toml:"pool_compact_threshold_tokens"`
+		PoolIdleTimeoutMin            int    `toml:"pool_idle_timeout_min"`
+		PoolMaxSize                   int    `toml:"pool_max_size"`
+		PoolDrainTimeoutSec           int    `toml:"pool_drain_timeout_sec"`
+		PoolShutdownGraceSec          int    `toml:"pool_shutdown_grace_sec"`
+		PoolCircuitBreakerThreshold   int    `toml:"pool_circuit_breaker_threshold"`
+		PoolCircuitBreakerRecoverySec int    `toml:"pool_circuit_breaker_recovery_sec"`
+		Retry                         struct {
 			MaxAttempts  int `toml:"max_attempts"`
 			WindowSecs   int `toml:"window_secs"`
 			MaxPerWindow int `toml:"max_per_window"`
@@ -437,6 +454,8 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt("SYMPHONY_POOL_MAX_SIZE", tf.Runner.PoolMaxSize, &cfg.Runner.PoolMaxSize)
 	applyTomlInt("SYMPHONY_POOL_DRAIN_TIMEOUT_SEC", tf.Runner.PoolDrainTimeoutSec, &cfg.Runner.PoolDrainTimeoutSec)
 	applyTomlInt("SYMPHONY_POOL_SHUTDOWN_GRACE_SEC", tf.Runner.PoolShutdownGraceSec, &cfg.Runner.PoolShutdownGraceSec)
+	applyTomlInt("SYMPHONY_POOL_CB_THRESHOLD", tf.Runner.PoolCircuitBreakerThreshold, &cfg.Runner.PoolCircuitBreakerThreshold)
+	applyTomlInt("SYMPHONY_POOL_CB_RECOVERY_SEC", tf.Runner.PoolCircuitBreakerRecoverySec, &cfg.Runner.PoolCircuitBreakerRecoverySec)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_ATTEMPTS", tf.Runner.Retry.MaxAttempts, &cfg.Runner.Retry.MaxAttempts)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_WINDOW_SECS", tf.Runner.Retry.WindowSecs, &cfg.Runner.Retry.WindowSecs)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_PER_WINDOW", tf.Runner.Retry.MaxPerWindow, &cfg.Runner.Retry.MaxPerWindow)
