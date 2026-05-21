@@ -525,6 +525,60 @@ func TestArchiveQAWorktrees_DirtyFails(t *testing.T) {
 	assert.NoError(t, statErr, "dirty worktree must not be archived")
 }
 
+// TestArchiveReviewWorktrees_RenamesWithReviewSuffix verifies that the
+// issue-close cleanup path uses the `_archive_review_<ts>` suffix and
+// archives clean worktrees just like the QA variant.
+func TestArchiveReviewWorktrees_RenamesWithReviewSuffix(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 220
+
+	wtPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-feedface", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(wtPath, 0o755))
+	mustRun(t, wtPath, "git", "init", "-b", "main")
+	mustRun(t, wtPath, "git", "commit", "--allow-empty", "-m", "init")
+
+	require.NoError(t, ArchiveReviewWorktrees(ctx, workspaceDir, repo, issueNumber))
+
+	_, err := os.Stat(wtPath)
+	assert.True(t, os.IsNotExist(err), "worktree must be archived after ArchiveReviewWorktrees")
+
+	matches, globErr := filepath.Glob(wtPath + "_archive_review_*")
+	require.NoError(t, globErr)
+	assert.NotEmpty(t, matches, "review-archive directory must exist")
+}
+
+// TestArchiveReviewWorktrees_DirtyDoesNotError verifies that a dirty
+// worktree does NOT cause ArchiveReviewWorktrees to return ErrDirtyWorktree.
+// Issue close is terminal — we skip the rename for dirty entries (so the
+// user can inspect them) but the caller's cleanup path must not abort.
+func TestArchiveReviewWorktrees_DirtyDoesNotError(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 221
+
+	wtPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-baadf00d", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(wtPath, 0o755))
+	mustRun(t, wtPath, "git", "init", "-b", "main")
+	mustRun(t, wtPath, "git", "commit", "--allow-empty", "-m", "init")
+	require.NoError(t, os.WriteFile(filepath.Join(wtPath, "dirty.txt"), []byte("wip"), 0o644))
+
+	require.NoError(t, ArchiveReviewWorktrees(ctx, workspaceDir, repo, issueNumber),
+		"dirty worktree must not block ArchiveReviewWorktrees (issue-close path)")
+
+	// Dirty worktree should still exist (not archived).
+	_, statErr := os.Stat(wtPath)
+	assert.NoError(t, statErr, "dirty worktree should be left in place for user inspection")
+}
+
 // TestArchiveQAWorktrees_SymphonyOwnedFilesIgnored verifies that an otherwise
 // clean QA worktree is archived successfully even if it contains the
 // Symphony-owned untracked file `.symphony-events.jsonl`. Before #201, the

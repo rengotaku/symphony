@@ -518,6 +518,30 @@ var symphonyOwnedUntracked = map[string]struct{}{
 // left over from an earlier claude spawn path does not trip the dirty check.
 // User-owned untracked files still block as before.
 func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int) error {
+	return archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "qa", true)
+}
+
+// ArchiveReviewWorktrees mirrors ArchiveQAWorktrees but uses the
+// `_archive_review_<unix-ts>` suffix and is intended for the issue-close
+// cleanup path (#220): when an issue is closed every worktree matching
+// `<repo>--feat-issue-<N>-*` is archived so the next mention starts from a
+// clean slate.
+//
+// Unlike the QA variant, this does NOT return ErrDirtyWorktree on dirty
+// worktrees. Issue close is a terminal event for that issue's flow, so
+// leaving a dirty worktree behind for the user to inspect (rather than
+// blocking close handling) is the right trade-off — dirty worktrees are
+// simply skipped with a warn log. The caller can investigate the
+// `_archive_dirty_review_<ts>` rename later if they want.
+func ArchiveReviewWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int) error {
+	return archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "review", false)
+}
+
+// archiveIssueWorktrees is the shared implementation for ArchiveQAWorktrees
+// and ArchiveReviewWorktrees. blockOnDirty controls whether a dirty
+// worktree returns ErrDirtyWorktree (QA path: yes, refuse to archive) or
+// is skipped with a warn log (review/issue-close path: best-effort).
+func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int, suffix string, blockOnDirty bool) error {
 	pattern := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-*", repo, issueNumber))
 	matches, globErr := filepath.Glob(pattern)
 	if globErr != nil {
@@ -527,9 +551,9 @@ func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNum
 		return nil
 	}
 
-	// First pass: refuse if any worktree is dirty AFTER ignoring
-	// Symphony-owned residue. The whitelisted files are physically removed
-	// here so the second pass renames a truly-clean directory.
+	// First pass: classify each match. Symphony-owned residue is removed
+	// regardless so the dirty check sees a truly-clean directory.
+	clean := make([]string, 0, len(matches))
 	for _, p := range matches {
 		if removeErr := removeSymphonyOwnedFiles(p); removeErr != nil {
 			slog.WarnContext(ctx, "worktree symphony-owned cleanup failed; proceeding to dirty check",
@@ -537,22 +561,26 @@ func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNum
 		}
 		dirty, checkErr := isDirtyWorktree(ctx, p)
 		if checkErr != nil {
-			// Cannot determine state → skip archiving for this entry but continue.
 			slog.WarnContext(ctx, "worktree dirty check failed; skipping archive for this path",
 				"path", p, "error", checkErr)
 			continue
 		}
 		if dirty {
-			return fmt.Errorf("%w: %s", ErrDirtyWorktree, p)
+			if blockOnDirty {
+				return fmt.Errorf("%w: %s", ErrDirtyWorktree, p)
+			}
+			slog.WarnContext(ctx, "worktree is dirty; skipping archive (issue-close path)",
+				"path", p)
+			continue
 		}
+		clean = append(clean, p)
 	}
 
 	// Second pass: rename clean worktrees to archive paths.
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	for _, p := range matches {
-		archivePath := p + "_archive_qa_" + ts
+	for _, p := range clean {
+		archivePath := p + "_archive_" + suffix + "_" + ts
 		if renameErr := os.Rename(p, archivePath); renameErr != nil {
-			// Non-fatal: log and continue so the impl run is not blocked by a rename error.
 			slog.WarnContext(ctx, "worktree archive rename failed",
 				"path", p, "archive", archivePath, "error", renameErr)
 		}
