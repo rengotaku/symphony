@@ -386,7 +386,7 @@ func (r *TasksRunner) HandleCommand(ctx context.Context, ev MentionEvent, hc *ht
 					humanComments = append(humanComments, c)
 				}
 				if len(humanComments) > 0 {
-					msg := fmt.Sprintf("%d 件の未同期コメントがあります。`--force` フラグを付けて実行するか、先に `@symphony:opus sync` を実行して同期してください。", len(humanComments))
+					msg := fmt.Sprintf("%d 件の未同期コメントがあります。`--force` フラグを付けて実行するか、先に `@symphony:opus /sync` を実行して同期してください。", len(humanComments))
 					return r.poster.Post(ctx, ev.Thread, msg)
 				}
 			}
