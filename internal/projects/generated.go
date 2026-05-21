@@ -5971,6 +5971,8 @@ type GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemC
 	Title string `json:"title"`
 	// Identifies the body of the issue.
 	Body string `json:"body"`
+	// Identifies the state of the issue.
+	State IssueState `json:"state"`
 }
 
 // GetTypename returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue.Typename, and is useful for accessing the field via an interface.
@@ -6001,6 +6003,11 @@ func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2I
 // GetBody returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue.Body, and is useful for accessing the field via an interface.
 func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue) GetBody() string {
 	return v.Body
+}
+
+// GetState returns GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue.State, and is useful for accessing the field via an interface.
+func (v *GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssue) GetState() IssueState {
+	return v.State
 }
 
 // GetProjectItemsNodeProjectV2ItemsProjectV2ItemConnectionNodesProjectV2ItemContentIssueRepository includes the requested fields of the GraphQL type Repository.
@@ -7655,6 +7662,21 @@ func (v *GetProjectItemsResponse) __premarshalJSON() (*__premarshalGetProjectIte
 	return &retval, nil
 }
 
+// The possible states of an issue.
+type IssueState string
+
+const (
+	// An issue that has been closed
+	IssueStateClosed IssueState = "CLOSED"
+	// An issue that is still open
+	IssueStateOpen IssueState = "OPEN"
+)
+
+var AllIssueState = []IssueState{
+	IssueStateClosed,
+	IssueStateOpen,
+}
+
 // UpdateItemStatusResponse is returned by UpdateItemStatus on success.
 type UpdateItemStatusResponse struct {
 	// This mutation updates the value of a field for an item in a Project. Currently
@@ -7750,6 +7772,7 @@ query GetProjectItems ($projectId: ID!, $after: String) {
 							number
 							title
 							body
+							state
 						}
 					}
 					fieldValueByName(name: "Status") {

@@ -18,6 +18,7 @@ query GetProjectItems($projectId: ID!, $after: String) {
               number
               title
               body
+              state
             }
           }
           fieldValueByName(name: "Status") {

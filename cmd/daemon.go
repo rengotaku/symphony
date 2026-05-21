@@ -26,6 +26,7 @@ import (
 	"symphony/internal/runner/skillcache"
 	"symphony/internal/symphony"
 	"symphony/internal/sysevent"
+	"symphony/internal/worktree"
 )
 
 // worktreeSnapshotInterval is how often the daemon-side
@@ -151,7 +152,7 @@ func daemonCmd() *cobra.Command {
 			eventRec := bot.NewEventRecorder(store)
 			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec)
 
-			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec)
+			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r)
 			if err != nil {
 				return err
 			}
@@ -336,6 +337,53 @@ func (a *poolTokenAdapter) Token(ctx context.Context) (string, error) {
 	return a.source.InstallationTokenWithMinTTL(ctx, a.minTTL)
 }
 
+// runnerPoolDestroyer adapts *pool.Manager onto runner.PoolDestroyer for
+// the #232 Discussion→Ready hook. The qa pool is the only one we destroy
+// at this phase boundary (review pool lives on until issue close).
+type runnerPoolDestroyer struct {
+	mgr *pool.Manager
+}
+
+func (a *runnerPoolDestroyer) DestroyQAPool(ctx context.Context, owner, repo string, issueNumber int, reason string) error {
+	a.mgr.Destroy(ctx, pool.Key{
+		Owner:       owner,
+		Repo:        repo,
+		IssueNumber: issueNumber,
+		Phase:       pool.PhaseQA,
+	}, reason)
+	return nil
+}
+
+// botIssueCloseHandler adapts *pool.Manager + workspace dir onto
+// bot.IssueCloseHandler. On issue close: (1) tear down both qa and review
+// pools for the issue, (2) archive any review worktree on disk. Both ops
+// are best-effort and idempotent so an out-of-order retry from the
+// poller (across daemon restart) cannot harm a clean state.
+type botIssueCloseHandler struct {
+	mgr          *pool.Manager
+	workspaceDir string
+}
+
+func (h *botIssueCloseHandler) HandleIssueClose(ctx context.Context, owner, repo string, issueNumber int) {
+	slog.InfoContext(ctx, "issue close: destroying pools + archiving worktrees",
+		"event", "daemon.issue_close.start",
+		"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+	)
+	reports := h.mgr.DestroyAllForIssue(ctx, owner, repo, issueNumber, "issue-close")
+	slog.InfoContext(ctx, "issue close: pools destroyed",
+		"event", "daemon.issue_close.pools_destroyed",
+		"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+		"count", len(reports),
+	)
+	if err := worktree.ArchiveReviewWorktrees(ctx, h.workspaceDir, repo, issueNumber); err != nil {
+		slog.WarnContext(ctx, "issue close: archive review worktrees failed",
+			"event", "daemon.issue_close.archive_failed",
+			"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+			"error", err,
+		)
+	}
+}
+
 // startPoolManagerIfEnabled constructs the pool.Manager + Breaker pair when
 // SYMPHONY_POOL_ENABLED is true. Returns (nil, nil, nil, nil) when disabled
 // so the dispatcher stays on the legacy on-demand RunBot flow. The returned
@@ -428,7 +476,7 @@ func startPoolManagerIfEnabled(
 // hc and tokenSource are built once at the daemon level (#76: the same
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder) (<-chan struct{}, error) {
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner) (<-chan struct{}, error) {
 	if !cfg.BotEnabled {
 		return nil, nil
 	}
@@ -534,6 +582,10 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	if poolMgr != nil {
 		deps.Pool = poolMgr
 		deps.Breaker = poolBreaker
+		// #232 hook 1: wire the runner-side destroyer so the impl phase
+		// drops the qa pool before archiving the qa worktree (#220 order:
+		// destroy first so claude releases file handles before rename).
+		codingRunner.WithPoolDestroyer(&runnerPoolDestroyer{mgr: poolMgr})
 	}
 	sink := bot.NewDispatcher(deps)
 	// #37: enable PR-direct mentions. The same projects.Client that drives
@@ -573,7 +625,15 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// #137: enable PR review submission body polling. The same CommentClient
 	// that drives /issues/comments and /pulls/comments also implements
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
-	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, sysRec)
+	// #232 hook 2: when the pool is enabled, wire the close handler so a
+	// CLOSED-state Issue tears down both phase pools and archives review
+	// worktrees. nil when pool is disabled — poller still filters closed
+	// items from its emit stream, just no destroy fires.
+	var closeHandler bot.IssueCloseHandler
+	if poolMgr != nil {
+		closeHandler = &botIssueCloseHandler{mgr: poolMgr, workspaceDir: workspaceDir}
+	}
+	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, sysRec, closeHandler)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.
