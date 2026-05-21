@@ -272,10 +272,14 @@ func TestManager_IdleTimeoutEvicts(t *testing.T) {
 	}
 	<-ch
 
-	// Wait long enough for the idle sweep to spot us past the cutoff.
+	// Wait for the sweep to (a) remove from the map AND (b) finish the
+	// underlying Process.Close — sweepIdle does delete-under-mu first and
+	// destroy outside mu, so Size()==0 alone doesn't guarantee the close
+	// has completed.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if m.Size() == 0 {
+		fp := sp.procFor(key)
+		if m.Size() == 0 && fp != nil && fp.isClosed() {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
