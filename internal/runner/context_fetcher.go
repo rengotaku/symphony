@@ -19,16 +19,29 @@ import (
 )
 
 // ErrNoTasksLinkMarker is returned by WriteImplContext when the issue body
-// lacks a `<!-- symphony:tasks-link comment_id=... -->` marker. Distinguished
-// from generic context_fetch failures because it is a permanent condition
-// until the operator runs `@symphony:opus tasks`, so retrying is futile.
+// lacks both a `<!-- symphony:tasks-link comment_id=... -->` marker and a
+// `<!-- symphony:skip-tasks -->` marker. Distinguished from generic
+// context_fetch failures because it is a permanent condition until the
+// operator runs `@symphony:opus tasks` or adds a 🚀 reaction, so retrying
+// is futile.
 var ErrNoTasksLinkMarker = errors.New("no tasks-link marker found in issue body")
+
+// ErrEmptyIssueBody is returned by WriteImplContext when the skip-tasks marker
+// is present but the issue body has no actual content beyond the marker.
+// Without a spec the impl runner has nothing to implement, so this fails fast
+// with a Manual retry policy (#206).
+var ErrEmptyIssueBody = errors.New("issue body is empty under skip-tasks marker")
 
 var issueRefRe = regexp.MustCompile(`#(\d+)`)
 
 // implTasksLinkRe matches <!-- symphony:tasks-link comment_id=<N> ... -->.
 // Mirrors bot.ParseTasksLinkMarker without importing the bot package (import cycle).
 var implTasksLinkRe = regexp.MustCompile(`<!-- symphony:tasks-link comment_id=(\d+)[^>]* -->`)
+
+// implSkipTasksRe matches the skip-tasks marker (#206). Kept here, parallel
+// to implTasksLinkRe, to avoid importing the bot package (would create an
+// import cycle: bot already imports runner).
+var implSkipTasksRe = regexp.MustCompile(`<!-- symphony:skip-tasks -->`)
 
 // Default limits — overridable via config.toml or SYMPHONY_RUNNER_CONTEXT_* env vars.
 const (
@@ -332,19 +345,31 @@ func (f *contextFetcher) fetchComment(ctx context.Context, owner, repo string, c
 // file intentionally omits past discussion comments so the impl runner starts
 // with a clean context derived from issue body + Tasks SoT (#175).
 //
-// Returns an error when no tasks-link marker is found in issueBody — the
-// operator must run `@symphony:opus tasks` first to generate the marker.
+// Precedence (#206):
+//  1. tasks-link marker present → fetch and embed that comment (existing path)
+//  2. skip-tasks marker present and body has content beyond the marker →
+//     embed the issue body itself as the spec (Phase 2 fast-path)
+//  3. neither marker → ErrNoTasksLinkMarker
+//
+// When both markers coexist, tasks-link wins because the explicit Tasks comment
+// reflects the curated breakdown decided through the discussion flow.
 func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo string, issueNumber int, issueBody string, _ config.RunnerConfig) (string, error) {
-	commentID, ok := parseImplTasksLinkMarker(issueBody)
-	if !ok {
-		return "", fmt.Errorf("%w; run `@symphony:opus tasks` first (#159)", ErrNoTasksLinkMarker)
+	var content string
+	if commentID, ok := parseImplTasksLinkMarker(issueBody); ok {
+		tasksBody, err := f.fetchComment(ctx, owner, repo, commentID)
+		if err != nil {
+			return "", fmt.Errorf("fetch tasks comment %d: %w", commentID, err)
+		}
+		content = buildImplContextMarkdown(tasksBody)
+	} else if implSkipTasksRe.MatchString(issueBody) {
+		spec := stripImplSkipTasksMarker(issueBody)
+		if strings.TrimSpace(spec) == "" {
+			return "", fmt.Errorf("%w; add the spec to the issue body and re-react", ErrEmptyIssueBody)
+		}
+		content = buildImplContextMarkdownFromBody(spec)
+	} else {
+		return "", fmt.Errorf("%w; run `@symphony:opus tasks` first or add a 🚀 reaction (#206)", ErrNoTasksLinkMarker)
 	}
-	tasksBody, err := f.fetchComment(ctx, owner, repo, commentID)
-	if err != nil {
-		return "", fmt.Errorf("fetch tasks comment %d: %w", commentID, err)
-	}
-
-	content := buildImplContextMarkdown(tasksBody)
 
 	repoSlug := strings.ReplaceAll(fmt.Sprintf("%s-%s", owner, repo), "/", "-")
 	path := fmt.Sprintf("%s/symphony-impl-context-%s-%d-%d.md",
@@ -353,6 +378,25 @@ func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo strin
 		return "", fmt.Errorf("write impl context file: %w", err)
 	}
 	return path, nil
+}
+
+// stripImplSkipTasksMarker removes the skip-tasks marker line from body so the
+// rendered context file does not include the meta marker in the user-visible
+// spec section.
+func stripImplSkipTasksMarker(body string) string {
+	return strings.TrimSpace(implSkipTasksRe.ReplaceAllString(body, ""))
+}
+
+// buildImplContextMarkdownFromBody assembles the markdown for impl-phase
+// context when the spec comes from the issue body itself (#206 Phase 2).
+func buildImplContextMarkdownFromBody(issueBody string) string {
+	var sb strings.Builder
+	sb.WriteString("# Issue Context (Impl Phase, skip-tasks)\n\n")
+	fmt.Fprintf(&sb, "_Symphony が %s に生成_\n\n", time.Now().UTC().Format("2006-01-02 15:04:05 UTC"))
+	sb.WriteString("## Issue Body\n\n")
+	sb.WriteString(issueBody)
+	sb.WriteString("\n")
+	return sb.String()
 }
 
 // buildImplContextMarkdown assembles the markdown for impl-phase context.

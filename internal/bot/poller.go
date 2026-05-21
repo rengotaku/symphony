@@ -95,18 +95,19 @@ type PRReviewCommenter interface {
 // readyFlipDispatcher is added by #159: when non-nil the poller dispatches
 // Ready flip daemon runs for items whose Status is Ready.
 type Poller struct {
-	client               ProjectClient
-	cfg                  *config.Config
-	repos                RepoCursorStore
-	comments             RepoCommenter
-	sink                 MentionSink
-	prResolver           PRResolver
-	prReviewComments     PRReviewCommenter
-	prReviewBodyFetcher  PRReviewBodyFetcher
-	prParentCache        map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
-	firstThingDispatcher FirstThingDispatcher
-	tasksDispatcher      TasksDispatcher
-	readyFlipDispatcher  ReadyFlipDispatcher
+	client                  ProjectClient
+	cfg                     *config.Config
+	repos                   RepoCursorStore
+	comments                RepoCommenter
+	sink                    MentionSink
+	prResolver              PRResolver
+	prReviewComments        PRReviewCommenter
+	prReviewBodyFetcher     PRReviewBodyFetcher
+	prParentCache           map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
+	firstThingDispatcher    FirstThingDispatcher
+	tasksDispatcher         TasksDispatcher
+	readyFlipDispatcher     ReadyFlipDispatcher
+	backlogRocketDispatcher BacklogRocketDispatcher
 	// Worker pool for concurrent mention dispatch (#138).
 	// workerSem is a counting semaphore: its capacity = BotMaxConcurrentRuns.
 	// inFlightWg tracks all in-flight sink.Handle calls globally so Run() can
@@ -197,6 +198,14 @@ func (p *Poller) WithTasksDispatcher(d TasksDispatcher) *Poller {
 // the poller dispatches a daemon run for every item that transitions into Ready status.
 func (p *Poller) WithReadyFlipDispatcher(d ReadyFlipDispatcher) *Poller {
 	p.readyFlipDispatcher = d
+	return p
+}
+
+// WithBacklogRocketDispatcher wires the Backlog 🚀 reaction handler (#206).
+// When non-nil the poller dispatches a Phase 1 run for every Backlog item so
+// the runner can add the skip-tasks marker and flip status to Ready.
+func (p *Poller) WithBacklogRocketDispatcher(d BacklogRocketDispatcher) *Poller {
+	p.backlogRocketDispatcher = d
 	return p
 }
 
@@ -373,6 +382,10 @@ func (p *Poller) tick(ctx context.Context) error {
 	// comment-polling scope so @-mentions still reach the mention dispatcher.
 	p.processReadyFlipItems(ctx, items)
 
+	// Dispatch Backlog 🚀 reaction handler (#206). Backlog items remain in
+	// the comment-polling scope so @-mentions still reach the mention dispatcher.
+	p.processBacklogRocketItems(ctx, items)
+
 	// For backward compat: record non-Tasks status if tasksDispatcher is wired.
 	// Tasks auto-fire is intentionally NOT triggered (removed in #159).
 	commentItems := items
@@ -468,6 +481,25 @@ func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
 			"thread", it.Thread.String(), "item", it.ProjectItemID)
 		if err := p.readyFlipDispatcher.Dispatch(ctx, it); err != nil {
 			slog.WarnContext(ctx, "bot poller: ready flip dispatch failed",
+				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
+		}
+	}
+}
+
+// processBacklogRocketItems dispatches the Phase 1 (#206) handler for each
+// Backlog item. The runner itself checks for a 🚀 reaction and skip-tasks
+// marker idempotency; the poller just forwards every Backlog item each tick.
+// Errors are logged at warn level so one failing item does not block the rest.
+func (p *Poller) processBacklogRocketItems(ctx context.Context, items []Item) {
+	if p.backlogRocketDispatcher == nil {
+		return
+	}
+	for _, it := range items {
+		if it.StatusOptionID != config.StatusBacklog {
+			continue
+		}
+		if err := p.backlogRocketDispatcher.Dispatch(ctx, it); err != nil {
+			slog.WarnContext(ctx, "bot poller: backlog rocket dispatch failed",
 				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
 		}
 	}
@@ -1099,15 +1131,13 @@ func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *co
 // submission bodies and dispatches them as SourceKindPRReviewBody events.
 // Pass nil to keep the pre-#137 behaviour.
 func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil)
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil, nil)
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
-// that also wires the Ready flip daemon dispatcher (#159). When readyFlipDispatcher is
-// non-nil the poller triggers a daemon run when an item enters Ready status.
-// Pass nil to keep the pre-#159 behaviour. sysevRec is optional — nil disables
-// sys_events recording for FetchItems on the bot poller.
-func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, sysevRec *sysevent.Recorder) (started bool, done <-chan struct{}) {
+// that also wires the Ready flip daemon dispatcher (#159), Backlog 🚀 reaction
+// dispatcher (#206), and sysevent recorder. Pass nil to disable any of them.
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, sysevRec *sysevent.Recorder) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1132,6 +1162,9 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 	}
 	if readyFlipDispatcher != nil {
 		p.WithReadyFlipDispatcher(readyFlipDispatcher)
+	}
+	if backlogRocketDispatcher != nil {
+		p.WithBacklogRocketDispatcher(backlogRocketDispatcher)
 	}
 	exited := make(chan struct{})
 	go func() {

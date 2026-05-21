@@ -54,3 +54,13 @@ func TestClassifyCause_TasksMarkerMissingIsMention(t *testing.T) {
 	assert.Equal(t, PolicyClassMention, p.Class,
 		"tasks_marker_missing must be PolicyClassMention; auto-retry would loop forever")
 }
+
+// TestClassifyCause_EmptyIssueBodyIsMention guards the #206 Phase 2 policy:
+// an empty issue body under the skip-tasks marker means the user 🚀'd before
+// writing the spec — auto-retry would loop until they edit the body, so the
+// guidance must instead direct them to fill the body and re-react.
+func TestClassifyCause_EmptyIssueBodyIsMention(t *testing.T) {
+	p := ClassifyCause("empty_issue_body")
+	assert.Equal(t, PolicyClassMention, p.Class,
+		"empty_issue_body must be PolicyClassMention; auto-retry would loop until the user edits the body")
+}

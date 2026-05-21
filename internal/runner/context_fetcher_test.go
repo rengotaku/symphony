@@ -368,6 +368,112 @@ func TestWriteImplContext_NoMarkerReturnsErrNoTasksLinkMarker(t *testing.T) {
 	}
 }
 
+// TestWriteImplContext_SkipTasksFromBody verifies that when the issue body has
+// only the skip-tasks marker (#206 Phase 2), WriteImplContext embeds the body
+// (with the marker stripped) into the context file and does NOT fetch any
+// comments.
+func TestWriteImplContext_SkipTasksFromBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no GitHub API call should be made under skip-tasks; got %s", r.URL.Path)
+		http.Error(w, "unexpected endpoint: "+r.URL.Path, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+
+	issueBody := "Implement feature X.\n\n## Background\nFoo bar.\n\n<!-- symphony:skip-tasks -->"
+
+	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 42, issueBody, defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteImplContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read impl context file: %v", err)
+	}
+	got := string(content)
+
+	if !strings.Contains(got, "# Issue Context (Impl Phase, skip-tasks)") {
+		t.Errorf("WriteImplContext: missing skip-tasks header in:\n%s", got)
+	}
+	if !strings.Contains(got, "Implement feature X.") {
+		t.Errorf("WriteImplContext: missing body spec in:\n%s", got)
+	}
+	if strings.Contains(got, "symphony:skip-tasks") {
+		t.Errorf("WriteImplContext: marker should be stripped from rendered body in:\n%s", got)
+	}
+	if strings.Contains(got, "## Tasks") {
+		t.Errorf("WriteImplContext: must NOT include '## Tasks' header for skip-tasks path in:\n%s", got)
+	}
+}
+
+// TestWriteImplContext_SkipTasksEmptyBody verifies that when the issue body
+// contains only the skip-tasks marker (nothing else), WriteImplContext returns
+// ErrEmptyIssueBody so the runner can surface a user-actionable comment
+// instead of forwarding empty content to claude (#206 Phase 2).
+func TestWriteImplContext_SkipTasksEmptyBody(t *testing.T) {
+	f := &contextFetcher{client: &http.Client{}, baseURL: "http://unused.invalid"}
+
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1,
+		"<!-- symphony:skip-tasks -->", defaultCfg())
+	if err == nil {
+		t.Fatal("expected ErrEmptyIssueBody when only the marker is present")
+	}
+	if !errors.Is(err, ErrEmptyIssueBody) {
+		t.Errorf("expected errors.Is(err, ErrEmptyIssueBody)=true, got: %v", err)
+	}
+}
+
+// TestWriteImplContext_TasksLinkWinsOverSkipTasks verifies the precedence rule:
+// when both markers are present, the explicit tasks-link comment is used and
+// the skip-tasks fast path is ignored. This protects users from accidentally
+// regressing to body-based impl after a real Tasks comment has been generated.
+func TestWriteImplContext_TasksLinkWinsOverSkipTasks(t *testing.T) {
+	const tasksCommentID = 555
+	const tasksBody = "- [ ] curated task"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/issues/comments/%d", tasksCommentID)) {
+			c := ghComment{Body: tasksBody}
+			c.User.Login = "symphony-bot"
+			_ = json.NewEncoder(w).Encode(c)
+			return
+		}
+		http.Error(w, "unexpected endpoint: "+r.URL.Path, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+
+	issueBody := "Some discussion notes.\n\n" +
+		fmt.Sprintf("<!-- symphony:tasks-link comment_id=%d generated_at=2026-01-01T00:00:00Z model=opus -->\n", tasksCommentID) +
+		"<!-- symphony:skip-tasks -->"
+
+	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 7, issueBody, defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteImplContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read impl context file: %v", err)
+	}
+	got := string(content)
+
+	if !strings.Contains(got, tasksBody) {
+		t.Errorf("expected tasks-link comment to win (body contains %q); got:\n%s", tasksBody, got)
+	}
+	if !strings.Contains(got, "## Tasks") {
+		t.Errorf("expected '## Tasks' header from tasks-link path; got:\n%s", got)
+	}
+	if strings.Contains(got, "# Issue Context (Impl Phase, skip-tasks)") {
+		t.Errorf("skip-tasks rendering must NOT be used when tasks-link is present; got:\n%s", got)
+	}
+}
+
 func TestFetchAll_pagination(t *testing.T) {
 	page := 0
 	var srv *httptest.Server

@@ -1,0 +1,223 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"symphony/internal/config"
+)
+
+// SkipTasksMarker is the HTML comment marker appended to an issue body to
+// signal that the impl runner should skip the Tasks phase and use the issue
+// body directly as the implementation spec (#206).
+const SkipTasksMarker = "<!-- symphony:skip-tasks -->"
+
+// skipTasksRe matches the SkipTasksMarker anywhere in the body.
+var skipTasksRe = regexp.MustCompile(`<!-- symphony:skip-tasks -->`)
+
+// HasSkipTasksMarker reports whether body contains the skip-tasks marker.
+func HasSkipTasksMarker(body string) bool {
+	return skipTasksRe.MatchString(body)
+}
+
+// UpsertSkipTasksMarker appends the skip-tasks marker to body when absent.
+// Idempotent: returns body unchanged when the marker is already present.
+func UpsertSkipTasksMarker(body string) string {
+	if HasSkipTasksMarker(body) {
+		return body
+	}
+	if body == "" {
+		return SkipTasksMarker
+	}
+	// Trim trailing whitespace to avoid runaway blank lines after repeat edits.
+	trimmed := strings.TrimRight(body, "\n")
+	return trimmed + "\n\n" + SkipTasksMarker
+}
+
+// RocketReaction is the GitHub Reactions API "rocket" content type.
+const RocketReaction = "rocket"
+
+// ghReaction is one entry from GET /repos/{o}/{r}/issues/{n}/reactions.
+type ghReaction struct {
+	Content string       `json:"content"`
+	User    *commentUser `json:"user,omitempty"`
+}
+
+// FetchIssueReactions returns all reactions on a GitHub issue body.
+func FetchIssueReactions(ctx context.Context, hc *http.Client, owner, repo string, number int) ([]ghReaction, error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d/reactions?per_page=100",
+		owner, repo, number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch reactions: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
+		return nil, fmt.Errorf("GitHub API %d for %s/%s#%d reactions: %s",
+			resp.StatusCode, owner, repo, number, b)
+	}
+	var out []ghReaction
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode reactions: %w", err)
+	}
+	return out, nil
+}
+
+// HasAllowedRocketReaction reports whether any 🚀 reaction belongs to an
+// author in allowedAuthors (case-insensitive logins, "@" already stripped).
+func HasAllowedRocketReaction(reactions []ghReaction, allowedAuthors []string) bool {
+	for _, r := range reactions {
+		if r.Content != RocketReaction {
+			continue
+		}
+		if r.User == nil {
+			continue
+		}
+		if authorAllowed(r.User.Login, allowedAuthors) {
+			return true
+		}
+	}
+	return false
+}
+
+// BacklogRocketDispatcher dispatches the Phase 1 fast-path for a Backlog item
+// that has been opted-in via a 🚀 reaction on the issue body (#206).
+type BacklogRocketDispatcher interface {
+	Dispatch(ctx context.Context, item Item) error
+}
+
+// BacklogRocketProjectUpdater is the slice of project-status mutation the
+// Phase 1 runner depends on. Reuses the same shape as FirstThingProjectUpdater
+// so cmd/daemon can wire the same adapter.
+type BacklogRocketProjectUpdater interface {
+	FlipStatus(ctx context.Context, itemID, optionID string) error
+}
+
+// BacklogRocketRunner implements BacklogRocketDispatcher.
+//  1. Fetches reactions on the issue body. When no 🚀 reaction from an allowed
+//     user exists, no-op.
+//  2. Fetches the current issue body. When it already contains the skip-tasks
+//     marker, no-op (idempotent — prevents a second Backlog→Ready flip if the
+//     user re-flips manually).
+//  3. PATCHes the body to append the skip-tasks marker.
+//  4. Flips Project v2 status Backlog → Ready.
+//  5. When the issue body is empty, still appends the marker and flips, but
+//     also posts an "empty_issue_body" failure comment so the operator knows
+//     to fix it before re-flipping.
+type BacklogRocketRunner struct {
+	cfg     *config.Config
+	hc      *http.Client
+	poster  CommentPoster
+	updater BacklogRocketProjectUpdater
+	events  *EventRecorder
+
+	// nowFn lets tests freeze timestamps in log lines.
+	nowFn func() time.Time
+}
+
+// NewBacklogRocketRunner wires the Phase 1 runner. hc must already be
+// authenticated for REST (classic token); poster posts the empty-body warning
+// comment via the App installation token.
+func NewBacklogRocketRunner(cfg *config.Config, poster CommentPoster, updater BacklogRocketProjectUpdater) *BacklogRocketRunner {
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	return &BacklogRocketRunner{
+		cfg:     cfg,
+		hc:      hc,
+		poster:  poster,
+		updater: updater,
+		nowFn:   time.Now,
+	}
+}
+
+// WithEventRecorder attaches a bot_events recorder.
+func (r *BacklogRocketRunner) WithEventRecorder(ev *EventRecorder) *BacklogRocketRunner {
+	r.events = ev
+	return r
+}
+
+// WithHTTPClient overrides the HTTP client (used by tests against httptest).
+func (r *BacklogRocketRunner) WithHTTPClient(hc *http.Client) *BacklogRocketRunner {
+	r.hc = hc
+	return r
+}
+
+// Dispatch implements BacklogRocketDispatcher.
+func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
+	owner, repo, ok := splitNameWithOwner(item.Thread.NameWithOwner)
+	if !ok {
+		return fmt.Errorf("backlog rocket: invalid NameWithOwner %q", item.Thread.NameWithOwner)
+	}
+
+	allowed := resolveAllowedAuthors(r.cfg.BotAllowedAuthors, owner)
+
+	reactions, err := FetchIssueReactions(ctx, r.hc, owner, repo, item.Thread.Number)
+	if err != nil {
+		return fmt.Errorf("backlog rocket: fetch reactions: %w", err)
+	}
+	if !HasAllowedRocketReaction(reactions, allowed) {
+		return nil
+	}
+
+	body, err := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
+	if err != nil {
+		return fmt.Errorf("backlog rocket: fetch body: %w", err)
+	}
+	// Idempotent guard: if marker already present, do not re-flip (论点 / spec:
+	// "body に skip marker 既存なら Phase 1 を skip").
+	if HasSkipTasksMarker(body) {
+		slog.DebugContext(ctx, "backlog rocket: skip-tasks marker already present, skipping",
+			"item", item.ProjectItemID, "thread", item.Thread.String())
+		return nil
+	}
+
+	emptyBody := strings.TrimSpace(body) == ""
+	newBody := UpsertSkipTasksMarker(body)
+
+	if err := PatchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number, newBody); err != nil {
+		return fmt.Errorf("backlog rocket: patch body: %w", err)
+	}
+
+	if r.updater == nil {
+		slog.WarnContext(ctx, "backlog rocket: no project updater wired — marker added but status not flipped",
+			"item", item.ProjectItemID, "thread", item.Thread.String())
+		return nil
+	}
+	if err := r.updater.FlipStatus(ctx, item.ProjectItemID, r.cfg.StatusReadyID); err != nil {
+		return fmt.Errorf("backlog rocket: flip status to Ready: %w", err)
+	}
+
+	slog.InfoContext(ctx, "backlog rocket: skip-tasks marker added and flipped to Ready",
+		"item", item.ProjectItemID,
+		"thread", item.Thread.String(),
+		"event", "bot.backlog_rocket.flip",
+		"empty_body", emptyBody,
+	)
+	r.events.Record(ctx, item.Thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
+
+	if emptyBody {
+		msg := "⚠️ 🚀 reaction を検知し skip-tasks marker を付与しましたが、issue body が空です。" +
+			"実装に必要な仕様を本文に記述したうえで再度 🚀 reaction を付け直してください。"
+		if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
+			slog.WarnContext(ctx, "backlog rocket: empty body warning post failed",
+				"item", item.ProjectItemID, "error", postErr)
+		}
+	}
+
+	return nil
+}

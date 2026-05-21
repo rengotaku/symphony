@@ -180,6 +180,8 @@ func stageToSummary(stage string) string {
 		return "Issue コンテキスト取得に失敗しました"
 	case "tasks_marker_missing":
 		return "Tasks コメントが未生成のため実装をスキップしました"
+	case "empty_issue_body":
+		return "Issue 本文が空のため実装をスキップしました（🚀 fast path）"
 	case "prompt_render":
 		return "prompt のレンダリングに失敗しました"
 	case "proxy":
