@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 3
+const BinarySchemaVersion = 4
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -113,6 +113,15 @@ CREATE TABLE IF NOT EXISTS bot_sync_proposals (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS bot_mentions (
+    comment_id INTEGER PRIMARY KEY,
+    thread_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    received_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_bot_mentions_thread ON bot_mentions(thread_key);
 
 CREATE TABLE IF NOT EXISTS sys_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
