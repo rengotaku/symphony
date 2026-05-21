@@ -19,6 +19,13 @@ import (
 // dispatcher can be unit-tested without standing up a real Spawner. The
 // production type is *pool.Manager; tests inject a fake that records calls
 // and synthesises Results.
+//
+// Destroy is the synchronous teardown the dispatcher calls when it
+// detects a mode switch on a single (issue, phase) pool and the operator
+// has opted into SYMPHONY_POOL_RESTART_ON_MODE_SWITCH (#222 path (b)).
+// The pool drains + closes before the next DispatchWithFallback so the
+// follow-up turn lazy-warms a fresh process — the only reliable way to
+// flush the sticky session's accumulated reasoning chain.
 type PoolDispatcher interface {
 	DispatchWithFallback(
 		ctx context.Context,
@@ -27,6 +34,8 @@ type PoolDispatcher interface {
 		fallback pool.FallbackFunc,
 		hooks pool.DispatchHooks,
 	) (pool.Result, pool.DispatchSource, error)
+
+	Destroy(ctx context.Context, key pool.Key, reason string) pool.CloseReport
 }
 
 // SessionResolver assigns a stable session_id to a thread and reports
@@ -168,6 +177,21 @@ type Dispatcher struct {
 	// DispatchHooks so consecutive fallback failures stop hammering a
 	// flapping pool. Nil disables breaker gating.
 	breaker *pool.Breaker
+	// #222: per-pool last-seen QuotaMode. Keyed by pool.Key. The
+	// dispatcher consults this map before every pool DispatchWithFallback
+	// to detect a sub-mode switch within a single (issue, phase) pool
+	// (e.g. Q&A → Issue Ops in a phase=qa pool). When the flag is on
+	// and the modes differ, the dispatcher destroys the pool first so
+	// the next turn lazy-warms a fresh sticky session. nil-safe: an
+	// absent entry counts as "first turn, no prior mode to clash with."
+	lastModeByPool sync.Map
+	// #222: opt-in flag mirrored from SYMPHONY_POOL_RESTART_ON_MODE_SWITCH.
+	// When false (default), mode-switch detection is observation-only —
+	// the preamble alone guards against context bleed. When true the
+	// dispatcher destroys the pool before the new-mode turn at the cost
+	// of one cold-start spawn (~$0.13). Set to true in production only
+	// after measuring whether the preamble is enough.
+	restartOnModeSwitch bool
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -234,6 +258,14 @@ type DispatcherDeps struct {
 	// constructs the breaker per pool.BreakerConfig and shares it
 	// across all DispatchWithFallback calls.
 	Breaker *pool.Breaker
+	// #222: opt-in. When true, the dispatcher destroys the per-(issue,
+	// phase) pool before the next DispatchWithFallback if the incoming
+	// mention's QuotaMode differs from the last mode served on that
+	// pool. False (default) keeps the pool warm across mode switches
+	// and relies solely on the always-on preamble (WithModePreamble) to
+	// keep prior reasoning from biasing the new turn. Mirror of
+	// config.Runner.PoolRestartOnModeSwitch / SYMPHONY_POOL_RESTART_ON_MODE_SWITCH.
+	PoolRestartOnModeSwitch bool
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -245,28 +277,29 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:           deps.Sessions,
-		worktrees:          deps.Worktrees,
-		runner:             deps.Runner,
-		poster:             deps.Poster,
-		reactor:            deps.Reactor,
-		guard:              deps.Guard,
-		tokenSource:        deps.TokenSource,
-		throttles:          throttles,
-		costCaps:           costCaps,
-		botName:            deps.BotName,
-		now:                time.Now,
-		retryStore:         deps.RetryStore,
-		retryScheduler:     deps.RetryScheduler,
-		statusFlipper:      deps.StatusFlipper,
-		tasksStateReader:   deps.TasksStateReader,
-		events:             deps.Events,
-		syncRunner:         deps.SyncRunner,
-		tasksCommandRunner: deps.TasksCommandRunner,
-		sysev:              deps.SysEventRecorder,
-		mentions:           deps.MentionStore,
-		pool:               deps.Pool,
-		breaker:            deps.Breaker,
+		sessions:            deps.Sessions,
+		worktrees:           deps.Worktrees,
+		runner:              deps.Runner,
+		poster:              deps.Poster,
+		reactor:             deps.Reactor,
+		guard:               deps.Guard,
+		tokenSource:         deps.TokenSource,
+		throttles:           throttles,
+		costCaps:            costCaps,
+		botName:             deps.BotName,
+		now:                 time.Now,
+		retryStore:          deps.RetryStore,
+		retryScheduler:      deps.RetryScheduler,
+		statusFlipper:       deps.StatusFlipper,
+		tasksStateReader:    deps.TasksStateReader,
+		events:              deps.Events,
+		syncRunner:          deps.SyncRunner,
+		tasksCommandRunner:  deps.TasksCommandRunner,
+		sysev:               deps.SysEventRecorder,
+		mentions:            deps.MentionStore,
+		pool:                deps.Pool,
+		breaker:             deps.Breaker,
+		restartOnModeSwitch: deps.PoolRestartOnModeSwitch,
 	}
 }
 
@@ -717,10 +750,21 @@ func (d *Dispatcher) dispatchViaPool(
 		Phase:       phaseForStreaming(streaming),
 	}
 
-	prompt := BuildPrompt(IssueContext{
+	// #222: opt-in pool restart when the incoming mention's mode differs
+	// from the last one served on this pool. The destroy is synchronous
+	// — DispatchWithFallback below will see Absent and lazy-warm a fresh
+	// process. When the flag is off we still record the new mode so a
+	// later flag-on switch has the right "last" value.
+	d.maybeRestartOnModeSwitch(ctx, poolKey, quotaMode)
+
+	// #222: always-on preamble. Prepended to every pool turn (and to
+	// the fallback closure's resume call below — the closure captures
+	// `prompt` by reference) so the sticky session does not carry prior
+	// mode reasoning into the new turn.
+	prompt := WithModePreamble(BuildPrompt(IssueContext{
 		Thread:  ev.Thread,
 		Trigger: ev,
-	})
+	}))
 
 	source := ev.ResolvedSource()
 
@@ -814,6 +858,42 @@ func (d *Dispatcher) dispatchViaPool(
 		WithEventBody(res.AssistantText),
 	)
 	return nil
+}
+
+// maybeRestartOnModeSwitch is the #222 (b) implementation. It compares
+// the incoming quotaMode against the last one served on poolKey and, when
+// they differ AND the operator opted in via PoolRestartOnModeSwitch,
+// destroys the pool synchronously so the next DispatchWithFallback lazy-
+// warms a fresh process. Always stores newMode at the end so a later
+// flag-on switch detects against a current baseline.
+//
+// Why store unconditionally: the dispatcher must record the new mode
+// regardless of whether the flag is on, because flipping the flag at
+// runtime should detect against "what was actually most recently served,"
+// not against a stale entry that pre-dated the flag flip. The destroy is
+// the *only* part that's flag-gated.
+//
+// Destroy errors are swallowed: pool.Manager.Destroy is idempotent and
+// returns CloseReport (not error); a stuck pool may report ForcedKill,
+// but the next DispatchWithFallback's lazy-warm is the recovery path so
+// the dispatcher should not abort the turn here.
+func (d *Dispatcher) maybeRestartOnModeSwitch(ctx context.Context, poolKey pool.Key, newMode QuotaMode) {
+	prevAny, _ := d.lastModeByPool.Load(poolKey)
+	prev, _ := prevAny.(QuotaMode)
+	defer d.lastModeByPool.Store(poolKey, newMode)
+	if prev == "" || prev == newMode {
+		return
+	}
+	if !d.restartOnModeSwitch {
+		slog.InfoContext(ctx, "pool: mode switch observed (restart flag off)",
+			"event", "bot.dispatch.pool.mode_switch",
+			"key", poolKey, "prev_mode", string(prev), "new_mode", string(newMode))
+		return
+	}
+	slog.InfoContext(ctx, "pool: destroying for mode switch",
+		"event", "bot.dispatch.pool.mode_switch_restart",
+		"key", poolKey, "prev_mode", string(prev), "new_mode", string(newMode))
+	d.pool.Destroy(ctx, poolKey, "mode-switch")
 }
 
 // phaseForStreaming maps the dispatcher's streaming flag (derived from

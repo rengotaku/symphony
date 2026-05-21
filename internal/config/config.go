@@ -313,6 +313,17 @@ type RunnerConfig struct {
 	// natural safety margin. Set to 0 to disable.
 	PoolMaxProcessAgeMin int `env:"SYMPHONY_POOL_MAX_PROCESS_AGE_MIN,default=50"`
 
+	// PoolRestartOnModeSwitch toggles the #222 (b) opt-in: when true,
+	// the dispatcher destroys a (issue, phase) pool before the next turn
+	// if the incoming mention's quota mode differs from the last one
+	// served on that pool (e.g. Q&A → Issue Ops inside a phase=qa pool).
+	// False (default) keeps the pool warm across mode switches and relies
+	// solely on the always-on preamble to keep prior reasoning from
+	// biasing the new turn. Flip to true after measuring whether the
+	// preamble alone gives acceptable quality — restart costs one cold
+	// start (~$0.13) per detected switch.
+	PoolRestartOnModeSwitch bool `env:"SYMPHONY_POOL_RESTART_ON_MODE_SWITCH,default=false"`
+
 	Retry RunnerRetry
 }
 

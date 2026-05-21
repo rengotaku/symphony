@@ -21,6 +21,9 @@ type fakePoolDispatcher struct {
 	mu sync.Mutex
 	// calls captures the inputs to every DispatchWithFallback invocation.
 	calls []poolCall
+	// destroys captures every Destroy invocation. Ordered with calls
+	// by append-time so #222 tests can assert "Destroy then Dispatch."
+	destroys []poolDestroy
 	// res / src / err are returned to the dispatcher. fallbackCount counts
 	// invocations of the supplied FallbackFunc — tests assert it stays 0 on
 	// the pool-served path and == 1 on the fallback path.
@@ -35,6 +38,14 @@ type poolCall struct {
 	Key    pool.Key
 	Prompt string
 	Hooks  pool.DispatchHooks
+}
+
+// poolDestroy captures one Destroy invocation so the #222 mode-switch
+// tests can assert order (Destroy before the follow-up DispatchWithFallback)
+// and that the right reason string is plumbed through.
+type poolDestroy struct {
+	Key    pool.Key
+	Reason string
 }
 
 func (f *fakePoolDispatcher) DispatchWithFallback(
@@ -53,6 +64,13 @@ func (f *fakePoolDispatcher) DispatchWithFallback(
 		return res, f.src, err
 	}
 	return f.res, f.src, f.err
+}
+
+func (f *fakePoolDispatcher) Destroy(_ context.Context, key pool.Key, reason string) pool.CloseReport {
+	f.mu.Lock()
+	f.destroys = append(f.destroys, poolDestroy{Key: key, Reason: reason})
+	f.mu.Unlock()
+	return pool.CloseReport{}
 }
 
 // TestDispatcher_PoolPath_RoutesViaDispatchWithFallback asserts that when
