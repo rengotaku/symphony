@@ -138,6 +138,11 @@ type Dispatcher struct {
 	tasksCommandRunner *TasksRunner
 	// #169: sysevent lifecycle recorder.
 	sysev *sysevent.Recorder
+	// #236: optional — when non-nil the dispatcher records mention
+	// lifecycle (RECEIVED → IN_FLIGHT → RESPONDED / FAILED) so the
+	// #221 on-demand fallback path can skip mentions the pool already
+	// answered. Nil disables the gate; production wiring sets it.
+	mentions *MentionStore
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -188,6 +193,11 @@ type DispatcherDeps struct {
 	TasksCommandRunner *TasksRunner
 	// #169: optional — sysevent lifecycle recorder.
 	SysEventRecorder *sysevent.Recorder
+	// #236: optional — when non-nil the dispatcher records the
+	// per-comment mention lifecycle so #221's on-demand fallback can
+	// skip already-answered mentions. Production wiring sets it; tests
+	// may omit it without breaking behaviour.
+	MentionStore *MentionStore
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -218,6 +228,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		syncRunner:         deps.SyncRunner,
 		tasksCommandRunner: deps.TasksCommandRunner,
 		sysev:              deps.SysEventRecorder,
+		mentions:           deps.MentionStore,
 	}
 }
 
@@ -313,6 +324,14 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return nil
 	}
 	defer mu.Unlock()
+
+	// #236: record mention lifecycle before any GitHub-visible work.
+	// MarkReceived is idempotent and never downgrades existing state, so
+	// a re-delivered comment id keeps any prior RESPONDED. MarkInFlight
+	// then advances the row so the #221 fallback can see "pool is
+	// processing this" if it races us.
+	d.markMentionReceived(ctx, ev)
+	d.markMentionInFlight(ctx, ev.CommentID)
 
 	d.events.Record(ctx, ev.Thread, "bot.dispatch.received",
 		WithEventActor("user:"+ev.AuthorLogin),
@@ -515,6 +534,11 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		d.postFallback(ctx, ev, "comment post", err)
 		return fmt.Errorf("post reply %s: %w", source.String(), err)
 	}
+
+	// #236: gate close — pool's GitHub post succeeded. From here #221's
+	// on-demand fallback must NOT re-post for this comment_id even if
+	// the pool process dies after this line (PoC #233 race window).
+	d.markMentionResponded(ctx, ev.CommentID)
 
 	d.recordTurn(ctx, ev, quotaMode, state, throttleDecision, out)
 
@@ -840,6 +864,65 @@ func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage st
 	if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatFallback(stage)); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: fallback post failed",
 			"thread", ev.Thread.String(), "error", err)
+		// #236: nothing landed on GitHub — record FAILED so #221's
+		// on-demand fallback can take another swing at the same
+		// comment_id without false-positive dedup.
+		d.markMentionFailed(ctx, ev.CommentID)
+		return
+	}
+	// #236: a fallback comment IS user-visible — treat the mention as
+	// responded so the #221 on-demand fallback does not stack a second
+	// fallback notice on top of ours.
+	d.markMentionResponded(ctx, ev.CommentID)
+}
+
+// markMentionReceived records the mention's first observation. No-op when
+// the dispatcher was built without a MentionStore (tests).
+func (d *Dispatcher) markMentionReceived(ctx context.Context, ev MentionEvent) {
+	if d.mentions == nil || ev.CommentID == 0 {
+		return
+	}
+	if err := d.mentions.MarkReceived(ctx, ev.CommentID, ev.Thread); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: mark mention received failed",
+			"thread", ev.Thread.String(), "comment_id", ev.CommentID, "error", err)
+	}
+}
+
+// markMentionInFlight advances the row to IN_FLIGHT. No-op when the
+// dispatcher was built without a MentionStore.
+func (d *Dispatcher) markMentionInFlight(ctx context.Context, commentID int64) {
+	if d.mentions == nil || commentID == 0 {
+		return
+	}
+	if err := d.mentions.MarkInFlight(ctx, commentID); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: mark mention in-flight failed",
+			"comment_id", commentID, "error", err)
+	}
+}
+
+// markMentionResponded closes the dedup gate: once committed, the #221
+// on-demand fallback observes IsResponded == true and skips. No-op when
+// the dispatcher was built without a MentionStore.
+func (d *Dispatcher) markMentionResponded(ctx context.Context, commentID int64) {
+	if d.mentions == nil || commentID == 0 {
+		return
+	}
+	if err := d.mentions.MarkResponded(ctx, commentID); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: mark mention responded failed",
+			"comment_id", commentID, "error", err)
+	}
+}
+
+// markMentionFailed records that we exhausted in-dispatcher recovery
+// without putting any comment on GitHub. The #221 on-demand fallback
+// observes IsResponded == false on FAILED rows and proceeds.
+func (d *Dispatcher) markMentionFailed(ctx context.Context, commentID int64) {
+	if d.mentions == nil || commentID == 0 {
+		return
+	}
+	if err := d.mentions.MarkFailed(ctx, commentID); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: mark mention failed failed",
+			"comment_id", commentID, "error", err)
 	}
 }
 

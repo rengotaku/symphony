@@ -386,6 +386,10 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		SyncRunner:         syncRunner,
 		TasksCommandRunner: tasksCommandRunner,
 		SysEventRecorder:   sysRec,
+		// #236: per-mention dedup state shared with #221's on-demand
+		// fallback. The same *sql.DB underlies bot_threads / bot_quota /
+		// bot_mentions so all three live inside one process.
+		MentionStore: bot.NewMentionStore(store.DB()),
 	})
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
