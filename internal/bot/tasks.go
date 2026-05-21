@@ -377,10 +377,13 @@ func (r *TasksRunner) HandleCommand(ctx context.Context, ev MentionEvent, hc *ht
 			if fetchErr != nil {
 				slog.WarnContext(ctx, "tasks command: fetch comments since checkpoint failed", "error", fetchErr)
 			} else if len(comments) > 0 {
-				// Filter bot comments.
+				// Filter bot comments and the triggering mention itself.
 				var humanComments []ghIssueComment
 				for _, c := range comments {
 					if c.User != nil && (c.User.Type == "Bot" || strings.HasSuffix(c.User.Login, "[bot]")) {
+						continue
+					}
+					if ev.CommentID != 0 && c.ID == ev.CommentID {
 						continue
 					}
 					humanComments = append(humanComments, c)

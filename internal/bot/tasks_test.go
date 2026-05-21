@@ -370,6 +370,138 @@ func TestTasksWarningOnUnsynced(t *testing.T) {
 	assert.Contains(t, poster.posts[0], "未同期コメント")
 }
 
+// TestHandleCommand_SkipSelfMentionInUnsyncCount verifies that when the only
+// human comment since the sync-checkpoint is the triggering mention itself,
+// no unsynced-comments warning is posted and Claude runs.
+func TestHandleCommand_SkipSelfMentionInUnsyncCount(t *testing.T) {
+	checkpointTS := "2026-05-01T00:00:00Z"
+	issueBody := "## Title\n\nBody.\n<!-- symphony:sync-checkpoint ts=" + checkpointTS + " -->"
+	const mentionCommentID = int64(4497997142)
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
+			return
+		}
+		if r.Method == http.MethodGet {
+			// comments endpoint: only the mention itself after checkpoint
+			comments := []ghIssueComment{
+				{ID: mentionCommentID, Body: "@symphony:opus tasks", User: &commentUser{Login: "alice", Type: "User"}},
+			}
+			_ = json.NewEncoder(w).Encode(comments)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{tasksCommentID: 0} // skip body update
+	poster := &fakeTasksPoster{getIDReply: 1}
+	runCalled := false
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			runCalled = true
+			return runner.BotRunResult{Reply: "- [ ] task"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:    ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:      "@symphony:opus tasks",
+		SlashCmd:  "tasks",
+		CommentID: mentionCommentID,
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	assert.True(t, runCalled, "Claude must run when only unsynced comment is the triggering mention")
+	for _, p := range poster.posts {
+		assert.NotContains(t, p, "未同期コメント", "no unsynced warning should be posted")
+	}
+}
+
+// TestHandleCommand_DetectsRealUnsyncedComment verifies that when there is a
+// real design comment (other than the triggering mention) after the checkpoint,
+// the unsynced-comments warning is still posted.
+func TestHandleCommand_DetectsRealUnsyncedComment(t *testing.T) {
+	checkpointTS := "2026-05-01T00:00:00Z"
+	issueBody := "## Title\n\nBody.\n<!-- symphony:sync-checkpoint ts=" + checkpointTS + " -->"
+	const mentionCommentID = int64(4497997142)
+
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/repos/owner/repo/issues/20" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 20, Title: "t", Body: issueBody})
+			return
+		}
+		if r.Method == http.MethodGet {
+			// comments endpoint: mention itself + a separate human design comment
+			comments := []ghIssueComment{
+				{ID: mentionCommentID, Body: "@symphony:opus tasks", User: &commentUser{Login: "alice", Type: "User"}},
+				{ID: 9999, Body: "Please add dark mode support.", User: &commentUser{Login: "bob", Type: "User"}},
+			}
+			_ = json.NewEncoder(w).Encode(comments)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ghServer.Close()
+
+	cfg := tasksTestConfig()
+	store := &fakeTasksStore{}
+	poster := &fakeTasksPoster{getIDReply: 1}
+	runCalled := false
+
+	r := &TasksRunner{
+		cfg:    cfg,
+		home:   t.TempDir(),
+		logDir: t.TempDir(),
+		hc: &http.Client{Transport: &testServerRedirectTransport{
+			server: ghServer,
+		}},
+		store:        store,
+		metricsStore: &fakeTasksMetrics{},
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			runCalled = true
+			return runner.BotRunResult{Reply: "- [ ] task"}, nil
+		},
+	}
+
+	writeHC := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	ev := MentionEvent{
+		Thread:    ThreadKey{NameWithOwner: "owner/repo", Number: 20},
+		Body:      "@symphony:opus tasks",
+		SlashCmd:  "tasks",
+		CommentID: mentionCommentID,
+	}
+
+	err := r.HandleCommand(context.Background(), ev, writeHC)
+	require.NoError(t, err)
+
+	assert.False(t, runCalled, "Claude must not run when there are real unsynced comments")
+	require.NotEmpty(t, poster.posts)
+	assert.Contains(t, poster.posts[0], "1 件の未同期コメント")
+}
+
 // TestTasksForceFlag verifies that with --force the unsynced-comments warning
 // is skipped and Claude runs normally.
 func TestTasksForceFlag(t *testing.T) {
