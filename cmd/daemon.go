@@ -578,6 +578,10 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// fallback. The same *sql.DB underlies bot_threads / bot_quota /
 		// bot_mentions so all three live inside one process.
 		MentionStore: bot.NewMentionStore(store.DB()),
+		// #222: opt-in pool restart on sub-mode switch. The dispatcher
+		// reads this flag once at construction; production wires it
+		// from SYMPHONY_POOL_RESTART_ON_MODE_SWITCH / config.toml.
+		PoolRestartOnModeSwitch: cfg.Runner.PoolRestartOnModeSwitch,
 	}
 	if poolMgr != nil {
 		deps.Pool = poolMgr
