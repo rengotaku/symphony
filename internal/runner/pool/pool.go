@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,6 +47,15 @@ type pool struct {
 	// the queue and observed the close signal. Destroy waits on this so
 	// no goroutine outlives the pool struct.
 	workerDone chan struct{}
+
+	// status is the lifecycle state read by DispatchWithFallback (#221).
+	// Atomic so callers can probe it without contending on mu. The
+	// worker flips it to PoolStatusDead when SendTurn surfaces
+	// ErrProcessDead; destroy flips it to PoolStatusDying. Health probes
+	// (Process.Alive()) are not propagated into status — DispatchWithFallback
+	// consults Alive() explicitly when status is Alive, since Alive() may
+	// change concurrently between the read and the enqueue.
+	status atomic.Int32 // PoolStatus
 }
 
 // errPoolDestroyed is returned to any Turn caller whose request was enqueued
@@ -71,8 +81,21 @@ func newPool(
 		shutdownGrace: shutdownGrace,
 		workerDone:    make(chan struct{}),
 	}
+	p.status.Store(int32(PoolStatusAlive))
 	go p.runWorker()
 	return p
+}
+
+// currentStatus returns the lifecycle status atomically.
+func (p *pool) currentStatus() PoolStatus {
+	return PoolStatus(p.status.Load())
+}
+
+// markDead transitions the pool to PoolStatusDead. Idempotent. Called by
+// the worker when SendTurn returns a Result.Err wrapping ErrProcessDead,
+// or by Manager when it observes Process.Alive() == false.
+func (p *pool) markDead() {
+	p.status.Store(int32(PoolStatusDead))
 }
 
 // enqueue tries to publish a turn onto the queue. Returns an error if the
@@ -123,6 +146,13 @@ func (p *pool) runWorker() {
 		// owns its own claude-CLI timeout. The pool just makes sure each
 		// turn is started in order.
 		res := p.proc.SendTurn(context.Background(), turn)
+		// #221: any error consistent with claude having exited (stdin
+		// write failed, stdout EOF, Wait completed) must flip status to
+		// Dead so the next DispatchWithFallback takes the fallback path
+		// instead of enqueuing onto a corpse.
+		if res.Err != nil && errors.Is(res.Err, ErrProcessDead) {
+			p.markDead()
+		}
 		// Result delivery: ResultCh is cap-1 buffered (see Turn doc), so
 		// this never blocks.
 		select {
@@ -156,6 +186,8 @@ func (p *pool) destroy(ctx context.Context, reason string) CloseReport {
 	}
 	p.destroyed = true
 	p.mu.Unlock()
+
+	p.status.Store(int32(PoolStatusDying))
 
 	// Reject any new enqueues. Buffered turns continue to drain.
 	close(p.queue)
