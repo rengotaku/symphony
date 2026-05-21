@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/metrics"
 	"symphony/internal/runner"
 	"symphony/internal/runner/pool"
 	"symphony/internal/sysevent"
@@ -192,6 +193,12 @@ type Dispatcher struct {
 	// of one cold-start spawn (~$0.13). Set to true in production only
 	// after measuring whether the preamble is enough.
 	restartOnModeSwitch bool
+	// #223: optional metrics recorder shared with the pool layer. Nil
+	// degrades to NoopMetricsRecorder so unit tests stay simple. The
+	// dispatcher computes mention latency (wall-clock from dispatch
+	// entry to first assistant text being available to post) which the
+	// pool package can't see on its own.
+	poolMetrics pool.MetricsRecorder
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -266,6 +273,12 @@ type DispatcherDeps struct {
 	// keep prior reasoning from biasing the new turn. Mirror of
 	// config.Runner.PoolRestartOnModeSwitch / SYMPHONY_POOL_RESTART_ON_MODE_SWITCH.
 	PoolRestartOnModeSwitch bool
+	// #223: optional — pool metrics recorder. The dispatcher uses it to
+	// observe mention latency and per-turn token usage that the pool
+	// layer can't see on its own. Production wiring passes the same
+	// observability.PrometheusRecorder instance threaded into
+	// pool.ManagerConfig.Metrics so all series share one registry.
+	PoolMetrics pool.MetricsRecorder
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -300,7 +313,17 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		pool:                deps.Pool,
 		breaker:             deps.Breaker,
 		restartOnModeSwitch: deps.PoolRestartOnModeSwitch,
+		poolMetrics:         coalescePoolMetrics(deps.PoolMetrics),
 	}
+}
+
+// coalescePoolMetrics returns the supplied recorder or a no-op default so
+// downstream call sites never need a nil-guard.
+func coalescePoolMetrics(r pool.MetricsRecorder) pool.MetricsRecorder {
+	if r == nil {
+		return pool.NoopMetricsRecorder{}
+	}
+	return r
 }
 
 // botWorktreeTokenMinTTL is the freshness floor for the installation
@@ -807,10 +830,13 @@ func (d *Dispatcher) dispatchViaPool(
 	runnerTarget := int64(ev.Thread.Number)
 	sysevEnd := d.sysev.Start(ctx, "pool.DispatchWithFallback", sysevent.ScopeIssue,
 		ev.Thread.NameWithOwner, &runnerTarget, nil)
+	dispatchStart := d.now()
 	res, src, dispErr := d.pool.DispatchWithFallback(ctx, poolKey, prompt, fallback, pool.DispatchHooks{
 		Breaker: d.breaker,
 	})
+	dispatchElapsed := d.now().Sub(dispatchStart).Seconds()
 	sysevEnd(dispErr)
+	d.poolMetrics.ObserveTurnDuration(poolKey, string(quotaMode), dispatchElapsed)
 	if dispErr != nil {
 		if errors.Is(dispErr, pool.ErrBreakerOpen) {
 			d.postFallback(ctx, ev, "pool breaker open", dispErr)
@@ -836,6 +862,16 @@ func (d *Dispatcher) dispatchViaPool(
 		return fmt.Errorf("pool post reply %s: %w", source.String(), err)
 	}
 
+	mentionElapsed := d.now().Sub(dispatchStart).Seconds()
+	d.poolMetrics.ObserveMentionLatency(poolKey, string(quotaMode), mentionElapsed)
+	if len(res.RawResult) > 0 {
+		usage := metrics.ParseUsage(res.RawResult)
+		d.poolMetrics.OnTokenUsage(poolKey, "input", usage.InputTokens)
+		d.poolMetrics.OnTokenUsage(poolKey, "output", usage.OutputTokens)
+		d.poolMetrics.OnTokenUsage(poolKey, "cache_read", usage.CacheReadInputTokens)
+		d.poolMetrics.OnTokenUsage(poolKey, "cache_creation", usage.CacheCreationInputTokens)
+	}
+
 	d.markMentionResponded(ctx, ev.CommentID)
 	// Token counters are not surfaced by pool.Result yet (PR-B2 ships
 	// without parsing Result.RawResult). Zero values preserve cost-cap
@@ -851,6 +887,18 @@ func (d *Dispatcher) dispatchViaPool(
 		"model_alias", ev.ModelAlias,
 		"comment_id", ev.CommentID,
 		"pool_phase", poolKey.Phase.String(),
+		// #223 structured-log additions: pool_id is the canonical key
+		// rendered as <owner>/<repo>#<issue>:<phase>, issue_number /
+		// phase / mention_id are spelled out so log-aggregation queries
+		// don't have to parse pool_id. turn_index is not tracked on the
+		// pool layer yet — the metric histogram captures the per-turn
+		// duration distribution instead.
+		"pool_id", poolIDFromKey(poolKey),
+		"issue_number", poolKey.IssueNumber,
+		"phase", poolKey.Phase.String(),
+		"mention_id", ev.CommentID,
+		"mention_latency_seconds", mentionElapsed,
+		"turn_duration_seconds", dispatchElapsed,
 	)
 	d.events.Record(ctx, ev.Thread, "bot.dispatch.replied",
 		WithEventActor("bot"),
@@ -894,6 +942,14 @@ func (d *Dispatcher) maybeRestartOnModeSwitch(ctx context.Context, poolKey pool.
 		"event", "bot.dispatch.pool.mode_switch_restart",
 		"key", poolKey, "prev_mode", string(prev), "new_mode", string(newMode))
 	d.pool.Destroy(ctx, poolKey, "mode-switch")
+}
+
+// poolIDFromKey renders a pool.Key in the colon-separated form #223
+// chose for structured-log fields: "owner/repo#42:qa". Distinct from
+// pool.Key.String() (which uses "/" before the phase) so log queries can
+// fuzz-match either format without colliding with the issue-number "#".
+func poolIDFromKey(k pool.Key) string {
+	return fmt.Sprintf("%s/%s#%d:%s", k.Owner, k.Repo, k.IssueNumber, k.Phase)
 }
 
 // phaseForStreaming maps the dispatcher's streaming flag (derived from

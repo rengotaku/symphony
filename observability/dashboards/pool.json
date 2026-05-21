@@ -1,0 +1,259 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Pool Hit Rate (qa vs review)",
+      "description": "hit / (hit + miss) over the selected window, split by phase. The single most important #223 KPI: this is the answer to 'is the pool warm enough often enough?'",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        {
+          "expr": "sum by (phase) (rate(symphony_pool_hit_total{phase=~\"$phase\"}[$__rate_interval])) / (sum by (phase) (rate(symphony_pool_hit_total{phase=~\"$phase\"}[$__rate_interval])) + sum by (phase) (rate(symphony_pool_miss_total{phase=~\"$phase\"}[$__rate_interval])))",
+          "legendFormat": "{{phase}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.5 },
+              { "color": "green", "value": 0.8 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "" }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Cold Start Rate (qa vs review)",
+      "description": "Fraction of dispatches that paid the cold-start cost. cold_start specifically — Absent → lazy warm. Excludes circuit_breaker and fallback misses because those are operational signals, not warmth signals.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "targets": [
+        {
+          "expr": "sum by (phase) (rate(symphony_pool_miss_total{phase=~\"$phase\",reason=\"cold_start\"}[$__rate_interval])) / (sum by (phase) (rate(symphony_pool_hit_total{phase=~\"$phase\"}[$__rate_interval])) + sum by (phase) (rate(symphony_pool_miss_total{phase=~\"$phase\"}[$__rate_interval])))",
+          "legendFormat": "{{phase}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.2 },
+              { "color": "red", "value": 0.5 }
+            ]
+          }
+        }
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "" }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Mention Latency (p50 / p95 / p99) — qa",
+      "description": "Wall-clock seconds from dispatcher entry to first assistant text. The 'how does the user feel waiting?' graph. p95 / p99 are the ones to alert on.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(symphony_pool_mention_latency_seconds_bucket{phase=\"qa\"}[$__rate_interval])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(symphony_pool_mention_latency_seconds_bucket{phase=\"qa\"}[$__rate_interval])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(symphony_pool_mention_latency_seconds_bucket{phase=\"qa\"}[$__rate_interval])))",
+          "legendFormat": "p99",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "s" }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Mention Latency (p50 / p95 / p99) — review",
+      "description": "Same as the qa panel but for the review phase, where long Edit / Bash loops change the latency profile substantially.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(symphony_pool_mention_latency_seconds_bucket{phase=\"review\"}[$__rate_interval])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(symphony_pool_mention_latency_seconds_bucket{phase=\"review\"}[$__rate_interval])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(symphony_pool_mention_latency_seconds_bucket{phase=\"review\"}[$__rate_interval])))",
+          "legendFormat": "p99",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "s" }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Active Pools (by phase)",
+      "description": "Current live pool processes per phase. A monotonically rising line points at a leak (warm fires without a matching destroy). Idle eviction should keep this bounded by MaxSize.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "symphony_pool_active{phase=~\"$phase\"}",
+          "legendFormat": "{{phase}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "none" } }
+    },
+    {
+      "type": "timeseries",
+      "title": "Restarts by Reason",
+      "description": "symphony_pool_restart_total by reason. mode_switch should be 0 in steady state if SYMPHONY_POOL_RESTART_ON_MODE_SWITCH=false. health_check_failure trending up means claude is crashing.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "sum by (phase, reason) (rate(symphony_pool_restart_total{phase=~\"$phase\"}[$__rate_interval]))",
+          "legendFormat": "{{phase}} / {{reason}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "type": "timeseries",
+      "title": "Token Usage (per second, by kind)",
+      "description": "Token throughput on the pool path. cache_read should dominate input on the warm path — that's the whole point of the long-running session. A flat cache_read line during sustained traffic means the cache TTL expired and we paid full input again.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "sum by (kind) (rate(symphony_pool_token_usage_total{phase=~\"$phase\"}[$__rate_interval]))",
+          "legendFormat": "{{kind}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "tps" } }
+    },
+    {
+      "type": "timeseries",
+      "title": "Circuit Breaker Trips",
+      "description": "OPEN transitions per phase. A spike means the on-demand fallback failed enough consecutive times (default 3) to lock the pool key out for the recovery window — investigate the fallback runner before the breaker self-heals.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "sum by (phase) (rate(symphony_pool_circuit_breaker_total{phase=~\"$phase\"}[$__rate_interval]))",
+          "legendFormat": "{{phase}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["symphony", "pool", "observability"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "Prometheus", "value": "Prometheus" },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "definition": "label_values(symphony_pool_active, phase)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Phase",
+        "multi": true,
+        "name": "phase",
+        "options": [],
+        "query": "label_values(symphony_pool_active, phase)",
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Symphony Pool Observability",
+  "uid": "symphony-pool",
+  "version": 1,
+  "weekStart": ""
+}

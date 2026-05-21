@@ -10,6 +10,8 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+
+	"symphony/internal/observability"
 )
 
 // Routes builds the HTTP handler stack: logger / recovery middleware, the
@@ -24,6 +26,13 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 	r.Use(gin.Logger(), gin.Recovery())
 
 	r.GET("/healthz", healthz)
+
+	// #223: Prometheus scrape endpoint. Backed by the default registry so
+	// any package that registers a collector via prometheus.DefaultRegisterer
+	// — the daemon's observability.NewPrometheusRecorder() does — shows up
+	// here without further wiring. localhost-only because the bind addr is
+	// already restricted to loopback (validateAddr).
+	r.GET("/metrics", observability.MetricsHandler())
 
 	if metricsAPI != nil {
 		metricsAPI.register(r)

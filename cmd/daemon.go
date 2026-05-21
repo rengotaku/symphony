@@ -18,6 +18,7 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/daemonsock"
 	"symphony/internal/metrics"
+	"symphony/internal/observability"
 	"symphony/internal/projects"
 	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
@@ -396,6 +397,7 @@ func startPoolManagerIfEnabled(
 	home string,
 	worktreeMgr *bot.WorktreeManager,
 	tokenSource bot.InstallationTokenSource,
+	metricsRecorder pool.MetricsRecorder,
 ) (*pool.Manager, *pool.Breaker, func(), error) {
 	if !daemonCfg.Runner.PoolEnabled {
 		return nil, nil, func() {}, nil
@@ -439,6 +441,7 @@ func startPoolManagerIfEnabled(
 		ShutdownGrace:     time.Duration(daemonCfg.Runner.PoolShutdownGraceSec) * time.Second,
 		MaxProcessAge:     time.Duration(daemonCfg.Runner.PoolMaxProcessAgeMin) * time.Minute,
 		IdleSweepInterval: 30 * time.Second,
+		Metrics:           metricsRecorder,
 	}
 	mgr := pool.NewManager(mgrCfg, spawner)
 	breaker := pool.NewBreaker(pool.BreakerConfig{
@@ -547,11 +550,20 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	tasksCommandRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
 
+	// #223: Prometheus recorder shared between the pool layer (warm /
+	// destroy / restart / hit / miss / breaker events) and the
+	// dispatcher (mention latency / turn duration / token usage). The
+	// /metrics scrape endpoint mounted on the existing Gin server
+	// surfaces all series. Registered against the default registry so
+	// the web server's promhttp.Handler() picks them up without further
+	// wiring.
+	poolMetrics := observability.NewPrometheusRecorder()
+
 	// #231: pool.Manager DI. Returns nil when SYMPHONY_POOL_ENABLED=false;
 	// the dispatcher then keeps every mention on the legacy on-demand
 	// RunBot flow. The shutdown closure is invoked after the poller
 	// returns so in-flight turns can drain.
-	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource)
+	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource, poolMetrics)
 	if err != nil {
 		return nil, err
 	}
@@ -582,6 +594,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// reads this flag once at construction; production wires it
 		// from SYMPHONY_POOL_RESTART_ON_MODE_SWITCH / config.toml.
 		PoolRestartOnModeSwitch: cfg.Runner.PoolRestartOnModeSwitch,
+		// #223: same recorder threaded into pool.ManagerConfig.Metrics
+		// so the dispatcher and the pool emit into one registry.
+		PoolMetrics: poolMetrics,
 	}
 	if poolMgr != nil {
 		deps.Pool = poolMgr

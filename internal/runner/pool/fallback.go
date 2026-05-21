@@ -123,6 +123,7 @@ func (m *Manager) DispatchWithFallback(
 		if werr != nil {
 			slog.Warn("pool: lazy warm failed, falling back",
 				"key", key, "err", werr)
+			m.cfg.Metrics.OnPoolMiss(key, "cold_start")
 			return m.runFallback(ctx, key, prompt, fallback, hooks, false /* asyncWarm: warm already failed */)
 		}
 		p = warmed
@@ -147,7 +148,11 @@ func (m *Manager) DispatchWithFallback(
 				if res.Err != nil && errors.Is(res.Err, ErrProcessDead) {
 					slog.Warn("pool: process died mid-turn, falling back",
 						"key", key, "err", res.Err)
+					m.cfg.Metrics.OnPoolMiss(key, "fallback")
 					return m.runFallback(ctx, key, prompt, fallback, hooks, true /* asyncWarm */)
+				}
+				if res.Err == nil {
+					m.cfg.Metrics.OnPoolHit(key)
 				}
 				return res, DispatchSourcePool, nil
 			case <-ctx.Done():
@@ -166,6 +171,7 @@ func (m *Manager) DispatchWithFallback(
 		// Flip status now so concurrent dispatches see Dead.
 		p.markDead()
 	}
+	m.cfg.Metrics.OnPoolMiss(key, "fallback")
 	return m.runFallback(ctx, key, prompt, fallback, hooks, asyncWarm)
 }
 
@@ -188,6 +194,7 @@ func (m *Manager) runFallback(
 	if hooks.Breaker != nil && !hooks.Breaker.Allow(key) {
 		slog.Warn("pool: breaker OPEN, fallback skipped",
 			"key", key, "state", hooks.Breaker.State(key))
+		m.cfg.Metrics.OnPoolMiss(key, "circuit_breaker")
 		return Result{}, DispatchSourceFallback, fmt.Errorf("%w (key=%s)", ErrBreakerOpen, key)
 	}
 
@@ -201,6 +208,7 @@ func (m *Manager) runFallback(
 			if _, openedNow := hooks.Breaker.RecordFailure(key); openedNow {
 				slog.Warn("pool: fallback failure tripped breaker OPEN",
 					"key", key)
+				m.cfg.Metrics.OnCircuitBreakerOpened(key)
 			}
 		}
 		if hooks.OnFallbackFailure != nil {
