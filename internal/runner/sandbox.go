@@ -94,6 +94,16 @@ type WorkSandboxConfig struct {
 	ClaudeMdPath string
 }
 
+// BuildBwrapArgs is the exported wrapper around buildBwrapArgs. The bot pool
+// spawner (#231) builds its own exec.Cmd outside this package and needs the
+// same sandbox arg construction as RunBot — exposing the helper avoids
+// duplicating ~200 lines of mount layout that must never drift between the
+// pool path and the on-demand fallback. Internal callers continue to use
+// buildBwrapArgs directly.
+func BuildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
+	return buildBwrapArgs(cfg)
+}
+
 // buildBwrapArgs returns the argument list for `bwrap` (excluding the trailing `--` and actual command).
 // The sandbox has:
 //   - /usr ro-bind from host (covers binaries, libraries)
