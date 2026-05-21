@@ -149,6 +149,39 @@ func TestRunClaudeStreamingLoop_CompletesNormallyWhenResultReceived(t *testing.T
 	assert.Equal(t, int64(5), out)
 }
 
+// TestRunClaudeStreamingLoop_LastResultEventWinsForResume locks in the
+// contract that RunBotResume relies on (#234): when claude `--resume`
+// auto-injects a "Continue from where you left off." turn and then processes
+// our re-submitted mention, two `type=result` events arrive in order. The
+// streaming loop must surface the LAST one in rawResponse so the auto-inject
+// sentinel ("No response requested." per PoC #233) does not leak to callers.
+func TestRunClaudeStreamingLoop_LastResultEventWinsForResume(t *testing.T) {
+	shortenKillGrace(t)
+
+	cfg := config.RunnerConfig{
+		ClaudeTimeout:          10 * time.Second,
+		IdleTimeout:            5 * time.Second,
+		ToolIdleTimeout:        15 * time.Second,
+		HeartbeatCheckInterval: 50 * time.Millisecond,
+		RateLimitMaxWait:       10 * time.Second,
+	}
+
+	autoInject := `{"type":"result","is_error":false,"result":"No response requested.","usage":{"input_tokens":5,"output_tokens":3}}`
+	mention := `{"type":"result","is_error":false,"result":"the actual mention answer","usage":{"input_tokens":42,"output_tokens":21}}`
+	script := `printf '%s\n%s\n' '` + autoInject + `' '` + mention + `'`
+	cmd, pipe := streamingTestCmd(t, script)
+
+	sres := runClaudeStreamingLoop(cmd, pipe, cfg, io.Discard, streamingLoopOptions{})
+	require.NoError(t, cmd.Wait())
+
+	require.NotEmpty(t, sres.rawResponse)
+	reply, in, out := parseBotJSONResponse(sres.rawResponse)
+	assert.Equal(t, "the actual mention answer", reply,
+		"the LAST result event must win so the auto-inject sentinel is not surfaced to callers")
+	assert.Equal(t, int64(42), in, "usage tokens must come from the mention turn, not the auto-inject")
+	assert.Equal(t, int64(21), out)
+}
+
 // TestRunClaudeStreamingLoop_401_SetsClaudeAuth401Flag verifies that a
 // type=result event with is_error=true and api_error_status=401 sets the
 // claudeAuth401 flag and captures the session_id for --resume retry (#158).

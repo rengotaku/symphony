@@ -55,6 +55,18 @@ type BotRunOptions struct {
 	// dispatcher derives it from Project v2 Status (In Review → true).
 	Streaming bool
 
+	// ResumeFallback selects the #234 on-demand resume path: claude is
+	// spawned in stream-json bidirectional mode with --resume so the pool
+	// dispatcher (#221) can re-issue a mention that an interrupted pool
+	// process left unanswered. The path transparently consumes the
+	// "Continue from where you left off." → "No response requested."
+	// auto-inject turn that claude emits when resuming a session whose
+	// jsonl tail has an unanswered user message (PoC #233), and surfaces
+	// the actual mention response. When true, Streaming is ignored.
+	// Resume is also ignored: the path always uses --resume on disk and
+	// falls back to --session-id when the transcript does not yet exist.
+	ResumeFallback bool
+
 	// ActionLogPath / NoActionFlagPath wire the #50 salvage hooks. Both
 	// must be pre-existing empty files on the host (caller pre-creates
 	// them via the bot dispatcher's per-run state dir). When both are
@@ -239,6 +251,9 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		_ = err
 	}
 
+	if opts.ResumeFallback {
+		return runBotResumeStreaming(ctx, opts, logFile, sbCfg, resolvedModel)
+	}
 	if opts.Streaming {
 		return runBotStreaming(ctx, opts, logFile, sbCfg, resolvedModel)
 	}
