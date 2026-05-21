@@ -58,62 +58,70 @@ func syncTestThread() ThreadKey {
 	return ThreadKey{NameWithOwner: "owner/repo", Number: 42}
 }
 
-// TestExactApprovalTemplate verifies that valid approval templates are parsed correctly.
-func TestExactApprovalTemplate(t *testing.T) {
-	aliases := []string{"symphony"}
-	models := []string{"opus"}
+// TestParseSyncSlashArgs verifies that valid slash-arg sub-commands parse correctly
+// and that unknown / malformed ones are rejected. ParseSyncSlashArgs operates on
+// the SlashArgs string already extracted by ParseMention (#195), so the inputs
+// here are *just* the sub-command tokens — never the full mention.
+func TestParseSyncSlashArgs(t *testing.T) {
+	t.Run("bare sync (empty args)", func(t *testing.T) {
+		nums, isReject, isApproval, ok := ParseSyncSlashArgs("")
+		assert.True(t, ok, "empty args must parse as bare /sync")
+		assert.False(t, isApproval, "empty args must not be an approval")
+		assert.Nil(t, nums)
+		assert.False(t, isReject)
+	})
 
 	t.Run("approve all", func(t *testing.T) {
-		nums, isReject, ok := ParseApprovalCommand("@symphony:opus sync approve all", aliases, models)
+		nums, isReject, isApproval, ok := ParseSyncSlashArgs("approve all")
 		require.True(t, ok)
+		assert.True(t, isApproval)
 		assert.Nil(t, nums)
 		assert.False(t, isReject)
 	})
 
 	t.Run("approve 1,3", func(t *testing.T) {
-		nums, isReject, ok := ParseApprovalCommand("@symphony:opus sync approve 1,3", aliases, models)
+		nums, isReject, isApproval, ok := ParseSyncSlashArgs("approve 1,3")
 		require.True(t, ok)
+		assert.True(t, isApproval)
 		assert.Equal(t, []int{1, 3}, nums)
 		assert.False(t, isReject)
 	})
 
 	t.Run("reject all", func(t *testing.T) {
-		nums, isReject, ok := ParseApprovalCommand("@symphony:opus sync reject all", aliases, models)
+		nums, isReject, isApproval, ok := ParseSyncSlashArgs("reject all")
 		require.True(t, ok)
+		assert.True(t, isApproval)
 		assert.Nil(t, nums)
 		assert.True(t, isReject)
 	})
 
 	t.Run("approve single number", func(t *testing.T) {
-		nums, isReject, ok := ParseApprovalCommand("@symphony:opus sync approve 2", aliases, models)
+		nums, isReject, isApproval, ok := ParseSyncSlashArgs("approve 2")
 		require.True(t, ok)
+		assert.True(t, isApproval)
 		assert.Equal(t, []int{2}, nums)
 		assert.False(t, isReject)
 	})
 }
 
-// TestExactApprovalMismatch verifies that malformed templates are rejected.
-func TestExactApprovalMismatch(t *testing.T) {
-	aliases := []string{"symphony"}
-	models := []string{"opus"}
-
+// TestParseSyncSlashArgs_Invalid verifies unknown/malformed args are rejected.
+func TestParseSyncSlashArgs_Invalid(t *testing.T) {
 	cases := []struct {
 		name string
-		body string
+		args string
 	}{
-		{"prefix before mention", "prefix @symphony:opus sync approve all"},
-		{"multiline", "@symphony:opus sync approve all\nextra line"},
-		{"not ascending", "@symphony:opus sync approve 3,1"},
-		{"duplicates", "@symphony:opus sync approve 1,1,3"},
-		{"unknown sub-command", "@symphony:opus sync foobar"},
-		{"wrong model", "@symphony:sonnet sync approve all"},
-		{"empty", ""},
+		{"not ascending", "approve 3,1"},
+		{"duplicates", "approve 1,1,3"},
+		{"unknown sub-command", "foobar"},
+		{"approve with empty list", "approve "},
+		{"approve with non-number", "approve abc"},
+		{"reject with extra", "reject some"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, ok := ParseApprovalCommand(tc.body, aliases, models)
-			assert.False(t, ok, "expected ok=false for body: %q", tc.body)
+			_, _, _, ok := ParseSyncSlashArgs(tc.args)
+			assert.False(t, ok, "expected ok=false for args: %q", tc.args)
 		})
 	}
 }
@@ -169,9 +177,10 @@ func TestPartialApproval(t *testing.T) {
 	}
 
 	ev := MentionEvent{
-		Thread:   syncTestThread(),
-		Body:     "@symphony:opus sync approve 1,3",
-		SlashCmd: "sync",
+		Thread:    syncTestThread(),
+		Body:      "@symphony:opus /sync approve 1,3",
+		SlashCmd:  "sync",
+		SlashArgs: "approve 1,3",
 	}
 
 	err := r.Handle(ctx, ev)
@@ -276,11 +285,12 @@ func syncRunnerForTest(t *testing.T, srv *httptest.Server, store SyncStore, post
 	}
 }
 
-// syncBareEv returns a bare "@symphony:opus sync" mention event.
+// syncBareEv returns a bare "@symphony:opus /sync" mention event — i.e. the
+// dispatcher has already routed a slash-only /sync (no SlashArgs).
 func syncBareEv() MentionEvent {
 	return MentionEvent{
 		Thread:   syncTestThread(),
-		Body:     "@symphony:opus sync",
+		Body:     "@symphony:opus /sync",
 		SlashCmd: "sync",
 	}
 }
@@ -558,9 +568,10 @@ func TestSyncApprove_PatchFail_WarnMessageFormat(t *testing.T) {
 	})
 
 	ev := MentionEvent{
-		Thread:   syncTestThread(),
-		Body:     "@symphony:opus sync approve all",
-		SlashCmd: "sync",
+		Thread:    syncTestThread(),
+		Body:      "@symphony:opus /sync approve all",
+		SlashCmd:  "sync",
+		SlashArgs: "approve all",
 	}
 
 	err := r.Handle(ctx, ev)
@@ -577,4 +588,74 @@ func TestSyncApprove_PatchFail_WarnMessageFormat(t *testing.T) {
 	// Must NOT contain raw GitHub response body.
 	assert.NotContains(t, warnPost, "Validation Failed", "raw GitHub body must not appear in user message")
 	assert.NotContains(t, warnPost, "very long raw github response", "raw error details must not appear in user message")
+
+	// Re-run hint must use the new /sync slash form (#215).
+	assert.Contains(t, warnPost, "/sync approve all", "re-run hint must use /sync form")
+	assert.NotContains(t, warnPost, "@symphony:opus sync approve all", "re-run hint must not use the pre-#195 form")
+}
+
+// TestSyncHandle_UnknownArgs verifies that a /sync mention with an unknown
+// sub-command surfaces the canonical hint comment using the new /sync form,
+// and does not silently swallow the request (#215 regression).
+func TestSyncHandle_UnknownArgs(t *testing.T) {
+	poster := &fakeTasksPoster{}
+	store := &fakeSyncStore{}
+
+	r := &SyncRunner{
+		cfg:          syncTestConfig(),
+		home:         t.TempDir(),
+		logDir:       t.TempDir(),
+		hc:           &http.Client{},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("tok"),
+		newSessionID: uuid.NewString,
+		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{}, nil
+		},
+	}
+
+	ev := MentionEvent{
+		Thread:    syncTestThread(),
+		Body:      "@symphony:opus /sync foobar",
+		SlashCmd:  "sync",
+		SlashArgs: "foobar",
+	}
+	require.NoError(t, r.Handle(ctx, ev))
+
+	require.Len(t, poster.posts, 1, "exactly one hint comment must be posted")
+	hint := poster.posts[0]
+	assert.Contains(t, hint, "規定形式と一致しません")
+	assert.Contains(t, hint, "/sync", "hint must mention /sync slash form")
+	assert.Contains(t, hint, "/sync approve all")
+	assert.NotContains(t, hint, "@symphony:opus sync approve all",
+		"hint must not include the dead pre-#195 form")
+}
+
+// TestSyncHandle_BareSlash verifies that the dispatched bare /sync event
+// (SlashArgs="") drives proposal generation rather than falling through to
+// the "規定形式と一致しません" hint (#215 regression — bare /sync was dead).
+func TestSyncHandle_BareSlash(t *testing.T) {
+	srv := syncGHServer(t, "## 現状\n\nOld state.", []ghIssueComment{
+		{ID: 1, Body: "important discussion", User: syncHumanUser()},
+	})
+	defer srv.Close()
+
+	poster := &fakeTasksPoster{getIDReply: 100}
+	store := &fakeSyncStore{}
+	runCalled := false
+
+	r := syncRunnerForTest(t, srv, store, poster, func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
+		runCalled = true
+		return runner.BotRunResult{Reply: validSyncReply()}, nil
+	})
+
+	require.NoError(t, r.Handle(ctx, syncBareEv()))
+	assert.True(t, runCalled, "Claude must be invoked for a bare /sync")
+	require.NotEmpty(t, poster.getIDCalls, "a proposal comment must be posted")
+	// Hint comment must NOT have been posted.
+	for _, p := range poster.posts {
+		assert.NotContains(t, p, "規定形式と一致しません",
+			"bare /sync must not trigger the unknown-args hint")
+	}
 }

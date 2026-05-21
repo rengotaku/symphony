@@ -39,7 +39,7 @@ func BuildSyncPrompt(issueBody string, humanComments []ghIssueComment) string {
 	return sb.String()
 }
 
-// SyncRunner handles the @symphony:opus sync command — it generates a proposal
+// SyncRunner handles the @symphony:opus /sync command — it generates a proposal
 // from the current issue discussion and applies approved changes to the issue body.
 type SyncRunner struct {
 	cfg         *config.Config
@@ -88,7 +88,10 @@ func (r *SyncRunner) WithEventRecorder(ev *EventRecorder) *SyncRunner {
 	return r
 }
 
-// Handle processes a sync mention event.
+// Handle processes a sync mention event. ev.SlashCmd is guaranteed to be
+// "sync" by the dispatcher (#159); ev.SlashArgs carries the sub-command
+// ("", "approve all", "approve 1,3", "reject all") which ParseMention has
+// already split off from the body (#195).
 func (r *SyncRunner) Handle(ctx context.Context, ev MentionEvent) error {
 	if r.runFn == nil {
 		r.runFn = runner.RunBot
@@ -99,81 +102,49 @@ func (r *SyncRunner) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("sync: invalid NameWithOwner %q", ev.Thread.NameWithOwner)
 	}
 
-	approveNums, isRejectAll, isApproval := ParseApprovalCommand(ev.Body, r.cfg.BotMentionAliases, r.cfg.BotModelAliases())
+	approveNums, isRejectAll, isApproval, argsOK := ParseSyncSlashArgs(ev.SlashArgs)
 	if isApproval {
 		return r.applyApproval(ctx, ev, owner, repo, approveNums, isRejectAll)
 	}
 
-	// Check if this is a bare sync command or something else.
-	stripped := strings.TrimSpace(ev.Body)
-	firstLine := stripped
-	if nl := strings.Index(stripped, "\n"); nl >= 0 {
-		firstLine = strings.TrimSpace(stripped[:nl])
-	}
-	// The first line should be exactly one of the sync triggers.
-	// Anything else after the sync trigger that is not an approval is invalid.
-	isBareSync := false
-	for _, alias := range r.cfg.BotMentionAliases {
-		for _, model := range r.cfg.BotModelAliases() {
-			if firstLine == "@"+alias+":"+model+" sync" {
-				isBareSync = true
-				break
-			}
-		}
-		if isBareSync {
-			break
-		}
-	}
-
-	if !isBareSync {
-		// Not a bare sync nor an approval — post reminder.
-		msg := "コメントが規定形式と一致しません。`@symphony:opus sync` で提案を生成、または `@symphony:opus sync approve all` / `@symphony:opus sync approve 1,3` / `@symphony:opus sync reject all` で操作してください。"
+	// Empty args = bare /sync. Anything else that did not parse as an
+	// approval is an unknown sub-command — surface the canonical hint.
+	if !argsOK {
+		msg := "コメントが規定形式と一致しません。`@symphony:opus /sync` で提案を生成、または `@symphony:opus /sync approve all` / `@symphony:opus /sync approve 1,3` / `@symphony:opus /sync reject all` で操作してください。"
 		return r.poster.Post(ctx, ev.Thread, msg)
 	}
 
 	return r.generateProposal(ctx, ev, owner, repo)
 }
 
-// ParseApprovalCommand parses the sync approval/reject template from the full comment body.
+// ParseSyncSlashArgs parses the SlashArgs string of a `/sync` mention.
 // Returns:
-//   - approveNums=nil, isRejectAll=false, ok=true for "approve all"
-//   - approveNums=[1,3], isRejectAll=false, ok=true for "approve 1,3"
-//   - approveNums=nil, isRejectAll=true, ok=true for "reject all"
-//   - ok=false for non-matching bodies
-func ParseApprovalCommand(body string, aliases, validModelAliases []string) (approveNums []int, isRejectAll, ok bool) {
-	stripped := strings.TrimSpace(body)
-	// Must be a single line.
-	if strings.Contains(stripped, "\n") {
-		return nil, false, false
+//   - argsOK=true, isApproval=false for "" (bare /sync → generate proposal)
+//   - argsOK=true, isApproval=true, approveNums=nil for "approve all"
+//   - argsOK=true, isApproval=true, approveNums=[1,3] for "approve 1,3"
+//   - argsOK=true, isApproval=true, isRejectAll=true for "reject all"
+//   - argsOK=false for any other (unknown sub-command / malformed numbers)
+//
+// SlashArgs has already been stripped of the alias / model / slash by
+// ParseMention, so we operate on just the sub-command tokens here.
+func ParseSyncSlashArgs(args string) (approveNums []int, isRejectAll, isApproval, argsOK bool) {
+	if args == "" {
+		return nil, false, false, true
 	}
-	// Try each alias:model combination.
-	for _, alias := range aliases {
-		alias = strings.TrimPrefix(alias, "@")
-		for _, model := range validModelAliases {
-			prefix := "@" + alias + ":" + model + " sync "
-			if !strings.HasPrefix(stripped, prefix) {
-				continue
-			}
-			cmd := stripped[len(prefix):]
-			if cmd == "approve all" {
-				return nil, false, true
-			}
-			if cmd == "reject all" {
-				return nil, true, true
-			}
-			if strings.HasPrefix(cmd, "approve ") {
-				numsStr := cmd[len("approve "):]
-				nums, err := parseAscendingInts(numsStr)
-				if err != nil {
-					return nil, false, false
-				}
-				return nums, false, true
-			}
-			// Has prefix but unknown sub-command.
-			return nil, false, false
+	if args == "approve all" {
+		return nil, false, true, true
+	}
+	if args == "reject all" {
+		return nil, true, true, true
+	}
+	if strings.HasPrefix(args, "approve ") {
+		nums, err := parseAscendingInts(args[len("approve "):])
+		if err != nil {
+			return nil, false, false, false
 		}
+		return nums, false, true, true
 	}
-	return nil, false, false
+	return nil, false, false, false
 }
 
 // parseAscendingInts parses a comma-separated list of positive integers in
@@ -211,11 +182,11 @@ var syncHTTPStatusRe = regexp.MustCompile(`HTTP (\d+)`)
 func syncPatchFailureMsg(err error) string {
 	if m := syncHTTPStatusRe.FindStringSubmatch(err.Error()); len(m) >= 2 {
 		return fmt.Sprintf(
-			"⚠️ issue 本文の更新に失敗しました (PATCH HTTP %s)。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus sync approve all` で再適用できます。",
+			"⚠️ issue 本文の更新に失敗しました (PATCH HTTP %s)。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus /sync approve all` で再適用できます。",
 			m[1],
 		)
 	}
-	return "⚠️ issue 本文の更新に失敗しました。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus sync approve all` で再適用できます。"
+	return "⚠️ issue 本文の更新に失敗しました。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus /sync approve all` で再適用できます。"
 }
 
 // generateProposal fetches the issue body + recent comments, runs Claude, and
@@ -418,7 +389,7 @@ func formatSyncProposal(ev MentionEvent, points []SyncPoint, aliases, models []s
 	if len(models) > 0 {
 		model = models[0]
 	}
-	prefix := fmt.Sprintf("@%s:%s sync", alias, model)
+	prefix := fmt.Sprintf("@%s:%s /sync", alias, model)
 
 	sb.WriteString("---\n\n")
 	sb.WriteString("承認するには以下のいずれかをコメントしてください:\n\n")
@@ -442,7 +413,7 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 		return fmt.Errorf("sync: get proposal: %w", err)
 	}
 	if len(points) == 0 {
-		return r.poster.Post(ctx, ev.Thread, "保留中の sync 提案が見つかりません。先に `@symphony:opus sync` で提案を生成してください。")
+		return r.poster.Post(ctx, ev.Thread, "保留中の sync 提案が見つかりません。先に `@symphony:opus /sync` で提案を生成してください。")
 	}
 
 	// Handle reject all.
