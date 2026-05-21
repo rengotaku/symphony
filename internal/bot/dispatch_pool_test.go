@@ -1,0 +1,241 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"symphony/internal/config"
+	"symphony/internal/runner/pool"
+)
+
+// fakePoolDispatcher records DispatchWithFallback calls and returns canned
+// results. Mirrors the existing dispatch_test.go fakes so #231's pool path
+// can be exercised without bwrap.
+type fakePoolDispatcher struct {
+	mu sync.Mutex
+	// calls captures the inputs to every DispatchWithFallback invocation.
+	calls []poolCall
+	// res / src / err are returned to the dispatcher. fallbackCount counts
+	// invocations of the supplied FallbackFunc — tests assert it stays 0 on
+	// the pool-served path and == 1 on the fallback path.
+	res            pool.Result
+	src            pool.DispatchSource
+	err            error
+	fallbackCount  atomic.Int32
+	invokeFallback bool // when true, the fake calls the closure to simulate fallback
+}
+
+type poolCall struct {
+	Key    pool.Key
+	Prompt string
+	Hooks  pool.DispatchHooks
+}
+
+func (f *fakePoolDispatcher) DispatchWithFallback(
+	ctx context.Context,
+	key pool.Key,
+	prompt string,
+	fallback pool.FallbackFunc,
+	hooks pool.DispatchHooks,
+) (pool.Result, pool.DispatchSource, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, poolCall{Key: key, Prompt: prompt, Hooks: hooks})
+	f.mu.Unlock()
+	if f.invokeFallback {
+		f.fallbackCount.Add(1)
+		res, err := fallback(ctx, key, prompt)
+		return res, f.src, err
+	}
+	return f.res, f.src, f.err
+}
+
+// TestDispatcher_PoolPath_RoutesViaDispatchWithFallback asserts that when
+// DispatcherDeps.Pool is wired, the dispatcher (1) builds a pool.Key from
+// the mention's thread + streaming flag, (2) calls DispatchWithFallback with
+// the rendered prompt, and (3) posts the pool's AssistantText to the source
+// thread without invoking the bot runner directly.
+func TestDispatcher_PoolPath_RoutesViaDispatchWithFallback(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-new"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "must-not-run"}}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "pool says hi"},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, fpd.calls, 1, "pool path must be taken exactly once")
+	call := fpd.calls[0]
+	assert.Equal(t, "owner", call.Key.Owner)
+	assert.Equal(t, "repo", call.Key.Repo)
+	assert.Equal(t, 7, call.Key.IssueNumber)
+	assert.Equal(t, pool.PhaseQA, call.Key.Phase, "Backlog → PhaseQA (non-streaming)")
+
+	require.Len(t, poster.posts, 1)
+	assert.Equal(t, "pool says hi", poster.posts[0])
+	assert.Empty(t, run.inputs, "bot runner must not be invoked on the pool-served path")
+	assert.Empty(t, wt.calls, "worktree resolver must not run on the pool-served path")
+	assert.Equal(t, 0, sess.calls, "session resolver must not run on the pool-served path")
+	assert.Equal(t, int32(0), fpd.fallbackCount.Load())
+}
+
+// TestDispatcher_PoolPath_ReviewMapsToPhaseReview asserts that In Review
+// mentions (streaming=true) route to pool.PhaseReview, while everything else
+// stays on PhaseQA. This is the dispatcher-side half of the #77 streaming
+// derivation.
+func TestDispatcher_PoolPath_ReviewMapsToPhaseReview(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-new"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "review reply"},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	ev := sampleEvent()
+	ev.ItemStatusOptionID = config.StatusInReview
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, fpd.calls, 1)
+	assert.Equal(t, pool.PhaseReview, fpd.calls[0].Key.Phase)
+}
+
+// TestDispatcher_PoolPath_FallbackInvocation asserts that when the fake
+// pool runs the FallbackFunc closure (simulating an Absent / Dead pool),
+// the closure resolves worktree + session and calls the bot runner with
+// ResumeFallback=true. The dispatcher then posts the resulting AssistantText.
+func TestDispatcher_PoolPath_FallbackInvocation(t *testing.T) {
+	sess := &fakeSessionResolver{id: "fallback-uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt-fb"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "from fallback"}}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		invokeFallback: true,
+		src:            pool.DispatchSourceFallback,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	assert.Equal(t, int32(1), fpd.fallbackCount.Load())
+	require.Len(t, run.inputs, 1)
+	assert.True(t, run.inputs[0].ResumeFallback, "fallback closure must set ResumeFallback=true")
+	assert.Equal(t, "fallback-uuid", run.inputs[0].SessionID)
+	assert.Equal(t, "/tmp/wt-fb", run.inputs[0].WorktreePath)
+	require.Len(t, poster.posts, 1)
+	assert.Equal(t, "from fallback", poster.posts[0])
+}
+
+// TestDispatcher_PoolPath_BreakerOpenPostsFallback asserts that
+// ErrBreakerOpen from DispatchWithFallback short-circuits to the
+// user-facing fallback comment without re-running the closure.
+func TestDispatcher_PoolPath_BreakerOpenPostsFallback(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		src: pool.DispatchSourceFallback,
+		err: pool.ErrBreakerOpen,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, pool.ErrBreakerOpen)
+
+	require.Len(t, poster.posts, 1, "breaker open must still surface a user-visible fallback comment")
+	assert.Contains(t, poster.posts[0], "pool breaker open", "fallback body must name the stage that failed")
+	assert.Empty(t, run.inputs, "breaker-open path must not invoke the bot runner")
+}
+
+// TestDispatcher_PoolPath_DispatchErrorPostsFallback covers the generic
+// pool-dispatch error path (process-died-mid-turn + fallback also failed).
+// The dispatcher must surface a fallback comment and return the wrapped
+// error to the poller's log.
+func TestDispatcher_PoolPath_DispatchErrorPostsFallback(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	bang := errors.New("pool dispatch boom")
+	fpd := &fakePoolDispatcher{
+		src: pool.DispatchSourceFallback,
+		err: bang,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, bang)
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], "pool dispatch")
+}
+
+// TestDispatcher_PoolPath_EmptyReplyPostsFallback covers the #231 (4B)
+// salvage-OFF compromise: an empty AssistantText from the pool is never a
+// "claude self-acted" turn (the pool path doesn't bind the record-action
+// hook files), so it must surface as a user-visible fallback comment.
+func TestDispatcher_PoolPath_EmptyReplyPostsFallback(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: ""},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], "pool empty reply")
+}

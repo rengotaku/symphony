@@ -21,6 +21,7 @@ import (
 	"symphony/internal/projects"
 	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
+	"symphony/internal/runner/pool"
 	"symphony/internal/runner/retry"
 	"symphony/internal/runner/skillcache"
 	"symphony/internal/symphony"
@@ -291,6 +292,135 @@ func (f *flowImplSessionStore) UpsertImplSession(ctx context.Context, nameWithOw
 	return f.store.UpsertImplSession(ctx, nameWithOwner, issueNumber, implSessionID)
 }
 
+// poolWorktreeAdapter bridges pool.WorktreeResolver onto bot.WorktreeManager.
+// It mints a fresh installation token immediately before each Resolve so the
+// underlying `git clone` / `git fetch` runs with a credential that satisfies
+// the same ≥10m TTL invariant the bot dispatcher already enforces. The pool
+// status hint is derived from Phase: PhaseReview → StatusInReview (so the
+// resolver picks the In-review worktree branch), everything else → empty
+// (treated as Backlog / Discussion by the resolver).
+type poolWorktreeAdapter struct {
+	mgr    *bot.WorktreeManager
+	mint   bot.InstallationTokenSource
+	minTTL time.Duration
+}
+
+func (a *poolWorktreeAdapter) Resolve(ctx context.Context, key pool.Key) (string, error) {
+	var token string
+	if a.mint != nil {
+		tok, err := a.mint.InstallationTokenWithMinTTL(ctx, a.minTTL)
+		if err != nil {
+			return "", fmt.Errorf("pool worktree adapter: mint token: %w", err)
+		}
+		token = tok
+	}
+	threadKey := bot.ThreadKey{
+		NameWithOwner: key.Owner + "/" + key.Repo,
+		Number:        key.IssueNumber,
+	}
+	status := ""
+	if key.Phase == pool.PhaseReview {
+		status = config.StatusInReview
+	}
+	return a.mgr.GetOrCreate(ctx, threadKey, status, 0, token)
+}
+
+// poolTokenAdapter wraps bot.InstallationTokenSource so the pool spawner can
+// mint a sandbox GH_TOKEN with the same ≥10m TTL floor the bot path uses.
+type poolTokenAdapter struct {
+	source bot.InstallationTokenSource
+	minTTL time.Duration
+}
+
+func (a *poolTokenAdapter) Token(ctx context.Context) (string, error) {
+	return a.source.InstallationTokenWithMinTTL(ctx, a.minTTL)
+}
+
+// startPoolManagerIfEnabled constructs the pool.Manager + Breaker pair when
+// SYMPHONY_POOL_ENABLED is true. Returns (nil, nil, nil, nil) when disabled
+// so the dispatcher stays on the legacy on-demand RunBot flow. The returned
+// shutdown closure must be called before the daemon exits — it drains the
+// manager (bounded by DrainTimeout + ShutdownGrace) so in-flight turns
+// finish cleanly.
+func startPoolManagerIfEnabled(
+	ctx context.Context,
+	daemonCfg *config.Config,
+	home string,
+	worktreeMgr *bot.WorktreeManager,
+	tokenSource bot.InstallationTokenSource,
+) (*pool.Manager, *pool.Breaker, func(), error) {
+	if !daemonCfg.Runner.PoolEnabled {
+		return nil, nil, func() {}, nil
+	}
+
+	// The 10m TTL floor mirrors botInstallTokenMinTTL (#73): a pool process
+	// MUST survive past the bot run's worst-case completion budget, which
+	// the bot path already bounds at 10m.
+	const poolTokenMinTTL = 10 * time.Minute
+
+	spawner, err := pool.NewBwrapSpawner(pool.BwrapSpawnerConfig{
+		Cfg:  daemonCfg,
+		Home: home,
+		Worktrees: &poolWorktreeAdapter{
+			mgr:    worktreeMgr,
+			mint:   tokenSource,
+			minTTL: poolTokenMinTTL,
+		},
+		TokenSource: &poolTokenAdapter{
+			source: tokenSource,
+			minTTL: poolTokenMinTTL,
+		},
+		// botGitIdentity is bot-package internal; the adapter relies on
+		// the BotName-driven identity flow already set up by newBotRunner,
+		// so leaving these empty falls back to the worktree's inherited
+		// git config. PR-B2 ships without the per-pool author override —
+		// the long-running claude doesn't push commits on the QA phase,
+		// and PR review commits keep the same author config from the
+		// worktree clone.
+		GitAuthorName:  "",
+		GitAuthorEmail: "",
+	})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("build pool bwrap spawner: %w", err)
+	}
+
+	mgrCfg := pool.ManagerConfig{
+		IdleTimeout:       time.Duration(daemonCfg.Runner.PoolIdleTimeoutMin) * time.Minute,
+		MaxSize:           daemonCfg.Runner.PoolMaxSize,
+		DrainTimeout:      time.Duration(daemonCfg.Runner.PoolDrainTimeoutSec) * time.Second,
+		ShutdownGrace:     time.Duration(daemonCfg.Runner.PoolShutdownGraceSec) * time.Second,
+		MaxProcessAge:     time.Duration(daemonCfg.Runner.PoolMaxProcessAgeMin) * time.Minute,
+		IdleSweepInterval: 30 * time.Second,
+	}
+	mgr := pool.NewManager(mgrCfg, spawner)
+	breaker := pool.NewBreaker(pool.BreakerConfig{
+		FailureThreshold: daemonCfg.Runner.PoolCircuitBreakerThreshold,
+		RecoveryTimeout:  time.Duration(daemonCfg.Runner.PoolCircuitBreakerRecoverySec) * time.Second,
+	})
+
+	slog.InfoContext(ctx, "pool manager enabled",
+		"idle_timeout", mgrCfg.IdleTimeout,
+		"max_size", mgrCfg.MaxSize,
+		"drain_timeout", mgrCfg.DrainTimeout,
+		"shutdown_grace", mgrCfg.ShutdownGrace,
+		"max_process_age", mgrCfg.MaxProcessAge,
+		"breaker_threshold", daemonCfg.Runner.PoolCircuitBreakerThreshold,
+		"breaker_recovery", time.Duration(daemonCfg.Runner.PoolCircuitBreakerRecoverySec)*time.Second,
+	)
+
+	shutdown := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), mgrCfg.DrainTimeout+mgrCfg.ShutdownGrace)
+		defer cancel()
+		reports := mgr.Close(ctx)
+		for _, r := range reports {
+			if r.ForcedKill {
+				slog.Warn("pool manager shutdown: pool SIGKILL'd", "exit_code", r.ExitCode)
+			}
+		}
+	}
+	return mgr, breaker, shutdown, nil
+}
+
 // startBotIfEnabled spins up the bot poller in parallel with the main poller.
 // Returns the goroutine's completion channel so the daemon can wait for it
 // during shutdown. Returns (nil, nil) when the bot is disabled.
@@ -368,7 +498,17 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		WithEventRecorder(eventRec)
 	tasksCommandRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
-	sink := bot.NewDispatcher(bot.DispatcherDeps{
+
+	// #231: pool.Manager DI. Returns nil when SYMPHONY_POOL_ENABLED=false;
+	// the dispatcher then keeps every mention on the legacy on-demand
+	// RunBot flow. The shutdown closure is invoked after the poller
+	// returns so in-flight turns can drain.
+	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource)
+	if err != nil {
+		return nil, err
+	}
+
+	deps := bot.DispatcherDeps{
 		Sessions:           bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
 		Worktrees:          worktreeResolver,
 		Runner:             newBotRunner(cfg, home, tokenSource),
@@ -390,7 +530,12 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// fallback. The same *sql.DB underlies bot_threads / bot_quota /
 		// bot_mentions so all three live inside one process.
 		MentionStore: bot.NewMentionStore(store.DB()),
-	})
+	}
+	if poolMgr != nil {
+		deps.Pool = poolMgr
+		deps.Breaker = poolBreaker
+	}
+	sink := bot.NewDispatcher(deps)
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
 	// CommentClient gains a parallel /pulls/comments stream. Both paths are
@@ -430,10 +575,27 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
 	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, sysRec)
 	if !started {
+		// Pool manager (if any) was spun up before the poller refused to
+		// start; drain it now so we don't leak the idle-sweep goroutine.
+		if poolShutdown != nil {
+			poolShutdown()
+		}
 		return nil, nil
 	}
 	slog.InfoContext(ctx, "bot poller starting in parallel", "interval", cfg.BotPollInterval, "project", cfg.ProjectID)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (interval=%s)\n", cfg.BotPollInterval)
+
+	// Chain pool shutdown onto the poller's done channel so the daemon's
+	// existing wait-on-done blocks until the pool has drained too.
+	if poolShutdown != nil {
+		wrapped := make(chan struct{})
+		go func() {
+			<-done
+			poolShutdown()
+			close(wrapped)
+		}()
+		return wrapped, nil
+	}
 	return done, nil
 }
 

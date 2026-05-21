@@ -11,8 +11,23 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/runner"
+	"symphony/internal/runner/pool"
 	"symphony/internal/sysevent"
 )
+
+// PoolDispatcher abstracts (*pool.Manager).DispatchWithFallback so the
+// dispatcher can be unit-tested without standing up a real Spawner. The
+// production type is *pool.Manager; tests inject a fake that records calls
+// and synthesises Results.
+type PoolDispatcher interface {
+	DispatchWithFallback(
+		ctx context.Context,
+		key pool.Key,
+		prompt string,
+		fallback pool.FallbackFunc,
+		hooks pool.DispatchHooks,
+	) (pool.Result, pool.DispatchSource, error)
+}
 
 // SessionResolver assigns a stable session_id to a thread and reports
 // whether the caller should pass `--session-id` (first turn) or `--resume`
@@ -143,6 +158,16 @@ type Dispatcher struct {
 	// #221 on-demand fallback path can skip mentions the pool already
 	// answered. Nil disables the gate; production wiring sets it.
 	mentions *MentionStore
+	// #231: optional — when non-nil the dispatcher routes mentions
+	// through pool.Manager.DispatchWithFallback so a long-running
+	// claude handles the turn and the on-demand RunBot path is only
+	// reached when the pool process is dead/dying. Nil keeps every
+	// mention on the legacy on-demand RunBot flow.
+	pool PoolDispatcher
+	// #235: optional circuit breaker threaded into the pool's
+	// DispatchHooks so consecutive fallback failures stop hammering a
+	// flapping pool. Nil disables breaker gating.
+	breaker *pool.Breaker
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -198,6 +223,17 @@ type DispatcherDeps struct {
 	// skip already-answered mentions. Production wiring sets it; tests
 	// may omit it without breaking behaviour.
 	MentionStore *MentionStore
+	// #231: optional — when non-nil the dispatcher routes every
+	// non-slash mention through pool.Manager.DispatchWithFallback. The
+	// FallbackFunc closure satisfies turns the pool cannot serve
+	// (Absent / Dying / Dead) via runner.Run with ResumeFallback=true.
+	// Nil keeps the legacy on-demand RunBot flow for every mention.
+	Pool PoolDispatcher
+	// #235: optional — circuit breaker threaded into the pool's
+	// DispatchHooks. Nil disables breaker gating; production wiring
+	// constructs the breaker per pool.BreakerConfig and shares it
+	// across all DispatchWithFallback calls.
+	Breaker *pool.Breaker
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -229,6 +265,8 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		tasksCommandRunner: deps.TasksCommandRunner,
 		sysev:              deps.SysEventRecorder,
 		mentions:           deps.MentionStore,
+		pool:               deps.Pool,
+		breaker:            deps.Breaker,
 	}
 }
 
@@ -396,6 +434,17 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// #46: 👀 reaction on the PR mention. PR threads otherwise stay silent
 	// until reply lands. Best-effort — failures must not abort the run.
 	d.tryReact(ctx, ev)
+
+	// #231: when a pool manager is wired, route the turn through it.
+	// The pool spawner owns its own worktree / session id (a fresh UUID
+	// per pool process); only the FallbackFunc closure needs to re-do
+	// the dispatcher's resolve chain. Returning before the legacy
+	// worktree / session resolve below avoids paying for them on the
+	// happy path; the closure mints + resolves lazily when the pool
+	// path declines the turn.
+	if d.pool != nil {
+		return d.dispatchViaPool(ctx, ev, quotaMode, state, throttleDecision, streaming)
+	}
 
 	// Mint the installation token BEFORE worktree resolve so the resolver
 	// can inject it into its `git clone` / `git fetch` calls via
@@ -632,6 +681,151 @@ func (d *Dispatcher) salvageRetry(ctx context.Context, ev MentionEvent, worktree
 		Streaming:    streaming,
 		ModelAlias:   modelAlias,
 	})
+}
+
+// dispatchViaPool routes the mention through pool.Manager.DispatchWithFallback.
+// The pool path skips dispatcher-side worktree / session resolution because
+// the pool's spawner owns those; the FallbackFunc closure performs the
+// classic resolve chain only when the pool declines the turn (Absent →
+// lazy warm failed, Alive but proc died mid-turn, or Dying / Dead).
+//
+// PR-B2 minimal viable: salvage retry, auth401 retry, and
+// AppendSystemPrompt injection are intentionally not threaded through the
+// pool path. The pool spawner sets --append-system-prompt at process exec
+// time (so per-turn changes aren't possible without restarting the
+// process), and the #221 fallback is the safety net for hard failures —
+// reverting to a second salvage turn against the same dead pool would
+// just double the latency.
+func (d *Dispatcher) dispatchViaPool(
+	ctx context.Context,
+	ev MentionEvent,
+	quotaMode QuotaMode,
+	state QuotaState,
+	throttleDecision ThrottleDecision,
+	streaming bool,
+) error {
+	owner, repo, ok := splitNameWithOwner(ev.Thread.NameWithOwner)
+	if !ok {
+		err := fmt.Errorf("invalid NameWithOwner %q", ev.Thread.NameWithOwner)
+		d.postFallback(ctx, ev, "pool key parse", err)
+		return fmt.Errorf("pool dispatch %s: %w", ev.Thread.String(), err)
+	}
+	poolKey := pool.Key{
+		Owner:       owner,
+		Repo:        repo,
+		IssueNumber: ev.Thread.Number,
+		Phase:       phaseForStreaming(streaming),
+	}
+
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ev.Thread,
+		Trigger: ev,
+	})
+
+	source := ev.ResolvedSource()
+
+	// Closure captures the bot-side dependencies the on-demand resume path
+	// needs. It is invoked at most once per Dispatch call (DispatchWithFallback
+	// either serves the turn from the pool OR calls fallback, never both).
+	fallback := func(fbCtx context.Context, _ pool.Key, _ string) (pool.Result, error) {
+		var installToken string
+		if d.tokenSource != nil {
+			tok, mintErr := d.tokenSource.InstallationTokenWithMinTTL(fbCtx, botWorktreeTokenMinTTL)
+			if mintErr != nil {
+				return pool.Result{Err: mintErr}, fmt.Errorf("installation token mint: %w", mintErr)
+			}
+			installToken = tok
+		}
+		worktreePath, err := d.worktrees.Resolve(fbCtx, ev.Thread, ev.ItemStatusOptionID, installToken)
+		if err != nil {
+			return pool.Result{Err: err}, fmt.Errorf("worktree resolve: %w", err)
+		}
+		sessionID, isResume, err := d.sessions.Acquire(fbCtx, ev.Thread, worktreePath)
+		if err != nil {
+			return pool.Result{Err: err}, fmt.Errorf("session acquire: %w", err)
+		}
+		out, runErr := d.runner.Run(fbCtx, BotRunInput{
+			Thread:         ev.Thread,
+			WorktreePath:   worktreePath,
+			SessionID:      sessionID,
+			IsResume:       isResume,
+			Prompt:         prompt,
+			Streaming:      streaming,
+			ModelAlias:     ev.ModelAlias,
+			ResumeFallback: true,
+		})
+		if runErr != nil {
+			return pool.Result{Err: runErr}, runErr
+		}
+		return pool.Result{AssistantText: out.Reply}, nil
+	}
+
+	runnerTarget := int64(ev.Thread.Number)
+	sysevEnd := d.sysev.Start(ctx, "pool.DispatchWithFallback", sysevent.ScopeIssue,
+		ev.Thread.NameWithOwner, &runnerTarget, nil)
+	res, src, dispErr := d.pool.DispatchWithFallback(ctx, poolKey, prompt, fallback, pool.DispatchHooks{
+		Breaker: d.breaker,
+	})
+	sysevEnd(dispErr)
+	if dispErr != nil {
+		if errors.Is(dispErr, pool.ErrBreakerOpen) {
+			d.postFallback(ctx, ev, "pool breaker open", dispErr)
+			return fmt.Errorf("pool breaker open %s: %w", ev.Thread.String(), dispErr)
+		}
+		d.postFallback(ctx, ev, "pool dispatch", dispErr)
+		return fmt.Errorf("pool dispatch %s (source=%s): %w", ev.Thread.String(), src, dispErr)
+	}
+
+	if res.AssistantText == "" {
+		// Pool path does not enable the per-turn record-action.sh hook
+		// (salvage is OFF for pool per #231 Decision Log #4), so an
+		// empty AssistantText is never "claude self-acted" — it's
+		// always a degenerate turn. Post the generic fallback so the
+		// user gets feedback.
+		emptyErr := fmt.Errorf("assistant text empty (source=%s)", src)
+		d.postFallback(ctx, ev, "pool empty reply", emptyErr)
+		return fmt.Errorf("pool empty reply %s: %w", ev.Thread.String(), emptyErr)
+	}
+
+	if err := d.postReply(ctx, ev, source, res.AssistantText); err != nil {
+		d.postFallback(ctx, ev, "pool comment post", err)
+		return fmt.Errorf("pool post reply %s: %w", source.String(), err)
+	}
+
+	d.markMentionResponded(ctx, ev.CommentID)
+	// Token counters are not surfaced by pool.Result yet (PR-B2 ships
+	// without parsing Result.RawResult). Zero values preserve cost-cap
+	// state and still advance the throttle window via lastResponseAt.
+	d.recordTurn(ctx, ev, quotaMode, state, throttleDecision, BotRunOutput{})
+
+	slog.InfoContext(ctx, "bot dispatch: pool replied",
+		"thread", ev.Thread.String(),
+		"event", "bot.dispatch.replied",
+		"pool_source", src.String(),
+		"quota_mode", string(quotaMode),
+		"streaming", streaming,
+		"model_alias", ev.ModelAlias,
+		"comment_id", ev.CommentID,
+		"pool_phase", poolKey.Phase.String(),
+	)
+	d.events.Record(ctx, ev.Thread, "bot.dispatch.replied",
+		WithEventActor("bot"),
+		WithEventCommentID(ev.CommentID),
+		WithEventBody(res.AssistantText),
+	)
+	return nil
+}
+
+// phaseForStreaming maps the dispatcher's streaming flag (derived from
+// Project v2 Status, #77) to a pool.Phase. In Review threads (streaming)
+// take PhaseReview because they run the long Edit / Bash / `make ci`
+// loops that the pool's review-side flow is sized for; everything else
+// (Backlog / Discussion / Ready, short Q&A reads) lands on PhaseQA.
+func phaseForStreaming(streaming bool) pool.Phase {
+	if streaming {
+		return pool.PhaseReview
+	}
+	return pool.PhaseQA
 }
 
 // postReply dispatches the assistant reply to the right surface based on
