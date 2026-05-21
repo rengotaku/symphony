@@ -1,0 +1,367 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+)
+
+// ManagerConfig holds the tunables for PoolManager. All durations are
+// resolved at construction time so the manager does not need to consult the
+// config package at runtime.
+type ManagerConfig struct {
+	// IdleTimeout is how long a pool may sit without a turn before the idle
+	// sweeper destroys it. Mapped from SYMPHONY_POOL_IDLE_TIMEOUT_MIN.
+	IdleTimeout time.Duration
+
+	// MaxSize is the hard cap on simultaneously alive pools. When a new
+	// GetOrWarm would cross this cap, the LRU (least-recently-active) pool
+	// is destroyed first. Mapped from SYMPHONY_POOL_MAX_SIZE.
+	MaxSize int
+
+	// DrainTimeout bounds how long destroy waits for in-flight + queued
+	// turns. Mapped from SYMPHONY_POOL_DRAIN_TIMEOUT_SEC.
+	DrainTimeout time.Duration
+
+	// ShutdownGrace is the SIGTERM → SIGKILL grace window passed to
+	// Process.Close. PoC #229 measured ~50ms in practice; the default 10s
+	// is a comfortable safety margin that still bounds destroy latency.
+	ShutdownGrace time.Duration
+
+	// QueueCap is the per-pool queue buffer. 0 means "block enqueue while a
+	// turn is in flight"; a small buffer (default 8) absorbs short bursts
+	// of mentions on the same (issue, phase) without backpressuring the
+	// dispatcher.
+	QueueCap int
+
+	// IdleSweepInterval controls how often the background goroutine scans
+	// for idle pools. Should be << IdleTimeout. Default 30s.
+	IdleSweepInterval time.Duration
+}
+
+// ErrPoolManagerClosed is returned by Enqueue / GetOrWarm once Close has been
+// called. The Manager refuses new work and the caller should treat it as a
+// terminal condition for that turn.
+var ErrPoolManagerClosed = errors.New("pool manager closed")
+
+// Manager owns the lifecycle of all per-(owner, repo, issue, phase) pool
+// processes. It is the public surface of this package — dispatcher code
+// (#221, #223 follow-ups) interacts with the pool layer exclusively through
+// Manager.
+//
+// Concurrency model:
+//
+//   - mu guards the pools map and closed flag. All map mutations take it.
+//   - Each pool runs one worker goroutine; that goroutine never touches the
+//     Manager's mu.
+//   - The idle-sweep goroutine snapshots the pool list under mu, then
+//     calls destroy(...) outside mu so a slow destroy does not block
+//     concurrent GetOrWarm calls for unrelated keys.
+type Manager struct {
+	cfg     ManagerConfig
+	spawner Spawner
+
+	mu     sync.Mutex
+	pools  map[Key]*pool
+	closed bool
+
+	// stop signals the idle sweeper to exit. Closed by Close().
+	stop     chan struct{}
+	stopOnce sync.Once
+	// sweeperDone is closed by the sweeper goroutine after it returns,
+	// so Close can wait for it.
+	sweeperDone chan struct{}
+}
+
+// NewManager builds a Manager and starts its background idle-sweep
+// goroutine. The caller must call Close to release the goroutine.
+func NewManager(cfg ManagerConfig, spawner Spawner) *Manager {
+	if cfg.IdleSweepInterval <= 0 {
+		cfg.IdleSweepInterval = 30 * time.Second
+	}
+	m := &Manager{
+		cfg:         cfg,
+		spawner:     spawner,
+		pools:       make(map[Key]*pool),
+		stop:        make(chan struct{}),
+		sweeperDone: make(chan struct{}),
+	}
+	go m.runIdleSweeper()
+	return m
+}
+
+// Enqueue is the dispatcher-facing entrypoint. It lazily warms a pool for
+// the given key if one does not yet exist, then publishes a Turn carrying
+// the prompt. The returned channel receives exactly one Result; callers
+// should select on it together with their own context for cancellation.
+//
+// The destroy interlock works like this:
+//
+//   - If the pool is currently in drain (destroy in progress), Enqueue
+//     returns ErrPoolManagerClosed-style error so dispatcher can surface
+//     a user-visible comment ("the assistant is restarting, please retry").
+//   - If the pool was destroyed and removed from the map, the next
+//     Enqueue spawns a fresh one (graceful reset path).
+func (m *Manager) Enqueue(ctx context.Context, key Key, prompt string) (<-chan Result, error) {
+	p, err := m.getOrWarm(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	resultCh := make(chan Result, 1)
+	turn := Turn{Prompt: prompt, ResultCh: resultCh}
+	if err := p.enqueue(turn); err != nil {
+		// Pool was destroyed between getOrWarm and enqueue. Surface to caller
+		// so they can decide whether to retry (the next call will spawn a
+		// fresh pool).
+		return nil, fmt.Errorf("enqueue %s: %w", key, err)
+	}
+	return resultCh, nil
+}
+
+// GetOrWarm is exposed for callers that want to ensure a pool exists
+// without immediately enqueuing a turn (e.g. dispatcher pre-warming after
+// a status transition — currently unused per "all lazy warm" decision,
+// kept for diagnostics + future use).
+func (m *Manager) GetOrWarm(ctx context.Context, key Key) error {
+	_, err := m.getOrWarm(ctx, key)
+	return err
+}
+
+func (m *Manager) getOrWarm(ctx context.Context, key Key) (*pool, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrPoolManagerClosed
+	}
+	if p, ok := m.pools[key]; ok {
+		// Health check: if the underlying process is dead, evict and
+		// respawn. Alive() is cheap (state read) so doing it under mu is
+		// fine.
+		if p.proc.Alive() {
+			m.mu.Unlock()
+			return p, nil
+		}
+		// Dead. Drop the map entry under mu; destroy() outside.
+		delete(m.pools, key)
+		m.mu.Unlock()
+		_ = p.destroy(ctx, "process died before reuse")
+		// fall through to spawn below
+		m.mu.Lock()
+	}
+
+	// LRU evict if at capacity. Done under mu so two concurrent
+	// GetOrWarm calls cannot both bypass the cap.
+	if m.cfg.MaxSize > 0 && len(m.pools) >= m.cfg.MaxSize {
+		victimKey, victim := m.pickLRULocked()
+		if victim != nil {
+			delete(m.pools, victimKey)
+			m.mu.Unlock()
+			slog.Info("pool: LRU evicting to make room",
+				"victim", victimKey, "incoming", key)
+			_ = victim.destroy(ctx, "lru-evict")
+			m.mu.Lock()
+		}
+	}
+	m.mu.Unlock()
+
+	// Spawn outside the lock — Spawner is allowed to do I/O (resolve
+	// worktree path, fork bwrap, etc.) which we don't want to serialize
+	// across keys.
+	proc, err := m.spawner.Spawn(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("spawn %s: %w", key, err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Recheck closed under mu — Close() may have raced with our spawn.
+	if m.closed {
+		// Best-effort cleanup; we hold no lock on proc beyond this scope.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), m.cfg.DrainTimeout+m.cfg.ShutdownGrace)
+			defer cancel()
+			proc.Close(ctx, m.cfg.ShutdownGrace)
+		}()
+		return nil, ErrPoolManagerClosed
+	}
+	// Recheck map — another goroutine may have spawned the same key while
+	// we were spawning. Prefer the existing one to keep behavior
+	// deterministic ("first writer wins") and dispose of our duplicate.
+	if existing, ok := m.pools[key]; ok && existing.proc.Alive() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), m.cfg.DrainTimeout+m.cfg.ShutdownGrace)
+			defer cancel()
+			proc.Close(ctx, m.cfg.ShutdownGrace)
+		}()
+		return existing, nil
+	}
+	p := newPool(key, proc, m.cfg.QueueCap, m.cfg.DrainTimeout, m.cfg.ShutdownGrace)
+	m.pools[key] = p
+	slog.Info("pool: warmed", "key", key, "size_after", len(m.pools))
+	return p, nil
+}
+
+// Destroy drops the pool for key (if any) and shuts it down gracefully.
+// Idempotent — calling for an unknown key is a no-op.
+func (m *Manager) Destroy(ctx context.Context, key Key, reason string) CloseReport {
+	m.mu.Lock()
+	p, ok := m.pools[key]
+	if !ok {
+		m.mu.Unlock()
+		return CloseReport{}
+	}
+	delete(m.pools, key)
+	m.mu.Unlock()
+	return p.destroy(ctx, reason)
+}
+
+// DestroyAllForIssue tears down both the qa and review pools for a given
+// issue. Called from the issue-close hook (see #220 design): when an issue
+// is closed we drop everything related so no zombie pool keeps an old
+// worktree warm.
+func (m *Manager) DestroyAllForIssue(ctx context.Context, owner, repo string, issueNumber int, reason string) []CloseReport {
+	var victims []*pool
+	var victimKeys []Key
+	m.mu.Lock()
+	for k, p := range m.pools {
+		if k.Owner == owner && k.Repo == repo && k.IssueNumber == issueNumber {
+			victims = append(victims, p)
+			victimKeys = append(victimKeys, k)
+		}
+	}
+	for _, k := range victimKeys {
+		delete(m.pools, k)
+	}
+	m.mu.Unlock()
+
+	reports := make([]CloseReport, 0, len(victims))
+	for i, p := range victims {
+		slog.Info("pool: destroying for issue close",
+			"key", victimKeys[i], "reason", reason)
+		reports = append(reports, p.destroy(ctx, reason))
+	}
+	return reports
+}
+
+// Close stops the idle sweeper and tears down every remaining pool. Safe
+// to call multiple times.
+func (m *Manager) Close(ctx context.Context) []CloseReport {
+	m.stopOnce.Do(func() { close(m.stop) })
+	<-m.sweeperDone
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	victims := make([]*pool, 0, len(m.pools))
+	keys := make([]Key, 0, len(m.pools))
+	for k, p := range m.pools {
+		victims = append(victims, p)
+		keys = append(keys, k)
+	}
+	m.pools = map[Key]*pool{}
+	m.mu.Unlock()
+
+	reports := make([]CloseReport, 0, len(victims))
+	for i, p := range victims {
+		slog.Info("pool: closing manager, destroying pool",
+			"key", keys[i])
+		reports = append(reports, p.destroy(ctx, "manager-close"))
+	}
+	return reports
+}
+
+// Size returns the current pool count. Test helper / observability.
+func (m *Manager) Size() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.pools)
+}
+
+// pickLRULocked returns the pool with the oldest lastActiveAt. Caller must
+// hold mu. Returns (zero key, nil) when the map is empty.
+func (m *Manager) pickLRULocked() (Key, *pool) {
+	var victimKey Key
+	var victim *pool
+	var oldest time.Time
+	for k, p := range m.pools {
+		la := p.lastActive()
+		if victim == nil || la.Before(oldest) {
+			victimKey = k
+			victim = p
+			oldest = la
+		}
+	}
+	return victimKey, victim
+}
+
+// runIdleSweeper periodically scans for pools that have been idle longer
+// than IdleTimeout and destroys them. IdleTimeout <= 0 disables the sweep
+// (the goroutine still runs so Close can join it cleanly).
+func (m *Manager) runIdleSweeper() {
+	defer close(m.sweeperDone)
+	if m.cfg.IdleTimeout <= 0 {
+		<-m.stop
+		return
+	}
+	t := time.NewTicker(m.cfg.IdleSweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case now := <-t.C:
+			m.sweepIdle(now)
+		}
+	}
+}
+
+// sweepIdle snapshots the pool list under mu, picks ones idle longer than
+// IdleTimeout, drops them from the map, then destroys them outside mu so a
+// slow destroy does not stall the lock.
+func (m *Manager) sweepIdle(now time.Time) {
+	cutoff := now.Add(-m.cfg.IdleTimeout)
+	type victim struct {
+		key  Key
+		pool *pool
+	}
+	var victims []victim
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	// Iterate in a deterministic order so test output is stable when
+	// multiple pools cross the cutoff in the same tick.
+	keys := make([]Key, 0, len(m.pools))
+	for k := range m.pools {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+	for _, k := range keys {
+		p := m.pools[k]
+		if p.lastActive().Before(cutoff) {
+			victims = append(victims, victim{key: k, pool: p})
+			delete(m.pools, k)
+		}
+	}
+	m.mu.Unlock()
+
+	if len(victims) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.DrainTimeout+m.cfg.ShutdownGrace)
+	defer cancel()
+	for _, v := range victims {
+		slog.Info("pool: idle timeout, destroying",
+			"key", v.key, "idle_timeout", m.cfg.IdleTimeout)
+		v.pool.destroy(ctx, "idle-timeout")
+	}
+}

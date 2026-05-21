@@ -250,7 +250,36 @@ type RunnerConfig struct {
 	// of the 200K-token context window, leaving headroom for the next
 	// turn's prompt plus the compact rebuild. Set to 0 to disable.
 	PoolCompactThresholdTokens int64 `env:"SYMPHONY_POOL_RESTART_THRESHOLD_TOKENS,default=150000"`
-	Retry                      RunnerRetry
+
+	// PoolIdleTimeoutMin is how long a pool may sit without a turn before
+	// the idle sweeper destroys it (#220). The destroy is graceful: pending
+	// turns drain, claude SessionEnd hook runs, then the process exits.
+	// Default 30 minutes — long enough to absorb a typical Q&A back-and-forth
+	// (multiple mentions over a coffee break) but short enough to reclaim
+	// idle bwrap+claude memory before it accumulates. Set to 0 to disable
+	// idle-based eviction (LRU still applies).
+	PoolIdleTimeoutMin int `env:"SYMPHONY_POOL_IDLE_TIMEOUT_MIN,default=30"`
+
+	// PoolMaxSize caps the number of simultaneously alive pools (#220). When
+	// a new GetOrWarm would exceed the cap, the LRU pool is destroyed
+	// first. Default 8 — comfortably above the steady-state count for a
+	// single user (qa + review per active issue, ~3-4 concurrent issues)
+	// while bounding total bwrap+claude memory (~500MB × 8 ≈ 4GB).
+	// Set to 0 to disable LRU eviction.
+	PoolMaxSize int `env:"SYMPHONY_POOL_MAX_SIZE,default=8"`
+
+	// PoolDrainTimeoutSec bounds how long pool destroy waits for the
+	// in-flight turn and any queued turns to finish before forcing SIGTERM
+	// → SIGKILL (#220). Default 30s. Raise it if the assistant routinely
+	// produces long responses; lower it if you'd rather pay a SessionEnd
+	// hook miss to keep status-transition latency tight.
+	PoolDrainTimeoutSec int `env:"SYMPHONY_POOL_DRAIN_TIMEOUT_SEC,default=30"`
+
+	// PoolShutdownGraceSec is the SIGTERM → SIGKILL grace window passed to
+	// Process.Close (#220 + PoC #229 measured ~50ms). Default 10s.
+	PoolShutdownGraceSec int `env:"SYMPHONY_POOL_SHUTDOWN_GRACE_SEC,default=10"`
+
+	Retry RunnerRetry
 }
 
 // tomlFile represents the optional ~/.config/symphony/config.toml structure.
@@ -277,6 +306,10 @@ type tomlFile struct {
 		CompactThresholdTokens     int64  `toml:"compact_threshold_tokens"`
 		CompactGrace               string `toml:"compact_grace"`
 		PoolCompactThresholdTokens int64  `toml:"pool_compact_threshold_tokens"`
+		PoolIdleTimeoutMin         int    `toml:"pool_idle_timeout_min"`
+		PoolMaxSize                int    `toml:"pool_max_size"`
+		PoolDrainTimeoutSec        int    `toml:"pool_drain_timeout_sec"`
+		PoolShutdownGraceSec       int    `toml:"pool_shutdown_grace_sec"`
 		Retry                      struct {
 			MaxAttempts  int `toml:"max_attempts"`
 			WindowSecs   int `toml:"window_secs"`
@@ -400,6 +433,10 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlInt64("SYMPHONY_RUNNER_COMPACT_THRESHOLD_TOKENS", tf.Runner.CompactThresholdTokens, &cfg.Runner.CompactThresholdTokens)
 	applyTomlDuration("SYMPHONY_RUNNER_COMPACT_GRACE", tf.Runner.CompactGrace, &cfg.Runner.CompactGrace)
 	applyTomlInt64("SYMPHONY_POOL_RESTART_THRESHOLD_TOKENS", tf.Runner.PoolCompactThresholdTokens, &cfg.Runner.PoolCompactThresholdTokens)
+	applyTomlInt("SYMPHONY_POOL_IDLE_TIMEOUT_MIN", tf.Runner.PoolIdleTimeoutMin, &cfg.Runner.PoolIdleTimeoutMin)
+	applyTomlInt("SYMPHONY_POOL_MAX_SIZE", tf.Runner.PoolMaxSize, &cfg.Runner.PoolMaxSize)
+	applyTomlInt("SYMPHONY_POOL_DRAIN_TIMEOUT_SEC", tf.Runner.PoolDrainTimeoutSec, &cfg.Runner.PoolDrainTimeoutSec)
+	applyTomlInt("SYMPHONY_POOL_SHUTDOWN_GRACE_SEC", tf.Runner.PoolShutdownGraceSec, &cfg.Runner.PoolShutdownGraceSec)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_ATTEMPTS", tf.Runner.Retry.MaxAttempts, &cfg.Runner.Retry.MaxAttempts)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_WINDOW_SECS", tf.Runner.Retry.WindowSecs, &cfg.Runner.Retry.WindowSecs)
 	applyTomlInt("SYMPHONY_RUNNER_RETRY_MAX_PER_WINDOW", tf.Runner.Retry.MaxPerWindow, &cfg.Runner.Retry.MaxPerWindow)
