@@ -259,8 +259,11 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	}
 	if fetchErr != nil {
 		stage := "context_fetch"
-		if errors.Is(fetchErr, ErrNoTasksLinkMarker) {
+		switch {
+		case errors.Is(fetchErr, ErrNoTasksLinkMarker):
 			stage = "tasks_marker_missing"
+		case errors.Is(fetchErr, ErrEmptyIssueBody):
+			stage = "empty_issue_body"
 		}
 		r.postPreClaudeFailureComment(ctx, item, stage, fetchErr, attempt)
 		return fmt.Errorf("fetch issue context: %w", fetchErr)

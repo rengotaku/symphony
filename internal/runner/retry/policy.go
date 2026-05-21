@@ -35,6 +35,7 @@ var causeTable = []Policy{
 	{Cause: "worktree", Class: PolicyClassMention, CooldownSecs: 0},
 	{Cause: "worktree_ensure_clone", Class: PolicyClassMention, CooldownSecs: 0},
 	{Cause: "tasks_marker_missing", Class: PolicyClassMention, CooldownSecs: 0},
+	{Cause: "empty_issue_body", Class: PolicyClassMention, CooldownSecs: 0},
 	{Cause: "runtime_error", Class: PolicyClassInfra, CooldownSecs: 0},
 	{Cause: "prompt_render", Class: PolicyClassInfra, CooldownSecs: 0},
 	{Cause: "oauth_refresh", Class: PolicyClassInfra, CooldownSecs: 0},

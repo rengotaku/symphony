@@ -62,7 +62,7 @@ func TestClassifyCause_Auto(t *testing.T) {
 // TestClassifyCause_Mention verifies that timeout, no_pr_created, and worktree
 // stages are classified as mention.
 func TestClassifyCause_Mention(t *testing.T) {
-	cases := []string{"timeout", "no_pr_created", "worktree", "worktree_ensure_clone"}
+	cases := []string{"timeout", "no_pr_created", "worktree", "worktree_ensure_clone", "tasks_marker_missing", "empty_issue_body"}
 	for _, cause := range cases {
 		p := ClassifyCause(cause)
 		assert.Equal(t, PolicyClassMention, p.Class, "cause=%s should be mention", cause)

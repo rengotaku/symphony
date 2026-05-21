@@ -61,6 +61,15 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 			cause:       "tasks_marker_missing",
 			wantContain: "Ready",
 		},
+		{
+			cause:       "empty_issue_body",
+			wantContain: "🚀",
+			wantAbsent:  "自動で再走",
+		},
+		{
+			cause:       "empty_issue_body",
+			wantContain: "Issue 本文が空",
+		},
 		// infra class — retry:force removed; guidance points to Ready 手動変更
 		{
 			cause:       "runtime_error",

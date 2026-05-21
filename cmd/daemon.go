@@ -416,10 +416,15 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// #159: Ready flip daemon runner. Dispatched when an item enters Ready status.
 	readyFlipRunner := bot.NewReadyFlipRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
+	// #206: Backlog 🚀 reaction runner. Adds skip-tasks marker + flips to Ready
+	// when an allowed user reacts with 🚀 on a Backlog issue body. Reuses the
+	// same project status updater as the First thing runner.
+	backlogRocketRunner := bot.NewBacklogRocketRunner(cfg, poster, ftProjectUpdater).
+		WithEventRecorder(eventRec)
 	// #137: enable PR review submission body polling. The same CommentClient
 	// that drives /issues/comments and /pulls/comments also implements
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
-	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, sysRec)
+	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, sysRec)
 	if !started {
 		return nil, nil
 	}

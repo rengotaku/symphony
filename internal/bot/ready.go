@@ -107,23 +107,33 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 			"item", item.ProjectItemID, "error", setErr)
 	}
 
+	// Fetch issue body to detect skip-tasks marker (#206) and tasks-link marker.
+	issueBody, fetchErr := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
+	if fetchErr != nil {
+		slog.WarnContext(ctx, "ready flip: issue fetch failed, using stored tasks_comment_id",
+			"item", item.ProjectItemID, "error", fetchErr)
+	} else {
+		// #206: skip-tasks fast path defers impl to symphony.Poller (which reads
+		// the body directly via context_fetcher). Bail out so we don't post a
+		// misleading "Tasks コメントが見つかりません" warning or fire a parallel
+		// bot impl session.
+		if HasSkipTasksMarker(issueBody) {
+			slog.InfoContext(ctx, "ready flip: skip-tasks marker detected, deferring to symphony poller",
+				"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.ready_flip.skip_tasks")
+			r.events.Record(ctx, item.Thread, "bot.ready_flip.skip_tasks", WithEventActor("system"))
+			return nil
+		}
+		if id, ok := ParseTasksLinkMarker(issueBody); ok {
+			tasksCommentID = id
+		}
+	}
+
 	if tasksCommentID == 0 {
 		msg := "Tasks コメントが見つかりません。先に `@symphony:opus tasks` を実行してください。"
 		if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
 			slog.WarnContext(ctx, "ready flip: post warning failed", "item", item.ProjectItemID, "error", postErr)
 		}
 		return nil
-	}
-
-	// Fetch issue body to try to get the tasks-link marker.
-	issueBody, fetchErr := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
-	if fetchErr != nil {
-		slog.WarnContext(ctx, "ready flip: issue fetch failed, using stored tasks_comment_id",
-			"item", item.ProjectItemID, "error", fetchErr)
-	} else {
-		if id, ok := ParseTasksLinkMarker(issueBody); ok {
-			tasksCommentID = id
-		}
 	}
 
 	issueURL := fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, item.Thread.Number)
