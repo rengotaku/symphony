@@ -23,6 +23,12 @@ type Item struct {
 	Title          string
 	Body           string
 	StatusOptionID string
+	// State is the underlying Issue's state — "OPEN" or "CLOSED" — sourced
+	// from the GraphQL `Issue.state` field (#232). Empty for items where
+	// the schema row didn't carry an Issue (DraftIssue etc.); treated as
+	// open by callers. The string form keeps client.go decoupled from the
+	// generated genqlient enum type.
+	State string
 }
 
 // Client wraps the genqlient GraphQL client for GitHub Projects v2.
@@ -98,6 +104,7 @@ func (c *Client) FetchItems(ctx context.Context, projectID string, filterOptionI
 				Title:          issue.Title,
 				Body:           issue.Body,
 				StatusOptionID: optionID,
+				State:          string(issue.State),
 			})
 		}
 

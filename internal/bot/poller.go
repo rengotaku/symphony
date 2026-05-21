@@ -71,6 +71,15 @@ type PRReviewCommenter interface {
 	FetchPRReviewStream(ctx context.Context, repo string, since time.Time, etag string) (*ReviewFetchResult, error)
 }
 
+// IssueCloseHandler is dispatched the first time the bot poller observes
+// an issue in state=CLOSED (#232). Production wires this to
+// pool.Manager.DestroyAllForIssue + worktree.ArchiveReviewWorktrees. The
+// poller calls this in a fresh goroutine — implementations must not assume
+// the original Poll context survives, and must not block.
+type IssueCloseHandler interface {
+	HandleIssueClose(ctx context.Context, owner, repo string, issueNumber int)
+}
+
 // Poller watches Project v2 items whose Status is Backlog or In Review and
 // surfaces them as bot Items. For comment polling (#31) it derives the
 // distinct set of repositories from those items and polls each repo's
@@ -122,6 +131,14 @@ type Poller struct {
 	hintEvents *EventRecorder
 	// nowFn is time.Now in production; overridden in tests.
 	nowFn func() time.Time
+	// #232: issue close hook + per-daemon-lifetime dedup. closeHandler is
+	// nil when the destroy/archive plumbing isn't wired (legacy bot-only
+	// config). closeHandled tracks issues we've already dispatched for in
+	// this daemon process so a long-running CLOSED row doesn't re-fire
+	// every poll tick.
+	closeHandler IssueCloseHandler
+	closeMu      sync.Mutex
+	closeHandled map[string]bool
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -211,6 +228,52 @@ func (p *Poller) WithBacklogRocketDispatcher(d BacklogRocketDispatcher) *Poller 
 
 // WithSysEventRecorder wires the sysevent lifecycle recorder (#169). When non-nil
 // the poller records FetchItems calls as 1-minute heartbeats in sys_events.
+// WithIssueCloseHandler wires the #232 issue-close dispatch. When set,
+// Poll dispatches HandleIssueClose(owner, repo, number) the first time it
+// observes a given issue in state=CLOSED; idempotent for the daemon lifetime
+// via an in-memory dedup set. Closed items are filtered out of the Poll
+// return slice regardless of whether a handler is wired, so downstream
+// dispatch (mentions, first-thing, ready-flip) cannot run for them.
+func (p *Poller) WithIssueCloseHandler(h IssueCloseHandler) *Poller {
+	p.closeHandler = h
+	return p
+}
+
+// dispatchIssueCloseAsync is the #232 entry point. It (1) dedups against
+// the per-daemon-lifetime in-memory set so a long-running CLOSED row
+// doesn't re-fire every poll tick, (2) parses owner/repo, (3) launches
+// HandleIssueClose in a fresh goroutine using context.Background so a
+// canceled poll ctx cannot abort an in-progress destroy. Without a
+// handler the dedup mark is still set so we don't enqueue work that
+// would have no consumer if a handler is wired later in this process.
+func (p *Poller) dispatchIssueCloseAsync(ctx context.Context, nameWithOwner string, number int) {
+	owner, name, ok := splitNameWithOwner(nameWithOwner)
+	if !ok {
+		return
+	}
+	dedupKey := fmt.Sprintf("%s/%s#%d", owner, name, number)
+
+	p.closeMu.Lock()
+	if p.closeHandled == nil {
+		p.closeHandled = map[string]bool{}
+	}
+	if p.closeHandled[dedupKey] {
+		p.closeMu.Unlock()
+		return
+	}
+	p.closeHandled[dedupKey] = true
+	p.closeMu.Unlock()
+
+	slog.InfoContext(ctx, "bot poller: dispatching issue close",
+		"event", "bot.poller.issue_close_dispatch",
+		"thread", dedupKey,
+	)
+	if p.closeHandler == nil {
+		return
+	}
+	go p.closeHandler.HandleIssueClose(context.Background(), owner, name, number)
+}
+
 func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
 	p.sysev = r
 	return p
@@ -243,6 +306,16 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	out := make([]Item, 0, len(raw))
 	for _, it := range raw {
 		if it.NameWithOwner == "" || it.Number == 0 {
+			continue
+		}
+		// #232 issue close hook: dispatch DestroyAllForIssue +
+		// ArchiveReviewWorktrees the first time we observe state=CLOSED for
+		// a given issue, then skip emitting so downstream bot dispatch
+		// (mentions / first-thing / ready-flip) never runs against a
+		// closed issue. Idempotent for the daemon lifetime; the underlying
+		// operations themselves are idempotent across restarts.
+		if it.State == "CLOSED" {
+			p.dispatchIssueCloseAsync(ctx, it.NameWithOwner, it.Number)
 			continue
 		}
 		out = append(out, Item{
@@ -1131,13 +1204,14 @@ func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *co
 // submission bodies and dispatches them as SourceKindPRReviewBody events.
 // Pass nil to keep the pre-#137 behaviour.
 func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil, nil)
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil, nil, nil)
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
 // that also wires the Ready flip daemon dispatcher (#159), Backlog 🚀 reaction
-// dispatcher (#206), and sysevent recorder. Pass nil to disable any of them.
-func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, sysevRec *sysevent.Recorder) (started bool, done <-chan struct{}) {
+// dispatcher (#206), sysevent recorder, and #232 issue-close handler. Pass nil
+// to disable any of them.
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1165,6 +1239,9 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 	}
 	if backlogRocketDispatcher != nil {
 		p.WithBacklogRocketDispatcher(backlogRocketDispatcher)
+	}
+	if closeHandler != nil {
+		p.WithIssueCloseHandler(closeHandler)
 	}
 	exited := make(chan struct{})
 	go func() {

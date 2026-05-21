@@ -71,6 +71,18 @@ type installTokenSource interface {
 	InstallationTokenWithMinTTL(ctx context.Context, minRemaining time.Duration) (string, error)
 }
 
+// PoolDestroyer is the runner-package-local view of the per-issue pool
+// destroy API. Defining it here (rather than importing internal/runner/pool)
+// keeps internal/runner pool-agnostic and avoids the import cycle
+// runner → pool → runner (pool consumes BuildWorkSandboxConfig).
+//
+// Wired via WithPoolDestroyer from cmd/daemon.go using a thin adapter onto
+// *pool.Manager. Best-effort by contract: errors are logged at the call
+// site but never abort the surrounding phase transition.
+type PoolDestroyer interface {
+	DestroyQAPool(ctx context.Context, owner, repo string, issueNumber int, reason string) error
+}
+
 // Runner executes the work for a single GitHub Project item.
 // It satisfies symphony.Runner via Run(ctx, item) error.
 type Runner struct {
@@ -93,6 +105,11 @@ type Runner struct {
 	// runner notifies it on every rate_limit_event so the poller can suppress
 	// new dispatch during warning/exceeded periods. nil disables notification.
 	rateLimitState *ratelimit.State
+	// poolDestroyer drops the qa pool for an issue when the impl phase
+	// starts (#232 Discussion→Ready hook). nil disables the call — that's
+	// the SYMPHONY_POOL_ENABLED=false default path, where no pool exists
+	// to destroy.
+	poolDestroyer PoolDestroyer
 }
 
 // NewRunner creates a Runner.
@@ -144,6 +161,36 @@ func (r *Runner) WithImplSessionStore(s ImplSessionStore) *Runner {
 func (r *Runner) WithRateLimitState(s *ratelimit.State) *Runner {
 	r.rateLimitState = s
 	return r
+}
+
+// WithPoolDestroyer wires the #232 Discussion→Ready hook. When set, the
+// PhaseImpl branch of Run calls destroyer.DestroyQAPool *before* archiving
+// the QA worktree so the long-running pool process releases its file
+// handles before the rename. nil keeps the legacy SYMPHONY_POOL_ENABLED=false
+// behavior (no pool, no destroy).
+func (r *Runner) WithPoolDestroyer(d PoolDestroyer) *Runner {
+	r.poolDestroyer = d
+	return r
+}
+
+// destroyQAPoolBestEffort is the runner-side adapter that issues the
+// "phase-transition" destroy reason and swallows errors with a warn log
+// so a transient pool failure cannot block the impl phase.
+//
+// Per #232 "やってはいけないこと": "DestroyAllForIssue / ArchiveReviewWorktrees
+// の戻り値 error で issue close 処理を abort する". The same posture applies
+// here — an orphaned pool process is recoverable; refusing to start impl is not.
+func (r *Runner) destroyQAPoolBestEffort(ctx context.Context, owner, repo string, issueNumber int) {
+	if r.poolDestroyer == nil {
+		return
+	}
+	if err := r.poolDestroyer.DestroyQAPool(ctx, owner, repo, issueNumber, "phase-transition"); err != nil {
+		slog.WarnContext(ctx, "pool destroy on phase transition failed",
+			"owner", owner, "repo", repo, "issue", issueNumber,
+			"event", "runner.pool_destroy_failed",
+			"error", err,
+		)
+	}
 }
 
 // Run executes one item end-to-end:
@@ -207,10 +254,14 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		r.postPreClaudeFailureComment(ctx, item, "worktree_ensure_clone", ensureErr, attempt)
 		return fmt.Errorf("ensure main worktree: %w", ensureErr)
 	}
-	// For the impl phase, archive any existing QA worktrees before creating a
-	// fresh impl worktree. Dirty worktrees are a hard fail (user must clean up
-	// before proceeding); clean ones are renamed to <path>_archive_qa_<ts>.
+	// For the impl phase, drop the qa pool (#232) and then archive any
+	// existing QA worktrees. The destroy must happen first so the long-
+	// running pool process releases file handles before the worktree
+	// rename — see #220 design comment about ordering. Dirty worktrees are
+	// a hard fail (user must clean up before proceeding); clean ones are
+	// renamed to <path>_archive_qa_<ts>.
 	if opts.Phase == PhaseImpl {
+		r.destroyQAPoolBestEffort(ctx, owner, repo, item.Number)
 		if archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number); archiveErr != nil {
 			r.postPreClaudeFailureComment(ctx, item, "worktree_qa_dirty", archiveErr, attempt)
 			return fmt.Errorf("archive QA worktrees: %w", archiveErr)
