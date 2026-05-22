@@ -48,7 +48,7 @@ mention rates and lifetimes, and rolling them up loses signal.
 | `symphony_pool_miss_total` | counter | `repo`, `phase`, `reason` | `reason ∈ {cold_start, fallback, circuit_breaker}`. |
 | `symphony_pool_warmed_total` | counter | `repo`, `phase` | Fresh pool successfully spawned. |
 | `symphony_pool_destroyed_total` | counter | `repo`, `phase`, `reason` | Every destroy (idle, LRU, restart, manager-close, …). |
-| `symphony_pool_restart_total` | counter | `repo`, `phase`, `reason` | Subset of destroys that are *operational* restarts: `mode_switch`, `health_check_failure`, `status_transition`, `token_threshold`. Idle/LRU are deliberately excluded. |
+| `symphony_pool_restart_total` | counter | `repo`, `phase`, `reason` | Subset of destroys that are *operational* restarts: `mode_switch`, `health_check_failure`, `token_threshold`. Idle/LRU/issue-close are deliberately excluded (pure reclamation, no planned replacement — see #250). |
 | `symphony_pool_circuit_breaker_total` | counter | `repo`, `phase` | `CLOSED→OPEN` / `HALF_OPEN→OPEN` transitions only — not per-rejection. |
 | `symphony_pool_mention_latency_seconds` | histogram | `repo`, `phase`, `mode` | Dispatcher entry → first assistant text. Buckets: `ExponentialBuckets(0.1, 2, 12)` (0.1s..~400s). |
 | `symphony_pool_turn_duration_seconds` | histogram | `repo`, `phase`, `mode` | Pool/fallback wall-clock for the response (always ≤ mention latency). |

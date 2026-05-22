@@ -183,6 +183,33 @@ func TestManager_IdleEvictDoesNotCountAsRestart(t *testing.T) {
 	assert.Empty(t, rec.restartReasons(), "idle-timeout is pure reclamation; must NOT count as restart")
 }
 
+// TestManager_DestroyAllForIssueDoesNotCountAsRestart asserts that the
+// issue-close path destroys pools but does NOT increment the restart
+// counter. issue-close is pure reclamation (no planned replacement); the
+// restart counter's HELP says "destroy + planned replacement", so an
+// issue-close restart bump would over-report restart rate on the
+// dashboard. Regression test for #250: prior to the fix DestroyAllForIssue
+// hardcoded OnPoolRestart("status_transition") which violated this
+// contract.
+func TestManager_DestroyAllForIssueDoesNotCountAsRestart(t *testing.T) {
+	spawner := newFakeSpawner()
+	rec := &fakeRecorder{}
+	cfg := testConfig()
+	cfg.Metrics = rec
+	mgr := NewManager(cfg, spawner)
+	t.Cleanup(func() { mgr.Close(context.Background()) })
+
+	require.NoError(t, mgr.GetOrWarm(context.Background(), keyForTest(42, PhaseQA)))
+	require.NoError(t, mgr.GetOrWarm(context.Background(), keyForTest(42, PhaseReview)))
+
+	mgr.DestroyAllForIssue(context.Background(), "o", "r", 42, "issue-close")
+
+	assert.Equal(t, []string{"issue-close", "issue-close"}, rec.destroyReasons(),
+		"both pools must be destroyed with the issue-close reason")
+	assert.Empty(t, rec.restartReasons(),
+		"issue-close is pure reclamation; must NOT count as restart")
+}
+
 // TestManager_DispatchHitRecordsMetric asserts the happy pool path
 // increments OnPoolHit exactly once. This is the numerator of the hit-rate
 // graph; an off-by-one would make the dashboard misleading.

@@ -85,9 +85,11 @@ func TestPrometheusRecorder_WarmAndDestroyDriveActiveGauge(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(r.destroyed.WithLabelValues("rengotaku/symphony", "qa", "idle-timeout")))
 }
 
-// TestPrometheusRecorder_RestartBucketsCarryReason asserts the four restart
-// reasons from #223 are tracked as distinct series, so the dashboard can
-// answer "what fraction of restarts came from mode-switch vs token-budget?".
+// TestPrometheusRecorder_RestartBucketsCarryReason asserts the three restart
+// reasons from #223 (status_transition was removed in #250 because issue-close
+// is pure reclamation, not a restart) are tracked as distinct series, so the
+// dashboard can answer "what fraction of restarts came from mode-switch vs
+// token-budget?".
 func TestPrometheusRecorder_RestartBucketsCarryReason(t *testing.T) {
 	r, _ := newIsolatedRecorder(t)
 
@@ -95,12 +97,10 @@ func TestPrometheusRecorder_RestartBucketsCarryReason(t *testing.T) {
 	r.OnPoolRestart(keyQA, "mode_switch")
 	r.OnPoolRestart(keyQA, "token_threshold")
 	r.OnPoolRestart(keyReview, "health_check_failure")
-	r.OnPoolRestart(keyReview, "status_transition")
 
 	assert.Equal(t, 2.0, testutil.ToFloat64(r.restart.WithLabelValues("rengotaku/symphony", "qa", "mode_switch")))
 	assert.Equal(t, 1.0, testutil.ToFloat64(r.restart.WithLabelValues("rengotaku/symphony", "qa", "token_threshold")))
 	assert.Equal(t, 1.0, testutil.ToFloat64(r.restart.WithLabelValues("rengotaku/symphony", "review", "health_check_failure")))
-	assert.Equal(t, 1.0, testutil.ToFloat64(r.restart.WithLabelValues("rengotaku/symphony", "review", "status_transition")))
 }
 
 // TestPrometheusRecorder_LatencyHistograms asserts the two histograms get

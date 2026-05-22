@@ -292,7 +292,9 @@ func (m *Manager) DestroyAllForIssue(ctx context.Context, owner, repo string, is
 			"key", victimKeys[i], "reason", reason)
 		reports = append(reports, p.destroy(ctx, reason))
 		m.cfg.Metrics.OnPoolDestroyed(victimKeys[i], reason)
-		m.cfg.Metrics.OnPoolRestart(victimKeys[i], "status_transition")
+		if restart := destroyReasonToRestart(reason); restart != "" {
+			m.cfg.Metrics.OnPoolRestart(victimKeys[i], restart)
+		}
 	}
 	return reports
 }
