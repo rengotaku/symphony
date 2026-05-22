@@ -740,6 +740,10 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// same project status updater as the First thing runner.
 	backlogRocketRunner := bot.NewBacklogRocketRunner(cfg, poster, ftProjectUpdater).
 		WithEventRecorder(eventRec)
+	// #255: Ready 🚀 guide-comment runner. When an allowed user reacts with 🚀
+	// on a Ready issue, posts a one-time comment guiding them to move back to
+	// Backlog first (idempotent via RocketReadyWarnedMarker).
+	readyRocketRunner := bot.NewReadyRocketRunner(cfg, poster)
 	// #137: enable PR review submission body polling. The same CommentClient
 	// that drives /issues/comments and /pulls/comments also implements
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
@@ -751,7 +755,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	if poolMgr != nil {
 		closeHandler = &botIssueCloseHandler{mgr: poolMgr, workspaceDir: workspaceDir}
 	}
-	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, sysRec, closeHandler)
+	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.

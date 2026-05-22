@@ -117,6 +117,7 @@ type Poller struct {
 	tasksDispatcher         TasksDispatcher
 	readyFlipDispatcher     ReadyFlipDispatcher
 	backlogRocketDispatcher BacklogRocketDispatcher
+	readyRocketDispatcher   ReadyRocketDispatcher
 	// Worker pool for concurrent mention dispatch (#138).
 	// workerSem is a counting semaphore: its capacity = BotMaxConcurrentRuns.
 	// inFlightWg tracks all in-flight sink.Handle calls globally so Run() can
@@ -223,6 +224,15 @@ func (p *Poller) WithReadyFlipDispatcher(d ReadyFlipDispatcher) *Poller {
 // the runner can add the skip-tasks marker and flip status to Ready.
 func (p *Poller) WithBacklogRocketDispatcher(d BacklogRocketDispatcher) *Poller {
 	p.backlogRocketDispatcher = d
+	return p
+}
+
+// WithReadyRocketDispatcher wires the Ready 🚀 reaction guide handler (#255).
+// When non-nil the poller dispatches a guide-comment run for every Ready item
+// so the runner can inform the user to move back to Backlog before re-applying
+// the 🚀 reaction.
+func (p *Poller) WithReadyRocketDispatcher(d ReadyRocketDispatcher) *Poller {
+	p.readyRocketDispatcher = d
 	return p
 }
 
@@ -459,6 +469,11 @@ func (p *Poller) tick(ctx context.Context) error {
 	// the comment-polling scope so @-mentions still reach the mention dispatcher.
 	p.processBacklogRocketItems(ctx, items)
 
+	// Dispatch Ready 🚀 guide-comment handler (#255). Posts a one-time comment
+	// when an allowed user adds 🚀 on a Ready issue, guiding them to move back
+	// to Backlog first.
+	p.processReadyRocketItems(ctx, items)
+
 	// For backward compat: record non-Tasks status if tasksDispatcher is wired.
 	// Tasks auto-fire is intentionally NOT triggered (removed in #159).
 	commentItems := items
@@ -573,6 +588,25 @@ func (p *Poller) processBacklogRocketItems(ctx context.Context, items []Item) {
 		}
 		if err := p.backlogRocketDispatcher.Dispatch(ctx, it); err != nil {
 			slog.WarnContext(ctx, "bot poller: backlog rocket dispatch failed",
+				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
+		}
+	}
+}
+
+// processReadyRocketItems dispatches the Ready 🚀 guide-comment handler (#255)
+// for each Ready item. The runner checks for a 🚀 reaction and dedup marker
+// idempotency; the poller just forwards every Ready item each tick.
+// Errors are logged at warn level so one failing item does not block the rest.
+func (p *Poller) processReadyRocketItems(ctx context.Context, items []Item) {
+	if p.readyRocketDispatcher == nil {
+		return
+	}
+	for _, it := range items {
+		if it.StatusOptionID != p.cfg.StatusReadyID {
+			continue
+		}
+		if err := p.readyRocketDispatcher.Dispatch(ctx, it); err != nil {
+			slog.WarnContext(ctx, "bot poller: ready rocket dispatch failed",
 				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
 		}
 	}
@@ -1204,14 +1238,14 @@ func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *co
 // submission bodies and dispatches them as SourceKindPRReviewBody events.
 // Pass nil to keep the pre-#137 behaviour.
 func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil, nil, nil)
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil, nil, nil, nil)
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
 // that also wires the Ready flip daemon dispatcher (#159), Backlog 🚀 reaction
-// dispatcher (#206), sysevent recorder, and #232 issue-close handler. Pass nil
-// to disable any of them.
-func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
+// dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
+// and #232 issue-close handler. Pass nil to disable any of them.
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1239,6 +1273,9 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 	}
 	if backlogRocketDispatcher != nil {
 		p.WithBacklogRocketDispatcher(backlogRocketDispatcher)
+	}
+	if readyRocketDispatcher != nil {
+		p.WithReadyRocketDispatcher(readyRocketDispatcher)
 	}
 	if closeHandler != nil {
 		p.WithIssueCloseHandler(closeHandler)

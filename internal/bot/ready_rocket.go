@@ -1,0 +1,118 @@
+package bot
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strings"
+
+	"symphony/internal/config"
+)
+
+// RocketReadyWarnedMarker is the HTML comment appended to an issue body when
+// the bot has already posted the "move to Backlog first" guide comment (#255).
+// Its presence prevents duplicate comments across poll ticks (idempotency guard).
+const RocketReadyWarnedMarker = "<!-- symphony:rocket-ready-warned -->"
+
+// rocketReadyWarnedRe matches RocketReadyWarnedMarker anywhere in the body.
+var rocketReadyWarnedRe = regexp.MustCompile(`<!-- symphony:rocket-ready-warned -->`)
+
+// HasRocketReadyWarnedMarker reports whether body already contains the
+// warned marker.
+func HasRocketReadyWarnedMarker(body string) bool {
+	return rocketReadyWarnedRe.MatchString(body)
+}
+
+// UpsertRocketReadyWarnedMarker appends the warned marker to body when absent.
+// Idempotent: returns body unchanged when the marker is already present.
+func UpsertRocketReadyWarnedMarker(body string) string {
+	if HasRocketReadyWarnedMarker(body) {
+		return body
+	}
+	if body == "" {
+		return RocketReadyWarnedMarker
+	}
+	trimmed := strings.TrimRight(body, "\n")
+	return trimmed + "\n\n" + RocketReadyWarnedMarker
+}
+
+// ReadyRocketDispatcher dispatches the 🚀 guide-comment path for a Ready item.
+type ReadyRocketDispatcher interface {
+	Dispatch(ctx context.Context, item Item) error
+}
+
+// ReadyRocketRunner implements ReadyRocketDispatcher. When a Ready item has a
+// 🚀 reaction from an allowed user, it posts a one-time guide comment asking
+// the user to move the issue back to Backlog before re-applying the reaction.
+// The comment is suppressed on subsequent ticks via RocketReadyWarnedMarker.
+type ReadyRocketRunner struct {
+	cfg    *config.Config
+	hc     *http.Client
+	poster CommentPoster
+}
+
+// NewReadyRocketRunner creates a ReadyRocketRunner.
+func NewReadyRocketRunner(cfg *config.Config, poster CommentPoster) *ReadyRocketRunner {
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	return &ReadyRocketRunner{
+		cfg:    cfg,
+		hc:     hc,
+		poster: poster,
+	}
+}
+
+// WithHTTPClient overrides the HTTP client (used by tests against httptest).
+func (r *ReadyRocketRunner) WithHTTPClient(hc *http.Client) *ReadyRocketRunner {
+	r.hc = hc
+	return r
+}
+
+// Dispatch implements ReadyRocketDispatcher.
+func (r *ReadyRocketRunner) Dispatch(ctx context.Context, item Item) error {
+	owner, repo, ok := splitNameWithOwner(item.Thread.NameWithOwner)
+	if !ok {
+		return fmt.Errorf("ready rocket: invalid NameWithOwner %q", item.Thread.NameWithOwner)
+	}
+
+	allowed := resolveAllowedAuthors(r.cfg.BotAllowedAuthors, owner)
+
+	reactions, err := FetchIssueReactions(ctx, r.hc, owner, repo, item.Thread.Number)
+	if err != nil {
+		return fmt.Errorf("ready rocket: fetch reactions: %w", err)
+	}
+	if !HasAllowedRocketReaction(reactions, allowed) {
+		return nil
+	}
+
+	body, err := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
+	if err != nil {
+		return fmt.Errorf("ready rocket: fetch body: %w", err)
+	}
+	if HasRocketReadyWarnedMarker(body) {
+		slog.DebugContext(ctx, "ready rocket: warned marker already present, skipping",
+			"item", item.ProjectItemID, "thread", item.Thread.String())
+		return nil
+	}
+
+	msg := "この issue は既に **Ready** 状態です。" +
+		"🚀 fast-path を使うには、一度 **Backlog** に戻してから 🚀 reaction を付け直してください。"
+	if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
+		return fmt.Errorf("ready rocket: post guide comment: %w", postErr)
+	}
+
+	newBody := UpsertRocketReadyWarnedMarker(body)
+	if err := PatchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number, newBody); err != nil {
+		slog.WarnContext(ctx, "ready rocket: patch body for warned marker failed — next tick may re-post comment",
+			"item", item.ProjectItemID, "thread", item.Thread.String(), "error", err)
+		return err
+	}
+
+	slog.InfoContext(ctx, "ready rocket: guide comment posted and warned marker added",
+		"item", item.ProjectItemID,
+		"thread", item.Thread.String(),
+		"event", "bot.ready_rocket.warned",
+	)
+	return nil
+}
