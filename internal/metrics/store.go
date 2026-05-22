@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 4
+const BinarySchemaVersion = 5
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -151,6 +151,7 @@ var metricsAlters = []string{
 	`ALTER TABLE metrics ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1`,
 	`ALTER TABLE metrics ADD COLUMN is_retry INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE metrics ADD COLUMN rate_limit_reset_at INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE metrics ADD COLUMN decision_count INTEGER NOT NULL DEFAULT 0`,
 }
 
 // botThreadsAlters migrates existing DBs that were created before columns
@@ -196,6 +197,7 @@ type Row struct {
 	Attempt          int
 	IsRetry          bool
 	RateLimitResetAt int64
+	DecisionCount    int
 }
 
 // Filter は集計クエリの絞り込み条件。
@@ -466,14 +468,14 @@ INSERT INTO metrics
     (item_id, issue_url, repo, issue_kind, model,
      input_tokens, output_tokens, cache_read, cache_write,
      duration_sec, exit_code, status, started_at, finished_at, worktree_path,
-     cause, attempt, is_retry, rate_limit_reset_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     cause, attempt, is_retry, rate_limit_reset_at, decision_count)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.db.ExecContext(ctx, q,
 		row.ItemID, row.IssueURL, row.Repo, row.IssueKind, row.Model,
 		row.InputTokens, row.OutputTokens, row.CacheRead, row.CacheWrite,
 		row.DurationSec, row.ExitCode, row.Status, row.StartedAt, row.FinishedAt,
 		row.WorktreePath,
-		row.Cause, row.Attempt, isRetryInt, row.RateLimitResetAt,
+		row.Cause, row.Attempt, isRetryInt, row.RateLimitResetAt, row.DecisionCount,
 	)
 	if err != nil {
 		return fmt.Errorf("insert metrics row: %w", err)

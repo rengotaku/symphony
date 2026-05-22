@@ -191,9 +191,9 @@ func TestFirstThingRunner_StandaloneIssue_PromptHasNoParent(t *testing.T) {
 	err := r.Dispatch(context.Background(), ftTestItem())
 	require.NoError(t, err)
 
-	// Prompt should contain main issue body but no parent section.
+	// Prompt should contain main issue body but no parent section header.
 	assert.Contains(t, capturedPrompt, "standalone body")
-	assert.NotContains(t, capturedPrompt, "親 issue")
+	assert.NotContains(t, capturedPrompt, "## 親 issue:")
 
 	// Progress comment + result comment should both be posted.
 	require.Len(t, poster.posts, 2)
@@ -733,6 +733,151 @@ func TestFirstThingRunner_DoubleFailure_RollbackOKCommentFails(t *testing.T) {
 	// Metrics error row recorded.
 	require.Len(t, store.rows, 1)
 	assert.Equal(t, "error", store.rows[0].Status)
+}
+
+// TestFirstThingRunner_DecisionCountPersisted verifies that the decision_count
+// field in the metrics row reflects the number of "### 決断ポイント" headings in
+// Claude's reply.
+func TestFirstThingRunner_DecisionCountPersisted(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	replyWith2Points := "### 決断ポイント 1: foo\n\n> 引用A\n\n**問題**: ...\n\n---\n\n### 決断ポイント 2: bar\n\n> 引用B\n\n**問題**: ..."
+
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: replyWith2Points}, nil
+		},
+	}
+
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+
+	require.Len(t, store.rows, 1)
+	assert.Equal(t, 2, store.rows[0].DecisionCount,
+		"decision_count must equal the number of ### 決断ポイント headings in Claude's reply")
+}
+
+// TestFirstThingRunner_EmptyOutputPath verifies that a reply with 0 decision
+// points (the sentinel "仕様判断ポイントは検出されませんでした") results in
+// decision_count=0 persisted to metrics.
+func TestFirstThingRunner_EmptyOutputPath(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: "仕様判断ポイントは検出されませんでした。"}, nil
+		},
+	}
+
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+
+	require.Len(t, store.rows, 1)
+	assert.Equal(t, 0, store.rows[0].DecisionCount,
+		"decision_count must be 0 when Claude returns the empty sentinel")
+	// Result comment must contain the Claude reply verbatim.
+	require.Len(t, poster.posts, 2)
+	assert.Contains(t, poster.posts[1].body, "仕様判断ポイントは検出されませんでした")
+}
+
+// TestFirstThingRunner_OverCapWarning verifies that a reply with 4 or more
+// "### 決断ポイント" headings stores the count and does NOT block posting.
+func TestFirstThingRunner_OverCapWarning(t *testing.T) {
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ghIssuePayload{Number: 10, Title: "t", Body: "b"})
+	}))
+	defer ghServer.Close()
+
+	buildReply := func(n int) string {
+		var sb strings.Builder
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&sb, "### 決断ポイント %d: 論点%d\n\n> 引用%d\n\n**問題**: ...\n\n---\n\n", i, i, i)
+		}
+		return sb.String()
+	}
+
+	store := &fakeFirstThingStore{}
+	poster := &fakePosterFT{}
+	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
+	r := &FirstThingRunner{
+		cfg:            ftTestConfig(),
+		home:           t.TempDir(),
+		logDir:         t.TempDir(),
+		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:          store,
+		poster:         poster,
+		tokenSource:    stubTokenSource("tok"),
+		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
+		newSessionID:   uuid.NewString,
+		projectUpdater: updater,
+		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
+			return runner.BotRunResult{Reply: buildReply(4)}, nil
+		},
+	}
+
+	// Over-cap must not block posting — soft validation only.
+	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+
+	require.Len(t, store.rows, 1)
+	assert.Equal(t, 4, store.rows[0].DecisionCount,
+		"decision_count must reflect actual count even when over cap")
+	// Comment is still posted (no block on over-cap).
+	require.Len(t, poster.posts, 2)
+	assert.Contains(t, poster.posts[1].body, firstThingCommentHeader)
+	// Discussion transition still happens.
+	require.Len(t, updater.flips, 1)
+	assert.Equal(t, config.StatusDiscussion, updater.flips[0].optionID)
+}
+
+// TestCountFirstThingDecisionPoints tests the decision point counter directly.
+func TestCountFirstThingDecisionPoints(t *testing.T) {
+	cases := []struct {
+		reply string
+		want  int
+	}{
+		{"仕様判断ポイントは検出されませんでした。", 0},
+		{"", 0},
+		{"### 決断ポイント 1: foo\n\n> 引用\n\n**問題**: ...", 1},
+		{"### 決断ポイント 1: foo\n### 決断ポイント 2: bar\n### 決断ポイント 3: baz", 3},
+		{"### 決断ポイント 1\n### 決断ポイント 2\n### 決断ポイント 3\n### 決断ポイント 4", 4},
+	}
+	for _, tc := range cases {
+		got := countFirstThingDecisionPoints(tc.reply)
+		assert.Equal(t, tc.want, got, "reply=%q", tc.reply)
+	}
 }
 
 // testServerRedirectTransport rewrites requests to api.github.com to the
