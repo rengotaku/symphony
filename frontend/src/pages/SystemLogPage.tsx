@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -11,17 +12,19 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { listSysEvents } from "@/api";
-import { formatRelativeTime } from "@/lib/format";
+import { formatAbsoluteTime, formatRelativeTime } from "@/lib/format";
 import type { SysEventsListResponse } from "@/schemas";
 
-const QUERY_KEY = ["sys-events"];
 const PAGE_LIMIT = 200;
 
 export function SystemLogPage() {
+  const [offset, setOffset] = useState(0);
+
   const query = useQuery<SysEventsListResponse>({
-    queryKey: QUERY_KEY,
-    queryFn: () => listSysEvents({ limit: PAGE_LIMIT }),
-    refetchInterval: 15_000,
+    queryKey: ["sys-events", { limit: PAGE_LIMIT, offset }],
+    queryFn: () => listSysEvents({ limit: PAGE_LIMIT, offset }),
+    placeholderData: (previous) => previous,
+    refetchInterval: offset === 0 ? 15_000 : false,
   });
 
   return (
@@ -63,14 +66,35 @@ export function SystemLogPage() {
         </p>
       ) : (
         <>
-          <p className="text-xs text-muted-foreground">
-            全 {query.data.total} 件中 {query.data.data.length} 件を表示
-          </p>
+          <div className="flex items-center justify-between">
+            <p className="text-xs text-muted-foreground">
+              全 {query.data.total} 件中 {offset + 1}〜{offset + query.data.data.length}{" "}
+              件を表示
+            </p>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={offset === 0}
+                onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_LIMIT))}
+              >
+                Prev
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={offset + query.data.data.length >= query.data.total}
+                onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
           <div className="overflow-x-auto rounded-md border">
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-36">時刻</TableHead>
+                  <TableHead className="w-56">時刻</TableHead>
                   <TableHead>Op</TableHead>
                   <TableHead className="w-24">Phase</TableHead>
                   <TableHead className="w-20">Scope</TableHead>
@@ -87,7 +111,7 @@ export function SystemLogPage() {
                     className={row.level === "ERROR" ? "bg-destructive/5" : ""}
                   >
                     <TableCell className="font-mono text-xs">
-                      <div>{formatRelativeTime(row.ts)}</div>
+                      {`${formatAbsoluteTime(row.ts)} (${formatRelativeTime(row.ts)})`}
                     </TableCell>
                     <TableCell className="font-mono text-xs">{row.op}</TableCell>
                     <TableCell className="font-mono text-xs">{row.phase}</TableCell>
