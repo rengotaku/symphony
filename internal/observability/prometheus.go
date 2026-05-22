@@ -63,7 +63,7 @@ func NewPrometheusRecorderWith(reg prometheus.Registerer) *PrometheusRecorder {
 
 		restart: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "symphony_pool_restart_total",
-			Help: "Number of pool restarts (destroy + planned replacement). reason=token_threshold|mode_switch|health_check_failure|status_transition.",
+			Help: "Number of pool restarts (destroy + planned replacement). reason=token_threshold|mode_switch|health_check_failure.",
 		}, []string{"repo", "phase", "reason"}),
 
 		breaker: prometheus.NewCounterVec(prometheus.CounterOpts{

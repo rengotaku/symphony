@@ -24,13 +24,14 @@ type MetricsRecorder interface {
 	OnPoolDestroyed(key Key, reason string)
 
 	// OnPoolRestart fires when a destroy is part of a deliberate
-	// replacement (mode-switch, process-died, status transition,
-	// max-process-age token-budget bound). Distinct from OnPoolDestroyed
-	// because not every destroy is operationally interesting as a
-	// "restart" — idle eviction and LRU are not.
+	// replacement (mode-switch, process-died, max-process-age
+	// token-budget bound). Distinct from OnPoolDestroyed because not
+	// every destroy is operationally interesting as a "restart" — idle
+	// eviction, LRU, and issue-close are not (they have no planned
+	// replacement).
 	//
 	// reason ∈ {"mode_switch", "health_check_failure",
-	// "status_transition", "token_threshold"}.
+	// "token_threshold"}.
 	OnPoolRestart(key Key, reason string)
 
 	// OnPoolHit fires when DispatchWithFallback served the turn from the
