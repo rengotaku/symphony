@@ -62,6 +62,14 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 			wantContain: "Ready",
 		},
 		{
+			cause:       "tasks_marker_missing",
+			wantContain: "🚀",
+		},
+		{
+			cause:       "tasks_marker_missing",
+			wantContain: "Backlog",
+		},
+		{
 			cause:       "empty_issue_body",
 			wantContain: "🚀",
 			wantAbsent:  "自動で再走",

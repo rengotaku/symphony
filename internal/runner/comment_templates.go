@@ -79,7 +79,9 @@ func mentionRetryGuidance(cause string) string {
 	case "worktree", "worktree_ensure_clone":
 		return fmt.Sprintf("worktree セットアップ失敗。`%s` で再走できます。git-crypt 等の host 側準備をご確認ください。", MentionRetry)
 	case "tasks_marker_missing":
-		return "Tasks コメントがまだありません。`@symphony:opus tasks` で Tasks を生成してから、status を `Ready` に戻してください。"
+		return "Tasks コメントがまだありません。\n\n" +
+			"- Tasks を経て実装する場合: `@symphony:opus tasks` で Tasks を生成してから、status を `Ready` に戻してください。\n" +
+			"- Tasks を使わず直接実装する場合: **Backlog** に戻して issue 本文に 🚀 reaction を付けてください（🚀 fast-path）。"
 	case "empty_issue_body":
 		return "🚀 fast path で起動しましたが Issue 本文が空です。本文に実装内容を記載してから、再度 🚀 を付与してください。"
 	default:
