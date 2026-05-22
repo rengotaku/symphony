@@ -53,7 +53,8 @@ var firstThingPromptTemplate string
 func BuildFirstThingPrompt(in FirstThingInput) string {
 	var b strings.Builder
 
-	b.WriteString("このissueの実装に着手する前に、**人が決断しなければ実装を進められない仕様レベルの選択肢**を列挙してください。\n")
+	b.WriteString("**多くの well-defined な issue では 0 件が正しい出力です。無理に絞り出さないでください。**\n")
+	b.WriteString("issue 本文内の **仕様の穴**（未確定 marker / 曖昧表現 / 自己矛盾 / 親 issue との衝突 / 完了済み兄弟との対立 / 未言及の外部影響）のみを検出してください。\n")
 	if len(in.DoneSiblings) > 0 {
 		b.WriteString("完了済み兄弟 sub-issue がある場合、それらの DoD / 「やってはいけないこと」と本 issue のスコープがずれていないかも確認してください。\n")
 	}

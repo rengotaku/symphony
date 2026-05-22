@@ -364,6 +364,23 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		return r.rollbackToBacklog(ctx, item, leakErr)
 	}
 
+	// Count decision points and emit observability events.
+	decisionCount := countFirstThingDecisionPoints(res.Reply)
+	switch {
+	case decisionCount == 0:
+		slog.InfoContext(ctx, "first thing: 0 decision points — spec is complete",
+			"item", item.ProjectItemID, "decision_count", 0, "event", "bot.first_thing.empty")
+		r.events.Record(ctx, item.Thread, "bot.first_thing.empty", WithEventActor("bot"))
+	case decisionCount <= 3:
+		slog.InfoContext(ctx, "first thing: decision points within cap",
+			"item", item.ProjectItemID, "decision_count", decisionCount, "event", "bot.first_thing.normal")
+		r.events.Record(ctx, item.Thread, "bot.first_thing.normal", WithEventActor("bot"))
+	default:
+		slog.WarnContext(ctx, "first thing: decision points exceed cap of 3",
+			"item", item.ProjectItemID, "decision_count", decisionCount, "event", "bot.first_thing.over_cap")
+		r.events.Record(ctx, item.Thread, "bot.first_thing.over_cap", WithEventActor("bot"))
+	}
+
 	var commentBody string
 	if res.Reply == "" {
 		commentBody = fmt.Sprintf("%s (model: %s, attempt: 1)\n\n仕様判断ポイントは検出されませんでした。",
@@ -377,38 +394,40 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		slog.WarnContext(ctx, "first thing: comment post failed",
 			"item", item.ProjectItemID, "error", postErr)
 		_ = r.store.Insert(ctx, metrics.Row{
-			ItemID:       item.ProjectItemID,
-			IssueURL:     issueURL,
-			Repo:         item.Thread.NameWithOwner,
-			IssueKind:    firstThingKind,
-			Model:        resolvedModel,
-			InputTokens:  res.InputTokens,
-			OutputTokens: res.OutputTokens,
-			DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
-			ExitCode:     res.ExitCode,
-			Status:       "error",
-			StartedAt:    startedAt.Format(time.RFC3339),
-			FinishedAt:   finishedAt.Format(time.RFC3339),
-			Attempt:      1,
+			ItemID:        item.ProjectItemID,
+			IssueURL:      issueURL,
+			Repo:          item.Thread.NameWithOwner,
+			IssueKind:     firstThingKind,
+			Model:         resolvedModel,
+			InputTokens:   res.InputTokens,
+			OutputTokens:  res.OutputTokens,
+			DurationSec:   int64(finishedAt.Sub(startedAt).Seconds()),
+			ExitCode:      res.ExitCode,
+			Status:        "error",
+			StartedAt:     startedAt.Format(time.RFC3339),
+			FinishedAt:    finishedAt.Format(time.RFC3339),
+			Attempt:       1,
+			DecisionCount: decisionCount,
 		})
 		return r.rollbackToBacklog(ctx, item, postErr)
 	}
 
 	// Full success: insert success row (cap is set here), then transition to Discussion.
 	_ = r.store.Insert(ctx, metrics.Row{
-		ItemID:       item.ProjectItemID,
-		IssueURL:     issueURL,
-		Repo:         item.Thread.NameWithOwner,
-		IssueKind:    firstThingKind,
-		Model:        resolvedModel,
-		InputTokens:  res.InputTokens,
-		OutputTokens: res.OutputTokens,
-		DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
-		ExitCode:     res.ExitCode,
-		Status:       "success",
-		StartedAt:    startedAt.Format(time.RFC3339),
-		FinishedAt:   finishedAt.Format(time.RFC3339),
-		Attempt:      1,
+		ItemID:        item.ProjectItemID,
+		IssueURL:      issueURL,
+		Repo:          item.Thread.NameWithOwner,
+		IssueKind:     firstThingKind,
+		Model:         resolvedModel,
+		InputTokens:   res.InputTokens,
+		OutputTokens:  res.OutputTokens,
+		DurationSec:   int64(finishedAt.Sub(startedAt).Seconds()),
+		ExitCode:      res.ExitCode,
+		Status:        "success",
+		StartedAt:     startedAt.Format(time.RFC3339),
+		FinishedAt:    finishedAt.Format(time.RFC3339),
+		Attempt:       1,
+		DecisionCount: decisionCount,
 	})
 
 	slog.InfoContext(ctx, "first thing: verification complete",
@@ -574,6 +593,13 @@ func parseGHIssueURL(u string) (number int, owner, repo string, err error) {
 		return 0, "", "", fmt.Errorf("issue number in URL %q: %w", u, parseErr)
 	}
 	return n, parts[0], parts[1], nil
+}
+
+// countFirstThingDecisionPoints counts the number of "### 決断ポイント" headings in
+// a First thing reply. Used to classify the reply as empty / normal / over_cap and
+// to persist decision_count in the metrics table.
+func countFirstThingDecisionPoints(reply string) int {
+	return strings.Count(reply, "### 決断ポイント")
 }
 
 // classicTokenTransport injects the GitHub classic token as Bearer authorization.
