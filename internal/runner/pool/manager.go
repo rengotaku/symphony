@@ -55,6 +55,11 @@ type ManagerConfig struct {
 	// (#73) demanding ≥10m, 50m is the natural safety margin.
 	// Mapped from SYMPHONY_POOL_MAX_PROCESS_AGE_MIN.
 	MaxProcessAge time.Duration
+
+	// Metrics is the observability sink for pool lifecycle and dispatch
+	// events. Nil is allowed and degrades to NoopMetricsRecorder so unit
+	// tests that don't care about metrics stay simple.
+	Metrics MetricsRecorder
 }
 
 // ErrPoolManagerClosed is returned by Enqueue / GetOrWarm once Close has been
@@ -96,6 +101,9 @@ type Manager struct {
 func NewManager(cfg ManagerConfig, spawner Spawner) *Manager {
 	if cfg.IdleSweepInterval <= 0 {
 		cfg.IdleSweepInterval = 30 * time.Second
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = NoopMetricsRecorder{}
 	}
 	m := &Manager{
 		cfg:         cfg,
@@ -163,6 +171,8 @@ func (m *Manager) getOrWarm(ctx context.Context, key Key) (*pool, error) {
 		delete(m.pools, key)
 		m.mu.Unlock()
 		_ = p.destroy(ctx, "process died before reuse")
+		m.cfg.Metrics.OnPoolDestroyed(key, "process died before reuse")
+		m.cfg.Metrics.OnPoolRestart(key, "health_check_failure")
 		// fall through to spawn below
 		m.mu.Lock()
 	}
@@ -177,6 +187,7 @@ func (m *Manager) getOrWarm(ctx context.Context, key Key) (*pool, error) {
 			slog.Info("pool: LRU evicting to make room",
 				"victim", victimKey, "incoming", key)
 			_ = victim.destroy(ctx, "lru-evict")
+			m.cfg.Metrics.OnPoolDestroyed(victimKey, "lru-evict")
 			m.mu.Lock()
 		}
 	}
@@ -216,6 +227,7 @@ func (m *Manager) getOrWarm(ctx context.Context, key Key) (*pool, error) {
 	p := newPool(key, proc, m.cfg.QueueCap, m.cfg.DrainTimeout, m.cfg.ShutdownGrace)
 	m.pools[key] = p
 	slog.Info("pool: warmed", "key", key, "size_after", len(m.pools))
+	m.cfg.Metrics.OnPoolWarmed(key)
 	return p, nil
 }
 
@@ -230,7 +242,29 @@ func (m *Manager) Destroy(ctx context.Context, key Key, reason string) CloseRepo
 	}
 	delete(m.pools, key)
 	m.mu.Unlock()
-	return p.destroy(ctx, reason)
+	report := p.destroy(ctx, reason)
+	m.cfg.Metrics.OnPoolDestroyed(key, reason)
+	if restart := destroyReasonToRestart(reason); restart != "" {
+		m.cfg.Metrics.OnPoolRestart(key, restart)
+	}
+	return report
+}
+
+// destroyReasonToRestart maps internal destroy reasons onto the four
+// restart-counter buckets enumerated in #223. Reasons that are pure
+// reclamation (idle-timeout, lru-evict, manager-close, issue-close) return
+// "" so they don't show up as restarts; the gauge decrement is enough.
+func destroyReasonToRestart(reason string) string {
+	switch reason {
+	case "mode-switch":
+		return "mode_switch"
+	case "max-process-age":
+		return "token_threshold"
+	case "process died before reuse", "async-warm-replace":
+		return "health_check_failure"
+	default:
+		return ""
+	}
 }
 
 // DestroyAllForIssue tears down both the qa and review pools for a given
@@ -257,6 +291,8 @@ func (m *Manager) DestroyAllForIssue(ctx context.Context, owner, repo string, is
 		slog.Info("pool: destroying for issue close",
 			"key", victimKeys[i], "reason", reason)
 		reports = append(reports, p.destroy(ctx, reason))
+		m.cfg.Metrics.OnPoolDestroyed(victimKeys[i], reason)
+		m.cfg.Metrics.OnPoolRestart(victimKeys[i], "status_transition")
 	}
 	return reports
 }
@@ -287,6 +323,7 @@ func (m *Manager) Close(ctx context.Context) []CloseReport {
 		slog.Info("pool: closing manager, destroying pool",
 			"key", keys[i])
 		reports = append(reports, p.destroy(ctx, "manager-close"))
+		m.cfg.Metrics.OnPoolDestroyed(keys[i], "manager-close")
 	}
 	return reports
 }
@@ -390,5 +427,9 @@ func (m *Manager) sweep(now time.Time) {
 			"key", v.key, "reason", v.reason,
 			"idle_timeout", m.cfg.IdleTimeout, "max_process_age", m.cfg.MaxProcessAge)
 		v.pool.destroy(ctx, v.reason)
+		m.cfg.Metrics.OnPoolDestroyed(v.key, v.reason)
+		if restart := destroyReasonToRestart(v.reason); restart != "" {
+			m.cfg.Metrics.OnPoolRestart(v.key, restart)
+		}
 	}
 }

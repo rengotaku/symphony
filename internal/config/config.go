@@ -164,9 +164,19 @@ type Config struct {
 	// top-level `workspace.dir` key in `~/.config/symphony/config.toml`.
 	// Empty means "fall back to $HOME/Workspace at runtime".
 	WorkspaceDir string `env:"SYMPHONY_WORKSPACE_DIR"`
-	Runner       RunnerConfig
-	Sandbox      SandboxConfig
-	GithubApp    GithubAppConfig
+	// MetricsAddr is the bind address (host:port) for the daemon-local
+	// Prometheus scrape endpoint (#223). The daemon owns this listener
+	// because the pool's MetricsRecorder registers against the
+	// in-process DefaultRegisterer — the `symphony web` process runs
+	// separately and would expose an empty `/metrics`. Empty disables
+	// the listener entirely (the recorder still ticks counters in
+	// memory; just no scrape endpoint is opened). Default
+	// 127.0.0.1:7118 is loopback-only to mirror #6's localhost-only
+	// posture for the web UI.
+	MetricsAddr string `env:"SYMPHONY_METRICS_ADDR,default=127.0.0.1:7118"`
+	Runner      RunnerConfig
+	Sandbox     SandboxConfig
+	GithubApp   GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -411,6 +421,9 @@ type tomlFile struct {
 	Workspace struct {
 		Dir string `toml:"dir"`
 	} `toml:"workspace"`
+	Metrics struct {
+		Addr string `toml:"addr"`
+	} `toml:"metrics"`
 }
 
 // DefaultBotModels returns the built-in alias → full Claude model ID map
@@ -545,6 +558,7 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
 	applyTomlDuration("SYMPHONY_BOT_TIMEOUT", tf.Bot.Timeout, &cfg.BotTimeout)
 	applyTomlString("SYMPHONY_WORKSPACE_DIR", tf.Workspace.Dir, &cfg.WorkspaceDir)
+	applyTomlString("SYMPHONY_METRICS_ADDR", tf.Metrics.Addr, &cfg.MetricsAddr)
 
 	return &cfg, nil
 }

@@ -69,3 +69,41 @@ func TestBuildPollerForDaemon_RetryConfigFlowsThrough(t *testing.T) {
 
 	assert.True(t, poller.SchedulerEnabled())
 }
+
+// TestValidateLoopbackAddr_AcceptsLoopback covers the addrs the daemon's
+// /metrics listener must accept. The helper is the same shape as
+// internal/web.validateAddr but enforced from the daemon side because the
+// metrics listener lives in cmd/daemon.go (#223).
+func TestValidateLoopbackAddr_AcceptsLoopback(t *testing.T) {
+	for _, addr := range []string{
+		"127.0.0.1:7118",
+		"localhost:7118",
+		"[::1]:7118",
+	} {
+		t.Run(addr, func(t *testing.T) {
+			assert.NoError(t, validateLoopbackAddr(addr))
+		})
+	}
+}
+
+// TestValidateLoopbackAddr_RejectsNonLoopback covers the addrs the daemon
+// must refuse. 0.0.0.0 and external IPs would expose the scrape endpoint
+// off-host — the dashboard's hit-rate panel exposes how often the bot is
+// active, which is operationally sensitive and must stay localhost-only
+// (mirrors #6's posture for the web UI).
+func TestValidateLoopbackAddr_RejectsNonLoopback(t *testing.T) {
+	cases := []struct {
+		name, addr string
+	}{
+		{"all-interfaces v4", "0.0.0.0:7118"},
+		{"empty host", ":7118"},
+		{"external v4", "10.0.0.1:7118"},
+		{"garbage host", "not-a-host:7118"},
+		{"no port", "127.0.0.1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Error(t, validateLoopbackAddr(c.addr))
+		})
+	}
+}

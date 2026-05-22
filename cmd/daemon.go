@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/daemonsock"
 	"symphony/internal/metrics"
+	"symphony/internal/observability"
 	"symphony/internal/projects"
 	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
@@ -168,6 +171,15 @@ func daemonCmd() *cobra.Command {
 				slog.WarnContext(ctx, "token socket disabled", "err", err)
 			}
 
+			// #223: Prometheus scrape endpoint hosted by the daemon
+			// itself. `symphony web` runs in a different process and its
+			// DefaultRegisterer is empty — the pool layer registers
+			// against the daemon's in-process registry, so /metrics has
+			// to be served from here. Best-effort: a bind failure logs
+			// and continues so an `address already in use` does not
+			// take down the poller.
+			metricsDone := startMetricsListener(ctx, cmd, cfg.MetricsAddr)
+
 			// #154 Layer 0: snapshot every <workspace>/<repo> every 5 min
 			// to a JSONL so a future "when did this worktree go orphan?"
 			// query can be answered without inotify/fanotify/auditd. The
@@ -185,6 +197,9 @@ func daemonCmd() *cobra.Command {
 			}
 			if snapshotDone != nil {
 				<-snapshotDone
+			}
+			if metricsDone != nil {
+				<-metricsDone
 			}
 			return runErr
 		},
@@ -237,6 +252,91 @@ func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.Installat
 	}()
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony token socket listening at %s\n", sockPath)
 	return done, nil
+}
+
+// startMetricsListener stands up the daemon-local Prometheus scrape
+// endpoint on addr. The listener is in-process with the pool's
+// PrometheusRecorder so a scrape returns the live counters; mounting
+// /metrics on `symphony web` (a separate process) would expose an empty
+// DefaultRegisterer. Bind addr is restricted to loopback to mirror #6's
+// localhost-only posture for the web UI.
+//
+// Returns a channel that closes once the goroutine exits (ctx
+// cancellation triggers graceful shutdown). On configuration error
+// (invalid / non-loopback addr) the helper logs WARN and returns nil so
+// the daemon's shutdown sequence does not block on a never-closing
+// channel — the recorder still ticks counters in memory; only the
+// scrape surface is missing.
+//
+// Empty addr disables the listener entirely; this is the explicit
+// opt-out for deployments that scrape via a sidecar or do not want the
+// extra listening socket.
+func startMetricsListener(ctx context.Context, cmd *cobra.Command, addr string) <-chan struct{} {
+	if strings.TrimSpace(addr) == "" {
+		slog.InfoContext(ctx, "metrics listener disabled (SYMPHONY_METRICS_ADDR is empty)")
+		return nil
+	}
+	if err := validateLoopbackAddr(addr); err != nil {
+		slog.WarnContext(ctx, "metrics listener disabled", "addr", addr, "err", err)
+		return nil
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", observability.MetricsHandler())
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		slog.WarnContext(ctx, "metrics listener bind failed", "addr", addr, "err", err)
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveErr := srv.Serve(ln)
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			slog.WarnContext(ctx, "metrics listener ended with error", "err", serveErr)
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony metrics listening at http://%s/metrics\n", addr)
+	return done
+}
+
+// validateLoopbackAddr rejects non-loopback bind targets. Mirrors
+// internal/web.validateAddr — duplicated rather than shared because the
+// web package owns the web-specific error wording and importing it from
+// cmd just for this helper would re-introduce the cycle pressure we
+// avoided by keeping observability separate from web.
+func validateLoopbackAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid addr %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("addr %q binds all interfaces; bind to 127.0.0.1 or localhost", addr)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("addr host %q is not a valid IP or 'localhost'", host)
+	}
+	if !ip.IsLoopback() {
+		return fmt.Errorf("addr host %q is not a loopback address", host)
+	}
+	return nil
 }
 
 // firstThingProjectUpdater adapts *projects.Client to implement
@@ -396,6 +496,7 @@ func startPoolManagerIfEnabled(
 	home string,
 	worktreeMgr *bot.WorktreeManager,
 	tokenSource bot.InstallationTokenSource,
+	metricsRecorder pool.MetricsRecorder,
 ) (*pool.Manager, *pool.Breaker, func(), error) {
 	if !daemonCfg.Runner.PoolEnabled {
 		return nil, nil, func() {}, nil
@@ -439,6 +540,7 @@ func startPoolManagerIfEnabled(
 		ShutdownGrace:     time.Duration(daemonCfg.Runner.PoolShutdownGraceSec) * time.Second,
 		MaxProcessAge:     time.Duration(daemonCfg.Runner.PoolMaxProcessAgeMin) * time.Minute,
 		IdleSweepInterval: 30 * time.Second,
+		Metrics:           metricsRecorder,
 	}
 	mgr := pool.NewManager(mgrCfg, spawner)
 	breaker := pool.NewBreaker(pool.BreakerConfig{
@@ -547,11 +649,20 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	tasksCommandRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
 
+	// #223: Prometheus recorder shared between the pool layer (warm /
+	// destroy / restart / hit / miss / breaker events) and the
+	// dispatcher (mention latency / turn duration / token usage). The
+	// /metrics scrape endpoint mounted on the existing Gin server
+	// surfaces all series. Registered against the default registry so
+	// the web server's promhttp.Handler() picks them up without further
+	// wiring.
+	poolMetrics := observability.NewPrometheusRecorder()
+
 	// #231: pool.Manager DI. Returns nil when SYMPHONY_POOL_ENABLED=false;
 	// the dispatcher then keeps every mention on the legacy on-demand
 	// RunBot flow. The shutdown closure is invoked after the poller
 	// returns so in-flight turns can drain.
-	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource)
+	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource, poolMetrics)
 	if err != nil {
 		return nil, err
 	}
@@ -582,6 +693,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// reads this flag once at construction; production wires it
 		// from SYMPHONY_POOL_RESTART_ON_MODE_SWITCH / config.toml.
 		PoolRestartOnModeSwitch: cfg.Runner.PoolRestartOnModeSwitch,
+		// #223: same recorder threaded into pool.ManagerConfig.Metrics
+		// so the dispatcher and the pool emit into one registry.
+		PoolMetrics: poolMetrics,
 	}
 	if poolMgr != nil {
 		deps.Pool = poolMgr

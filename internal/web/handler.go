@@ -17,6 +17,13 @@ import (
 // + /api/sys-events endpoints, and an SPA fallback that delegates unmatched
 // routes to the embedded static handler.
 //
+// The Prometheus /metrics scrape endpoint deliberately does NOT live here:
+// `symphony web` and `symphony daemon` run as separate processes, so a
+// /metrics mounted on the web server would expose an empty registry while
+// the daemon's PrometheusRecorder ticks counters into its own
+// in-process DefaultRegisterer. The daemon hosts its own metrics
+// listener (cmd/daemon.go startMetricsListener) on SYMPHONY_METRICS_ADDR.
+//
 // Any API struct may be nil for tests that only exercise a subset of the
 // surface; production code passes populated structs from Run.
 func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI) http.Handler {
