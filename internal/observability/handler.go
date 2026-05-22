@@ -1,21 +1,16 @@
 package observability
 
 import (
-	"github.com/gin-gonic/gin"
+	"net/http"
+
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// MetricsHandler returns a Gin handler that serves the Prometheus scrape
-// endpoint backed by the default registry. Mount via:
-//
-//	r.GET("/metrics", observability.MetricsHandler())
-//
-// Symphony's existing Gin server (internal/web) is the natural host — it
-// already serves the dashboard JSON API on the same port, and Prometheus
-// can scrape both without an additional listener.
-func MetricsHandler() gin.HandlerFunc {
-	h := promhttp.Handler()
-	return func(c *gin.Context) {
-		h.ServeHTTP(c.Writer, c.Request)
-	}
+// MetricsHandler returns an http.Handler that serves the Prometheus
+// scrape exposition for the default registry. Mounted by the daemon
+// (cmd/daemon.go startMetricsListener) on its own loopback port — the
+// pool's PrometheusRecorder lives in the daemon process, so the
+// `symphony web` process cannot serve a meaningful /metrics for it.
+func MetricsHandler() http.Handler {
+	return promhttp.Handler()
 }

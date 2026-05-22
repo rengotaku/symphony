@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -169,6 +171,15 @@ func daemonCmd() *cobra.Command {
 				slog.WarnContext(ctx, "token socket disabled", "err", err)
 			}
 
+			// #223: Prometheus scrape endpoint hosted by the daemon
+			// itself. `symphony web` runs in a different process and its
+			// DefaultRegisterer is empty — the pool layer registers
+			// against the daemon's in-process registry, so /metrics has
+			// to be served from here. Best-effort: a bind failure logs
+			// and continues so an `address already in use` does not
+			// take down the poller.
+			metricsDone := startMetricsListener(ctx, cmd, cfg.MetricsAddr)
+
 			// #154 Layer 0: snapshot every <workspace>/<repo> every 5 min
 			// to a JSONL so a future "when did this worktree go orphan?"
 			// query can be answered without inotify/fanotify/auditd. The
@@ -186,6 +197,9 @@ func daemonCmd() *cobra.Command {
 			}
 			if snapshotDone != nil {
 				<-snapshotDone
+			}
+			if metricsDone != nil {
+				<-metricsDone
 			}
 			return runErr
 		},
@@ -238,6 +252,91 @@ func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.Installat
 	}()
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony token socket listening at %s\n", sockPath)
 	return done, nil
+}
+
+// startMetricsListener stands up the daemon-local Prometheus scrape
+// endpoint on addr. The listener is in-process with the pool's
+// PrometheusRecorder so a scrape returns the live counters; mounting
+// /metrics on `symphony web` (a separate process) would expose an empty
+// DefaultRegisterer. Bind addr is restricted to loopback to mirror #6's
+// localhost-only posture for the web UI.
+//
+// Returns a channel that closes once the goroutine exits (ctx
+// cancellation triggers graceful shutdown). On configuration error
+// (invalid / non-loopback addr) the helper logs WARN and returns nil so
+// the daemon's shutdown sequence does not block on a never-closing
+// channel — the recorder still ticks counters in memory; only the
+// scrape surface is missing.
+//
+// Empty addr disables the listener entirely; this is the explicit
+// opt-out for deployments that scrape via a sidecar or do not want the
+// extra listening socket.
+func startMetricsListener(ctx context.Context, cmd *cobra.Command, addr string) <-chan struct{} {
+	if strings.TrimSpace(addr) == "" {
+		slog.InfoContext(ctx, "metrics listener disabled (SYMPHONY_METRICS_ADDR is empty)")
+		return nil
+	}
+	if err := validateLoopbackAddr(addr); err != nil {
+		slog.WarnContext(ctx, "metrics listener disabled", "addr", addr, "err", err)
+		return nil
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", observability.MetricsHandler())
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		slog.WarnContext(ctx, "metrics listener bind failed", "addr", addr, "err", err)
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveErr := srv.Serve(ln)
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			slog.WarnContext(ctx, "metrics listener ended with error", "err", serveErr)
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony metrics listening at http://%s/metrics\n", addr)
+	return done
+}
+
+// validateLoopbackAddr rejects non-loopback bind targets. Mirrors
+// internal/web.validateAddr — duplicated rather than shared because the
+// web package owns the web-specific error wording and importing it from
+// cmd just for this helper would re-introduce the cycle pressure we
+// avoided by keeping observability separate from web.
+func validateLoopbackAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid addr %q: %w", addr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("addr %q binds all interfaces; bind to 127.0.0.1 or localhost", addr)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("addr host %q is not a valid IP or 'localhost'", host)
+	}
+	if !ip.IsLoopback() {
+		return fmt.Errorf("addr host %q is not a loopback address", host)
+	}
+	return nil
 }
 
 // firstThingProjectUpdater adapts *projects.Client to implement

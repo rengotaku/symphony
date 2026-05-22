@@ -6,16 +6,25 @@ slice [#223](https://github.com/rengotaku/symphony/issues/223)).
 
 ## `/metrics` endpoint
 
-The Symphony daemon's existing web server (default `127.0.0.1:7117`,
-configurable via `SYMPHONY_WEB_ADDR`) exposes a Prometheus scrape endpoint
-at `/metrics`. It is mounted by `internal/web/handler.go` and served by
-`internal/observability/handler.go` (a thin wrapper around
-`promhttp.Handler()`).
+The `symphony daemon` process hosts a dedicated Prometheus scrape
+endpoint on `127.0.0.1:7118/metrics` (configurable via
+`SYMPHONY_METRICS_ADDR` or the `[metrics] addr` key in
+`~/.config/symphony/config.toml`). It is **not** the same listener as the
+`symphony web` UI on `:7117` — pool metrics are registered in the
+daemon's in-process `prometheus.DefaultRegisterer`, and the web process
+runs separately with an empty registry. The daemon owns the scrape
+surface so a scrape sees live counters.
+
+The listener is loopback-only (`127.0.0.1`, `localhost`, or `::1`).
+Non-loopback binds are rejected at daemon startup to mirror #6's
+localhost-only posture for the web UI. Empty `SYMPHONY_METRICS_ADDR`
+disables the listener entirely (the recorder still ticks counters in
+memory; only the scrape surface is missing).
 
 Quick smoke check:
 
 ```sh
-curl -s http://127.0.0.1:7117/metrics | grep '^symphony_pool_'
+curl -s http://127.0.0.1:7118/metrics | grep '^symphony_pool_'
 ```
 
 You should see series for `symphony_pool_hit_total`,
@@ -66,12 +75,13 @@ Minimal `prometheus.yml` snippet for a local daemon:
 scrape_configs:
   - job_name: symphony
     static_configs:
-      - targets: ['127.0.0.1:7117']
+      - targets: ['127.0.0.1:7118']  # SYMPHONY_METRICS_ADDR
 ```
 
-If you front the daemon with a reverse proxy, point Prometheus at that
-host:port instead. The `/metrics` path is the Prometheus exposition
-default and is not configurable.
+Override `SYMPHONY_METRICS_ADDR` if you've moved the listener (for
+example `127.0.0.1:9100` to align with a node_exporter convention) and
+update both `prometheus.yml` and the Grafana datasource. The `/metrics`
+path is the Prometheus exposition default and is not configurable.
 
 ## Grafana dashboard import
 

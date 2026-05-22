@@ -10,14 +10,19 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-
-	"symphony/internal/observability"
 )
 
 // Routes builds the HTTP handler stack: logger / recovery middleware, the
 // /healthz health endpoint, the /api/metrics* + /api/runs* + /api/worktrees*
 // + /api/sys-events endpoints, and an SPA fallback that delegates unmatched
 // routes to the embedded static handler.
+//
+// The Prometheus /metrics scrape endpoint deliberately does NOT live here:
+// `symphony web` and `symphony daemon` run as separate processes, so a
+// /metrics mounted on the web server would expose an empty registry while
+// the daemon's PrometheusRecorder ticks counters into its own
+// in-process DefaultRegisterer. The daemon hosts its own metrics
+// listener (cmd/daemon.go startMetricsListener) on SYMPHONY_METRICS_ADDR.
 //
 // Any API struct may be nil for tests that only exercise a subset of the
 // surface; production code passes populated structs from Run.
@@ -26,13 +31,6 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 	r.Use(gin.Logger(), gin.Recovery())
 
 	r.GET("/healthz", healthz)
-
-	// #223: Prometheus scrape endpoint. Backed by the default registry so
-	// any package that registers a collector via prometheus.DefaultRegisterer
-	// — the daemon's observability.NewPrometheusRecorder() does — shows up
-	// here without further wiring. localhost-only because the bind addr is
-	// already restricted to loopback (validateAddr).
-	r.GET("/metrics", observability.MetricsHandler())
 
 	if metricsAPI != nil {
 		metricsAPI.register(r)
