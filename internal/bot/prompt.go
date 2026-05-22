@@ -29,11 +29,11 @@ type IssueContext struct {
 }
 
 // BuildPrompt renders the per-turn instruction piped to `claude -p` over
-// stdin. Output shape (Japanese is the team's working language for bot
-// directives; the role file tells claude to mirror the user's language in
-// the actual reply):
+// stdin. Behavioral rules (output reply text only; no direct GitHub posting)
+// are covered by sandbox/CLAUDE.md loaded as system context, so the prompt
+// carries only the per-invocation specifics:
 //
-//	下記のメンションを確認して owner/repo#42 (issue) への返答テキストのみを出力せよ。...
+//	owner/repo#42 (issue)
 //
 //	@alice:
 //	@symphony-bot-rengotaku なんで CI が落ちてる？
@@ -41,10 +41,6 @@ type IssueContext struct {
 // PR-direct mentions (#37) carry Source = PR while Thread = parent Issue;
 // we route on Trigger.ResolvedSource so the model replies in the surface
 // the user is actually looking at.
-//
-// Plan B (#253): claude must NOT call `gh issue comment` / `gh pr comment`
-// directly. It outputs the reply text only; the daemon posts it via postReply
-// so exactly one comment lands per mention.
 func BuildPrompt(ctx IssueContext) string {
 	target := ctx.Trigger.ResolvedSource()
 	label := "issue"
@@ -60,7 +56,7 @@ func BuildPrompt(ctx IssueContext) string {
 	body := strings.TrimSpace(ctx.Trigger.Body)
 
 	return fmt.Sprintf(
-		"下記のメンションを確認して %s (%s) への返答テキストのみを出力せよ（GitHub への直接コメント投稿は禁止。daemon が 1 件にまとめて投稿する）。\n\n@%s:\n%s\n",
+		"%s (%s)\n\n@%s:\n%s\n",
 		target.String(), label, author, body,
 	)
 }
