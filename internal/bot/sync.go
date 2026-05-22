@@ -498,12 +498,13 @@ func (r *SyncRunner) writeClient(ctx context.Context) (*http.Client, error) {
 }
 
 // replaceBodySection replaces the content of ## sectionName in body.
-// If the section does not exist, body is returned unchanged.
+// If no ## header is found, falls back to replacing a **sectionName:** value line.
+// If neither is found, body is returned unchanged.
 func replaceBodySection(body, sectionName, newContent string) string {
 	header := "## " + sectionName
 	idx := strings.Index(body, header)
 	if idx < 0 {
-		return body
+		return replaceKeyValueLine(body, sectionName, newContent)
 	}
 	// Find the end of the section header line.
 	afterHeader := idx + len(header)
@@ -519,4 +520,18 @@ func replaceBodySection(body, sectionName, newContent string) string {
 	sectionEnd := findSectionEnd(body, sectionStart)
 
 	return body[:sectionStart] + newContent + "\n" + body[sectionEnd:]
+}
+
+// replaceKeyValueLine replaces a **key:** value line in body with newContent.
+// If no matching line is found, body is returned unchanged.
+func replaceKeyValueLine(body, key, newContent string) string {
+	prefix := "**" + key + ":**"
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, prefix) {
+			lines[i] = newContent
+			return strings.Join(lines, "\n")
+		}
+	}
+	return body
 }
