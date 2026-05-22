@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { http, HttpResponse } from "msw";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClientProvider } from "@tanstack/react-query";
+import userEvent from "@testing-library/user-event";
 
 import { render, screen, waitFor } from "@testing-library/react";
 import { createTestQueryClient } from "@/test/test-utils";
@@ -62,10 +63,133 @@ describe("SystemLogPage", () => {
     expect(await screen.findByText("owner/repo#42")).toBeInTheDocument();
   });
 
-  it("shows total count", async () => {
+  it("shows total count in range format", async () => {
     renderPage();
     await waitFor(() =>
-      expect(screen.getByText(/全 2 件中 2 件を表示/)).toBeInTheDocument()
+      expect(screen.getByText(/全 2 件中 1〜2 件を表示/)).toBeInTheDocument()
     );
+  });
+
+  it("displays time in absolute and relative format", async () => {
+    renderPage();
+    await screen.findByText("projects.UpdateStatus");
+    await waitFor(() => {
+      const cells = screen.getAllByText(/\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} \(/);
+      expect(cells.length).toBeGreaterThan(0);
+    });
+  });
+
+  it("Prev button is disabled on the first page", async () => {
+    renderPage();
+    await screen.findByText("projects.UpdateStatus");
+    const prevBtn = screen.getByRole("button", { name: /Prev/ });
+    expect(prevBtn).toBeDisabled();
+  });
+
+  it("Next button is disabled when all items are already displayed", async () => {
+    // default mock: total=2, data.length=2 → Next should be disabled
+    renderPage();
+    await screen.findByText("projects.UpdateStatus");
+    const nextBtn = screen.getByRole("button", { name: /Next/ });
+    expect(nextBtn).toBeDisabled();
+  });
+
+  it("clicking Next loads the second page with offset", async () => {
+    const capturedOffsets: number[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/sys-events`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        capturedOffsets.push(offset);
+        if (offset === 0) {
+          return HttpResponse.json({
+            data: [
+              {
+                id: 1,
+                ts: "2026-05-19T10:00:00Z",
+                op: "page1.Operation",
+                phase: "ok",
+                op_id: "uuid-1",
+                scope: "daemon",
+                target_repo: "",
+                duration_ms: 0,
+                level: "INFO",
+                error: "",
+                attrs: "{}",
+              },
+            ],
+            total: 400,
+          });
+        }
+        return HttpResponse.json({
+          data: [
+            {
+              id: 201,
+              ts: "2026-05-18T10:00:00Z",
+              op: "page2.Operation",
+              phase: "ok",
+              op_id: "uuid-201",
+              scope: "daemon",
+              target_repo: "",
+              duration_ms: 0,
+              level: "INFO",
+              error: "",
+              attrs: "{}",
+            },
+          ],
+          total: 400,
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("page1.Operation");
+
+    const nextBtn = screen.getByRole("button", { name: /Next/ });
+    expect(nextBtn).not.toBeDisabled();
+    await user.click(nextBtn);
+
+    await screen.findByText("page2.Operation");
+    expect(capturedOffsets).toContain(200);
+  });
+
+  it("clicking Next then Prev returns to the first page", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/sys-events`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        return HttpResponse.json({
+          data: [
+            {
+              id: offset === 0 ? 1 : 201,
+              ts: "2026-05-19T10:00:00Z",
+              op: offset === 0 ? "page1.Operation" : "page2.Operation",
+              phase: "ok",
+              op_id: `uuid-${offset === 0 ? 1 : 201}`,
+              scope: "daemon",
+              target_repo: "",
+              duration_ms: 0,
+              level: "INFO",
+              error: "",
+              attrs: "{}",
+            },
+          ],
+          total: 400,
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("page1.Operation");
+
+    await user.click(screen.getByRole("button", { name: /Next/ }));
+    await screen.findByText("page2.Operation");
+
+    await user.click(screen.getByRole("button", { name: /Prev/ }));
+    await screen.findByText("page1.Operation");
   });
 });
