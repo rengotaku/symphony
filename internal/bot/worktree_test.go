@@ -145,13 +145,13 @@ func TestWorktreeManager_InReviewMissingWorktreeTriggersRecreation(t *testing.T)
 
 	recreateCalled := false
 	mgr := NewWorktreeManager(store, workspaceDir).
-		WithWorktreeRecreator(func(_ context.Context, repo string, issueNumber int, opts worktree.AddOptions) (string, error) {
+		WithWorktreeRecreator(func(_ context.Context, repo string, issueNumber int, opts worktree.AddOptions) (string, string, error) {
 			recreateCalled = true
 			assert.Equal(t, "r", repo)
 			assert.Equal(t, 7, issueNumber)
 			assert.Equal(t, workspaceDir, opts.WorkspaceDir)
 			require.NoError(t, os.MkdirAll(recreated, 0o700))
-			return recreated, nil
+			return recreated, "feat/issue-7-abcd1234", nil
 		})
 
 	key := ThreadKey{NameWithOwner: "o/r", Number: 7}
@@ -174,8 +174,8 @@ func TestWorktreeManager_InReviewMissingWorktreeIsError(t *testing.T) {
 	workspaceDir := filepath.Join(tmp, "Workspace")
 	store := newFakeWorktreeStore()
 	mgr := NewWorktreeManager(store, workspaceDir).
-		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, _ worktree.AddOptions) (string, error) {
-			return "", fmt.Errorf("no remote branch found")
+		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, _ worktree.AddOptions) (string, string, error) {
+			return "", "", fmt.Errorf("no remote branch found")
 		})
 	_, err := mgr.GetOrCreate(context.Background(), ThreadKey{NameWithOwner: "o/r", Number: 999}, config.StatusInReview, 0, "")
 	require.Error(t, err)
@@ -195,10 +195,10 @@ func TestWorktreeManager_InReviewRecreationForwardsToken(t *testing.T) {
 
 	var capturedToken string
 	mgr := NewWorktreeManager(store, workspaceDir).
-		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, opts worktree.AddOptions) (string, error) {
+		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, opts worktree.AddOptions) (string, string, error) {
 			capturedToken = opts.Token
 			require.NoError(t, os.MkdirAll(recreated, 0o700))
-			return recreated, nil
+			return recreated, "feat/issue-5-ffff1234", nil
 		})
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 5}
@@ -567,10 +567,10 @@ func TestWorktreeManager_OrphanCacheInReviewRecreates(t *testing.T) {
 	recreateCalls := 0
 	mgr := NewWorktreeManager(store, workspaceDir).
 		WithWorktreeValidator(func(path string) bool { return path != orphan }).
-		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, _ worktree.AddOptions) (string, error) {
+		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, _ worktree.AddOptions) (string, string, error) {
 			recreateCalls++
 			require.NoError(t, os.MkdirAll(recreated, 0o700))
-			return recreated, nil
+			return recreated, "feat/issue-200-fresh111", nil
 		})
 
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 42, "tok")

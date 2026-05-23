@@ -2,18 +2,14 @@ package web
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"symphony/internal/metrics"
-	"symphony/internal/worktree"
 )
 
 // issuesStore is the subset of metrics.Store the Issues API depends on.
@@ -25,17 +21,20 @@ type issuesStore interface {
 	GetThreadSummary(ctx context.Context, threadKey string) (metrics.ThreadSummary, bool, error)
 	ListBotEvents(ctx context.Context, threadKey string, limit int) ([]metrics.BotEvent, error)
 	ItemIDForIssueURL(ctx context.Context, issueURL string) (string, error)
+	ListIssuePRs(ctx context.Context, threadKey string) ([]metrics.IssuePR, error)
+	ListIssueWorktrees(ctx context.Context, threadKey string, activeOnly bool) ([]metrics.IssueWorktreeRow, error)
 }
 
 // IssuesAPI wires the `/api/issues*` endpoints (#154 / #165).
 //
 // Store may be nil before the daemon writes any bot_threads row — the
 // handlers respond with empty arrays rather than 500 so the SPA's first
-// render does not show a banner. WorkspaceDir feeds the detail handler so
-// it can enumerate on-disk worktrees alongside the persisted timeline.
+// render does not show a banner. Per-issue worktree and PR rows are read
+// from SQLite (bot_issue_worktrees / bot_issue_prs), not the live
+// filesystem — the WorktreeManager keeps the table accurate via its
+// create / recreate / invalidate write points and a startup backfill.
 type IssuesAPI struct {
-	Store        issuesStore
-	WorkspaceDir string
+	Store issuesStore
 }
 
 func (a *IssuesAPI) register(r *gin.Engine) {
@@ -96,6 +95,15 @@ type IssueEvent struct {
 	At        string `json:"at"`
 }
 
+// IssuePR is one PR linked to an issue (#274). Mirrors metrics.IssuePR with
+// snake_case JSON keys plus the fully-qualified GitHub URL constructed in
+// the backend so the SPA never re-derives it.
+type IssuePR struct {
+	PRNumber  int    `json:"pr_number"`
+	PRURL     string `json:"pr_url"`
+	CreatedAt string `json:"created_at"`
+}
+
 // IssueDetailMeta carries pagination/truncation hints for the detail endpoint.
 type IssueDetailMeta struct {
 	EventsTruncated bool `json:"events_truncated"`
@@ -104,6 +112,7 @@ type IssueDetailMeta struct {
 // IssueDetail is the payload for GET /api/issues/:owner/:repo/:number.
 type IssueDetail struct {
 	Summary   IssueSummary       `json:"summary"`
+	PRs       []IssuePR          `json:"prs"`
 	Worktrees []IssueWorktreeRow `json:"worktrees"`
 	Events    []IssueEvent       `json:"events"`
 	Meta      IssueDetailMeta    `json:"meta"`
@@ -213,15 +222,21 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 		}
 	}
 
-	worktrees, err := a.scanIssueWorktrees(c.Request.Context(), owner, repo, number)
+	worktrees, err := a.loadIssueWorktrees(c.Request.Context(), threadKey)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
 		return
 	}
 
-	if !hadThread && len(worktrees) == 0 {
+	prs, err := a.loadIssuePRs(c.Request.Context(), threadKey, owner, repo)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
+		return
+	}
+
+	if !hadThread && len(worktrees) == 0 && len(prs) == 0 {
 		writeError(c, http.StatusNotFound, "NOT_FOUND",
-			fmt.Sprintf("no bot thread or worktree for %s", threadKey))
+			fmt.Sprintf("no bot thread, worktree or PR for %s", threadKey))
 		return
 	}
 
@@ -262,64 +277,65 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 
 	c.JSON(http.StatusOK, IssueDetail{
 		Summary:   summary,
+		PRs:       prs,
 		Worktrees: worktrees,
 		Events:    events,
 		Meta:      IssueDetailMeta{EventsTruncated: eventsTruncated},
 	})
 }
 
-// scanIssueWorktrees lists on-disk worktrees whose branch matches the
-// issue's canonical "issue/<n>-*" prefix. Returns an empty slice when
-// WorkspaceDir or the repo dir does not exist (#100 same "fresh install"
-// semantics as WorktreesAPI.list).
-func (a *IssuesAPI) scanIssueWorktrees(ctx context.Context, owner, repo string, number int) ([]IssueWorktreeRow, error) {
-	if a.WorkspaceDir == "" {
+// loadIssueWorktrees returns the active (not soft-deleted) worktree rows
+// recorded for this thread (#274). The pre-#274 implementation walked
+// `git worktree list` and filtered by a hard-coded branch prefix
+// (`issue/<N>-`), which silently dropped every entry under the bot's
+// `feat/issue-<N>-<hash>` convention. The DB-backed read is authoritative:
+// rows are inserted at worktree create / recreate and soft-deleted at
+// orphan-invalidate.
+func (a *IssuesAPI) loadIssueWorktrees(ctx context.Context, threadKey string) ([]IssueWorktreeRow, error) {
+	if a.Store == nil {
 		return []IssueWorktreeRow{}, nil
 	}
-	mainDir := filepath.Join(a.WorkspaceDir, repo, "main")
-	if _, err := os.Stat(filepath.Join(mainDir, ".git")); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []IssueWorktreeRow{}, nil
-		}
-		return nil, fmt.Errorf("stat %s: %w", mainDir, err)
-	}
-	infos, err := worktree.List(ctx, mainDir)
+	rows, err := a.Store.ListIssueWorktrees(ctx, threadKey, true)
 	if err != nil {
-		return nil, fmt.Errorf("list worktrees %s: %w", repo, err)
+		return nil, fmt.Errorf("list issue worktrees: %w", err)
 	}
-	prefix := fmt.Sprintf("issue/%d-", number)
-	out := make([]IssueWorktreeRow, 0, len(infos))
-	for _, info := range infos {
-		if !strings.HasPrefix(info.Branch, prefix) {
-			continue
-		}
+	out := make([]IssueWorktreeRow, 0, len(rows))
+	for _, r := range rows {
 		out = append(out, IssueWorktreeRow{
-			Path:      info.Path,
-			Branch:    info.Branch,
-			Head:      info.Head,
-			CreatedAt: worktreeCreatedAt(info.Path),
+			Path:      r.Path,
+			Branch:    r.Branch,
+			Head:      r.Head,
+			CreatedAt: r.CreatedAt,
 		})
 	}
-	_ = owner // owner is part of the canonical thread_key but the on-disk
-	// layout is keyed by repo only — we keep the parameter so the handler
-	// signature stays stable if a future change disambiguates by owner.
 	return out, nil
 }
 
-// worktreeCreatedAt returns the worktree directory mtime in RFC3339, or "" when
-// the path is missing. We intentionally avoid `git log` here: the issue
-// branch's first commit may be many months old, while the worktree
-// directory was created by `git worktree add` and is the right proxy for
-// "when did Symphony start tracking this issue".
-func worktreeCreatedAt(path string) string {
-	if path == "" {
-		return ""
+// loadIssuePRs returns every PR linked to this thread (#274). Rows store
+// only pr_number / pr_url; we re-emit a fully-qualified GitHub URL when the
+// stored value is empty so the SPA can always render a clickable link
+// regardless of when the row was inserted.
+func (a *IssuesAPI) loadIssuePRs(ctx context.Context, threadKey, owner, repo string) ([]IssuePR, error) {
+	if a.Store == nil {
+		return []IssuePR{}, nil
 	}
-	st, err := os.Stat(path)
+	rows, err := a.Store.ListIssuePRs(ctx, threadKey)
 	if err != nil {
-		return ""
+		return nil, fmt.Errorf("list issue prs: %w", err)
 	}
-	return st.ModTime().UTC().Format("2006-01-02T15:04:05Z")
+	out := make([]IssuePR, 0, len(rows))
+	for _, r := range rows {
+		url := r.PRURL
+		if url == "" {
+			url = buildPRURL(owner, repo, r.PRNumber)
+		}
+		out = append(out, IssuePR{
+			PRNumber:  r.PRNumber,
+			PRURL:     url,
+			CreatedAt: r.CreatedAt,
+		})
+	}
+	return out, nil
 }
 
 // buildPRURL constructs the full GitHub PR URL from owner, repo and PR number.

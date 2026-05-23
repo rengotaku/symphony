@@ -641,8 +641,17 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir).
 		WithOrphanCommentPoster(poster).
 		WithEventRecorder(eventRec).
-		WithSysEventRecorder(sysRec)
+		WithSysEventRecorder(sysRec).
+		WithIssueLinkRecorder(store)
 	worktreeResolver := bot.NewWorktreeResolver(worktreeMgr)
+
+	// #274 D: one-shot backfill. Seeds bot_issue_worktrees from the
+	// current `git worktree list` of every cloned repo so worktrees that
+	// pre-date the schema show up on the Issues detail page without
+	// waiting for a recreate/invalidate event. CountIssueWorktrees == 0
+	// guards against re-runs; once a row is present we trust the live
+	// WorktreeManager wiring to keep the table accurate.
+	bot.BackfillIssueWorktrees(ctx, store, workspaceDir, daemonRepoOwnerLookup(ctx, store))
 	syncStore := bot.NewSyncProposalStore(store.DB())
 	syncRunner := bot.NewSyncRunner(cfg, home, syncStore, poster, tokenSource).
 		WithEventRecorder(eventRec)
@@ -796,6 +805,38 @@ func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSourc
 		r = r.WithTimeout(cfg.BotTimeout)
 	}
 	return r
+}
+
+// daemonRepoOwnerLookup snapshots bot_threads at startup into a
+// `repo → owner` map so the issue-worktree backfill (#274 D) can build a
+// canonical ThreadKey without making a GitHub API call. When two threads
+// disagree on the owner for the same `repo`, the latest-seen wins (this
+// should not happen in practice — symphony's workspace layout is keyed
+// by bare repo name — but the resolution stays deterministic).
+//
+// Returns nil-safe lookup that always answers `ok=false` when the store
+// is nil or empty; the backfill then skips repos it cannot resolve.
+func daemonRepoOwnerLookup(ctx context.Context, store *metrics.Store) bot.RepoOwnerLookup {
+	owners := map[string]string{}
+	if store != nil {
+		summaries, err := store.ListThreadSummaries(ctx, 0, 0)
+		if err != nil {
+			slog.WarnContext(ctx, "daemon: thread summary read failed; backfill will skip ambiguous repos",
+				"err", err,
+			)
+		}
+		for i := range summaries {
+			o, r, ok := bot.RepoOwnerFromThreadKey(summaries[i].ThreadKey)
+			if !ok {
+				continue
+			}
+			owners[r] = o
+		}
+	}
+	return func(_ context.Context, repo string) (string, bool) {
+		o, ok := owners[repo]
+		return o, ok && o != ""
+	}
 }
 
 // buildPollerForDaemon creates a retry.Scheduler from the store + config and

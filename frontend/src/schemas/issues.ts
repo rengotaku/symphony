@@ -57,12 +57,26 @@ export const issueEventSchema = z.object({
 
 export type IssueEvent = z.infer<typeof issueEventSchema>;
 
+// IssuePR is one row of bot_issue_prs (#274). The detail page lists 0–N
+// of these so a single issue can surface every PR symphony has linked to
+// it (re-runs after a rejected PR, follow-up fixes, etc.). prs is optional
+// on the wire for forward-compat with older daemons that haven't shipped
+// the schema migration yet.
+export const issuePRSchema = z.object({
+  pr_number: z.number().int().nonnegative(),
+  pr_url: z.string(),
+  created_at: z.string(),
+});
+
+export type IssuePR = z.infer<typeof issuePRSchema>;
+
 export const issueDetailMetaSchema = z.object({
   events_truncated: z.boolean(),
 });
 
 export const issueDetailSchema = z.object({
   summary: issueSummarySchema,
+  prs: z.array(issuePRSchema).optional().default([]),
   worktrees: z.array(issueWorktreeRowSchema),
   events: z.array(issueEventSchema),
   meta: issueDetailMetaSchema,

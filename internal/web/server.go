@@ -44,7 +44,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
-	issuesAPI, err := openIssuesAPI(api.store, worktreesAPI.WorkspaceDir)
+	issuesAPI, err := openIssuesAPI(api.store)
 	if err != nil {
 		return err
 	}
@@ -149,13 +149,13 @@ func openRunsAPI(store *metrics.Store) (*RunsAPI, error) {
 // openIssuesAPI wires the Issues HTTP surface (#154 / #165). The store
 // may be nil before the daemon has written any bot_threads row; the
 // handlers return empty arrays in that case so a fresh install renders
-// cleanly. WorkspaceDir comes from openWorktreesAPI so the detail handler
-// can enumerate on-disk worktrees that match the issue's branch prefix.
-func openIssuesAPI(store *metrics.Store, workspaceDir string) (*IssuesAPI, error) {
+// cleanly. Worktree enumeration is now table-backed (#274), so no
+// workspace dir is required here.
+func openIssuesAPI(store *metrics.Store) (*IssuesAPI, error) {
 	if store == nil {
-		return &IssuesAPI{Store: nil, WorkspaceDir: workspaceDir}, nil
+		return &IssuesAPI{Store: nil}, nil
 	}
-	return &IssuesAPI{Store: store, WorkspaceDir: workspaceDir}, nil
+	return &IssuesAPI{Store: store}, nil
 }
 
 // openWorktreesAPI wires the worktree HTTP surface (#100). The token
