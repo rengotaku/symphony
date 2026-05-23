@@ -148,3 +148,48 @@ func (s *Store) CountIssueWorktrees(ctx context.Context) (int, error) {
 	}
 	return n, nil
 }
+
+// UpsertBotSession records or updates the session_id for a (thread_key,
+// worktree_path) pair. When the same worktree re-uses a new session (e.g.
+// after a session reset), the row is updated in-place so callers always
+// see the most recent session for each worktree.
+func (s *Store) UpsertBotSession(ctx context.Context, threadKey, worktreePath, sessionID string) error {
+	if threadKey == "" || worktreePath == "" {
+		return fmt.Errorf("bot_sessions: thread_key and worktree_path are required")
+	}
+	const q = `
+INSERT INTO bot_sessions (thread_key, worktree_path, session_id, created_at, updated_at)
+VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key, worktree_path) DO UPDATE SET
+    session_id = excluded.session_id,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q, threadKey, worktreePath, sessionID); err != nil {
+		return fmt.Errorf("upsert bot_sessions: %w", err)
+	}
+	return nil
+}
+
+// ListBotSessionsByThread returns a map of worktree_path → session_id for
+// all rows belonging to the given thread_key. Missing entries (worktrees
+// not yet recorded in bot_sessions) are absent from the map; callers
+// should default to empty string for those.
+func (s *Store) ListBotSessionsByThread(ctx context.Context, threadKey string) (map[string]string, error) {
+	out := map[string]string{}
+	if threadKey == "" {
+		return out, nil
+	}
+	const q = `SELECT worktree_path, session_id FROM bot_sessions WHERE thread_key = ?`
+	rows, err := s.db.QueryContext(ctx, q, threadKey)
+	if err != nil {
+		return nil, fmt.Errorf("query bot_sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var path, sid string
+		if scanErr := rows.Scan(&path, &sid); scanErr != nil {
+			return nil, fmt.Errorf("scan bot_sessions: %w", scanErr)
+		}
+		out[path] = sid
+	}
+	return out, rows.Err()
+}

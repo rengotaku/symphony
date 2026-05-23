@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 6
+const BinarySchemaVersion = 7
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -160,6 +160,16 @@ CREATE TABLE IF NOT EXISTS bot_issue_worktrees (
     PRIMARY KEY (thread_key, path)
 );
 CREATE INDEX IF NOT EXISTS idx_bot_issue_worktrees_thread ON bot_issue_worktrees(thread_key);
+
+CREATE TABLE IF NOT EXISTS bot_sessions (
+    thread_key    TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (thread_key, worktree_path)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_sessions_thread ON bot_sessions(thread_key);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column

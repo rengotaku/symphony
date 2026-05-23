@@ -41,6 +41,7 @@ export const issueWorktreeRowSchema = z.object({
   path: z.string(),
   branch: z.string(),
   head: z.string(),
+  session_id: z.string(),
   created_at: z.string(),
 });
 

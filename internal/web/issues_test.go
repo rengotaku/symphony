@@ -18,17 +18,19 @@ import (
 // spinning up a real SQLite file. Each method returns whatever the test
 // seeded into the corresponding map/slice; missing keys are zero values.
 type fakeIssuesStore struct {
-	summaries []metrics.ThreadSummary
-	threads   map[string]metrics.ThreadSummary      // key = thread_key
-	events    map[string][]metrics.BotEvent         // key = thread_key
-	itemIDs   map[string]string                     // key = issue_url
-	prs       map[string][]metrics.IssuePR          // key = thread_key
-	worktrees map[string][]metrics.IssueWorktreeRow // key = thread_key
-	getErr    error
-	listErr   error
-	eventsErr error
-	prsErr    error
-	wtErr     error
+	summaries   []metrics.ThreadSummary
+	threads     map[string]metrics.ThreadSummary      // key = thread_key
+	events      map[string][]metrics.BotEvent         // key = thread_key
+	itemIDs     map[string]string                     // key = issue_url
+	prs         map[string][]metrics.IssuePR          // key = thread_key
+	worktrees   map[string][]metrics.IssueWorktreeRow // key = thread_key
+	botSessions map[string]map[string]string          // key = thread_key → (worktree_path → session_id)
+	getErr      error
+	listErr     error
+	eventsErr   error
+	prsErr      error
+	wtErr       error
+	sessionsErr error
 }
 
 func (f *fakeIssuesStore) ListThreadSummaries(_ context.Context, limit, offset int) ([]metrics.ThreadSummary, error) {
@@ -99,6 +101,18 @@ func (f *fakeIssuesStore) ListIssueWorktrees(_ context.Context, key string, acti
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeIssuesStore) ListBotSessionsByThread(_ context.Context, key string) (map[string]string, error) {
+	if f.sessionsErr != nil {
+		return nil, f.sessionsErr
+	}
+	if f.botSessions != nil {
+		if m, ok := f.botSessions[key]; ok {
+			return m, nil
+		}
+	}
+	return map[string]string{}, nil
 }
 
 func newIssuesHandler(t *testing.T, api *IssuesAPI) http.Handler {
@@ -523,4 +537,50 @@ func TestParseIssueThreadKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIssuesAPI_Detail_WorktreeSessionID verifies that each worktree row in
+// the detail response includes the session_id from bot_sessions, and that
+// worktrees without a matching bot_sessions row return an empty string.
+func TestIssuesAPI_Detail_WorktreeSessionID(t *testing.T) {
+	key := "owner/repo#12"
+	store := &fakeIssuesStore{
+		threads: map[string]metrics.ThreadSummary{
+			key: {ThreadKey: key, SessionID: "latest-sess"},
+		},
+		events: map[string][]metrics.BotEvent{},
+		worktrees: map[string][]metrics.IssueWorktreeRow{
+			key: {
+				{ThreadKey: key, Path: "/wt/a", Branch: "feat/issue-12-aaa", Head: "abc1234"},
+				{ThreadKey: key, Path: "/wt/b", Branch: "feat/issue-12-bbb", Head: "def5678"},
+			},
+		},
+		botSessions: map[string]map[string]string{
+			key: {
+				"/wt/a": "sess-aaa",
+				// /wt/b is intentionally absent — simulates pre-migration worktree
+			},
+		},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/12", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	var detail IssueDetail
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	require.Len(t, detail.Worktrees, 2)
+
+	byPath := map[string]IssueWorktreeRow{}
+	for _, wt := range detail.Worktrees {
+		byPath[wt.Path] = wt
+	}
+
+	wtA := byPath["/wt/a"]
+	assert.Equal(t, "sess-aaa", wtA.SessionID, "worktree /wt/a should carry its session_id")
+
+	wtB := byPath["/wt/b"]
+	assert.Equal(t, "", wtB.SessionID, "worktree /wt/b has no bot_sessions row; should be empty string")
 }
