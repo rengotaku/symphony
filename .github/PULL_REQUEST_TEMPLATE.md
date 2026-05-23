@@ -61,6 +61,7 @@ Closes: #sub-issue番号
 - [ ] 機密情報（API キー等）を含まない
 - [ ] PR タイトルが Conventional Commits 形式
 - [ ] base ブランチが `main`
+- [ ] mention 文法 / slash command / reaction の仕様変更を含む場合、`docs/bot-quickstart.md` を更新した（該当なし: N/A）
 
 ## 補足 / レビュー観点
 
