@@ -287,15 +287,13 @@ describe("IssueDetailPage", () => {
       renderPage("/issues/rengotaku/symphony/165");
 
       const button = await screen.findByRole("button", { name: /bot\.tasks\.skip/i });
-      expect(screen.queryByLabelText("展開されたイベント一覧")).not.toBeInTheDocument();
+      expect(screen.queryByText("#5")).not.toBeInTheDocument();
 
       await userEvent.click(button);
 
-      const list = screen.getByLabelText("展開されたイベント一覧");
-      expect(list).toBeInTheDocument();
-      expect(list).toHaveTextContent("#5");
-      expect(list).toHaveTextContent("#4");
-      expect(list).toHaveTextContent("#3");
+      expect(screen.getByText("#5")).toBeInTheDocument();
+      expect(screen.getByText("#4")).toBeInTheDocument();
+      expect(screen.getByText("#3")).toBeInTheDocument();
     });
 
     it("collapses back when clicked again", async () => {
@@ -304,10 +302,10 @@ describe("IssueDetailPage", () => {
 
       const button = await screen.findByRole("button", { name: /bot\.tasks\.skip/i });
       await userEvent.click(button);
-      expect(screen.getByLabelText("展開されたイベント一覧")).toBeInTheDocument();
+      expect(screen.getByText("#5")).toBeInTheDocument();
 
       await userEvent.click(button);
-      expect(screen.queryByLabelText("展開されたイベント一覧")).not.toBeInTheDocument();
+      expect(screen.queryByText("#5")).not.toBeInTheDocument();
     });
 
     it("still renders non-grouped events as individual rows", async () => {
@@ -358,7 +356,7 @@ describe("IssueDetailPage", () => {
       expect(screen.queryByText("ok")).not.toBeInTheDocument();
     });
 
-    it("renders as div (not button) when ev.body is empty", async () => {
+    it("renders without toggle button when ev.body is empty", async () => {
       server.use(
         http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, () =>
           HttpResponse.json({
