@@ -42,7 +42,10 @@ function App() {
             <Route path="worktrees" element={<WorktreesPage />} />
             <Route path="issues" element={<IssuesPage />} />
             <Route path="issues/:owner/:repo/:number" element={<IssueDetailPage />} />
-            <Route path="issues/:owner/:repo/:number/events" element={<IssueEventsAllPage />} />
+            <Route
+              path="issues/:owner/:repo/:number/events"
+              element={<IssueEventsAllPage />}
+            />
             <Route path="system-log" element={<SystemLogPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>

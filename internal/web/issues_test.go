@@ -428,7 +428,7 @@ func TestIssuesAPI_Detail_EventsTruncated(t *testing.T) {
 		threads: map[string]metrics.ThreadSummary{key: {ThreadKey: key}},
 		events:  map[string][]metrics.BotEvent{key: evs},
 	}
-	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/9", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -453,7 +453,7 @@ func TestIssuesAPI_Detail_EventsNotTruncated(t *testing.T) {
 		threads: map[string]metrics.ThreadSummary{key: {ThreadKey: key}},
 		events:  map[string][]metrics.BotEvent{key: evs},
 	}
-	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/10", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -478,7 +478,7 @@ func TestIssuesAPI_Detail_EventsLimitQueryParam(t *testing.T) {
 		threads: map[string]metrics.ThreadSummary{key: {ThreadKey: key}},
 		events:  map[string][]metrics.BotEvent{key: evs},
 	}
-	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/11?events_limit=30", http.NoBody)
 	rec := httptest.NewRecorder()

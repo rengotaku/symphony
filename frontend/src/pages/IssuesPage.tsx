@@ -15,7 +15,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { listIssues } from "@/api";
-import { formatAbsoluteTime, formatDuration, formatRelativeTime, formatTokens } from "@/lib/format";
+import {
+  formatAbsoluteTime,
+  formatDuration,
+  formatRelativeTime,
+  formatTokens,
+} from "@/lib/format";
 import { statusLabel } from "@/lib/status";
 import { useItemRunsHistory } from "@/hooks";
 import type { IssueSummary, ItemHistoryEntry } from "@/schemas";
@@ -160,9 +165,7 @@ function IssueRow({
           </a>
         </TableCell>
         <TableCell>
-          <span className="text-xs">
-            {statusLabel(row.last_seen_status) || "—"}
-          </span>
+          <span className="text-xs">{statusLabel(row.last_seen_status) || "—"}</span>
         </TableCell>
         <TableCell className="text-xs">
           {row.pr_number > 0 ? (
@@ -179,9 +182,7 @@ function IssueRow({
           )}
         </TableCell>
         <TableCell className="text-xs">
-          <div>
-            {row.last_action_at ? formatAbsoluteTime(row.last_action_at) : "—"}
-          </div>
+          <div>{row.last_action_at ? formatAbsoluteTime(row.last_action_at) : "—"}</div>
           {row.last_action_at ? (
             <div className="text-muted-foreground">
               {formatRelativeTime(row.last_action_at)}
@@ -196,9 +197,7 @@ function IssueRow({
         </TableCell>
         <TableCell>
           <Button asChild size="sm" variant="outline">
-            <Link to={`/issues/${row.owner}/${row.repo}/${row.number}`}>
-              詳細
-            </Link>
+            <Link to={`/issues/${row.owner}/${row.repo}/${row.number}`}>詳細</Link>
           </Button>
         </TableCell>
       </TableRow>

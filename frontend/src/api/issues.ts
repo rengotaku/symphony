@@ -15,9 +15,7 @@ export async function listIssues(
   page = 1,
   limit = 20
 ): Promise<{ data: IssueDetail["summary"][]; meta: IssuesListMeta }> {
-  const json = await apiClient
-    .get(`api/issues?page=${page}&limit=${limit}`)
-    .json();
+  const json = await apiClient.get(`api/issues?page=${page}&limit=${limit}`).json();
   return issuesListResponseSchema.parse(json);
 }
 
