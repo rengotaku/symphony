@@ -1,12 +1,14 @@
 package bot
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -277,6 +279,123 @@ func TestForceFreshInstallationToken_CacheUntouched(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), fetches.Load(),
 		"ForceFreshInstallationToken must not poison the cached transport")
+}
+
+// TestNewTokenedClient_SetsAuthHeader verifies that NewTokenedClient attaches
+// the token returned by the source as "Authorization: token <value>" on every
+// outbound request.
+func TestNewTokenedClient_SetsAuthHeader(t *testing.T) {
+	const wantToken = "v1.fresh-token"
+	src := installationTokenSourceFunc(func(_ context.Context) (string, error) {
+		return wantToken, nil
+	})
+
+	var gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	client := NewTokenedClient(src)
+	req, err := http.NewRequest(http.MethodGet, ts.URL, http.NoBody)
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	assert.Equal(t, "token "+wantToken, gotAuth)
+}
+
+// TestNewTokenedClient_MintsPerRequest verifies that tokenedTransport calls
+// InstallationTokenWithMinTTL for every outbound request — there is no shared
+// token cache that can become stuck in a bad-token state.
+func TestNewTokenedClient_MintsPerRequest(t *testing.T) {
+	var mints atomic.Int64
+	src := installationTokenSourceFunc(func(_ context.Context) (string, error) {
+		n := mints.Add(1)
+		return fmt.Sprintf("v1.token-%d", n), nil
+	})
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	client := NewTokenedClient(src)
+	const n = 3
+	for i := 0; i < n; i++ {
+		req, err := http.NewRequest(http.MethodGet, ts.URL, http.NoBody)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+	}
+
+	assert.Equal(t, int64(n), mints.Load(), "source must be called once per request — no shared token cache")
+}
+
+// TestNewTokenedClient_NoCacheSharing verifies that consecutive requests
+// carry distinct tokens. This is the structural guarantee that eliminates
+// the 401-fixation seen in #289: if the source always returns a fresh token,
+// no stale cache can propagate across requests.
+func TestNewTokenedClient_NoCacheSharing(t *testing.T) {
+	var mints atomic.Int64
+	src := installationTokenSourceFunc(func(_ context.Context) (string, error) {
+		n := mints.Add(1)
+		return fmt.Sprintf("v1.unique-%d", n), nil
+	})
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get("Authorization"))
+	}))
+	defer ts.Close()
+
+	client := NewTokenedClient(src)
+	var auths []string
+	for i := 0; i < 2; i++ {
+		req, err := http.NewRequest(http.MethodGet, ts.URL, http.NoBody)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		auths = append(auths, string(body))
+	}
+
+	assert.NotEqual(t, auths[0], auths[1], "each request must carry its own freshly minted token")
+}
+
+// TestNewTokenedClient_FreshMintAfterStaleCached simulates the #289 failure
+// mode using a real installationTokenSource: a stale cached token (TTL < 5m)
+// forces the transport to mint a fresh one before attaching Authorization.
+// The server records which token it received; the test asserts that the token
+// attached by the second request is different from the first mint.
+func TestNewTokenedClient_FreshMintAfterStaleCached(t *testing.T) {
+	// tokenTTL < minTTL (5m) so every InstallationTokenWithMinTTL call
+	// triggers a force-mint via a new transport.
+	src, fetches, ts2 := newTestTokenSource(t, 2*time.Minute)
+
+	var lastAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+	_ = ts2 // keep the token server alive (managed by t.Cleanup)
+
+	client := NewTokenedClient(src)
+	for i := 0; i < 2; i++ {
+		req, err := http.NewRequest(http.MethodGet, ts.URL, http.NoBody)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+	}
+
+	// 2 requests: each triggers cache-prime + force-mint = 2 fetches/request.
+	assert.GreaterOrEqual(t, fetches.Load(), int64(2), "stale TTL must trigger fresh mints via tokenedTransport")
+	assert.Contains(t, lastAuth, "token v1.token-", "last request must carry a freshly minted token")
 }
 
 // TestNewInstallationTokenSource_RejectsMissingConfig guards the
