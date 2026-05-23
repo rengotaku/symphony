@@ -186,6 +186,15 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		return nil
 	}
 
+	// #257: post ack comment immediately after 🚀 is confirmed so the user
+	// knows the daemon received the reaction before the flip takes effect.
+	ackMsg := "🚀 reaction を受理しました。tasks なしで実装を開始します。処理中です。"
+	if postErr := r.poster.Post(ctx, item.Thread, ackMsg); postErr != nil {
+		slog.WarnContext(ctx, "backlog rocket: ack comment post failed",
+			"item", item.ProjectItemID, "error", postErr)
+		// non-fatal: continue with body patch and status flip
+	}
+
 	emptyBody := strings.TrimSpace(body) == ""
 	newBody := UpsertSkipTasksMarker(body)
 

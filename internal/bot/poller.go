@@ -140,6 +140,11 @@ type Poller struct {
 	closeHandler IssueCloseHandler
 	closeMu      sync.Mutex
 	closeHandled map[string]bool
+	// #257: in-flight set for async ready-flip goroutines. readyFlipMu guards
+	// readyFlipInFlight so concurrent ticks cannot double-dispatch the same item
+	// while its goroutine is still running.
+	readyFlipMu       sync.Mutex
+	readyFlipInFlight map[string]bool
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -461,18 +466,20 @@ func (p *Poller) tick(ctx context.Context) error {
 	// dispatcher (verification and Q&A share the same worktree).
 	p.processFirstThingItems(ctx, filterFirstThing(items, p.cfg.StatusFirstThingID))
 
-	// Dispatch Ready flip daemon (#159). Ready items remain in the
-	// comment-polling scope so @-mentions still reach the mention dispatcher.
-	p.processReadyFlipItems(ctx, items)
-
-	// Dispatch Backlog 🚀 reaction handler (#206). Backlog items remain in
-	// the comment-polling scope so @-mentions still reach the mention dispatcher.
+	// Dispatch Backlog 🚀 reaction handler (#206) first — lightweight sync ops
+	// (reaction check + body PATCH + status flip) that must not be delayed by
+	// the heavy Ready-flip claude run. #257: processing order fix.
 	p.processBacklogRocketItems(ctx, items)
 
 	// Dispatch Ready 🚀 guide-comment handler (#255). Posts a one-time comment
 	// when an allowed user adds 🚀 on a Ready issue, guiding them to move back
 	// to Backlog first.
 	p.processReadyRocketItems(ctx, items)
+
+	// Dispatch Ready flip daemon (#159) last and asynchronously (#257). Each
+	// item is dispatched in its own goroutine so a long-running claude run
+	// cannot block the next tick's lightweight operations.
+	p.processReadyFlipItems(ctx, items)
 
 	// For backward compat: record non-Tasks status if tasksDispatcher is wired.
 	// Tasks auto-fire is intentionally NOT triggered (removed in #159).
@@ -555,8 +562,11 @@ func (p *Poller) processFirstThingItems(ctx context.Context, items []Item) {
 }
 
 // processReadyFlipItems dispatches Ready flip daemon runs for each item in Ready
-// status. The ReadyFlipRunner itself handles re-entry guard via last_seen_status.
-// Errors are logged at warn level so one failing item does not block the rest.
+// status. Each Dispatch is launched in its own goroutine (#257) so a long-running
+// claude run cannot block the next tick's lightweight operations. An in-flight set
+// (readyFlipInFlight) prevents the same item from being dispatched a second time
+// while its goroutine is still running. All goroutines are tracked via inFlightWg
+// so Run() can wait for them on graceful shutdown.
 func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
 	if p.readyFlipDispatcher == nil {
 		return
@@ -565,12 +575,35 @@ func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
 		if it.StatusOptionID != p.cfg.StatusReadyID {
 			continue
 		}
-		slog.InfoContext(ctx, "bot poller: dispatching ready flip",
-			"thread", it.Thread.String(), "item", it.ProjectItemID)
-		if err := p.readyFlipDispatcher.Dispatch(ctx, it); err != nil {
-			slog.WarnContext(ctx, "bot poller: ready flip dispatch failed",
-				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
+		p.readyFlipMu.Lock()
+		if p.readyFlipInFlight == nil {
+			p.readyFlipInFlight = make(map[string]bool)
 		}
+		if p.readyFlipInFlight[it.ProjectItemID] {
+			p.readyFlipMu.Unlock()
+			slog.DebugContext(ctx, "bot poller: ready flip already in-flight, skipping",
+				"thread", it.Thread.String(), "item", it.ProjectItemID)
+			continue
+		}
+		p.readyFlipInFlight[it.ProjectItemID] = true
+		p.readyFlipMu.Unlock()
+
+		slog.InfoContext(ctx, "bot poller: dispatching ready flip (async)",
+			"thread", it.Thread.String(), "item", it.ProjectItemID)
+		item := it
+		p.inFlightWg.Add(1)
+		go func() {
+			defer p.inFlightWg.Done()
+			defer func() {
+				p.readyFlipMu.Lock()
+				delete(p.readyFlipInFlight, item.ProjectItemID)
+				p.readyFlipMu.Unlock()
+			}()
+			if err := p.readyFlipDispatcher.Dispatch(context.Background(), item); err != nil {
+				slog.WarnContext(context.Background(), "bot poller: ready flip dispatch failed",
+					"thread", item.Thread.String(), "item", item.ProjectItemID, "error", err)
+			}
+		}()
 	}
 }
 

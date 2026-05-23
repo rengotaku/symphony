@@ -563,7 +563,8 @@ func (f *fakeTasksDispatcherSpy) RecordStatus(_ context.Context, item Item) erro
 }
 
 // TestReadyFlipTriggersDaemon verifies that when a ReadyFlipDispatcher is wired,
-// items in Ready status trigger a Dispatch call.
+// items in Ready status trigger a Dispatch call. (#257: dispatch is async, so we
+// drain inFlightWg before asserting.)
 func TestReadyFlipTriggersDaemon(t *testing.T) {
 	readyItem := projects.Item{
 		ID:             "PVTI_ready_1",
@@ -581,7 +582,168 @@ func TestReadyFlipTriggersDaemon(t *testing.T) {
 	p := NewPoller(client, cfg).WithReadyFlipDispatcher(dispatcher)
 
 	require.NoError(t, p.tick(context.Background()))
+	p.inFlightWg.Wait() // wait for async ready-flip goroutine
 
 	require.Len(t, dispatcher.dispatched, 1, "ReadyFlipDispatcher.Dispatch must be called for Ready items")
 	assert.Equal(t, "PVTI_ready_1", dispatcher.dispatched[0].ProjectItemID)
+}
+
+// TestReadyFlipIsNonBlocking verifies that tick() returns without waiting for
+// ReadyFlipDispatcher.Dispatch to complete (#257). A slow Dispatch must not
+// block the tick from returning in time.
+func TestReadyFlipIsNonBlocking(t *testing.T) {
+	readyItem := projects.Item{
+		ID:             "PVTI_ready_nb",
+		URL:            "https://github.com/owner/repo/issues/40",
+		NameWithOwner:  "owner/repo",
+		Number:         40,
+		StatusOptionID: config.StatusReady,
+	}
+	client := &fakeProjectClient{all: []projects.Item{readyItem}}
+	cfg := botTestConfig()
+	cfg.StatusReadyID = config.StatusReady
+
+	dispatched := make(chan struct{})
+	unblock := make(chan struct{})
+	dispatcher := &fakeBlockingReadyFlipDispatcher{started: dispatched, unblock: unblock}
+
+	p := NewPoller(client, cfg).WithReadyFlipDispatcher(dispatcher)
+
+	done := make(chan error, 1)
+	go func() { done <- p.tick(context.Background()) }()
+
+	// tick must return well before the slow Dispatch finishes
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick() blocked on slow ReadyFlipDispatcher.Dispatch — should be non-blocking")
+	}
+	close(unblock) // let the goroutine finish
+	p.inFlightWg.Wait()
+}
+
+// fakeBlockingReadyFlipDispatcher blocks until unblock is closed, then returns.
+// Used to verify tick() does not wait for Dispatch to complete.
+type fakeBlockingReadyFlipDispatcher struct {
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (f *fakeBlockingReadyFlipDispatcher) Dispatch(_ context.Context, _ Item) error {
+	select {
+	case f.started <- struct{}{}:
+	default:
+	}
+	<-f.unblock
+	return nil
+}
+
+// TestReadyFlipInFlightDedup verifies that two consecutive ticks do not
+// double-dispatch the same item while its goroutine is still running (#257).
+func TestReadyFlipInFlightDedup(t *testing.T) {
+	readyItem := projects.Item{
+		ID:             "PVTI_ready_dedup",
+		URL:            "https://github.com/owner/repo/issues/41",
+		NameWithOwner:  "owner/repo",
+		Number:         41,
+		StatusOptionID: config.StatusReady,
+	}
+	client := &fakeProjectClient{all: []projects.Item{readyItem}}
+	cfg := botTestConfig()
+	cfg.StatusReadyID = config.StatusReady
+
+	unblock := make(chan struct{})
+	dispatcher := &fakeBlockingReadyFlipDispatcher{
+		started: make(chan struct{}, 1),
+		unblock: unblock,
+	}
+
+	p := NewPoller(client, cfg).WithReadyFlipDispatcher(dispatcher)
+
+	// tick 1 — goroutine starts but does not finish yet
+	require.NoError(t, p.tick(context.Background()))
+
+	// tick 2 — same item is in-flight; must NOT launch a second goroutine
+	require.NoError(t, p.tick(context.Background()))
+
+	// release the goroutine and wait for shutdown drain
+	close(unblock)
+	p.inFlightWg.Wait()
+
+	// only one Dispatch should have been started
+	assert.Len(t, dispatcher.started, 1, "in-flight dedup must suppress the second dispatch")
+}
+
+// TestTickOrderBacklogBeforeReadyFlip verifies that processBacklogRocketItems
+// is called before processReadyFlipItems starts its goroutine (#257).
+func TestTickOrderBacklogBeforeReadyFlip(t *testing.T) {
+	backlogItem := projects.Item{
+		ID:             "PVTI_backlog_order",
+		URL:            "https://github.com/owner/repo/issues/50",
+		NameWithOwner:  "owner/repo",
+		Number:         50,
+		StatusOptionID: config.StatusBacklog,
+	}
+	readyItem := projects.Item{
+		ID:             "PVTI_ready_order",
+		URL:            "https://github.com/owner/repo/issues/51",
+		NameWithOwner:  "owner/repo",
+		Number:         51,
+		StatusOptionID: config.StatusReady,
+	}
+	client := &fakeProjectClient{all: []projects.Item{backlogItem, readyItem}}
+	cfg := botTestConfig()
+	cfg.StatusReadyID = config.StatusReady
+
+	var mu sync.Mutex
+	var callOrder []string
+
+	backlogDisp := &fakeOrderedBacklogRocketDispatcher{
+		mu: &mu, order: &callOrder, name: "backlog",
+	}
+	readyDisp := &fakeOrderedReadyFlipDispatcher{
+		mu: &mu, order: &callOrder, name: "ready",
+	}
+
+	p := NewPoller(client, cfg).
+		WithBacklogRocketDispatcher(backlogDisp).
+		WithReadyFlipDispatcher(readyDisp)
+
+	require.NoError(t, p.tick(context.Background()))
+	p.inFlightWg.Wait()
+
+	mu.Lock()
+	order := append([]string(nil), callOrder...)
+	mu.Unlock()
+
+	require.Len(t, order, 2)
+	assert.Equal(t, "backlog", order[0], "backlog rocket must be dispatched before ready flip")
+	assert.Equal(t, "ready", order[1])
+}
+
+type fakeOrderedBacklogRocketDispatcher struct {
+	mu    *sync.Mutex
+	order *[]string
+	name  string
+}
+
+func (f *fakeOrderedBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item) error {
+	f.mu.Lock()
+	*f.order = append(*f.order, f.name)
+	f.mu.Unlock()
+	return nil
+}
+
+type fakeOrderedReadyFlipDispatcher struct {
+	mu    *sync.Mutex
+	order *[]string
+	name  string
+}
+
+func (f *fakeOrderedReadyFlipDispatcher) Dispatch(_ context.Context, _ Item) error {
+	f.mu.Lock()
+	*f.order = append(*f.order, f.name)
+	f.mu.Unlock()
+	return nil
 }
