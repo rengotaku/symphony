@@ -354,9 +354,10 @@ func TestBuildSyncPrompt(t *testing.T) {
 	assert.Greater(t, issueBodyStart, templateEnd, "template must precede issue body")
 }
 
-// TestSyncGenerateProposal_Progress verifies that a progress comment is posted
-// before Claude is invoked (mirrors first_thing.go:295 pattern).
-func TestSyncGenerateProposal_Progress(t *testing.T) {
+// TestSyncGenerateProposal_NoProgressComment verifies that #262: no "🔄 Sync 提案生成を開始しました"
+// text comment is posted before Claude runs. The startup ACK is now a 👀 reaction added by
+// the dispatcher before routing to the SyncRunner, so SyncRunner itself must not post anything.
+func TestSyncGenerateProposal_NoProgressComment(t *testing.T) {
 	srv := syncGHServer(t, "## 現状\n\nOld state.", []ghIssueComment{
 		{ID: 1, Body: "important discussion", User: syncHumanUser()},
 	})
@@ -371,10 +372,14 @@ func TestSyncGenerateProposal_Progress(t *testing.T) {
 
 	require.NoError(t, r.Handle(ctx, syncBareEv()))
 
-	// First post must be the progress comment.
-	require.NotEmpty(t, poster.posts)
-	assert.Contains(t, poster.posts[0], "🔄 Sync 提案生成を開始しました")
-	assert.Contains(t, poster.posts[0], "model:")
+	// No text comment (progress or otherwise) must be posted by SyncRunner itself.
+	// The startup ACK is now a 👀 reaction added by the dispatcher.
+	for _, p := range poster.posts {
+		assert.NotContains(t, p, "🔄 Sync 提案生成を開始しました",
+			"progress text comment must not be posted by SyncRunner (use 👀 reaction instead)")
+	}
+	// Final proposal must still land via PostGetID.
+	require.NotEmpty(t, poster.getIDCalls, "proposal comment must still be posted")
 }
 
 // TestSyncGenerateProposal_Success verifies that a valid SYNC POINT response

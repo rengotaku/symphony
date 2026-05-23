@@ -452,6 +452,14 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		WithEventBody(ev.Body),
 	)
 
+	// #262: slash commands get an immediate 👀 ACK so users see the command
+	// was received before the long-running operation completes. /retry is
+	// excluded here because it manages its own conditional reactions
+	// (👀 on accept, 😕 on reject) inside handleRetry.
+	if ev.SlashCmd != "" && ev.SlashCmd != "retry" {
+		d.tryReact(ctx, ev)
+	}
+
 	// #78: slash-command early-route. `/codereset` is a host-side worktree
 	// reset — it does NOT spawn a sandbox or call claude (やってはいけ
 	// ないこと #1) and it does NOT participate in guard / cost-cap /

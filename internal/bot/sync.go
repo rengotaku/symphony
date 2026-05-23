@@ -261,15 +261,8 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 	}
 
 	const syncModelAlias = "opus"
-	resolvedModel := runner.ResolveModel(r.cfg, syncModelAlias)
 
 	slog.InfoContext(ctx, "sync: running proposal generation", "thread", ev.Thread.String())
-
-	// Post progress comment before launching Claude (mirrors first_thing.go:295 pattern).
-	progressMsg := fmt.Sprintf("🔄 Sync 提案生成を開始しました (model: %s)。完了までしばらくお待ちください。", resolvedModel)
-	if progressErr := r.poster.Post(ctx, ev.Thread, progressMsg); progressErr != nil {
-		slog.WarnContext(ctx, "sync: progress comment post failed", "thread", ev.Thread.String(), "error", progressErr)
-	}
 
 	res, runErr := r.runFn(ctx, runner.BotRunOptions{
 		Cfg:               r.cfg,
