@@ -27,6 +27,10 @@ func (s stubTokenSrc) InstallationTokenWithMinTTL(_ context.Context, _ time.Dura
 	return s.tok, nil
 }
 
+func (s stubTokenSrc) ForceFreshInstallationToken(_ context.Context) (string, error) {
+	return s.tok, nil
+}
+
 // TestNewRunner_RejectsNilTokenSource locks in the #76 contract: the coding
 // flow's sandbox GH_TOKEN now comes exclusively from the GitHub App
 // installation token, so a nil source at construction is a hard error rather

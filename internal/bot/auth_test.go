@@ -236,6 +236,49 @@ func TestInstallationTokenWithMinTTL_PlainTokenStillCached(t *testing.T) {
 	assert.Equal(t, int64(1), fetches.Load(), "plain InstallationToken should reuse the cache, not refetch")
 }
 
+// TestForceFreshInstallationToken_AlwaysMints verifies that
+// ForceFreshInstallationToken always creates a new transport and mints a
+// fresh token regardless of whether the cache is still valid. A cached token
+// with 1-hour TTL (far above any threshold) must NOT be reused — we want
+// fetch count = 2: 1 prime from the WithMinTTL warmup call + 1 fresh mint.
+func TestForceFreshInstallationToken_AlwaysMints(t *testing.T) {
+	src, fetches, _ := newTestTokenSource(t, time.Hour)
+
+	// Warm the cache so the cached transport has a valid token.
+	_, err := src.InstallationTokenWithMinTTL(t.Context(), time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), fetches.Load(), "precondition: cache primed with one fetch")
+
+	// ForceFreshInstallationToken must bypass the cache and always mint fresh.
+	tok, err := src.ForceFreshInstallationToken(t.Context())
+	require.NoError(t, err)
+	assert.NotEmpty(t, tok)
+	assert.Equal(t, int64(2), fetches.Load(),
+		"ForceFreshInstallationToken must mint via a new transport even when cache is valid")
+}
+
+// TestForceFreshInstallationToken_CacheUntouched confirms that calling
+// ForceFreshInstallationToken does not disturb the cached transport: a
+// subsequent InstallationToken() call must still return the cached value
+// without an additional fetch (the host-side http.Client cache is preserved).
+func TestForceFreshInstallationToken_CacheUntouched(t *testing.T) {
+	src, fetches, _ := newTestTokenSource(t, time.Hour)
+
+	_, err := src.InstallationTokenWithMinTTL(t.Context(), time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), fetches.Load())
+
+	_, err = src.ForceFreshInstallationToken(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, int64(2), fetches.Load())
+
+	// Plain InstallationToken must still hit the cache, not fetch again.
+	_, err = src.InstallationToken(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), fetches.Load(),
+		"ForceFreshInstallationToken must not poison the cached transport")
+}
+
 // TestNewInstallationTokenSource_RejectsMissingConfig guards the
 // developer-side invariant: a daemon that builds the source with empty App
 // coords cannot force-mint, so we fail at construction rather than at the

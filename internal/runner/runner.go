@@ -70,6 +70,10 @@ type RunOptions struct {
 // — which already imports internal/runner — were a dependency here.
 type installTokenSource interface {
 	InstallationTokenWithMinTTL(ctx context.Context, minRemaining time.Duration) (string, error)
+	// ForceFreshInstallationToken bypasses the token cache and mints a fresh
+	// token directly from the JWT. Used by the worktree fetch 401 retry path
+	// (#288) when a cached-but-revoked token must be replaced.
+	ForceFreshInstallationToken(ctx context.Context) (string, error)
 }
 
 // PoolDestroyer is the runner-package-local view of the per-issue pool
@@ -270,9 +274,10 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	}
 
 	worktreePath, branchName, err := worktree.AddIssueWorktree(ctx, worktree.AddOptions{
-		IssueURL:     item.URL,
-		WorkspaceDir: r.cfg.ResolveWorkspaceDir(r.home),
-		Token:        worktreeToken,
+		IssueURL:        item.URL,
+		WorkspaceDir:    r.cfg.ResolveWorkspaceDir(r.home),
+		Token:           worktreeToken,
+		ForceFreshToken: r.tokenSrc.ForceFreshInstallationToken,
 	})
 	if err != nil {
 		r.postPreClaudeFailureComment(ctx, item, "worktree", err, attempt)

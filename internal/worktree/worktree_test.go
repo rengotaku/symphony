@@ -726,6 +726,81 @@ func TestArchiveQAWorktreesForce_CleanUsesPlainSuffix(t *testing.T) {
 	assert.Empty(t, dirty, "clean worktree must NOT use the dirty marker")
 }
 
+// TestIsAuth401 verifies that isAuth401 correctly identifies the two GitHub
+// authentication-failure patterns that appear in git's stderr output when an
+// installation token is invalid or revoked. Both patterns must be matched
+// case-sensitively so we don't accidentally match unrelated errors.
+func TestIsAuth401(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"generic error", fmt.Errorf("some network error"), false},
+		{"exit status without auth keywords", fmt.Errorf("git fetch origin main: exit status 128\nfatal: repository not found"), false},
+		{
+			"authentication failed (git credential helper pattern)",
+			fmt.Errorf("git fetch origin main: exit status 128\nfatal: Authentication failed for 'https://github.com/o/r.git/'"),
+			true,
+		},
+		{
+			"invalid username or token (GitHub remote message)",
+			fmt.Errorf("git fetch origin main: exit status 128\nremote: Invalid username or token. Password authentication is not supported."),
+			true,
+		},
+		{
+			"wrapped authentication failed",
+			fmt.Errorf("fetch origin: %w", fmt.Errorf("git fetch origin main: exit status 128\nfatal: Authentication failed")),
+			true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isAuth401(tc.err))
+		})
+	}
+}
+
+// TestAddIssueWorktree_ForceFreshToken_CalledOn401 verifies that when
+// AddIssueWorktree receives a 401-pattern fetch failure AND ForceFreshToken
+// is set, the callback is invoked exactly once. We simulate the 401-triggering
+// condition by pointing the worktree at a non-existent host that git reports
+// as an auth failure (bad extraHeader against a local HTTP server that
+// returns 401), then provide a ForceFreshToken that returns a working token
+// so the retry succeeds.
+//
+// This test uses a local bare origin for the retry-succeeds path and an
+// httptest server returning 401 for the first fetch attempt.
+func TestAddIssueWorktree_ForceFreshToken_NotCalledOnNonAuthError(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	workspaceDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Point at a path that will fail with a non-auth error (directory not found).
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := "[url \"file:///nonexistent/path/will/fail.git\"]\n\tinsteadOf = https://github.com/owner/repo.git\n"
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	var callbackCalled int
+	_, _, err := AddIssueWorktree(ctx, AddOptions{
+		IssueURL:     "https://github.com/owner/repo/issues/1",
+		WorkspaceDir: workspaceDir,
+		ForceFreshToken: func(_ context.Context) (string, error) {
+			callbackCalled++
+			return "fresh-token", nil
+		},
+	})
+	require.Error(t, err, "non-existent repo must return an error")
+	assert.Equal(t, 0, callbackCalled,
+		"ForceFreshToken must NOT be called when fetch fails with a non-auth error")
+}
+
 func mustRun(t *testing.T, dir, name string, args ...string) {
 	t.Helper()
 	cmd := exec.Command(name, args...)

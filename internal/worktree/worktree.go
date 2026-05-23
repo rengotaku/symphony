@@ -44,10 +44,16 @@ import (
 // `<repo>/<repo>--feat-issue-<N>-<hash>`. Token, when non-empty, is the
 // GitHub App installation token used for clone / fetch; an empty Token
 // means "trust the user's ambient git auth" (SSH origin, ~/.netrc, …).
+//
+// ForceFreshToken, when non-nil, is called once if fetchOrigin fails with a
+// 401 authentication error (cached-but-revoked token scenario). The returned
+// token is used for a single retry of the fetch. Callers that want the retry
+// resilience should wire this to bot.InstallationTokenSource.ForceFreshInstallationToken.
 type AddOptions struct {
-	IssueURL     string
-	WorkspaceDir string
-	Token        string
+	IssueURL        string
+	WorkspaceDir    string
+	Token           string
+	ForceFreshToken func(ctx context.Context) (string, error)
 }
 
 // Info describes a single worktree as reported by
@@ -103,8 +109,16 @@ func AddIssueWorktree(ctx context.Context, opts AddOptions) (worktreePath, branc
 		return "", "", fmt.Errorf("resolve default branch: %w", err)
 	}
 
-	if err := fetchOrigin(ctx, mainDir, base, opts.Token); err != nil {
-		return "", "", fmt.Errorf("fetch origin: %w", err)
+	fetchErr := fetchOrigin(ctx, mainDir, base, opts.Token)
+	if fetchErr != nil && isAuth401(fetchErr) && opts.ForceFreshToken != nil {
+		slog.WarnContext(ctx, "worktree fetch 401, refreshing token",
+			"event", "worktree.fetch_retry")
+		if fresh, mErr := opts.ForceFreshToken(ctx); mErr == nil {
+			fetchErr = fetchOrigin(ctx, mainDir, base, fresh)
+		}
+	}
+	if fetchErr != nil {
+		return "", "", fmt.Errorf("fetch origin: %w", fetchErr)
 	}
 
 	hash, err := randomHash()
@@ -202,6 +216,23 @@ func Fetch(ctx context.Context, repoDir, branch, token string) error {
 // installation token injected via extraHeader.
 func fetchOrigin(ctx context.Context, mainDir, branch, token string) error {
 	return runGitWithToken(ctx, mainDir, token, "fetch", "origin", branch)
+}
+
+// isAuth401 reports whether err is a git authentication failure caused by an
+// invalid or revoked token. It matches the two patterns GitHub surfaces in
+// the stderr of a failed `git fetch`:
+//
+//   - "Authentication failed" — git's credential helper output when HTTPS
+//     Basic auth is rejected.
+//   - "Invalid username or token" — GitHub's remote-side message for an
+//     unrecognised or server-side-revoked access token.
+func isAuth401(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Authentication failed") ||
+		strings.Contains(msg, "Invalid username or token")
 }
 
 // defaultBranch returns the short name of `refs/remotes/origin/HEAD`,

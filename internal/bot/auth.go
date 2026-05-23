@@ -72,6 +72,12 @@ func NewClient(cfg config.GithubAppConfig) (*http.Client, error) {
 type InstallationTokenSource interface {
 	InstallationToken(ctx context.Context) (string, error)
 	InstallationTokenWithMinTTL(ctx context.Context, minRemaining time.Duration) (string, error)
+	// ForceFreshInstallationToken bypasses the cache and always mints a new
+	// token from the JWT. Use this when a cached token has been revoked
+	// server-side — InstallationTokenWithMinTTL would return the still-cached
+	// (but now invalid) value, so only a force-mint via a fresh transport can
+	// recover.
+	ForceFreshInstallationToken(ctx context.Context) (string, error)
 }
 
 // installationTokenSourceFunc is the closure adapter for
@@ -85,6 +91,10 @@ func (f installationTokenSourceFunc) InstallationToken(ctx context.Context) (str
 }
 
 func (f installationTokenSourceFunc) InstallationTokenWithMinTTL(ctx context.Context, _ time.Duration) (string, error) {
+	return f(ctx)
+}
+
+func (f installationTokenSourceFunc) ForceFreshInstallationToken(ctx context.Context) (string, error) {
 	return f(ctx)
 }
 
@@ -181,6 +191,26 @@ func (s *installationTokenSource) InstallationTokenWithMinTTL(ctx context.Contex
 	tok, err := fresh.Token(ctx)
 	if err != nil {
 		return "", fmt.Errorf("installation token: fresh mint: %w", err)
+	}
+	return tok, nil
+}
+
+// ForceFreshInstallationToken bypasses the cached transport and always mints
+// a new token via a fresh ghinstallation transport. It copies the cached
+// transport's BaseURL so test wiring that points BaseURL at a fake server is
+// preserved. The cached transport (and thus the host-side http.Client) is
+// left untouched.
+func (s *installationTokenSource) ForceFreshInstallationToken(ctx context.Context) (string, error) {
+	fresh, err := ghinstallation.NewKeyFromFile(http.DefaultTransport, s.appID, s.installID, s.keyPath)
+	if err != nil {
+		return "", fmt.Errorf("installation token: build fresh transport for force-mint: %w", err)
+	}
+	if base := s.tr.BaseURL; base != "" {
+		fresh.BaseURL = base
+	}
+	tok, err := fresh.Token(ctx)
+	if err != nil {
+		return "", fmt.Errorf("installation token: force fresh mint: %w", err)
 	}
 	return tok, nil
 }
