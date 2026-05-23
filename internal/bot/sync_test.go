@@ -694,3 +694,76 @@ func TestSyncHandle_BareSlash(t *testing.T) {
 			"bare /sync must not trigger the unknown-args hint")
 	}
 }
+
+// TestFormatSyncProposal_ModelAlias verifies that the approval command prefix in
+// the proposal comment reflects the invocation alias/model rather than the
+// config-default alias:opus pair (fix for #286).
+func TestFormatSyncProposal_ModelAlias(t *testing.T) {
+	points := []SyncPoint{
+		{Num: 1, Section: "現状", NewContent: "Updated content"},
+	}
+	aliases := []string{"symphony"}
+
+	t.Run("sonnet model alias is echoed", func(t *testing.T) {
+		ev := MentionEvent{
+			Body:       "@symphony:sonnet /sync",
+			ModelAlias: "sonnet",
+		}
+		got := formatSyncProposal(ev, points, aliases)
+		assert.Contains(t, got, "@symphony:sonnet /sync approve all",
+			"proposal must echo the invocation model alias (sonnet)")
+		assert.NotContains(t, got, "@symphony:opus",
+			"proposal must not hardcode opus when user invoked with sonnet")
+	})
+
+	t.Run("no model suffix when ev.ModelAlias is empty", func(t *testing.T) {
+		ev := MentionEvent{
+			Body:       "@symphony /sync",
+			ModelAlias: "",
+		}
+		got := formatSyncProposal(ev, points, aliases)
+		assert.Contains(t, got, "@symphony /sync approve all",
+			"proposal must not append :opus when user did not specify a model")
+		assert.NotContains(t, got, ":opus",
+			"no model suffix must appear when ModelAlias is empty")
+	})
+
+	t.Run("short alias is echoed as-is", func(t *testing.T) {
+		ev := MentionEvent{
+			Body:       "@s /sync",
+			ModelAlias: "",
+		}
+		aliasesWithShort := []string{"symphony", "s"}
+		got := formatSyncProposal(ev, points, aliasesWithShort)
+		assert.Contains(t, got, "@s /sync approve all",
+			"proposal must echo the short alias the user actually typed")
+		assert.NotContains(t, got, "@symphony",
+			"proposal must not expand short alias to full alias")
+	})
+}
+
+// TestInvocationPrefixFor verifies the helper that builds the @alias[:model] prefix.
+func TestInvocationPrefixFor(t *testing.T) {
+	aliases := []string{"symphony", "s"}
+
+	cases := []struct {
+		name       string
+		body       string
+		modelAlias string
+		want       string
+	}{
+		{"opus explicit", "@symphony:opus /sync", "opus", "@symphony:opus"},
+		{"sonnet explicit", "@symphony:sonnet /sync", "sonnet", "@symphony:sonnet"},
+		{"no model suffix", "@symphony /sync", "", "@symphony"},
+		{"short alias no model", "@s /sync", "", "@s"},
+		{"short alias with model", "@s:sonnet /sync", "sonnet", "@s:sonnet"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := MentionEvent{Body: tc.body, ModelAlias: tc.modelAlias}
+			got := invocationPrefixFor(ev, aliases)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
