@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -129,7 +130,11 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	if tasksCommentID == 0 {
-		msg := "Tasks コメントが見つかりません。先に `@symphony:opus tasks` を実行してください。"
+		alias := "symphony"
+		if len(r.cfg.BotMentionAliases) > 0 {
+			alias = strings.TrimPrefix(r.cfg.BotMentionAliases[0], "@")
+		}
+		msg := fmt.Sprintf("Tasks コメントが見つかりません。先に `@%s:opus tasks` を実行してください。", alias)
 		if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
 			slog.WarnContext(ctx, "ready flip: post warning failed", "item", item.ProjectItemID, "error", postErr)
 		}

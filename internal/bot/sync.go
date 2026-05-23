@@ -110,7 +110,9 @@ func (r *SyncRunner) Handle(ctx context.Context, ev MentionEvent) error {
 	// Empty args = bare /sync. Anything else that did not parse as an
 	// approval is an unknown sub-command — surface the canonical hint.
 	if !argsOK {
-		msg := "コメントが規定形式と一致しません。`@symphony:opus /sync` で提案を生成、または `@symphony:opus /sync approve all` / `@symphony:opus /sync approve 1,3` / `@symphony:opus /sync reject all` で操作してください。"
+		prefix := invocationPrefixFor(ev, r.cfg.BotMentionAliases)
+		msg := fmt.Sprintf("コメントが規定形式と一致しません。`%s /sync` で提案を生成、または `%s /sync approve all` / `%s /sync approve 1,3` / `%s /sync reject all` で操作してください。",
+			prefix, prefix, prefix, prefix)
 		return r.poster.Post(ctx, ev.Thread, msg)
 	}
 
@@ -177,16 +179,57 @@ var syncPointRe = regexp.MustCompile(`(?s)=== SYNC POINT (\d+): ([^\n]+) ===\n(.
 // syncHTTPStatusRe extracts the HTTP status code from a PatchIssueBody error string.
 var syncHTTPStatusRe = regexp.MustCompile(`HTTP (\d+)`)
 
+// invocationPrefixFor builds the @alias[:model] string that mirrors the mention
+// that triggered ev. The alias is matched against aliases (each may have a
+// leading "@" which is stripped). The model suffix ":model" is appended only
+// when ev.ModelAlias is non-empty. Falls back to aliases[0] (or "symphony")
+// when ev.Body does not start with any known @alias.
+func invocationPrefixFor(ev MentionEvent, aliases []string) string {
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(ev.Body), "\n")
+	firstLine = strings.TrimRight(strings.TrimSpace(firstLine), "\r")
+
+	alias := ""
+	for _, a := range aliases {
+		a = strings.TrimPrefix(strings.TrimSpace(a), "@")
+		if a == "" {
+			continue
+		}
+		pfx := "@" + a
+		if firstLine == pfx || strings.HasPrefix(firstLine, pfx+":") || strings.HasPrefix(firstLine, pfx+" ") {
+			alias = a
+			break
+		}
+	}
+	if alias == "" {
+		if len(aliases) > 0 {
+			alias = strings.TrimPrefix(aliases[0], "@")
+		} else {
+			alias = "symphony"
+		}
+	}
+
+	if ev.ModelAlias == "" {
+		return "@" + alias
+	}
+	return "@" + alias + ":" + ev.ModelAlias
+}
+
 // syncPatchFailureMsg formats a PatchIssueBody error into a user-visible 1-line
 // summary with a re-run hint, without including the raw HTTP response body.
-func syncPatchFailureMsg(err error) string {
+// The re-run hint echoes the invocation alias/model from ev.
+func syncPatchFailureMsg(ev MentionEvent, aliases []string, err error) string {
+	prefix := invocationPrefixFor(ev, aliases)
 	if m := syncHTTPStatusRe.FindStringSubmatch(err.Error()); len(m) >= 2 {
 		return fmt.Sprintf(
-			"⚠️ issue 本文の更新に失敗しました (PATCH HTTP %s)。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus /sync approve all` で再適用できます。",
+			"⚠️ issue 本文の更新に失敗しました (PATCH HTTP %s)。\n提案は破棄されていないので、bug 修正後に再度 `%s /sync approve all` で再適用できます。",
 			m[1],
+			prefix,
 		)
 	}
-	return "⚠️ issue 本文の更新に失敗しました。\n提案は破棄されていないので、bug 修正後に再度 `@symphony:opus /sync approve all` で再適用できます。"
+	return fmt.Sprintf(
+		"⚠️ issue 本文の更新に失敗しました。\n提案は破棄されていないので、bug 修正後に再度 `%s /sync approve all` で再適用できます。",
+		prefix,
+	)
 }
 
 // generateProposal fetches the issue body + recent comments, runs Claude, and
@@ -306,7 +349,7 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 	}
 
 	// Format and post proposal comment.
-	commentBody := formatSyncProposal(ev, points, r.cfg.BotMentionAliases, r.cfg.BotModelAliases())
+	commentBody := formatSyncProposal(ev, points, r.cfg.BotMentionAliases)
 	// Prepend overwrite notice when a pending proposal is being replaced (decision 3).
 	if hasPending {
 		var notice string
@@ -361,8 +404,10 @@ func parseSyncPoints(output string) []SyncPoint {
 	return points
 }
 
-// formatSyncProposal formats the proposal comment body.
-func formatSyncProposal(ev MentionEvent, points []SyncPoint, aliases, models []string) string {
+// formatSyncProposal formats the proposal comment body. The approval command
+// prefix is derived from the invocation event so it echoes the alias and model
+// alias the user actually typed rather than the config-default pair.
+func formatSyncProposal(ev MentionEvent, points []SyncPoint, aliases []string) string {
 	var sb strings.Builder
 	sb.WriteString("## 📝 Sync 提案\n\n")
 	sb.WriteString("以下のセクションを更新することを提案します:\n\n")
@@ -373,16 +418,7 @@ func formatSyncProposal(ev MentionEvent, points []SyncPoint, aliases, models []s
 		sb.WriteString("\n```\n\n")
 	}
 
-	// Build approval command prefix.
-	alias := "symphony"
-	if len(aliases) > 0 {
-		alias = strings.TrimPrefix(aliases[0], "@")
-	}
-	model := "opus"
-	if len(models) > 0 {
-		model = models[0]
-	}
-	prefix := fmt.Sprintf("@%s:%s /sync", alias, model)
+	prefix := invocationPrefixFor(ev, aliases) + " /sync"
 
 	sb.WriteString("---\n\n")
 	sb.WriteString("承認するには以下のいずれかをコメントしてください:\n\n")
@@ -406,7 +442,8 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 		return fmt.Errorf("sync: get proposal: %w", err)
 	}
 	if len(points) == 0 {
-		return r.poster.Post(ctx, ev.Thread, "保留中の sync 提案が見つかりません。先に `@symphony:opus /sync` で提案を生成してください。")
+		prefix := invocationPrefixFor(ev, r.cfg.BotMentionAliases)
+		return r.poster.Post(ctx, ev.Thread, fmt.Sprintf("保留中の sync 提案が見つかりません。先に `%s /sync` で提案を生成してください。", prefix))
 	}
 
 	// Handle reject all.
@@ -455,7 +492,7 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 
 	// PATCH the issue body.
 	if patchErr := PatchIssueBody(ctx, writeHC, owner, repo, ev.Thread.Number, newBody); patchErr != nil {
-		return r.poster.Post(ctx, ev.Thread, syncPatchFailureMsg(patchErr))
+		return r.poster.Post(ctx, ev.Thread, syncPatchFailureMsg(ev, r.cfg.BotMentionAliases, patchErr))
 	}
 
 	// Upsert sync-checkpoint in the body.
