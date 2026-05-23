@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -21,6 +22,16 @@ const QUERY_KEY = ["worktrees"];
 interface Toast {
   kind: "success" | "error";
   message: string;
+}
+
+// parseIssueNumber extracts the parent issue number from a symphony-convention
+// branch name (feat/issue-<N>-<hash> or feat/issue-<N>). Returns null for all
+// other branch names. Mirrors bot.ParseParentIssueFromBranch on the Go side.
+function parseIssueNumber(branch: string): number | null {
+  const m = branch.match(/^feat\/issue-(\d+)(?:-[A-Za-z0-9]+)?$/);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  return n > 0 ? n : null;
 }
 
 export function WorktreesPage() {
@@ -110,50 +121,12 @@ export function WorktreesPage() {
             worktree がまだありません。上のフォームから clone してください。
           </p>
         ) : (
-          <div className="overflow-x-auto rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-32">Repo</TableHead>
-                  <TableHead>Branch</TableHead>
-                  <TableHead>Path</TableHead>
-                  <TableHead className="w-28">Head</TableHead>
-                  <TableHead className="w-40">作成日</TableHead>
-                  <TableHead className="w-20" aria-label="actions" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {query.data.map((wt) => (
-                  <TableRow key={wt.path}>
-                    <TableCell>{wt.repo}</TableCell>
-                    <TableCell className="font-mono text-xs">{wt.branch}</TableCell>
-                    <TableCell className="break-all font-mono text-xs">
-                      {wt.path}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {wt.head.slice(0, 7)}
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      {wt.created_at ? formatAbsoluteTime(wt.created_at) : "—"}
-                    </TableCell>
-                    <TableCell>
-                      <Button
-                        size="sm"
-                        variant="destructive"
-                        disabled={
-                          wt.branch === "main" ||
-                          (removeMutation.isPending && pendingDelete?.path === wt.path)
-                        }
-                        onClick={() => setPendingDelete(wt)}
-                      >
-                        Remove
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+          <WorktreeTable
+            rows={query.data}
+            removeMutation={removeMutation}
+            pendingDelete={pendingDelete}
+            onRequestRemove={setPendingDelete}
+          />
         )}
       </section>
 
@@ -165,6 +138,108 @@ export function WorktreesPage() {
           busy={removeMutation.isPending}
         />
       ) : null}
+    </div>
+  );
+}
+
+interface WorktreeTableProps {
+  rows: WorktreeRow[];
+  removeMutation: ReturnType<typeof useMutation<void, Error, string>>;
+  pendingDelete: WorktreeRow | null;
+  onRequestRemove: (row: WorktreeRow) => void;
+}
+
+function WorktreeTable({
+  rows,
+  removeMutation,
+  pendingDelete,
+  onRequestRemove,
+}: WorktreeTableProps) {
+  // Count worktrees per owner/repo#issue so we can show the duplicate badge.
+  const issueCount = new Map<string, number>();
+  for (const wt of rows) {
+    const n = parseIssueNumber(wt.branch);
+    if (n !== null) {
+      const key = `${wt.owner ?? ""}/${wt.repo}#${n}`;
+      issueCount.set(key, (issueCount.get(key) ?? 0) + 1);
+    }
+  }
+
+  return (
+    <div className="overflow-x-auto rounded-md border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-32">Repo</TableHead>
+            <TableHead>Branch</TableHead>
+            <TableHead>Path</TableHead>
+            <TableHead className="w-28">Head</TableHead>
+            <TableHead className="w-40">作成日</TableHead>
+            <TableHead className="w-20" aria-label="actions" />
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((wt) => {
+            const issueNum = parseIssueNumber(wt.branch);
+            const issueKey =
+              issueNum !== null ? `${wt.owner ?? ""}/${wt.repo}#${issueNum}` : null;
+            const dupCount = issueKey !== null ? (issueCount.get(issueKey) ?? 0) : 0;
+
+            return (
+              <TableRow key={wt.path}>
+                <TableCell>{wt.repo}</TableCell>
+                <TableCell className="font-mono text-xs">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {issueNum !== null && wt.owner ? (
+                      <Link
+                        to={`/issues/${wt.owner}/${wt.repo}/${issueNum}`}
+                        className="text-blue-600 hover:underline dark:text-blue-400"
+                      >
+                        {wt.branch}
+                      </Link>
+                    ) : (
+                      wt.branch
+                    )}
+                    {wt.origin === "daemon" && (
+                      <span className="inline-flex rounded-md border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                        daemon
+                      </span>
+                    )}
+                    {wt.origin === "manual" && (
+                      <span className="inline-flex rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        manual
+                      </span>
+                    )}
+                    {dupCount > 1 && issueNum !== null && (
+                      <span className="inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        {dupCount} worktrees for #{issueNum}
+                      </span>
+                    )}
+                  </div>
+                </TableCell>
+                <TableCell className="break-all font-mono text-xs">{wt.path}</TableCell>
+                <TableCell className="font-mono text-xs">{wt.head.slice(0, 7)}</TableCell>
+                <TableCell className="text-xs">
+                  {wt.created_at ? formatAbsoluteTime(wt.created_at) : "—"}
+                </TableCell>
+                <TableCell>
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    disabled={
+                      wt.branch === "main" ||
+                      (removeMutation.isPending && pendingDelete?.path === wt.path)
+                    }
+                    onClick={() => onRequestRemove(wt)}
+                  >
+                    Remove
+                  </Button>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
     </div>
   );
 }

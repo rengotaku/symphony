@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -75,12 +76,21 @@ func (a *WorktreesAPI) register(r *gin.Engine) {
 // directory at attach time, and operators do not touch the directory
 // after that. Empty when os.Stat fails (e.g. the directory disappeared
 // between worktree.List and our Stat call).
+//
+// Owner is derived from the repo's remote origin URL (GitHub owner segment).
+// Empty when the origin is not a GitHub HTTPS/SSH URL.
+//
+// Origin is "daemon" when the bot created the worktree automatically,
+// "manual" when the user added it via the web UI, and "" for existing
+// worktrees that pre-date .symphony-meta.json tracking.
 type WorktreeRow struct {
 	Repo      string `json:"repo"`
+	Owner     string `json:"owner"`
 	Path      string `json:"path"`
 	Branch    string `json:"branch"`
 	Head      string `json:"head"`
 	CreatedAt string `json:"created_at"`
+	Origin    string `json:"origin"`
 }
 
 // list walks WorkspaceDir for `<repo>/main/.git` markers, then asks
@@ -125,17 +135,71 @@ func (a *WorktreesAPI) scanWorktrees(ctx context.Context, repoFilter string) ([]
 		if err != nil {
 			return nil, fmt.Errorf("list %s: %w", repo, err)
 		}
+		owner := repoOwnerFromMainDir(ctx, mainDir)
 		for _, info := range infos {
 			out = append(out, WorktreeRow{
 				Repo:      repo,
+				Owner:     owner,
 				Path:      info.Path,
 				Branch:    info.Branch,
 				Head:      info.Head,
 				CreatedAt: worktreeCreatedAt(info.Path),
+				Origin:    worktree.ReadWorktreeMeta(info.Path),
 			})
 		}
 	}
+	sortWorktreeRows(out)
 	return out, nil
+}
+
+// sortWorktreeRows sorts rows in-place: main branch pinned to the top,
+// remaining rows ordered by created_at descending (newest first).
+func sortWorktreeRows(rows []WorktreeRow) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		iMain := rows[i].Branch == "main"
+		jMain := rows[j].Branch == "main"
+		if iMain != jMain {
+			return iMain
+		}
+		return rows[i].CreatedAt > rows[j].CreatedAt
+	})
+}
+
+// repoOwnerFromMainDir extracts the GitHub owner from the remote origin URL
+// of the git repo rooted at mainDir. Returns "" when the origin is not a
+// recognisable GitHub URL (e.g. file:// in tests, or no remote).
+func repoOwnerFromMainDir(ctx context.Context, mainDir string) string {
+	cmd := exec.CommandContext(ctx, "git", "-C", mainDir, "remote", "get-url", "origin")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return ownerFromOriginURL(strings.TrimSpace(string(out)))
+}
+
+// ownerFromOriginURL parses the GitHub owner segment from an origin URL.
+// Handles both https://github.com/owner/repo[.git] and
+// git@github.com:owner/repo.git forms. Returns "" for all other URL shapes.
+func ownerFromOriginURL(originURL string) string {
+	originURL = strings.TrimSpace(originURL)
+	if originURL == "" {
+		return ""
+	}
+	// SSH form: git@github.com:owner/repo.git
+	if strings.HasPrefix(originURL, "git@github.com:") {
+		rest := strings.TrimPrefix(originURL, "git@github.com:")
+		parts := strings.SplitN(rest, "/", 2)
+		if len(parts) == 2 && parts[0] != "" {
+			return parts[0]
+		}
+		return ""
+	}
+	// HTTPS form: https://github.com/owner/repo[.git]
+	owner, _, err := parseOwnerRepo(originURL)
+	if err != nil {
+		return ""
+	}
+	return owner
 }
 
 // worktreeCreatedAt returns the worktree directory mtime in RFC3339, or "" when
@@ -301,6 +365,8 @@ func (a *WorktreesAPI) add(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, "ADD_FAILED", err.Error())
 		return
 	}
+	// Best-effort: ignore error — meta is informational only.
+	_ = worktree.WriteWorktreeMeta(path, "manual")
 	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
 		"path":   path,
 		"branch": branch,

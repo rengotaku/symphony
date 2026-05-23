@@ -2,10 +2,12 @@ import { z } from "zod";
 
 export const worktreeRowSchema = z.object({
   repo: z.string(),
+  owner: z.string().default(""),
   path: z.string(),
   branch: z.string(),
   head: z.string(),
   created_at: z.string().default(""),
+  origin: z.string().default(""),
 });
 
 export type WorktreeRow = z.infer<typeof worktreeRowSchema>;
