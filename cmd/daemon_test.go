@@ -8,9 +8,25 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"symphony/internal/bot"
 	"symphony/internal/config"
 	"symphony/internal/metrics"
+	"symphony/internal/runner/retry"
 	"symphony/internal/symphony"
+)
+
+// Compile-time assertions that the production types daemon.go hands to
+// DispatcherDeps for the `/retry` slash command satisfy the bot
+// interfaces. #271 found these were never wired because the assertion
+// was implicit (only the dispatcher's nil-check at runtime caught it,
+// which produced a 😕 reaction on every retry mention). Keeping the
+// assertions explicit means a future refactor that breaks the interface
+// shape (e.g. adds a method to bot.StatusFlipper) fails the build of
+// `cmd` rather than silently downgrading to "retry path disabled".
+var (
+	_ bot.RetryStore     = (*metrics.Store)(nil)
+	_ bot.RetryScheduler = (*retry.Scheduler)(nil)
+	_ bot.StatusFlipper  = (*firstThingProjectUpdater)(nil)
 )
 
 // TestBuildPollerForDaemon_SchedulerIsWired verifies that buildPollerForDaemon
@@ -33,9 +49,10 @@ func TestBuildPollerForDaemon_SchedulerIsWired(t *testing.T) {
 		},
 	}
 
+	sched := retry.NewScheduler(store, daemonCfg.Runner.Retry)
 	poller := buildPollerForDaemon(
 		context.Background(), store, daemonCfg,
-		nil, nil, symphony.NewState(), nil, nil, nil,
+		nil, nil, symphony.NewState(), nil, nil, nil, sched,
 	)
 
 	assert.True(t, poller.SchedulerEnabled(),
@@ -62,9 +79,10 @@ func TestBuildPollerForDaemon_RetryConfigFlowsThrough(t *testing.T) {
 		},
 	}
 
+	sched := retry.NewScheduler(store, daemonCfg.Runner.Retry)
 	poller := buildPollerForDaemon(
 		context.Background(), store, daemonCfg,
-		nil, nil, symphony.NewState(), nil, nil, nil,
+		nil, nil, symphony.NewState(), nil, nil, nil, sched,
 	)
 
 	assert.True(t, poller.SchedulerEnabled())
