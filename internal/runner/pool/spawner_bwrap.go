@@ -129,6 +129,11 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 	if token == "" {
 		return nil, fmt.Errorf("pool spawn %s: installation token mint returned empty string", key)
 	}
+	// #264: prefer the long-lived Fine-grained PAT for the pool process's
+	// sandbox GH_TOKEN when configured. The pool process can outlive the
+	// installation token's ~1h TTL by design (`pool_max_process_age_min`
+	// =50m). See runner.SelectSandboxGHToken for the rationale.
+	token = runner.SelectSandboxGHToken(s.cfg.Cfg, token)
 
 	if err := os.MkdirAll(s.cfg.ProcessLogDir, 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir process log dir %s: %w", s.cfg.ProcessLogDir, err)

@@ -158,6 +158,20 @@ type Config struct {
 	// zero (the default), internal/bot falls back to DefaultBotTimeout (5m).
 	// Set via SYMPHONY_BOT_TIMEOUT env or [bot] timeout in config.toml.
 	BotTimeout time.Duration `env:"SYMPHONY_BOT_TIMEOUT"`
+	// SandboxBotPAT is the Fine-grained PAT used as the sandbox `GH_TOKEN`
+	// (#264). When set, it overrides the GitHub App installation token for
+	// the sandbox's `GH_TOKEN` env in both coding and bot flows so long
+	// claude runs (PR Ops with heavy commit/push loops) cannot race the
+	// installation token's ~1h TTL. The daemon-side worktree clone / fetch
+	// still uses the installation token via `http.extraHeader` (#102)
+	// because that codepath is short-lived and benefits from the App's
+	// least-privilege scope. Empty falls back to the legacy #76 behavior
+	// (installation token for the sandbox too).
+	//
+	// Recommended scope: All repositories owned by the operator,
+	// permissions=Contents/Issues/Pull-requests/Actions R&W. Discussions
+	// intentionally excluded.
+	SandboxBotPAT string `env:"SYMPHONY_SANDBOX_BOT_PAT"`
 	// WorkspaceDir is the on-disk root under which the worktree subsystem
 	// (#98 Phase 1) places `<repo>/main` and per-issue worktrees. Defaults
 	// to `<home>/Workspace`; override via `SYMPHONY_WORKSPACE_DIR` or the
@@ -410,6 +424,7 @@ type tomlFile struct {
 		Models                    map[string]string `toml:"models"`
 		Name                      string            `toml:"bot_name"`
 		Timeout                   string            `toml:"timeout"`
+		SandboxPAT                string            `toml:"sandbox_pat"`
 	} `toml:"bot"`
 	Web struct {
 		Addr            string `toml:"addr"`
@@ -557,6 +572,7 @@ func Load(ctx context.Context) (*Config, error) {
 	}
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
 	applyTomlDuration("SYMPHONY_BOT_TIMEOUT", tf.Bot.Timeout, &cfg.BotTimeout)
+	applyTomlString("SYMPHONY_SANDBOX_BOT_PAT", tf.Bot.SandboxPAT, &cfg.SandboxBotPAT)
 	applyTomlString("SYMPHONY_WORKSPACE_DIR", tf.Workspace.Dir, &cfg.WorkspaceDir)
 	applyTomlString("SYMPHONY_METRICS_ADDR", tf.Metrics.Addr, &cfg.MetricsAddr)
 

@@ -228,11 +228,14 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 	defer pm.Stop()
 	slog.InfoContext(ctx, "bot proxy started", "port", pm.Port(), "log", pm.LogPath())
 
+	// #264: prefer the long-lived Fine-grained PAT for the sandbox's
+	// GH_TOKEN when configured — see SelectSandboxGHToken for the rationale.
+	sandboxGHToken := SelectSandboxGHToken(opts.Cfg, opts.InstallationToken)
 	sbCfg := BuildWorkSandboxConfig(WorkSandboxInputs{
 		Cfg:               opts.Cfg,
 		Home:              opts.Home,
 		WorktreePath:      opts.WorktreePath,
-		SandboxGHToken:    opts.InstallationToken,
+		SandboxGHToken:    sandboxGHToken,
 		ProxyEnvVars:      pm.EnvVars(),
 		ContextFile:       ctxFile,
 		ClaudeProjectsDir: opts.ClaudeProjectsDir,

@@ -530,6 +530,19 @@ func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 	return cfg
 }
 
+// SelectSandboxGHToken returns the token to inject as the sandbox `GH_TOKEN`.
+// When cfg.SandboxBotPAT is set (#264), the long-lived Fine-grained PAT wins
+// — the installation token's ~1h TTL was getting consumed by long PR Ops
+// claude runs and the trailing `git push` / `gh api` calls were returning
+// 401. Empty PAT falls back to the installation token (legacy #76 path).
+// cfg may be nil; the function returns the installation token unchanged.
+func SelectSandboxGHToken(cfg *config.Config, installationToken string) string {
+	if cfg != nil && cfg.SandboxBotPAT != "" {
+		return cfg.SandboxBotPAT
+	}
+	return installationToken
+}
+
 // expandTildePaths replaces a leading "~/" or bare "~" with home in each path.
 func expandTildePaths(paths []string, home string) []string {
 	result := make([]string, len(paths))

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"symphony/internal/config"
 )
 
 // buildBwrapArgsForTest fails the test if buildBwrapArgs returns an error
@@ -878,5 +880,36 @@ func TestBuildBwrapArgs_SymlinkCandidatesBound(t *testing.T) {
 
 	if !strings.Contains(argStr, "--bind "+nodeModules+" "+nodeModules) {
 		t.Errorf("symlink target %q should be bound rw, got args:\n%s", nodeModules, argStr)
+	}
+}
+
+func TestSelectSandboxGHToken_NilCfgFallsBackToInstallationToken(t *testing.T) {
+	got := SelectSandboxGHToken(nil, "ghs_installation_token")
+	if got != "ghs_installation_token" {
+		t.Errorf("nil cfg must return the installation token; got %q", got)
+	}
+}
+
+func TestSelectSandboxGHToken_EmptyPATFallsBackToInstallationToken(t *testing.T) {
+	cfg := &config.Config{}
+	got := SelectSandboxGHToken(cfg, "ghs_installation_token")
+	if got != "ghs_installation_token" {
+		t.Errorf("empty SandboxBotPAT must return the installation token; got %q", got)
+	}
+}
+
+func TestSelectSandboxGHToken_NonEmptyPATWins(t *testing.T) {
+	cfg := &config.Config{SandboxBotPAT: "github_pat_long_lived"}
+	got := SelectSandboxGHToken(cfg, "ghs_installation_token")
+	if got != "github_pat_long_lived" {
+		t.Errorf("non-empty SandboxBotPAT must override the installation token; got %q", got)
+	}
+}
+
+func TestSelectSandboxGHToken_NonEmptyPATWinsEvenWhenInstallationTokenEmpty(t *testing.T) {
+	cfg := &config.Config{SandboxBotPAT: "github_pat_long_lived"}
+	got := SelectSandboxGHToken(cfg, "")
+	if got != "github_pat_long_lived" {
+		t.Errorf("PAT override must apply regardless of installation-token freshness; got %q", got)
 	}
 }

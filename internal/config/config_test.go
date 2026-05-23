@@ -515,6 +515,58 @@ func TestLoad_BotTimeout_EnvOverridesToml(t *testing.T) {
 	assert.Equal(t, 20*time.Minute, cfg.BotTimeout, "env should override toml")
 }
 
+func TestLoad_SandboxBotPAT_Default(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	require.NoError(t, os.Unsetenv("SYMPHONY_SANDBOX_BOT_PAT"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Empty(t, cfg.SandboxBotPAT, "must be empty by default so the sandbox falls back to the #76 installation token")
+}
+
+func TestLoad_SandboxBotPAT_FromEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_BOT_PAT", "github_pat_fromenv")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "github_pat_fromenv", cfg.SandboxBotPAT)
+}
+
+func TestLoad_SandboxBotPAT_FromToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\nsandbox_pat = \"github_pat_fromtoml\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	require.NoError(t, os.Unsetenv("SYMPHONY_SANDBOX_BOT_PAT"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "github_pat_fromtoml", cfg.SandboxBotPAT)
+}
+
+func TestLoad_SandboxBotPAT_EnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\nsandbox_pat = \"github_pat_fromtoml\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_SANDBOX_BOT_PAT", "github_pat_fromenv")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "github_pat_fromenv", cfg.SandboxBotPAT, "env should override toml")
+}
+
 func TestLoad_BotAllowedAuthors_Default(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")

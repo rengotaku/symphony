@@ -660,7 +660,19 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return nil
 	}
 
-	if err := d.postReply(ctx, ev, source, out.Reply); err != nil {
+	// #264 decision 3: when PR Ops claude edits files but does not commit
+	// them (i.e. forgot to `git push`), append a `git diff --stat` footer
+	// to the reply so the human sees the dangling edits. PR Ops only —
+	// Q&A / Issue Ops should never modify the worktree, so a dirty tree
+	// there is a different kind of bug (out of scope for this hint).
+	replyBody := out.Reply
+	if streaming {
+		if footer := dirtyWorktreeFooter(ctx, worktreePath); footer != "" {
+			replyBody += footer
+		}
+	}
+
+	if err := d.postReply(ctx, ev, source, replyBody); err != nil {
 		// We still managed to compute a reply but couldn't post it. Try
 		// the fallback so the user knows something went wrong.
 		d.postFallback(ctx, ev, "comment post", err)

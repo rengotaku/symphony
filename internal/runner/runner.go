@@ -404,11 +404,17 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// #76: mint the sandbox GH_TOKEN from the GitHub App installation token
 	// just before launch, with a 10-minute freshness floor so a long claude
 	// run (`make ci`, big `git push`) does not race the token's 1-hour TTL.
-	sandboxGHToken, err := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
+	// #264: when SYMPHONY_SANDBOX_BOT_PAT is configured, use the
+	// long-lived Fine-grained PAT for the sandbox's GH_TOKEN instead so
+	// even a 30-minute claude run does not race the installation token's
+	// ~1h TTL on its `git push` / `gh api` tail. The daemon still mints
+	// installation tokens for worktree clone/fetch via http.extraHeader.
+	installationToken, err := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
 	if err != nil {
 		r.postPreClaudeFailureComment(ctx, item, "install_token", err, attempt)
 		return fmt.Errorf("mint sandbox installation token: %w", err)
 	}
+	sandboxGHToken := SelectSandboxGHToken(r.cfg, installationToken)
 
 	// #77: coding and bot flows both call BuildWorkSandboxConfig so they
 	// can never drift on bind layout. ClaudeProjectsDir is bound for
