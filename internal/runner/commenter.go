@@ -26,17 +26,30 @@ func newIssueCommenter(token string) *issueCommenter {
 	}
 }
 
-// leakPattern matches content that must never appear in a GitHub comment body.
-// Tripped by: absolute home paths, Workspace paths, .ssh refs, or env var names
-// that look like secrets (TOKEN/PAT/SECRET/KEY suffix).
-var leakPattern = regexp.MustCompile(`(?i)/home/[^/\s]+|Workspace/|\.ssh/|[A-Z][A-Z_]*_(TOKEN|PAT|SECRET|KEY)`)
+// leakPathPattern matches host paths that must never appear in a public
+// GitHub comment (operator home dir, local workspace, ssh artifacts).
+var leakPathPattern = regexp.MustCompile(`(?i)/home/[^/\s]+|Workspace/|\.ssh/`)
+
+// leakAssignPattern matches `VAR_TOKEN=value` / `VAR_PAT: value` etc. where
+// the value looks like a real secret (12+ chars of base64/hex-ish content).
+// Bare env var names ("GH_TOKEN is required") and shell refs
+// ("GH_TOKEN=$VAR" — `$` is not in the value char class) pass — #269.
+var leakAssignPattern = regexp.MustCompile(`[A-Z][A-Z_]*_(?:TOKEN|PAT|SECRET|KEY)\s*[:=]\s*['"]?[A-Za-z0-9_\-]{12,}`)
+
+// leakSecretPattern matches known secret prefixes regardless of context:
+// GitHub tokens (ghp_/ghs_/gho_/ghu_/ghr_/github_pat_), OpenAI/Anthropic
+// keys (sk-<provider>_…), and AWS access keys (AKIA/ASIA). 16+ chars after
+// the prefix avoids matching docstring placeholders like "ghp_..." — #269.
+var leakSecretPattern = regexp.MustCompile(`\b(?:ghp_|ghs_|gho_|ghu_|ghr_|github_pat_|sk-[a-zA-Z]+_|AKIA|ASIA)[A-Za-z0-9_\-]{16,}`)
 
 // assertNoLeak returns an error if body contains patterns that would leak
 // local environment details into a public GitHub comment.
 func assertNoLeak(body string) error {
-	if loc := leakPattern.FindString(body); loc != "" {
-		slog.Error("comment leak guard tripped", "match", loc)
-		return fmt.Errorf("comment leak guard: %q matched", loc)
+	for _, p := range []*regexp.Regexp{leakPathPattern, leakAssignPattern, leakSecretPattern} {
+		if loc := p.FindString(body); loc != "" {
+			slog.Error("comment leak guard tripped", "match", loc)
+			return fmt.Errorf("comment leak guard: %q matched", loc)
+		}
 	}
 	return nil
 }
