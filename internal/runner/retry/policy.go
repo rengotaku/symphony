@@ -42,6 +42,7 @@ var causeTable = []Policy{
 	{Cause: "install_token", Class: PolicyClassInfra, CooldownSecs: 0},
 	{Cause: "proxy", Class: PolicyClassInfra, CooldownSecs: 0},
 	{Cause: "setup_log_dir", Class: PolicyClassInfra, CooldownSecs: 0},
+	{Cause: "sandbox_pat_scope_insufficient", Class: PolicyClassInfra, CooldownSecs: 0},
 }
 
 // ClassifyCause returns the Policy for the given cause string.

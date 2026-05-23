@@ -194,6 +194,8 @@ func stageToSummary(stage string) string {
 		return "Claude Code OAuth トークンの事前リフレッシュに失敗しました"
 	case "classify":
 		return "Issue タイトルの prefix が認識されません（feat/fix/docs を想定）"
+	case "sandbox_pat_scope_insufficient":
+		return "sandbox Bot PAT に contents:write (push) 権限がありません。PAT の設定を確認してください"
 	default:
 		return stage + " で失敗しました"
 	}

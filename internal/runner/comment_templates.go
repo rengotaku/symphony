@@ -108,7 +108,9 @@ func infraRetryGuidance(cause string) string {
 		return "proxy 起動失敗 (infra)。daemon log を確認のうえ、status を Ready に手動変更して再走してください。"
 	case "setup_log_dir":
 		return "ログディレクトリ作成失敗 (infra)。daemon log を確認のうえ、status を Ready に手動変更して再走してください。"
+	case "sandbox_pat_scope_insufficient":
+		return "sandbox Bot PAT の contents:write (push) 権限が不足しています。PAT に対象リポジトリへの push 権限を付与のうえ、status を Ready に手動変更して再走してください。"
 	default:
-		return "実行環境エラー (人手介入推奨)。原因確認後、status を Ready に手動変更して再走してください。"
+		return "実行環境エラー (人手介入推奨)。原因確認後、status を Ready に手動変更してください。"
 	}
 }
