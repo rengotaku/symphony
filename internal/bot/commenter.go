@@ -64,9 +64,8 @@ var botLeakTokenAssignmentPattern = regexp.MustCompile(`([A-Z][A-Z_]*_(?:TOKEN|P
 // merely quoted worktree paths or env-var names. Sanitizing instead lets
 // the reply through after redaction, so users keep their answer and
 // operators still see what was masked in the structured log.
-func SanitizeLeak(body string) (string, []string) {
-	var hits []string
-	sanitized := botLeakHostHomePattern.ReplaceAllStringFunc(body, func(match string) string {
+func SanitizeLeak(body string) (sanitized string, hits []string) {
+	sanitized = botLeakHostHomePattern.ReplaceAllStringFunc(body, func(match string) string {
 		hits = append(hits, match)
 		return "~"
 	})
