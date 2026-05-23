@@ -282,7 +282,7 @@ func (r *FirstThingRunner) syncContextDocs(ctx context.Context, owner, repo stri
 //
 //	(a) transient (Claude run rate-limit/timeout/context-cancel) → rollback to Backlog
 //	(b) token mint failure (GitHub API unreachable) → First thing 滞留, slog.Error only
-//	(c) structural (worktree resolve, leak guard, etc.) → rollback to Backlog
+//	(c) structural (worktree resolve, etc.) → rollback to Backlog
 func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input runner.FirstThingInput) error {
 	if r.runFn == nil {
 		r.runFn = runner.RunBot
@@ -378,28 +378,6 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 			Attempt:      1,
 		})
 		return r.rollbackToBacklog(ctx, item, runErr)
-	}
-
-	// (c) Leak guard before posting.
-	if leakErr := AssertNoLeak(res.Reply); leakErr != nil {
-		slog.WarnContext(ctx, "first thing: reply failed leak guard",
-			"item", item.ProjectItemID, "error", leakErr)
-		_ = r.store.Insert(ctx, metrics.Row{
-			ItemID:       item.ProjectItemID,
-			IssueURL:     issueURL,
-			Repo:         item.Thread.NameWithOwner,
-			IssueKind:    firstThingKind,
-			Model:        resolvedModel,
-			InputTokens:  res.InputTokens,
-			OutputTokens: res.OutputTokens,
-			DurationSec:  int64(finishedAt.Sub(startedAt).Seconds()),
-			ExitCode:     res.ExitCode,
-			Status:       "error",
-			StartedAt:    startedAt.Format(time.RFC3339),
-			FinishedAt:   finishedAt.Format(time.RFC3339),
-			Attempt:      1,
-		})
-		return r.rollbackToBacklog(ctx, item, leakErr)
 	}
 
 	// Count decision points and emit observability events.
