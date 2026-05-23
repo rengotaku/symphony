@@ -9,7 +9,8 @@
 5. [実装フェーズ](#5-実装フェーズ)
 6. [前提を変える PR の運用](#6-前提を変える-pr-の運用)
 7. [アンチパターン集](#7-アンチパターン集)
-8. [既存リポへの展開](#8-既存リポへの展開)
+8. [GitHub UI からの起票（ターミナル不要）](#8-github-ui-からの起票ターミナル不要)
+9. [既存リポへの展開](#9-既存リポへの展開)
 
 ---
 
@@ -444,7 +445,94 @@ issue 内（特に DoD・やってはいけないこと）では判断を読み�
 
 ---
 
-## 8. 既存リポへの展開
+## 8. GitHub UI からの起票（ターミナル不要）
+
+### 概要
+
+「Claude コマンドボード」Issue を常設して、コメントで Claude に issue 起票を依頼する方式。
+ターミナルを起動せず GitHub UI（モバイルを含む）から親 issue を作成できる。
+
+#### フロー図（新方式）
+
+```
+ユーザー: GitHub UI で「Claude コマンドボード」Issue にコメント
+  "@s:opus Issue作成。〇〇の機能について検討したい"
+  ↓
+symphony bot がコメントを検出
+  ↓
+Claude（Issue Ops モード）が git.create-parent-issue スキルを実行:
+  1. 関連コード探索・関連 issue 検索
+  2. parent-issue テンプレで本文作成
+  3. gh issue create で新 issue 起票
+  4. gh issue comment で「元要望全文」を first comment 投稿
+  5. gh issue edit で FIRST_COMMENT_URL_HERE を実 URL に更新
+  ↓
+Claude: コマンドボードのスレッドに新 issue URL を返答
+```
+
+#### 現状フロー（ターミナル経由）との比較
+
+| 項目 | 現状（ターミナル） | 新方式（GitHub UI） |
+|------|-------------------|-------------------|
+| 起票場所 | ターミナルで Claude Code 起動 | GitHub UI / モバイルから |
+| トリガー | `claude` コマンド | `@s:opus` コメント |
+| 起票品質 | スキル準拠 | 同じスキルを呼ぶため同等 |
+| 二段運用 | スキルが自動処理 | 同左（スキル共用） |
+| 関連コード参照 | Claude が探索 | 同左 |
+| 応答遅延 | 即時 | bot polling サイクル依存（数分以内） |
+
+### セットアップ（リポジトリ単位・初回のみ）
+
+**8-1. Claude コマンドボード Issue を作成する**
+
+GitHub UI で「New Issue」→「Claude コマンドボード」テンプレートを選択して作成。
+
+```bash
+# または CLI で作成:
+gh issue create --template claude-command-board.md --title "Claude コマンドボード"
+```
+
+**8-2. Issue を Project v2 の Backlog に追加する**
+
+Issue Ops モードが適用されるよう、作成した Issue を Project v2 に追加して Status を `Backlog` にする。
+これにより `@s:opus` コメントが Issue Ops 経路で処理され、`git.create-parent-issue` スキルが使用可能になる。
+
+**8-3. Issue を pin する**
+
+「Pin issue」でリポジトリトップに固定し、常にアクセスできる状態にする。
+
+### 使い方
+
+作成した「Claude コマンドボード」Issue にコメントする:
+
+```
+# 親 issue を作成する
+@s:opus Issue作成。〇〇の機能について検討したい
+
+# 複数の issue を順次作成する（1コメント = 1依頼）
+@s:opus Issue作成。△△の改善を検討したい  ← 別コメントとして投稿
+```
+
+#### 1=N 運用のルール
+
+- **1コメント = 1依頼**: 1つのコメントで複数の issue 作成を依頼しない
+- **コマンドボードは close しない**: 常設 Issue のため削除・close 禁止
+- **起票した issue の追跡は任意**: トレーサビリティは求めないため、コマンドボードへの記録は省略可
+
+### fallback（bot が失敗した場合）
+
+enrichment（issue 作成）が完了しない場合:
+
+1. `@s:opus /retry` でリトライを試みる
+2. リトライが効かない場合はターミナルから従来どおり起票する:
+   ```bash
+   /git:create-parent-issue "<タイトル>"
+   ```
+3. bot の障害が疑われる場合はリポジトリ管理者に報告する
+
+---
+
+## 9. 既存リポへの展開
 
 ### scaffold 経由（新規リポ）
 
@@ -481,6 +569,8 @@ cp meta/github-workflow/PR-template.md .github/PULL_REQUEST_TEMPLATE.md
 ### チェックリスト
 
 - [ ] `.github/ISSUE_TEMPLATE/` に `parent-issue.md` / `sub-issue.md` / `discussion-issue.md` が配置されている
+- [ ] `.github/ISSUE_TEMPLATE/` に `claude-command-board.md` が配置されている（GitHub UI 起票を使う場合）
 - [ ] `.github/PULL_REQUEST_TEMPLATE.md` が作成されている
 - [ ] チームに「Decision Log への転記」ルールを共有した
 - [ ] issue 削除の代わりに close with reason を使うことを合意した
+- [ ] （GitHub UI 起票を使う場合）Claude コマンドボード Issue を作成して Project v2 Backlog に追加した
