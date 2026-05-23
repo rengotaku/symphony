@@ -45,7 +45,9 @@ describe("IssueEventsTable", () => {
 
   it("shows no toggle button for no-body row", () => {
     render(<IssueEventsTable events={[makeEvent({ event: "test.event", body: "" })]} />);
-    expect(screen.queryByRole("button", { name: /test\.event/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /test\.event/i })
+    ).not.toBeInTheDocument();
   });
 
   describe("EventRow body toggle", () => {
@@ -72,7 +74,9 @@ describe("IssueEventsTable", () => {
 
     it("shows body after clicking toggle", async () => {
       render(<IssueEventsTable events={[eventWithBody]} />);
-      await userEvent.click(screen.getByRole("button", { name: /bot\.dispatch\.replied/i }));
+      await userEvent.click(
+        screen.getByRole("button", { name: /bot\.dispatch\.replied/i })
+      );
       expect(screen.getByText("hello world")).toBeInTheDocument();
     });
 
@@ -94,9 +98,30 @@ describe("IssueEventsTable", () => {
 
   describe("GroupedEventRow", () => {
     const groupedEvents: IssueEvent[] = [
-      { id: 5, event: "bot.tasks.skip", actor: "system", comment_id: 0, body: "", at: "2026-05-18T12:00:04Z" },
-      { id: 4, event: "bot.tasks.skip", actor: "system", comment_id: 0, body: "", at: "2026-05-18T11:00:03Z" },
-      { id: 3, event: "bot.tasks.skip", actor: "system", comment_id: 0, body: "", at: "2026-05-18T10:00:02Z" },
+      {
+        id: 5,
+        event: "bot.tasks.skip",
+        actor: "system",
+        comment_id: 0,
+        body: "",
+        at: "2026-05-18T12:00:04Z",
+      },
+      {
+        id: 4,
+        event: "bot.tasks.skip",
+        actor: "system",
+        comment_id: 0,
+        body: "",
+        at: "2026-05-18T11:00:03Z",
+      },
+      {
+        id: 3,
+        event: "bot.tasks.skip",
+        actor: "system",
+        comment_id: 0,
+        body: "",
+        at: "2026-05-18T10:00:02Z",
+      },
     ];
 
     it("shows × N count for grouped events", () => {
@@ -106,7 +131,9 @@ describe("IssueEventsTable", () => {
 
     it("shows toggle button for grouped row", () => {
       render(<IssueEventsTable events={groupedEvents} />);
-      expect(screen.getByRole("button", { name: /bot\.tasks\.skip/i })).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /bot\.tasks\.skip/i })
+      ).toBeInTheDocument();
     });
 
     it("shows time range for grouped row", () => {
@@ -139,8 +166,22 @@ describe("IssueEventsTable", () => {
   describe("column alignment", () => {
     it("renders rows for both body and no-body events with same event column position", () => {
       const events: IssueEvent[] = [
-        { id: 1, event: "event.a", actor: "sys", comment_id: 0, body: "", at: "2026-05-18T10:00:00Z" },
-        { id: 2, event: "event.b", actor: "sys", comment_id: 0, body: "some body", at: "2026-05-18T10:00:01Z" },
+        {
+          id: 1,
+          event: "event.a",
+          actor: "sys",
+          comment_id: 0,
+          body: "",
+          at: "2026-05-18T10:00:00Z",
+        },
+        {
+          id: 2,
+          event: "event.b",
+          actor: "sys",
+          comment_id: 0,
+          body: "some body",
+          at: "2026-05-18T10:00:01Z",
+        },
       ];
       render(<IssueEventsTable events={events} />);
       expect(screen.getByText("event.a")).toBeInTheDocument();

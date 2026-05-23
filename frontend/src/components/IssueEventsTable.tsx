@@ -36,7 +36,9 @@ function IssueEventRow({ ev }: { ev: IssueEvent }) {
           ) : null}
         </TableCell>
         <TableCell className="font-mono text-sm">{ev.event}</TableCell>
-        <TableCell className="w-32 text-xs text-muted-foreground">{ev.actor || "—"}</TableCell>
+        <TableCell className="w-32 text-xs text-muted-foreground">
+          {ev.actor || "—"}
+        </TableCell>
         <TableCell className="w-24 font-mono text-xs text-muted-foreground">
           {ev.comment_id ? `#${ev.comment_id}` : null}
         </TableCell>
