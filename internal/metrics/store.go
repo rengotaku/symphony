@@ -338,6 +338,7 @@ type ThreadSummary struct {
 	ImplOutputTokens  int64
 	LastActionAt      string // MAX(bot_events.at) or updated_at when no events
 	PRNumber          int
+	ItemID            string // most recent item_id from metrics table; "" when no impl run yet
 }
 
 // Store は SQLite ラッパー。
@@ -558,7 +559,7 @@ func (s *Store) ListBotEvents(ctx context.Context, threadKey string, limit int) 
 //   - Impl tokens: metrics (all rows — only impl runs are stored there)
 //
 // The legacy bot_threads.total_*_tokens columns are never read — see #167.
-func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSummary, error) {
+func (s *Store) ListThreadSummaries(ctx context.Context, limit, offset int) ([]ThreadSummary, error) {
 	// Query 1: bot_threads + bot_quota Q&A tokens (issue_ops | pr_ops only).
 	q1 := `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
 	              t.updated_at, t.session_id,
@@ -576,6 +577,10 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 	if limit > 0 {
 		q1 += ` LIMIT ?`
 		args = append(args, limit)
+		if offset > 0 {
+			q1 += ` OFFSET ?`
+			args = append(args, offset)
+		}
 	}
 	rows1, err := s.db.QueryContext(ctx, q1, args...)
 	if err != nil {
@@ -596,10 +601,13 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 		return nil, err
 	}
 
-	// Query 2: metrics impl-run tokens, aggregated by issue_url.
+	// Query 2: metrics impl-run tokens + latest item_id, aggregated by issue_url.
 	const q2 = `SELECT issue_url,
 	                    COALESCE(SUM(input_tokens), 0)  AS impl_input_tokens,
-	                    COALESCE(SUM(output_tokens), 0) AS impl_output_tokens
+	                    COALESCE(SUM(output_tokens), 0) AS impl_output_tokens,
+	                    (SELECT m2.item_id FROM metrics m2
+	                     WHERE m2.issue_url = metrics.issue_url
+	                     ORDER BY m2.started_at DESC LIMIT 1) AS latest_item_id
 	             FROM metrics
 	             GROUP BY issue_url`
 	rows2, err := s.db.QueryContext(ctx, q2)
@@ -610,10 +618,12 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 
 	implIn := make(map[string]int64)
 	implOut := make(map[string]int64)
+	itemIDs := make(map[string]string)
 	for rows2.Next() {
 		var issueURL string
 		var in, implOutVal int64
-		if scanErr := rows2.Scan(&issueURL, &in, &implOutVal); scanErr != nil {
+		var latestItemID string
+		if scanErr := rows2.Scan(&issueURL, &in, &implOutVal, &latestItemID); scanErr != nil {
 			return nil, fmt.Errorf("scan metrics: %w", scanErr)
 		}
 		threadKey, ok := issueURLToThreadKey(issueURL)
@@ -623,19 +633,33 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit int) ([]ThreadSum
 		}
 		implIn[threadKey] += in
 		implOut[threadKey] += implOutVal
+		if latestItemID != "" {
+			itemIDs[threadKey] = latestItemID
+		}
 	}
 	if err := rows2.Err(); err != nil {
 		return nil, err
 	}
 
-	// Merge: add impl tokens and compute totals.
+	// Merge: add impl tokens, item_id, and compute totals.
 	for i := range out {
 		out[i].ImplInputTokens = implIn[out[i].ThreadKey]
 		out[i].ImplOutputTokens = implOut[out[i].ThreadKey]
 		out[i].TotalInputTokens = out[i].QAInputTokens + out[i].ImplInputTokens
 		out[i].TotalOutputTokens = out[i].QAOutputTokens + out[i].ImplOutputTokens
+		out[i].ItemID = itemIDs[out[i].ThreadKey]
 	}
 	return out, nil
+}
+
+// CountThreadSummaries returns the total number of tracked bot_threads.
+// Used for pagination meta in GET /api/issues.
+func (s *Store) CountThreadSummaries(ctx context.Context) (int64, error) {
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bot_threads`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count bot_threads: %w", err)
+	}
+	return n, nil
 }
 
 // GetThreadSummary returns the bot_threads row for a single thread_key

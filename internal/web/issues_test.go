@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -26,11 +27,26 @@ type fakeIssuesStore struct {
 	eventsErr error
 }
 
-func (f *fakeIssuesStore) ListThreadSummaries(_ context.Context, _ int) ([]metrics.ThreadSummary, error) {
+func (f *fakeIssuesStore) ListThreadSummaries(_ context.Context, limit, offset int) ([]metrics.ThreadSummary, error) {
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return f.summaries, nil
+	all := f.summaries
+	if offset >= len(all) {
+		return []metrics.ThreadSummary{}, nil
+	}
+	all = all[offset:]
+	if limit > 0 && limit < len(all) {
+		all = all[:limit]
+	}
+	return all, nil
+}
+
+func (f *fakeIssuesStore) CountThreadSummaries(_ context.Context) (int64, error) {
+	if f.listErr != nil {
+		return 0, f.listErr
+	}
+	return int64(len(f.summaries)), nil
 }
 
 func (f *fakeIssuesStore) GetThreadSummary(_ context.Context, key string) (metrics.ThreadSummary, bool, error) {
@@ -283,6 +299,168 @@ func TestIssuesAPI_Detail_ExposePRNumber(t *testing.T) {
 			assert.Equal(t, tc.wantURL, detail.Summary.PRURL)
 		})
 	}
+}
+
+// TestIssuesAPI_List_Pagination_Meta verifies that the list response includes
+// a meta object with total, page, and limit fields.
+func TestIssuesAPI_List_Pagination_Meta(t *testing.T) {
+	store := &fakeIssuesStore{
+		summaries: []metrics.ThreadSummary{
+			{ThreadKey: "owner/repo#1"},
+			{ThreadKey: "owner/repo#2"},
+			{ThreadKey: "owner/repo#3"},
+		},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data []IssueSummary `json:"data"`
+		Meta struct {
+			Total int64 `json:"total"`
+			Page  int   `json:"page"`
+			Limit int   `json:"limit"`
+		} `json:"meta"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.EqualValues(t, 3, body.Meta.Total)
+	assert.Equal(t, 1, body.Meta.Page)
+	assert.Equal(t, defaultIssueListLimit, body.Meta.Limit)
+}
+
+// TestIssuesAPI_List_Pagination_PageParam verifies page= offsets into the store.
+func TestIssuesAPI_List_Pagination_PageParam(t *testing.T) {
+	summaries := make([]metrics.ThreadSummary, 5)
+	for i := range summaries {
+		summaries[i] = metrics.ThreadSummary{ThreadKey: fmt.Sprintf("owner/repo#%d", i+1)}
+	}
+	store := &fakeIssuesStore{summaries: summaries}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues?page=2&limit=2", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data []IssueSummary `json:"data"`
+		Meta struct {
+			Total int64 `json:"total"`
+			Page  int   `json:"page"`
+			Limit int   `json:"limit"`
+		} `json:"meta"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Len(t, body.Data, 2)
+	assert.Equal(t, 3, body.Data[0].Number) // offset=2 → items 3,4
+	assert.Equal(t, 4, body.Data[1].Number)
+	assert.Equal(t, 2, body.Meta.Page)
+	assert.Equal(t, 2, body.Meta.Limit)
+	assert.EqualValues(t, 5, body.Meta.Total)
+}
+
+// TestIssuesAPI_List_NilStore_MetaIncluded verifies the nil-store path also
+// returns a well-formed meta object so the SPA can render pagination UI.
+func TestIssuesAPI_List_NilStore_MetaIncluded(t *testing.T) {
+	h := newIssuesHandler(t, &IssuesAPI{Store: nil})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data []IssueSummary `json:"data"`
+		Meta struct {
+			Total int64 `json:"total"`
+			Page  int   `json:"page"`
+			Limit int   `json:"limit"`
+		} `json:"meta"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Empty(t, body.Data)
+	assert.EqualValues(t, 0, body.Meta.Total)
+	assert.Equal(t, 1, body.Meta.Page)
+}
+
+// TestIssuesAPI_Detail_EventsTruncated checks that when more than events_limit
+// events exist, the response sets meta.events_truncated = true and returns only
+// events_limit rows.
+func TestIssuesAPI_Detail_EventsTruncated(t *testing.T) {
+	key := "owner/repo#9"
+	evs := make([]metrics.BotEvent, 25)
+	for i := range evs {
+		evs[i] = metrics.BotEvent{ID: int64(i + 1), Event: "bot.ping", Actor: "bot", At: "2026-05-18T10:00:00Z"}
+	}
+	store := &fakeIssuesStore{
+		threads: map[string]metrics.ThreadSummary{key: {ThreadKey: key}},
+		events:  map[string][]metrics.BotEvent{key: evs},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/9", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	var detail IssueDetail
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	assert.Len(t, detail.Events, defaultIssueEventLimit, "should return only the default limit")
+	assert.True(t, detail.Meta.EventsTruncated, "meta.events_truncated should be true")
+}
+
+// TestIssuesAPI_Detail_EventsNotTruncated checks that when events fit within
+// the limit, meta.events_truncated is false.
+func TestIssuesAPI_Detail_EventsNotTruncated(t *testing.T) {
+	key := "owner/repo#10"
+	evs := []metrics.BotEvent{
+		{ID: 1, Event: "bot.ping", Actor: "bot", At: "2026-05-18T10:00:00Z"},
+		{ID: 2, Event: "bot.ping", Actor: "bot", At: "2026-05-18T10:01:00Z"},
+	}
+	store := &fakeIssuesStore{
+		threads: map[string]metrics.ThreadSummary{key: {ThreadKey: key}},
+		events:  map[string][]metrics.BotEvent{key: evs},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/10", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var detail IssueDetail
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	assert.Len(t, detail.Events, 2)
+	assert.False(t, detail.Meta.EventsTruncated)
+}
+
+// TestIssuesAPI_Detail_EventsLimitQueryParam verifies that events_limit=N
+// overrides the default, allowing all-events pages to fetch more.
+func TestIssuesAPI_Detail_EventsLimitQueryParam(t *testing.T) {
+	key := "owner/repo#11"
+	evs := make([]metrics.BotEvent, 30)
+	for i := range evs {
+		evs[i] = metrics.BotEvent{ID: int64(i + 1), Event: "bot.ping", Actor: "bot", At: "2026-05-18T10:00:00Z"}
+	}
+	store := &fakeIssuesStore{
+		threads: map[string]metrics.ThreadSummary{key: {ThreadKey: key}},
+		events:  map[string][]metrics.BotEvent{key: evs},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/11?events_limit=30", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var detail IssueDetail
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	assert.Len(t, detail.Events, 30)
+	assert.False(t, detail.Meta.EventsTruncated)
 }
 
 // TestParseIssueThreadKey covers the small parser inline — the API

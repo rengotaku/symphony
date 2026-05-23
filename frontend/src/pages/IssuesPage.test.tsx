@@ -41,7 +41,11 @@ describe("IssuesPage", () => {
   });
 
   it("renders the empty state when no issues exist", async () => {
-    server.use(http.get(`${API_BASE}/api/issues`, () => HttpResponse.json({ data: [] })));
+    server.use(
+      http.get(`${API_BASE}/api/issues`, () =>
+        HttpResponse.json({ data: [], meta: { total: 0, page: 1, limit: 20 } })
+      )
+    );
     renderPage();
     await waitFor(() =>
       expect(

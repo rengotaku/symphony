@@ -268,6 +268,7 @@ export const mockIssueDetail = {
       at: "2026-05-18T10:00:00Z",
     },
   ],
+  meta: { events_truncated: false },
 };
 
 export const handlers = [
@@ -416,7 +417,17 @@ export const handlers = [
     })
   ),
 
-  http.get(`${API_BASE}/api/issues`, () => HttpResponse.json({ data: mockIssues })),
+  http.get(`${API_BASE}/api/issues`, ({ request }) => {
+    const url = new URL(request.url);
+    const page = Number(url.searchParams.get("page") ?? 1);
+    const limit = Number(url.searchParams.get("limit") ?? 20);
+    const offset = (page - 1) * limit;
+    const slice = mockIssues.slice(offset, offset + limit);
+    return HttpResponse.json({
+      data: slice,
+      meta: { total: mockIssues.length, page, limit },
+    });
+  }),
 
   http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, ({ params }) => {
     const { owner, repo, number } = params;

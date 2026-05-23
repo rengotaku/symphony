@@ -24,8 +24,17 @@ export const issueSummarySchema = z.object({
 
 export type IssueSummary = z.infer<typeof issueSummarySchema>;
 
+export const issuesListMetaSchema = z.object({
+  total: z.number().int().nonnegative(),
+  page: z.number().int().positive(),
+  limit: z.number().int().positive(),
+});
+
+export type IssuesListMeta = z.infer<typeof issuesListMetaSchema>;
+
 export const issuesListResponseSchema = z.object({
   data: z.array(issueSummarySchema),
+  meta: issuesListMetaSchema,
 });
 
 export const issueWorktreeRowSchema = z.object({
@@ -48,10 +57,15 @@ export const issueEventSchema = z.object({
 
 export type IssueEvent = z.infer<typeof issueEventSchema>;
 
+export const issueDetailMetaSchema = z.object({
+  events_truncated: z.boolean(),
+});
+
 export const issueDetailSchema = z.object({
   summary: issueSummarySchema,
   worktrees: z.array(issueWorktreeRowSchema),
   events: z.array(issueEventSchema),
+  meta: issueDetailMetaSchema,
 });
 
 export type IssueDetail = z.infer<typeof issueDetailSchema>;

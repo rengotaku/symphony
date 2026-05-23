@@ -681,7 +681,7 @@ func TestStore_ListThreadSummaries_OrdersByLastActionAt(t *testing.T) {
 		t.Fatalf("InsertBotEvent: %v", err)
 	}
 
-	summaries, err := s.ListThreadSummaries(ctx, 0)
+	summaries, err := s.ListThreadSummaries(ctx, 0, 0)
 	if err != nil {
 		t.Fatalf("ListThreadSummaries: %v", err)
 	}
@@ -806,7 +806,7 @@ func TestStore_ListThreadSummaries_AggregatesImplTokens(t *testing.T) {
 	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/1", 300, 600)
 	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/1", 150, 300)
 
-	summaries, err := s.ListThreadSummaries(ctx, 0)
+	summaries, err := s.ListThreadSummaries(ctx, 0, 0)
 	if err != nil {
 		t.Fatalf("ListThreadSummaries: %v", err)
 	}
@@ -881,7 +881,7 @@ func TestStore_ListThreadSummaries_ZeroImplWhenNoMetrics(t *testing.T) {
 	seedBotThread(t, s, "owner/repo#3")
 	seedBotQuota(t, s, "owner/repo#3", "issue_ops", 10, 4229)
 
-	summaries, err := s.ListThreadSummaries(ctx, 0)
+	summaries, err := s.ListThreadSummaries(ctx, 0, 0)
 	if err != nil {
 		t.Fatalf("ListThreadSummaries: %v", err)
 	}
@@ -915,7 +915,7 @@ func TestStore_ListThreadSummaries_QAModeExclusiveFilter(t *testing.T) {
 	// Actual impl tokens in metrics
 	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/4", 300, 600)
 
-	summaries, err := s.ListThreadSummaries(ctx, 0)
+	summaries, err := s.ListThreadSummaries(ctx, 0, 0)
 	if err != nil {
 		t.Fatalf("ListThreadSummaries: %v", err)
 	}
@@ -953,7 +953,7 @@ func TestStore_ListThreadSummaries_UnknownIssueURL(t *testing.T) {
 		t.Fatalf("seed bad metrics row: %v", err)
 	}
 
-	summaries, err := s.ListThreadSummaries(ctx, 0)
+	summaries, err := s.ListThreadSummaries(ctx, 0, 0)
 	if err != nil {
 		t.Fatalf("ListThreadSummaries must not error on unknown issue_url: %v", err)
 	}
@@ -979,7 +979,7 @@ func TestStore_APIResponseTotalsEqualBreakdownSum(t *testing.T) {
 	seedMetricsRow(t, s, "https://github.com/owner/repo/issues/6", 300, 600)
 
 	// Test via ListThreadSummaries
-	summaries, err := s.ListThreadSummaries(ctx, 0)
+	summaries, err := s.ListThreadSummaries(ctx, 0, 0)
 	if err != nil {
 		t.Fatalf("ListThreadSummaries: %v", err)
 	}

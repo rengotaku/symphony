@@ -97,7 +97,7 @@ export function IssueDetailPage() {
           <PullRequestSection detail={query.data} />
           <WorktreesTable detail={query.data} />
           <PastRunsSection itemId={query.data.summary.item_id} />
-          <EventsTimeline detail={query.data} />
+          <EventsTimeline detail={query.data} owner={owner} repo={repo} number={number} />
         </>
       )}
     </div>
@@ -368,11 +368,33 @@ function PastRunRow({ entry }: { entry: ItemHistoryEntry }) {
   );
 }
 
-function EventsTimeline({ detail }: { detail: IssueDetail }) {
+function EventsTimeline({
+  detail,
+  owner,
+  repo,
+  number,
+}: {
+  detail: IssueDetail;
+  owner: string;
+  repo: string;
+  number: number;
+}) {
   const grouped = groupConsecutiveEvents(detail.events);
+  const allEventsPath = `/issues/${owner}/${repo}/${number}/events`;
+
   return (
     <section className="space-y-2">
-      <h2 className="text-lg font-medium">イベント</h2>
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-medium">イベント</h2>
+        {detail.meta.events_truncated && (
+          <Link
+            to={allEventsPath}
+            className="text-sm text-primary underline-offset-2 hover:underline"
+          >
+            全てを表示 →
+          </Link>
+        )}
+      </div>
       {detail.events.length === 0 ? (
         <p
           className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
@@ -381,15 +403,28 @@ function EventsTimeline({ detail }: { detail: IssueDetail }) {
           まだ記録されたイベントはありません。
         </p>
       ) : (
-        <ol className="space-y-3">
-          {grouped.map((item) =>
-            item.type === "single" ? (
-              <EventRow key={item.event.id} ev={item.event} />
-            ) : (
-              <GroupedEventRow key={item.events[0].id} item={item} />
-            )
+        <>
+          <ol className="space-y-3">
+            {grouped.map((item) =>
+              item.type === "single" ? (
+                <EventRow key={item.event.id} ev={item.event} />
+              ) : (
+                <GroupedEventRow key={item.events[0].id} item={item} />
+              )
+            )}
+          </ol>
+          {detail.meta.events_truncated && (
+            <p className="text-center text-sm text-muted-foreground">
+              上位 {detail.events.length} 件を表示中 —{" "}
+              <Link
+                to={allEventsPath}
+                className="text-primary underline-offset-2 hover:underline"
+              >
+                全てを表示
+              </Link>
+            </p>
           )}
-        </ol>
+        </>
       )}
     </section>
   );
