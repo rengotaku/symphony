@@ -176,6 +176,8 @@ func stageToSummary(stage string) string {
 		return "main worktree の clone に失敗しました (リポジトリ URL / 認証情報を確認してください)"
 	case "worktree":
 		return "worktree 作成に失敗しました"
+	case "worktree_qa_dirty":
+		return "QA worktree に未コミット変更が残っています (`/retry force` で archive 可能)"
 	case "context_fetch":
 		return "Issue コンテキスト取得に失敗しました"
 	case "tasks_marker_missing":

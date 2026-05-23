@@ -696,6 +696,11 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// #223: same recorder threaded into pool.ManagerConfig.Metrics
 		// so the dispatcher and the pool emit into one registry.
 		PoolMetrics: poolMetrics,
+		// #252: workspace root used by the `/retry force` recovery path
+		// to glob and rename the per-issue worktrees. Shares the same
+		// resolution as the WorktreeManager above so the dispatcher and
+		// the runner agree on where impl worktrees live.
+		WorkspaceDir: workspaceDir,
 	}
 	if poolMgr != nil {
 		deps.Pool = poolMgr

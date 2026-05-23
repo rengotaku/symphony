@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"symphony/internal/runner"
 	"symphony/internal/runner/pool"
 	"symphony/internal/sysevent"
+	"symphony/internal/worktree"
 )
 
 // PoolDispatcher abstracts (*pool.Manager).DispatchWithFallback so the
@@ -199,6 +201,16 @@ type Dispatcher struct {
 	// entry to first assistant text being available to post) which the
 	// pool package can't see on its own.
 	poolMetrics pool.MetricsRecorder
+	// #252: optional — workspace root (the same path that internal/runner
+	// passes to worktree.ArchiveQAWorktrees). Required for `/retry force`
+	// to glob and rename the per-issue worktrees. Empty disables the force
+	// recovery path; production wiring sets it from
+	// cfg.ResolveWorkspaceDir(home).
+	workspaceDir string
+	// #252: optional — overrideable force-archive function so tests can
+	// observe the call without touching real worktrees. Production wires
+	// worktree.ArchiveQAWorktreesForce via DispatcherDeps.
+	forceArchiveQAWorktrees func(ctx context.Context, workspaceDir, repo string, issueNumber int) error
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -279,6 +291,11 @@ type DispatcherDeps struct {
 	// observability.PrometheusRecorder instance threaded into
 	// pool.ManagerConfig.Metrics so all series share one registry.
 	PoolMetrics pool.MetricsRecorder
+	// #252: workspace root resolved by cfg.ResolveWorkspaceDir(home).
+	// Required for `/retry force` (archive the per-issue worktrees so the
+	// next impl tick starts clean). Empty disables the force recovery
+	// path — `/retry force` then degrades to a 😕 reaction.
+	WorkspaceDir string
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -290,30 +307,32 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:            deps.Sessions,
-		worktrees:           deps.Worktrees,
-		runner:              deps.Runner,
-		poster:              deps.Poster,
-		reactor:             deps.Reactor,
-		guard:               deps.Guard,
-		tokenSource:         deps.TokenSource,
-		throttles:           throttles,
-		costCaps:            costCaps,
-		botName:             deps.BotName,
-		now:                 time.Now,
-		retryStore:          deps.RetryStore,
-		retryScheduler:      deps.RetryScheduler,
-		statusFlipper:       deps.StatusFlipper,
-		tasksStateReader:    deps.TasksStateReader,
-		events:              deps.Events,
-		syncRunner:          deps.SyncRunner,
-		tasksCommandRunner:  deps.TasksCommandRunner,
-		sysev:               deps.SysEventRecorder,
-		mentions:            deps.MentionStore,
-		pool:                deps.Pool,
-		breaker:             deps.Breaker,
-		restartOnModeSwitch: deps.PoolRestartOnModeSwitch,
-		poolMetrics:         coalescePoolMetrics(deps.PoolMetrics),
+		sessions:                deps.Sessions,
+		worktrees:               deps.Worktrees,
+		runner:                  deps.Runner,
+		poster:                  deps.Poster,
+		reactor:                 deps.Reactor,
+		guard:                   deps.Guard,
+		tokenSource:             deps.TokenSource,
+		throttles:               throttles,
+		costCaps:                costCaps,
+		botName:                 deps.BotName,
+		now:                     time.Now,
+		retryStore:              deps.RetryStore,
+		retryScheduler:          deps.RetryScheduler,
+		statusFlipper:           deps.StatusFlipper,
+		tasksStateReader:        deps.TasksStateReader,
+		events:                  deps.Events,
+		syncRunner:              deps.SyncRunner,
+		tasksCommandRunner:      deps.TasksCommandRunner,
+		sysev:                   deps.SysEventRecorder,
+		mentions:                deps.MentionStore,
+		pool:                    deps.Pool,
+		breaker:                 deps.Breaker,
+		restartOnModeSwitch:     deps.PoolRestartOnModeSwitch,
+		poolMetrics:             coalescePoolMetrics(deps.PoolMetrics),
+		workspaceDir:            deps.WorkspaceDir,
+		forceArchiveQAWorktrees: worktree.ArchiveQAWorktreesForce,
 	}
 }
 
@@ -464,7 +483,15 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// #195: retry slash command early-route. `/retry` flips the item status Failed → Ready.
 	// This MUST run before quotaModeFromStatus because StatusFailed is not a mapped
 	// quota mode and would cause a hard error below. Cooldown uses the QuotaModeQA bucket.
+	//
+	// #252: `/retry force` is a separate recovery path — it archives the
+	// per-issue worktrees (including dirty ones) before the status flip so
+	// `worktree_qa_dirty` and friends can be cleared from GitHub without
+	// the user shelling into the daemon host.
 	if ev.SlashCmd == "retry" {
+		if strings.EqualFold(strings.TrimSpace(ev.SlashArgs), "force") {
+			return d.handleRetryForce(ctx, ev)
+		}
 		return d.handleRetry(ctx, ev)
 	}
 

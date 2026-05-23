@@ -2,13 +2,16 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"symphony/internal/config"
 	"symphony/internal/runner/retry"
 	"symphony/internal/sysevent"
+	"symphony/internal/worktree"
 )
 
 // RetryStore wraps the metrics store methods the retry handler needs.
@@ -135,4 +138,128 @@ func (d *Dispatcher) handleRetry(ctx context.Context, ev MentionEvent) error {
 		"cause", cause,
 	)
 	return nil
+}
+
+// handleRetryForce processes `/retry force` mentions (#252). Unlike the
+// regular `/retry` path it is a *recovery* command: it archives every
+// per-issue worktree (clean and dirty) before flipping the item status
+// Failed → Ready so a previous `worktree_qa_dirty` failure can be cleared
+// from GitHub without the user shelling into the daemon host.
+//
+// The flow intentionally bypasses the cause-class policy, the per-item
+// attempt quota, and the cooldown — those guards exist to stop the user
+// from burning Claude tokens on a code-quality retry loop. `/retry force`
+// does not run claude until the *next* impl tick, so those budgets are not
+// at risk here.
+//
+// Gates:
+//  1. Author must be the repo owner (Symphony has no other ACL concept —
+//     allowed_authors covers Q&A but `/retry force` is the most destructive
+//     restart we expose and we want the strictest filter on it).
+//  2. ProjectItemID must be present (no item → no status to flip).
+//  3. WorkspaceDir + force-archive helper must be wired (production sets
+//     both; tests opt out by leaving them nil).
+//
+// On rejection the dispatcher adds a 😕 reaction so the user gets visible
+// feedback. On success it adds the 👀 reaction and posts a one-line
+// confirmation comment so the actor knows the archive happened.
+func (d *Dispatcher) handleRetryForce(ctx context.Context, ev MentionEvent) error {
+	if d.statusFlipper == nil {
+		slog.WarnContext(ctx, "bot retry-force: status flipper not configured — skipping",
+			"thread", ev.Thread.String(), "comment_id", ev.CommentID)
+		d.tryReactCooldown(ctx, ev)
+		return nil
+	}
+	if ev.ProjectItemID == "" {
+		slog.InfoContext(ctx, "bot retry-force: no ProjectItemID — cannot flip status",
+			"thread", ev.Thread.String(), "comment_id", ev.CommentID)
+		d.tryReactCooldown(ctx, ev)
+		return nil
+	}
+
+	owner, repo, ok := splitNameWithOwner(ev.Thread.NameWithOwner)
+	if !ok {
+		slog.WarnContext(ctx, "bot retry-force: malformed NameWithOwner — skipping",
+			"thread", ev.Thread.String(), "nwo", ev.Thread.NameWithOwner)
+		d.tryReactCooldown(ctx, ev)
+		return nil
+	}
+	if !strings.EqualFold(ev.AuthorLogin, owner) {
+		slog.InfoContext(ctx, "bot retry-force: rejected (author is not repo owner)",
+			"thread", ev.Thread.String(),
+			"author", ev.AuthorLogin,
+			"owner", owner)
+		d.tryReactCooldown(ctx, ev)
+		return nil
+	}
+
+	if d.workspaceDir == "" || d.forceArchiveQAWorktrees == nil {
+		slog.WarnContext(ctx, "bot retry-force: workspace not configured — skipping",
+			"thread", ev.Thread.String(), "comment_id", ev.CommentID)
+		d.tryReactCooldown(ctx, ev)
+		return nil
+	}
+
+	// Accept first so the actor gets immediate feedback while the archive
+	// rename runs. Both the reaction and the comment are best-effort.
+	d.tryReact(ctx, ev)
+
+	if archiveErr := d.forceArchiveQAWorktrees(ctx, d.workspaceDir, repo, ev.Thread.Number); archiveErr != nil {
+		// The force path renames dirty worktrees instead of returning
+		// ErrDirtyWorktree, so a non-nil err here is genuinely
+		// unexpected (e.g. EACCES on the workspace root). Surface it
+		// to the user so they know not to retry blindly.
+		if errors.Is(archiveErr, worktree.ErrDirtyWorktree) {
+			// Should not happen because dirtyPolicyArchive renames
+			// dirty worktrees, but guard defensively.
+			d.postFallback(ctx, ev, "retry-force: dirty worktree (unexpected)", archiveErr)
+			return fmt.Errorf("retry-force archive %s: %w", ev.Thread.String(), archiveErr)
+		}
+		d.postFallback(ctx, ev, "retry-force: worktree archive", archiveErr)
+		return fmt.Errorf("retry-force archive %s: %w", ev.Thread.String(), archiveErr)
+	}
+
+	itemID := ev.ProjectItemID
+	flipTarget := int64(ev.Thread.Number)
+	sysevFlipEnd := d.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
+		ev.Thread.NameWithOwner, &flipTarget, nil)
+	flipErr := d.statusFlipper.FlipStatus(ctx, itemID, config.StatusReady)
+	sysevFlipEnd(flipErr)
+	if flipErr != nil {
+		d.postFallback(ctx, ev, "retry-force: status flip", flipErr)
+		return fmt.Errorf("retry-force status flip %s: %w", itemID, flipErr)
+	}
+
+	// Post a one-line confirmation so the actor sees a clear receipt — the
+	// next visible event will be the runner's startup comment on the next
+	// poller tick, which can be ≥1 minute away.
+	if d.poster != nil {
+		body := formatRetryForceSuccess(ev.AuthorLogin)
+		if err := d.poster.Post(ctx, ev.ResolvedSource(), body); err != nil {
+			slog.WarnContext(ctx, "bot retry-force: success notice post failed",
+				"thread", ev.Thread.String(), "error", err)
+		}
+	}
+
+	slog.InfoContext(ctx, "bot retry-force: archive done, status flipped to Ready",
+		"thread", ev.Thread.String(),
+		"item_id", itemID,
+		"owner", owner,
+		"repo", repo,
+	)
+	return nil
+}
+
+// formatRetryForceSuccess builds the confirmation comment for `/retry
+// force`. The actor's mention is included so GitHub notifies them directly
+// instead of silently re-flipping the item.
+func formatRetryForceSuccess(author string) string {
+	var b strings.Builder
+	if author != "" {
+		b.WriteString("@")
+		b.WriteString(author)
+		b.WriteString(" ")
+	}
+	b.WriteString("`/retry force` 完了: dirty worktree は `_archive_dirty_qa_<ts>` にリネームし、status を `Ready` に戻しました。次の poller tick で再走します。")
+	return b.String()
 }
