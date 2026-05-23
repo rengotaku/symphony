@@ -18,12 +18,16 @@ import (
 // seeded into the corresponding map/slice; missing keys are zero values.
 type fakeIssuesStore struct {
 	summaries []metrics.ThreadSummary
-	threads   map[string]metrics.ThreadSummary // key = thread_key
-	events    map[string][]metrics.BotEvent    // key = thread_key
-	itemIDs   map[string]string                // key = issue_url
+	threads   map[string]metrics.ThreadSummary      // key = thread_key
+	events    map[string][]metrics.BotEvent         // key = thread_key
+	itemIDs   map[string]string                     // key = issue_url
+	prs       map[string][]metrics.IssuePR          // key = thread_key
+	worktrees map[string][]metrics.IssueWorktreeRow // key = thread_key
 	getErr    error
 	listErr   error
 	eventsErr error
+	prsErr    error
+	wtErr     error
 }
 
 func (f *fakeIssuesStore) ListThreadSummaries(_ context.Context, _ int) ([]metrics.ThreadSummary, error) {
@@ -55,6 +59,30 @@ func (f *fakeIssuesStore) ItemIDForIssueURL(_ context.Context, issueURL string) 
 		}
 	}
 	return "", nil
+}
+
+func (f *fakeIssuesStore) ListIssuePRs(_ context.Context, key string) ([]metrics.IssuePR, error) {
+	if f.prsErr != nil {
+		return nil, f.prsErr
+	}
+	return f.prs[key], nil
+}
+
+func (f *fakeIssuesStore) ListIssueWorktrees(_ context.Context, key string, activeOnly bool) ([]metrics.IssueWorktreeRow, error) {
+	if f.wtErr != nil {
+		return nil, f.wtErr
+	}
+	rows := f.worktrees[key]
+	if !activeOnly {
+		return rows, nil
+	}
+	out := make([]metrics.IssueWorktreeRow, 0, len(rows))
+	for _, r := range rows {
+		if r.RemovedAt == "" {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 func newIssuesHandler(t *testing.T, api *IssuesAPI) http.Handler {
@@ -147,7 +175,7 @@ func TestIssuesAPI_Detail_NotFoundWithoutThreadOrWorktree(t *testing.T) {
 		threads: map[string]metrics.ThreadSummary{},
 		events:  map[string][]metrics.BotEvent{},
 	}
-	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/issues/o/r/42", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -177,7 +205,7 @@ func TestIssuesAPI_Detail_ReturnsTimelineForKnownThread(t *testing.T) {
 			},
 		},
 	}
-	h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/7", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -200,7 +228,7 @@ func TestIssuesAPI_Detail_ReturnsTimelineForKnownThread(t *testing.T) {
 // link before we hit the DB. Anything that does not parse to a positive
 // integer is a 400 INVALID_PARAM.
 func TestIssuesAPI_Detail_RejectsInvalidNumber(t *testing.T) {
-	h := newIssuesHandler(t, &IssuesAPI{Store: &fakeIssuesStore{}, WorkspaceDir: t.TempDir()})
+	h := newIssuesHandler(t, &IssuesAPI{Store: &fakeIssuesStore{}})
 
 	cases := []string{
 		"/api/issues/o/r/abc",
@@ -270,7 +298,7 @@ func TestIssuesAPI_Detail_ExposePRNumber(t *testing.T) {
 				},
 				events: map[string][]metrics.BotEvent{},
 			}
-			h := newIssuesHandler(t, &IssuesAPI{Store: store, WorkspaceDir: t.TempDir()})
+			h := newIssuesHandler(t, &IssuesAPI{Store: store})
 
 			req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/5", http.NoBody)
 			rec := httptest.NewRecorder()

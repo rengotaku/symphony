@@ -770,6 +770,33 @@ func findPRURL(ctx context.Context, repoNameWithOwner, worktreePath string) (str
 	return prs[0].URL, nil
 }
 
+// parsePRNumberFromURL extracts the PR number from a GitHub PR URL such
+// as `https://github.com/owner/repo/pull/123`. Returns 0 when the URL is
+// empty or malformed so callers can treat "no number" the same as "no
+// URL" without inspecting an error.
+func parsePRNumberFromURL(prURL string) int {
+	if prURL == "" {
+		return 0
+	}
+	const marker = "/pull/"
+	idx := strings.LastIndex(prURL, marker)
+	if idx < 0 {
+		return 0
+	}
+	tail := prURL[idx+len(marker):]
+	// Trim any trailing path (`/files`) or query string so the parse
+	// works on the canonical PR URL and the `gh pr view --json url`
+	// payload alike.
+	if cut := strings.IndexAny(tail, "/?#"); cut >= 0 {
+		tail = tail[:cut]
+	}
+	n, err := strconv.Atoi(tail)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
 // validatePRBase returns an error if the PR's base branch is not "main".
 func validatePRBase(ctx context.Context, prURL string) error {
 	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL,

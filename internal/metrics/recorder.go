@@ -96,3 +96,14 @@ func (r *Recorder) Record(ctx context.Context, rec RunRecord) error {
 
 	return nil
 }
+
+// RecordIssuePR forwards to Store.RecordIssuePR so the runner can
+// persist Issue↔PR links without importing the metrics-internal types
+// (#274). A nil store is treated as "metrics disabled" and the call is
+// silently dropped, mirroring the no-op shape of Record above.
+func (r *Recorder) RecordIssuePR(ctx context.Context, threadKey string, prNumber int, prURL string) error {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	return r.store.RecordIssuePR(ctx, threadKey, prNumber, prURL)
+}

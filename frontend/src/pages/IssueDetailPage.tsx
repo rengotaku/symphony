@@ -185,22 +185,53 @@ function Field({
 }
 
 function PullRequestSection({ detail }: { detail: IssueDetail }) {
-  const { pr_number, pr_url } = detail.summary;
+  // #274: detail.prs is the authoritative list (1:N), populated from
+  // bot_issue_prs. Fall back to summary.pr_number for daemons that
+  // pre-date the schema migration so the page still renders the single
+  // PR they exposed via bot_threads.
+  const prs = detail.prs ?? [];
+  const fallback =
+    prs.length === 0 && detail.summary.pr_number > 0
+      ? [
+          {
+            pr_number: detail.summary.pr_number,
+            pr_url: detail.summary.pr_url,
+            created_at: "",
+          },
+        ]
+      : [];
+  const rows = prs.length > 0 ? prs : fallback;
   return (
     <section className="space-y-2" aria-label="Pull Request">
-      <h2 className="text-lg font-medium">Pull Request</h2>
+      <h2 className="text-lg font-medium">
+        Pull Request{rows.length > 1 ? `s (${rows.length})` : ""}
+      </h2>
       <div className="rounded-md border p-4 text-sm">
-        {pr_number > 0 ? (
-          <a
-            href={pr_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-mono text-primary hover:underline"
-          >
-            #{pr_number} — {pr_url}
-          </a>
-        ) : (
+        {rows.length === 0 ? (
           <p className="text-muted-foreground">PR 未作成</p>
+        ) : (
+          <ul className="space-y-2">
+            {rows.map((pr) => (
+              <li key={pr.pr_number} className="flex items-baseline gap-3">
+                <a
+                  href={pr.pr_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono text-primary hover:underline"
+                >
+                  #{pr.pr_number}
+                </a>
+                <span className="break-all text-xs text-muted-foreground">
+                  {pr.pr_url}
+                </span>
+                {pr.created_at ? (
+                  <span className="ml-auto text-xs text-muted-foreground">
+                    {formatRelativeTime(pr.created_at)}
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
         )}
       </div>
     </section>

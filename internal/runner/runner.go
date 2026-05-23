@@ -535,6 +535,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	}
 	slog.InfoContext(ctx, "PR created", "url", prURL)
 	r.postSuccessComment(ctx, item, prURL, attempt)
+	r.recordIssuePR(ctx, item, prURL)
 
 	// 8. Check that the PR has a closing issue reference (Closes #N).
 	// If missing, post a warning comment on the issue so the operator can fix it manually.
@@ -647,6 +648,27 @@ func (r *Runner) recordRun(
 
 	if err := r.recorder.Record(ctx, rec); err != nil {
 		slog.WarnContext(ctx, "metrics record failed", "error", err)
+	}
+}
+
+// recordIssuePR persists the (issue, pr) link the Issues detail page
+// reads from. Best-effort by contract: a DB error is warn-logged so a
+// transient SQLite hiccup never fails the runner's success path. The
+// thread_key matches bot.ThreadKey.String() — keep the format aligned
+// with internal/bot/types.go so the API joins these rows correctly.
+func (r *Runner) recordIssuePR(ctx context.Context, item projects.Item, prURL string) {
+	if r.recorder == nil || prURL == "" {
+		return
+	}
+	prNumber := parsePRNumberFromURL(prURL)
+	if prNumber <= 0 {
+		slog.WarnContext(ctx, "skip issue-pr record: cannot parse PR number from URL", "url", prURL)
+		return
+	}
+	threadKey := fmt.Sprintf("%s#%d", item.NameWithOwner, item.Number)
+	if err := r.recorder.RecordIssuePR(ctx, threadKey, prNumber, prURL); err != nil {
+		slog.WarnContext(ctx, "record issue-pr link failed",
+			"thread", threadKey, "pr", prNumber, "error", err)
 	}
 }
 

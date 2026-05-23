@@ -138,6 +138,22 @@ func (a *WorktreesAPI) scanWorktrees(ctx context.Context, repoFilter string) ([]
 	return out, nil
 }
 
+// worktreeCreatedAt returns the worktree directory mtime in RFC3339, or "" when
+// the path is missing. We intentionally avoid `git log` here: the issue
+// branch's first commit may be many months old, while the worktree
+// directory was created by `git worktree add` and is the right proxy for
+// "when did Symphony start tracking this issue".
+func worktreeCreatedAt(path string) string {
+	if path == "" {
+		return ""
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return st.ModTime().UTC().Format("2006-01-02T15:04:05Z")
+}
+
 // repoNameFromQuery accepts both "owner/repo" and bare "repo" since the
 // on-disk layout (`<workspaceDir>/<repo>/`) does not carry owner. We
 // only use the trailing segment.
