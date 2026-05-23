@@ -207,6 +207,36 @@ func TestReplaceBodySection(t *testing.T) {
 	assert.Contains(t, result, "## 対応内容")
 }
 
+// TestReplaceBodySection_KeyValueFallback verifies that **Key:** value lines are
+// updated when no ## header for the section exists (e.g. **Status:** at the top).
+func TestReplaceBodySection_KeyValueFallback(t *testing.T) {
+	body := "**Status:** 議論中\n\n## Goal\n\nContent here."
+	result := replaceBodySection(body, "Status", "**Status:** 対応中")
+	assert.Contains(t, result, "**Status:** 対応中")
+	assert.NotContains(t, result, "**Status:** 議論中")
+	assert.Contains(t, result, "## Goal")
+}
+
+// TestReplaceBodySection_KeyValueFallback_NoMatch verifies body is returned
+// unchanged when neither ## header nor **Key:** line exists.
+func TestReplaceBodySection_KeyValueFallback_NoMatch(t *testing.T) {
+	body := "**Status:** 議論中\n\n## Goal\n\nContent here."
+	result := replaceBodySection(body, "NonExistent", "new value")
+	assert.Equal(t, body, result)
+}
+
+// TestBuildSyncPrompt_NoHardcodedSectionNameExamples verifies the prompt does not
+// prescribe specific section names (Decision Log #1: セクション名をハードコードしない方針).
+func TestBuildSyncPrompt_NoHardcodedSectionNameExamples(t *testing.T) {
+	got := BuildSyncPrompt("## 現状\n\nContent.", []ghIssueComment{})
+	// These hardcoded examples were causing over-refusal (NO SYNC NEEDED).
+	assert.NotContains(t, got, "期待動作", "prompt must not hardcode 期待動作 as example")
+	assert.NotContains(t, got, "DoD", "prompt must not hardcode DoD as example")
+	// Core format instructions must remain.
+	assert.Contains(t, got, "=== NO SYNC NEEDED ===")
+	assert.Contains(t, got, "SYNC POINT")
+}
+
 // TestParseSyncPoints verifies Claude output is parsed into SyncPoints.
 func TestParseSyncPoints(t *testing.T) {
 	output := `=== SYNC POINT 1: 採用方針 ===
