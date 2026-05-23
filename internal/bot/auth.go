@@ -215,6 +215,49 @@ func (s *installationTokenSource) ForceFreshInstallationToken(ctx context.Contex
 	return tok, nil
 }
 
+// tokenedTransport is an http.RoundTripper that mints a fresh installation
+// token before every outbound request via InstallationTokenWithMinTTL. Unlike
+// the shared ghinstallation.Transport embedded in NewClient, there is no
+// persistent token cache that can become stuck in a bad-token state — each
+// request independently verifies (or refreshes) the token's TTL against
+// minTTL before attaching Authorization.
+type tokenedTransport struct {
+	source InstallationTokenSource
+	minTTL time.Duration
+	base   http.RoundTripper
+}
+
+func (t *tokenedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tok, err := t.source.InstallationTokenWithMinTTL(req.Context(), t.minTTL)
+	if err != nil {
+		return nil, fmt.Errorf("tokened transport: mint token: %w", err)
+	}
+	r := req.Clone(req.Context())
+	r.Header.Set("Authorization", "token "+tok)
+	return t.base.RoundTrip(r)
+}
+
+// NewTokenedClient returns an *http.Client whose transport calls
+// source.InstallationTokenWithMinTTL before every outbound request.
+// Unlike NewClient (which embeds a shared ghinstallation.Transport cache),
+// this client cannot become stuck in a 401 state caused by a bad cached
+// token — every request gets an independently TTL-checked token. Use this
+// for all GitHub API calls that must have the same liveness guarantees as
+// the writeClient (InstallationTokenWithMinTTL) path.
+//
+// The 5-minute minTTL matches the value specified in #289: generous enough
+// to survive typical GitHub REST round-trips while not over-minting.
+func NewTokenedClient(source InstallationTokenSource) *http.Client {
+	return &http.Client{
+		Transport: &tokenedTransport{
+			source: source,
+			minTTL: 5 * time.Minute,
+			base:   http.DefaultTransport,
+		},
+		Timeout: 30 * time.Second,
+	}
+}
+
 // resolveAllowedAuthors returns the case-insensitive set of GitHub logins
 // whose `@<bot>` mentions are honored on the given repository (#75).
 //

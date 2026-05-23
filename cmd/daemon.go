@@ -86,17 +86,25 @@ func daemonCmd() *cobra.Command {
 			// sandbox GH_TOKEN for both coding and bot flows. Build the
 			// shared http.Client + token source once so a misconfigured
 			// daemon cannot reach either path.
-			hc, err := bot.NewClient(cfg.GithubApp)
+			//
+			// #289: hcForTokenSource is used only to build tokenSource.
+			// All GitHub API calls use hc (NewTokenedClient) so a bad
+			// cached token in the ghinstallation transport cannot cause
+			// 401 fixation across the shared hc.
+			hcForTokenSource, err := bot.NewClient(cfg.GithubApp)
 			if err != nil {
 				if errors.Is(err, bot.ErrIncomplete) {
 					return fmt.Errorf("GitHub App config is incomplete (#76 made it mandatory for the coding sandbox GH_TOKEN): %w", err)
 				}
 				return fmt.Errorf("build github app client: %w", err)
 			}
-			tokenSource, err := bot.NewInstallationTokenSource(hc, cfg.GithubApp)
+			tokenSource, err := bot.NewInstallationTokenSource(hcForTokenSource, cfg.GithubApp)
 			if err != nil {
 				return fmt.Errorf("build installation token source: %w", err)
 			}
+			// Replace the shared-cache client with a fresh-token client so every
+			// GitHub API call independently checks TTL before attaching Authorization.
+			hc := bot.NewTokenedClient(tokenSource)
 
 			// #111: prior runs may have left `bot_threads` rows whose
 			// session_id points at a Claude JSONL that no longer exists at
