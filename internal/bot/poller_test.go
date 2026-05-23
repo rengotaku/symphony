@@ -593,10 +593,10 @@ func TestReadyFlipTriggersDaemon(t *testing.T) {
 // block the tick from returning in time.
 func TestReadyFlipIsNonBlocking(t *testing.T) {
 	readyItem := projects.Item{
-		ID:            "PVTI_ready_nb",
-		URL:           "https://github.com/owner/repo/issues/40",
-		NameWithOwner: "owner/repo",
-		Number:        40,
+		ID:             "PVTI_ready_nb",
+		URL:            "https://github.com/owner/repo/issues/40",
+		NameWithOwner:  "owner/repo",
+		Number:         40,
 		StatusOptionID: config.StatusReady,
 	}
 	client := &fakeProjectClient{all: []projects.Item{readyItem}}
@@ -643,10 +643,10 @@ func (f *fakeBlockingReadyFlipDispatcher) Dispatch(_ context.Context, _ Item) er
 // double-dispatch the same item while its goroutine is still running (#257).
 func TestReadyFlipInFlightDedup(t *testing.T) {
 	readyItem := projects.Item{
-		ID:            "PVTI_ready_dedup",
-		URL:           "https://github.com/owner/repo/issues/41",
-		NameWithOwner: "owner/repo",
-		Number:        41,
+		ID:             "PVTI_ready_dedup",
+		URL:            "https://github.com/owner/repo/issues/41",
+		NameWithOwner:  "owner/repo",
+		Number:         41,
 		StatusOptionID: config.StatusReady,
 	}
 	client := &fakeProjectClient{all: []projects.Item{readyItem}}
@@ -679,17 +679,17 @@ func TestReadyFlipInFlightDedup(t *testing.T) {
 // is called before processReadyFlipItems starts its goroutine (#257).
 func TestTickOrderBacklogBeforeReadyFlip(t *testing.T) {
 	backlogItem := projects.Item{
-		ID:            "PVTI_backlog_order",
-		URL:           "https://github.com/owner/repo/issues/50",
-		NameWithOwner: "owner/repo",
-		Number:        50,
+		ID:             "PVTI_backlog_order",
+		URL:            "https://github.com/owner/repo/issues/50",
+		NameWithOwner:  "owner/repo",
+		Number:         50,
 		StatusOptionID: config.StatusBacklog,
 	}
 	readyItem := projects.Item{
-		ID:            "PVTI_ready_order",
-		URL:           "https://github.com/owner/repo/issues/51",
-		NameWithOwner: "owner/repo",
-		Number:        51,
+		ID:             "PVTI_ready_order",
+		URL:            "https://github.com/owner/repo/issues/51",
+		NameWithOwner:  "owner/repo",
+		Number:         51,
 		StatusOptionID: config.StatusReady,
 	}
 	client := &fakeProjectClient{all: []projects.Item{backlogItem, readyItem}}
