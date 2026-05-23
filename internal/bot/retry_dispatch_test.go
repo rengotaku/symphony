@@ -258,3 +258,191 @@ func TestHandleRetry_NoDependencies(t *testing.T) {
 
 	assert.Len(t, reactor.cooldownSnapshot(), 1, "😕 when retry deps missing")
 }
+
+// --- /retry force tests (#252) ---------------------------------------------
+
+// forceArchiveCall records a single call to the force-archive helper so
+// tests can assert it was invoked with the right (repo, issueNumber).
+type forceArchiveCall struct {
+	workspaceDir string
+	repo         string
+	issueNumber  int
+}
+
+// retryForceBaseEvent mirrors retryBaseEvent but with SlashArgs="force" so
+// the dispatcher routes to handleRetryForce. AuthorLogin defaults to the
+// repo owner ("owner") since the owner-only gate is the most common test
+// shape; rejection tests override it explicitly.
+func retryForceBaseEvent() MentionEvent {
+	ev := retryBaseEvent()
+	ev.Body = "@s:opus /retry force"
+	ev.SlashArgs = "force"
+	ev.AuthorLogin = "owner"
+	return ev
+}
+
+// newRetryForceDispatcher builds a dispatcher with the force-archive
+// helper stubbed out. Returns the dispatcher plus a pointer to the
+// recorded calls so tests can assert on invocation count and arguments.
+func newRetryForceDispatcher(t *testing.T, flipper *fakeStatusFlipper, reactor *fakeReactor) (*Dispatcher, *[]forceArchiveCall) {
+	t.Helper()
+	calls := new([]forceArchiveCall)
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:      &fakeSessionResolver{id: "uuid"},
+		Worktrees:     &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:        &fakeRunner{},
+		Poster:        &fakePoster{},
+		Reactor:       reactor,
+		Guard:         newFakeGuard(),
+		StatusFlipper: flipper,
+		// Plain /retry deps too — handleRetryForce should not consult
+		// them but constructing the dispatcher with them mirrors the
+		// production wiring.
+		RetryStore:     &fakeRetryStore{cause: "worktree_qa_dirty"},
+		RetryScheduler: &fakeRetryScheduler{allowed: true},
+		WorkspaceDir:   "/tmp/symphony-workspace",
+	})
+	d.forceArchiveQAWorktrees = func(_ context.Context, ws, repo string, issueNumber int) error {
+		*calls = append(*calls, forceArchiveCall{workspaceDir: ws, repo: repo, issueNumber: issueNumber})
+		return nil
+	}
+	return d, calls
+}
+
+// TestHandleRetryForce_OwnerAccepted verifies that the repo owner can fire
+// `/retry force` and the dispatcher: (1) calls the force-archive helper
+// with the right (workspaceDir, repo, issueNumber), (2) flips status to
+// Ready, (3) adds 👀 (not 😕).
+func TestHandleRetryForce_OwnerAccepted(t *testing.T) {
+	flipper := &fakeStatusFlipper{}
+	reactor := &fakeReactor{}
+	d, calls := newRetryForceDispatcher(t, flipper, reactor)
+
+	require.NoError(t, d.Handle(context.Background(), retryForceBaseEvent()))
+
+	require.Len(t, *calls, 1, "force-archive helper must be called exactly once")
+	assert.Equal(t, "/tmp/symphony-workspace", (*calls)[0].workspaceDir)
+	assert.Equal(t, "repo", (*calls)[0].repo)
+	assert.Equal(t, 7, (*calls)[0].issueNumber)
+
+	require.Len(t, flipper.calls, 1, "status must be flipped exactly once")
+	assert.Equal(t, config.StatusReady, flipper.calls[0])
+
+	assert.Len(t, reactor.snapshot(), 1, "👀 reaction on accept")
+	assert.Empty(t, reactor.cooldownSnapshot(), "no 😕 on success")
+}
+
+// TestHandleRetryForce_NonOwnerRejected verifies that a non-owner login
+// (even one in the broader allowed_authors list) cannot fire `/retry
+// force` — the gate is owner-only by design (#252 Decision Log row 5).
+func TestHandleRetryForce_NonOwnerRejected(t *testing.T) {
+	flipper := &fakeStatusFlipper{}
+	reactor := &fakeReactor{}
+	d, calls := newRetryForceDispatcher(t, flipper, reactor)
+
+	ev := retryForceBaseEvent()
+	ev.AuthorLogin = "stranger"
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	assert.Empty(t, *calls, "force-archive must not be called for non-owner")
+	assert.Empty(t, flipper.calls, "status must not flip for non-owner")
+	assert.Empty(t, reactor.snapshot(), "no 👀 on owner-only rejection")
+	assert.Len(t, reactor.cooldownSnapshot(), 1, "😕 on owner-only rejection")
+}
+
+// TestHandleRetryForce_OwnerCaseInsensitive verifies that GitHub login
+// case differences (owner=Owner vs author=owner) do not block the gate —
+// GitHub logins are case-insensitive.
+func TestHandleRetryForce_OwnerCaseInsensitive(t *testing.T) {
+	flipper := &fakeStatusFlipper{}
+	reactor := &fakeReactor{}
+	d, calls := newRetryForceDispatcher(t, flipper, reactor)
+
+	ev := retryForceBaseEvent()
+	ev.AuthorLogin = "OWNER" // canonical owner login is "owner"
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	assert.Len(t, *calls, 1, "case-insensitive owner match must accept")
+	assert.Len(t, flipper.calls, 1)
+}
+
+// TestHandleRetryForce_NoWorkspaceSkips verifies that a dispatcher built
+// without WorkspaceDir (tests, or a misconfigured deploy) silently 😕s
+// the request instead of panicking.
+func TestHandleRetryForce_NoWorkspaceSkips(t *testing.T) {
+	flipper := &fakeStatusFlipper{}
+	reactor := &fakeReactor{}
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:      &fakeSessionResolver{id: "uuid"},
+		Worktrees:     &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:        &fakeRunner{},
+		Poster:        &fakePoster{},
+		Reactor:       reactor,
+		Guard:         newFakeGuard(),
+		StatusFlipper: flipper,
+		// WorkspaceDir omitted — force path must degrade.
+	})
+	require.NoError(t, d.Handle(context.Background(), retryForceBaseEvent()))
+
+	assert.Empty(t, flipper.calls, "status must not flip without workspace dir")
+	assert.Empty(t, reactor.snapshot())
+	assert.Len(t, reactor.cooldownSnapshot(), 1, "😕 when workspace dir is unconfigured")
+}
+
+// TestHandleRetryForce_NoProjectItemSkips verifies that an event without
+// ProjectItemID (item not in project scope) is silently dropped with 😕 —
+// there is no status to flip.
+func TestHandleRetryForce_NoProjectItemSkips(t *testing.T) {
+	flipper := &fakeStatusFlipper{}
+	reactor := &fakeReactor{}
+	d, calls := newRetryForceDispatcher(t, flipper, reactor)
+
+	ev := retryForceBaseEvent()
+	ev.ProjectItemID = ""
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	assert.Empty(t, *calls, "force-archive must not run without project item id")
+	assert.Empty(t, flipper.calls)
+	assert.Len(t, reactor.cooldownSnapshot(), 1)
+}
+
+// TestHandleRetryForce_BypassesQuotaAndCooldown verifies the #252 design
+// decision: `/retry force` skips the per-item attempt quota and the
+// cooldown window because it does not run claude until the next impl
+// tick — the budgets exist to throttle Claude usage, not worktree
+// archive renames.
+func TestHandleRetryForce_BypassesQuotaAndCooldown(t *testing.T) {
+	flipper := &fakeStatusFlipper{}
+	reactor := &fakeReactor{}
+	d, calls := newRetryForceDispatcher(t, flipper, reactor)
+
+	// Pre-seed a recent QA turn that would normally cooldown-block /retry.
+	recent := time.Now().Add(-1 * time.Second)
+	guard := newFakeGuard()
+	qk := QuotaKey{Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 7}, Mode: QuotaModeQA}
+	guard.state[guard.keyOf(qk)] = QuotaState{Key: qk, LastResponseAt: recent}
+
+	require.NoError(t, d.Handle(context.Background(), retryForceBaseEvent()))
+
+	assert.Len(t, *calls, 1, "force must run even when QA cooldown would normally block")
+	assert.Len(t, flipper.calls, 1)
+}
+
+// TestParseMention_RetryForceCarriesArgs verifies that `/retry force`
+// reaches the dispatcher with SlashCmd="retry" + SlashArgs="force" so
+// handleRetryForce can route on the args, not on a new command word.
+func TestParseMention_RetryForceCarriesArgs(t *testing.T) {
+	aliases := []string{"s"}
+	models := []string{"opus", "sonnet"}
+
+	matched, _, slashCmd, slashArgs, _ := ParseMention("@s:opus /retry force", aliases, models)
+	assert.True(t, matched)
+	assert.Equal(t, "retry", slashCmd)
+	assert.Equal(t, "force", slashArgs)
+
+	// Bare alias variant also accepted.
+	matched, _, slashCmd, slashArgs, _ = ParseMention("@s /retry force", aliases, models)
+	assert.True(t, matched)
+	assert.Equal(t, "retry", slashCmd)
+	assert.Equal(t, "force", slashArgs)
+}

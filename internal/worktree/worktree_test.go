@@ -661,6 +661,71 @@ func TestArchiveQAWorktrees_NoExistingWorktrees(t *testing.T) {
 	assert.NoError(t, err, "no existing worktrees must be a no-op")
 }
 
+// TestArchiveQAWorktreesForce_RenamesDirtyWithDirtySuffix verifies the #252
+// recovery path: dirty worktrees are renamed to `_archive_dirty_qa_<ts>`
+// (so the user can still inspect them) and the function returns nil so the
+// caller can proceed with the impl restart.
+func TestArchiveQAWorktreesForce_RenamesDirtyWithDirtySuffix(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 252
+
+	qaPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-cafebabe", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(qaPath, 0o755))
+	mustRun(t, qaPath, "git", "init", "-b", "main")
+	mustRun(t, qaPath, "git", "commit", "--allow-empty", "-m", "init")
+	require.NoError(t, os.WriteFile(filepath.Join(qaPath, "wip.txt"), []byte("uncommitted"), 0o644))
+
+	require.NoError(t, ArchiveQAWorktreesForce(ctx, workspaceDir, repo, issueNumber),
+		"force path must not return ErrDirtyWorktree")
+
+	_, statErr := os.Stat(qaPath)
+	assert.True(t, os.IsNotExist(statErr), "dirty worktree must be archived (renamed)")
+
+	matches, globErr := filepath.Glob(qaPath + "_archive_dirty_qa_*")
+	require.NoError(t, globErr)
+	assert.NotEmpty(t, matches, "archive directory with `dirty_qa` marker must exist")
+
+	// Dirty contents must be preserved inside the archive — the user can
+	// still recover their uncommitted work from the archived path.
+	require.Len(t, matches, 1)
+	wipBytes, readErr := os.ReadFile(filepath.Join(matches[0], "wip.txt"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "uncommitted", string(wipBytes), "dirty contents must be preserved inside archive")
+}
+
+// TestArchiveQAWorktreesForce_CleanUsesPlainSuffix verifies that the force
+// path still uses the plain `_archive_qa_<ts>` suffix when a worktree is
+// clean — the dirty marker is reserved for genuinely dirty entries so the
+// archive directory listing remains scannable.
+func TestArchiveQAWorktreesForce_CleanUsesPlainSuffix(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 2520
+
+	qaPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-feedface", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(qaPath, 0o755))
+	mustRun(t, qaPath, "git", "init", "-b", "main")
+	mustRun(t, qaPath, "git", "commit", "--allow-empty", "-m", "init")
+
+	require.NoError(t, ArchiveQAWorktreesForce(ctx, workspaceDir, repo, issueNumber))
+
+	clean, globErr := filepath.Glob(qaPath + "_archive_qa_*")
+	require.NoError(t, globErr)
+	assert.NotEmpty(t, clean, "clean worktree must use plain `_archive_qa_` marker")
+	dirty, globErr2 := filepath.Glob(qaPath + "_archive_dirty_qa_*")
+	require.NoError(t, globErr2)
+	assert.Empty(t, dirty, "clean worktree must NOT use the dirty marker")
+}
+
 func mustRun(t *testing.T, dir, name string, args ...string) {
 	t.Helper()
 	cmd := exec.Command(name, args...)

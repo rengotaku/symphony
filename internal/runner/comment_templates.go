@@ -91,6 +91,11 @@ func mentionRetryGuidance(cause string) string {
 
 func infraRetryGuidance(cause string) string {
 	switch cause {
+	case "worktree_qa_dirty":
+		// #252: the dirty QA worktree blocks the impl tick. Repo owners
+		// can clear it from GitHub via `/retry force` (archives the
+		// worktree to `_archive_dirty_qa_<ts>` and flips back to Ready).
+		return "QA worktree に未コミット変更が残っているため impl phase に進めません。`@symphony:opus /retry force` (repo owner のみ) で dirty worktree を `_archive_dirty_qa_<ts>` にリネームしたうえで自動的に再走できます。"
 	case "runtime_error":
 		return "実行環境エラー (人手介入推奨)。log 確認後、status を Ready に手動変更して再走してください。"
 	case "prompt_render":
