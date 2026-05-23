@@ -17,6 +17,7 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/proxy"
 	"symphony/internal/runner"
+	"symphony/internal/runner/sandboxauth"
 )
 
 // WorktreeResolver is the pool-package-local view of the bot.WorktreeResolver
@@ -134,6 +135,14 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 	// installation token's ~1h TTL by design (`pool_max_process_age_min`
 	// =50m). See runner.SelectSandboxGHToken for the rationale.
 	token = runner.SelectSandboxGHToken(s.cfg.Cfg, token)
+
+	// #278: pre-flight — verify PAT push scope before spawning a long-running
+	// pool process. Only active when SYMPHONY_SANDBOX_BOT_PAT is set.
+	if err := sandboxauth.VerifyPushScope(ctx, s.cfg.Cfg.SandboxBotPAT, key.Owner, key.Repo); err != nil {
+		slog.ErrorContext(ctx, "sandbox PAT scope insufficient",
+			"key", key, "required_scope", "contents:write", "error", err)
+		return nil, fmt.Errorf("sandbox PAT push scope pre-flight for %s: %w", key, err)
+	}
 
 	if err := os.MkdirAll(s.cfg.ProcessLogDir, 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir process log dir %s: %w", s.cfg.ProcessLogDir, err)

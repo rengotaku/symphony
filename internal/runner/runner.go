@@ -19,6 +19,7 @@ import (
 	"symphony/internal/projects"
 	"symphony/internal/proxy"
 	"symphony/internal/ratelimit"
+	"symphony/internal/runner/sandboxauth"
 	"symphony/internal/workflow"
 	"symphony/internal/worktree"
 )
@@ -415,6 +416,15 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		return fmt.Errorf("mint sandbox installation token: %w", err)
 	}
 	sandboxGHToken := SelectSandboxGHToken(r.cfg, installationToken)
+
+	// #278: pre-flight — verify PAT push scope before starting a long claude run.
+	// Only active when SYMPHONY_SANDBOX_BOT_PAT is set; no-op otherwise.
+	if err := sandboxauth.VerifyPushScope(ctx, r.cfg.SandboxBotPAT, owner, repo); err != nil {
+		slog.ErrorContext(ctx, "sandbox PAT scope insufficient",
+			"owner", owner, "repo", repo, "required_scope", "contents:write", "error", err)
+		r.postPreClaudeFailureComment(ctx, item, "sandbox_pat_scope_insufficient", err, attempt)
+		return fmt.Errorf("sandbox PAT push scope pre-flight: %w", err)
+	}
 
 	// #77: coding and bot flows both call BuildWorkSandboxConfig so they
 	// can never drift on bind layout. ClaudeProjectsDir is bound for
