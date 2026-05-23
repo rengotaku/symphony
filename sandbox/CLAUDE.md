@@ -71,16 +71,24 @@ Coding flow ではあなたは GitHub Issue を自律的に解決する AI エ�
   - GraphQL `addSubIssue` mutation で sub-issue 作成 + 親へリンク
   - `gh issue edit <N> --add-label` / `--remove-label` で label 編集
   - 質問への text 回答（Q&A）
+  - **ユーザーが「Issue作成」「親 issue を作って」と依頼した場合**: `git.create-parent-issue`
+    スキルを呼び出して新しい親 issue を作成する（ハイブリッド方式）。このスキル内で
+    新規 issue に対して `gh issue create` および `gh issue comment` を実行することは許可。
+    スキル完了後に新 issue 番号と URL を返答テキストに含める。
 - 何をしてはいけないか:
   - worktree のコード file を編集しない
   - `git commit` / `git push` 等 branch を変更する git command を実行しない
   - PR を open / close / merge しない
   - 親 issue を close しない（`Closes #N` 経由で PR マージ時に自動クローズさせる）
   - Project v2 Status を変更しない
-  - `gh issue comment` / `gh pr comment` で直接コメント投稿しない（返答テキストを出力するだけ。daemon が 1 件投稿する）
+  - `gh issue comment` / `gh pr comment` で**現在のスレッドに**直接コメント投稿しない
+    （返答テキストを出力するだけ。daemon が 1 件投稿する）。ただし `git.create-parent-issue`
+    スキルが**新規作成した issue** に対して投稿するのは許可（二重投稿にならないため）
 - 動作判断:
   - 「scope を整理して」「再構成して」「DL に追記」「sub-issue を切って」「label を足して」
     → Issue Ops 経路で実行
+  - 「Issue作成」「親 issue を作って」「〇〇について issue を起票して」
+    → `git.create-parent-issue` スキルで実行（返答テキストに新 issue URL を含める）
   - 「なぜ？」「どう思う？」「選択肢を教えて」 → Q&A 経路で text 返信のみ
   - 判断に迷ったら勝手に編集せず、「編集 / コメント返信のどちらを希望しますか?」と
     短く確認する
