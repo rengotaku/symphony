@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestStore_BotQuota_MigrationIdempotent guards #60's schema migration.
@@ -1046,5 +1047,129 @@ func TestStore_StaleSchemaVersion_Detection(t *testing.T) {
 	if dbVer <= BinarySchemaVersion {
 		t.Errorf("dbVer = %d, want > BinarySchemaVersion (%d) to simulate stale binary detection",
 			dbVer, BinarySchemaVersion)
+	}
+}
+
+func TestStore_GitHubRateLimits_UpsertAndList(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx := context.Background()
+	reset := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	if err := s.UpsertGitHubRateLimit(ctx, "graphql", 5000, 4523, reset); err != nil {
+		t.Fatalf("UpsertGitHubRateLimit graphql: %v", err)
+	}
+	if err := s.UpsertGitHubRateLimit(ctx, "core", 5000, 189, reset); err != nil {
+		t.Fatalf("UpsertGitHubRateLimit core: %v", err)
+	}
+
+	rows, err := s.ListGitHubRateLimits(ctx)
+	if err != nil {
+		t.Fatalf("ListGitHubRateLimits: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("len = %d, want 2", len(rows))
+	}
+	// Ordered by resource name: core < graphql
+	if rows[0].Resource != "core" {
+		t.Errorf("rows[0].Resource = %q, want %q", rows[0].Resource, "core")
+	}
+	if rows[1].Resource != "graphql" {
+		t.Errorf("rows[1].Resource = %q, want %q", rows[1].Resource, "graphql")
+	}
+	if rows[1].Limit != 5000 || rows[1].Remaining != 4523 {
+		t.Errorf("graphql row: limit=%d remaining=%d, want 5000/4523", rows[1].Limit, rows[1].Remaining)
+	}
+
+	// Upsert overwrites existing row
+	if err := s.UpsertGitHubRateLimit(ctx, "graphql", 5000, 1, reset); err != nil {
+		t.Fatalf("UpsertGitHubRateLimit (overwrite): %v", err)
+	}
+	rows2, _ := s.ListGitHubRateLimits(ctx)
+	for _, r := range rows2 {
+		if r.Resource == "graphql" && r.Remaining != 1 {
+			t.Errorf("after overwrite: remaining = %d, want 1", r.Remaining)
+		}
+	}
+}
+
+func TestStore_SummarizeGitHubAPICalls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	past := now.Add(-30 * time.Minute) // within 1h window
+	old := now.Add(-90 * time.Minute)  // outside 1h window
+
+	insertEvent := func(op, phase, level, ts string) {
+		t.Helper()
+		_, execErr := s.db.ExecContext(ctx,
+			`INSERT INTO sys_events (op, phase, op_id, scope, level, ts) VALUES (?, ?, ?, ?, ?, ?)`,
+			op, phase, "test-id", "daemon", level, ts,
+		)
+		if execErr != nil {
+			t.Fatalf("insert sys_event: %v", execErr)
+		}
+	}
+
+	// Within window: 3 FetchItems ok, 1 FetchItems error, 2 PostComment ok
+	insertEvent("projects.FetchItems", "ok", "INFO", past.Format(time.RFC3339Nano))
+	insertEvent("projects.FetchItems", "ok", "INFO", past.Format(time.RFC3339Nano))
+	insertEvent("projects.FetchItems", "ok", "INFO", past.Format(time.RFC3339Nano))
+	insertEvent("projects.FetchItems", "error", "ERROR", past.Format(time.RFC3339Nano))
+	insertEvent("issues.PostComment", "ok", "INFO", past.Format(time.RFC3339Nano))
+	insertEvent("issues.PostComment", "ok", "INFO", past.Format(time.RFC3339Nano))
+
+	// Outside window: must not appear
+	insertEvent("projects.FetchItems", "ok", "INFO", old.Format(time.RFC3339Nano))
+
+	// Non-GitHub op: must not appear
+	insertEvent("runner.Run", "ok", "INFO", past.Format(time.RFC3339Nano))
+
+	since := now.Add(-time.Hour)
+	stats, err := s.SummarizeGitHubAPICalls(ctx, since)
+	if err != nil {
+		t.Fatalf("SummarizeGitHubAPICalls: %v", err)
+	}
+
+	statMap := make(map[string]GitHubAPICallStat)
+	for _, st := range stats {
+		statMap[st.Op] = st
+	}
+
+	fi, ok := statMap["projects.FetchItems"]
+	if !ok {
+		t.Fatal("projects.FetchItems not in result")
+	}
+	if fi.Count != 4 {
+		t.Errorf("FetchItems count = %d, want 4", fi.Count)
+	}
+	if fi.ErrorCount != 1 {
+		t.Errorf("FetchItems error_count = %d, want 1", fi.ErrorCount)
+	}
+
+	pc, ok := statMap["issues.PostComment"]
+	if !ok {
+		t.Fatal("issues.PostComment not in result")
+	}
+	if pc.Count != 2 {
+		t.Errorf("PostComment count = %d, want 2", pc.Count)
+	}
+	if pc.ErrorCount != 0 {
+		t.Errorf("PostComment error_count = %d, want 0", pc.ErrorCount)
+	}
+
+	if _, ok := statMap["runner.Run"]; ok {
+		t.Error("runner.Run must not appear in summary (not a GitHub API op)")
 	}
 }

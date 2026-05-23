@@ -1,5 +1,10 @@
 import { apiClient } from "./client";
-import { sysEventsListResponseSchema, type SysEventsListResponse } from "@/schemas";
+import {
+  sysEventsListResponseSchema,
+  sysEventsSummaryResponseSchema,
+  type SysEventsListResponse,
+  type SysEventsSummaryResponse,
+} from "@/schemas";
 
 export interface SysEventsParams {
   since?: string;
@@ -29,4 +34,13 @@ export async function listSysEvents(
   const path = qs ? `api/sys-events?${qs}` : "api/sys-events";
   const json = await apiClient.get(path).json();
   return sysEventsListResponseSchema.parse(json);
+}
+
+export async function getSysEventsSummary(
+  window = "1h"
+): Promise<SysEventsSummaryResponse> {
+  const json = await apiClient
+    .get(`api/sys-events/summary?window=${encodeURIComponent(window)}`)
+    .json();
+  return sysEventsSummaryResponseSchema.parse(json);
 }

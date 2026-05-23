@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"symphony/internal/projects"
 )
 
 // issueCommenter posts comments to GitHub Issues via REST.
@@ -18,11 +20,13 @@ type issueCommenter struct {
 	client *http.Client
 }
 
-func newIssueCommenter(token string) *issueCommenter {
+func newIssueCommenter(token string, sink projects.RateLimitSink) *issueCommenter {
+	var transport http.RoundTripper = &bearerTransport{token: token, base: http.DefaultTransport}
+	if sink != nil {
+		transport = &projects.RateLimitCapturingTransport{Base: transport, Sink: sink}
+	}
 	return &issueCommenter{
-		client: &http.Client{
-			Transport: &bearerTransport{token: token, base: http.DefaultTransport},
-		},
+		client: &http.Client{Transport: transport},
 	}
 }
 

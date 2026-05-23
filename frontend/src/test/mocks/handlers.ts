@@ -253,6 +253,7 @@ export const mockIssueDetail = {
       path: "/home/u/Workspace/symphony/symphony--feat-issue-165-abc",
       branch: "feat/issue-165-abc",
       head: "1234567890abcdef0000000000000000beefcafe",
+      session_id: "sess-wt-165",
       created_at: "2026-05-15T09:00:00Z",
     },
   ],

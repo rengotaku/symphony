@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,9 +15,11 @@ import (
 )
 
 type fakeSysEventsStore struct {
-	rows    []metrics.SysEvent
-	total   int64
-	listErr error
+	rows       []metrics.SysEvent
+	total      int64
+	listErr    error
+	rateLimits []metrics.GitHubRateLimit
+	apiCalls   []metrics.GitHubAPICallStat
 }
 
 func (f *fakeSysEventsStore) ListSysEvents(_ context.Context, _ metrics.SysEventsFilter) ([]metrics.SysEvent, error) {
@@ -31,6 +34,14 @@ func (f *fakeSysEventsStore) CountSysEvents(_ context.Context, _ metrics.SysEven
 		return 0, f.listErr
 	}
 	return f.total, nil
+}
+
+func (f *fakeSysEventsStore) ListGitHubRateLimits(_ context.Context) ([]metrics.GitHubRateLimit, error) {
+	return f.rateLimits, nil
+}
+
+func (f *fakeSysEventsStore) SummarizeGitHubAPICalls(_ context.Context, _ time.Time) ([]metrics.GitHubAPICallStat, error) {
+	return f.apiCalls, nil
 }
 
 func newSysEventsHandler(api *SysEventsAPI) http.Handler {
@@ -105,4 +116,54 @@ func TestSysEventsAPI_StoreError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+}
+
+func TestSysEventsAPI_SummaryNilStore(t *testing.T) {
+	h := newSysEventsHandler(&SysEventsAPI{Store: nil})
+	req := httptest.NewRequest(http.MethodGet, "/api/sys-events/summary", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, time.Hour.String(), body["window"])
+	rl, ok := body["rate_limit"].([]any)
+	require.True(t, ok)
+	assert.Empty(t, rl)
+	ac, ok := body["api_calls"].([]any)
+	require.True(t, ok)
+	assert.Empty(t, ac)
+}
+
+func TestSysEventsAPI_SummaryWithData(t *testing.T) {
+	store := &fakeSysEventsStore{
+		rateLimits: []metrics.GitHubRateLimit{
+			{Resource: "graphql", Limit: 5000, Remaining: 4523, ResetAt: "2026-05-19T11:00:00Z", ObservedAt: "2026-05-19T10:22:00Z"},
+		},
+		apiCalls: []metrics.GitHubAPICallStat{
+			{Op: "projects.FetchItems", Count: 134, ErrorCount: 0},
+			{Op: "projects.UpdateStatus", Count: 42, ErrorCount: 1},
+		},
+	}
+	h := newSysEventsHandler(&SysEventsAPI{Store: store})
+	req := httptest.NewRequest(http.MethodGet, "/api/sys-events/summary?window=1h", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Window    string           `json:"window"`
+		RateLimit []rateLimitRow   `json:"rate_limit"`
+		APICalls  []apiCallStatRow `json:"api_calls"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, time.Hour.String(), body.Window)
+	require.Len(t, body.RateLimit, 1)
+	assert.Equal(t, "graphql", body.RateLimit[0].Resource)
+	assert.Equal(t, 4523, body.RateLimit[0].Remaining)
+	require.Len(t, body.APICalls, 2)
+	assert.Equal(t, "projects.FetchItems", body.APICalls[0].Op)
+	assert.Equal(t, int64(134), body.APICalls[0].Count)
+	assert.Equal(t, int64(1), body.APICalls[1].ErrorCount)
 }
