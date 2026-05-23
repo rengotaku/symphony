@@ -148,6 +148,9 @@ func (s *streamSession) Send(ctx context.Context, prompt string) Result {
 		}
 		if ts.isError {
 			res.Err = fmt.Errorf("stream session: claude reported error (api_status=%d)", ts.apiErrorStatus)
+			if ts.apiErrorStatus == 401 {
+				res.IsAuth401 = true
+			}
 		}
 		return res
 	case <-ctx.Done():

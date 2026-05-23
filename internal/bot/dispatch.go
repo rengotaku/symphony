@@ -904,6 +904,19 @@ func (d *Dispatcher) dispatchViaPool(
 		return fmt.Errorf("pool empty reply %s: %w", ev.Thread.String(), emptyErr)
 	}
 
+	// #280 / #276: last-resort guard — block raw Anthropic API error text from
+	// reaching GitHub. This catches any path (current or future) that lets a
+	// "Failed to authenticate. API Error: ..." or similar internal error slip
+	// through as AssistantText. The IsAuth401 path above should have already
+	// redirected these, but a belt-and-suspenders check is cheap.
+	if isRawAPIError(res.AssistantText) {
+		rawErr := fmt.Errorf("pool returned raw API error text, blocked from GitHub (source=%s)", src)
+		slog.WarnContext(ctx, "pool: raw API error guard triggered",
+			"thread", ev.Thread.String(), "source", src.String())
+		d.postFallback(ctx, ev, "pool raw api error", rawErr)
+		return fmt.Errorf("pool raw api error %s: %w", ev.Thread.String(), rawErr)
+	}
+
 	if err := d.postReply(ctx, ev, source, res.AssistantText); err != nil {
 		d.postFallback(ctx, ev, "pool comment post", err)
 		return fmt.Errorf("pool post reply %s: %w", source.String(), err)
@@ -1350,4 +1363,14 @@ type worktreeResolver struct {
 
 func (w *worktreeResolver) Resolve(ctx context.Context, key ThreadKey, status, token string) (string, error) {
 	return w.mgr.GetOrCreate(ctx, key, status, 0, token)
+}
+
+// isRawAPIError reports whether text appears to be a raw Anthropic API error
+// message that must not be posted to GitHub. These strings are internal
+// diagnostics; surfacing them as assistant replies leaks implementation
+// details to users (#280 / #276).
+func isRawAPIError(text string) bool {
+	// Matches "Failed to authenticate. API Error: 401 ..." and similar
+	// patterns emitted by claude CLI when the OAuth token is invalid.
+	return strings.Contains(text, "Failed to authenticate. API Error:")
 }

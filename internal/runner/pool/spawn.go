@@ -43,6 +43,13 @@ type Result struct {
 	// Err is non-nil iff the turn failed. The caller should treat any
 	// non-nil Err as terminal for that turn (no partial fields populated).
 	Err error
+
+	// IsAuth401 is true when the pool process returned a stream-json result
+	// event with is_error=true and api_error_status=401 — indicating that
+	// the Claude Code OAuth access token expired inside the sandbox. The
+	// dispatcher uses this to route to the fallback path rather than posting
+	// the raw authentication error text to GitHub. See #280.
+	IsAuth401 bool
 }
 
 // Process is the long-running bwrap+claude handle owned by a Pool. The

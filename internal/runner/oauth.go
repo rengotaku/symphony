@@ -259,6 +259,26 @@ func (r *oauthRefresher) refresh(ctx context.Context, current oauthClaudeAiOauth
 	return updated, nil
 }
 
+// EnsureOAuthForPool refreshes ~/.claude/.credentials.json on the host so the
+// access token will remain valid for the entire lifetime of a pool process.
+// maxAge is the pool's maximum process age (e.g. PoolMaxProcessAgeMin converted
+// to time.Duration); the margin is maxAge + 5 min so a token that would expire
+// during the pool's lifetime is refreshed at spawn time.
+//
+// If the credentials file does not exist (e.g. user not logged in), this is a
+// no-op so the spawn still proceeds and claude will surface the auth error.
+// Exported for use by internal/runner/pool (import cycle-safe: pool → runner).
+func EnsureOAuthForPool(ctx context.Context, home string, maxAge time.Duration) error {
+	path := filepath.Join(home, ".claude", ".credentials.json")
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat credentials: %w", err)
+	}
+	return ensureFreshOAuthToken(ctx, path, defaultOAuthRefresher(nil), maxAge)
+}
+
 // ensureFreshOAuthToken reads credentials at path, refreshes them if the
 // access token would not survive a run of runMaxDuration plus a small margin,
 // and writes the updated credentials back atomically.

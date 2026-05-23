@@ -151,6 +151,18 @@ func (m *Manager) DispatchWithFallback(
 					m.cfg.Metrics.OnPoolMiss(key, "fallback")
 					return m.runFallback(ctx, key, prompt, fallback, hooks, true /* asyncWarm */)
 				}
+				// #280: OAuth access token expired inside the sandbox. Do not
+				// surface the raw "Failed to authenticate" text as AssistantText;
+				// route to the fallback path so the user gets a proper reply.
+				// Mark the pool Dead so scheduleAsyncWarm drops it from the map
+				// and respawns a fresh process with refreshed credentials.
+				if res.IsAuth401 {
+					slog.Warn("pool: claude 401 auth error, routing to fallback",
+						"key", key)
+					p.markDead()
+					m.cfg.Metrics.OnPoolMiss(key, "auth401_fallback")
+					return m.runFallback(ctx, key, prompt, fallback, hooks, true /* asyncWarm */)
+				}
 				if res.Err == nil {
 					m.cfg.Metrics.OnPoolHit(key)
 				}

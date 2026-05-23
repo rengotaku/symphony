@@ -518,6 +518,7 @@ func startPoolManagerIfEnabled(
 	// the bot path already bounds at 10m.
 	const poolTokenMinTTL = 10 * time.Minute
 
+	maxProcessAge := time.Duration(daemonCfg.Runner.PoolMaxProcessAgeMin) * time.Minute
 	spawner, err := pool.NewBwrapSpawner(pool.BwrapSpawnerConfig{
 		Cfg:  daemonCfg,
 		Home: home,
@@ -539,6 +540,12 @@ func startPoolManagerIfEnabled(
 		// worktree clone.
 		GitAuthorName:  "",
 		GitAuthorEmail: "",
+		// #280: OAuth refresh guards. MaxProcessAge drives the spawn-time
+		// refresh margin (token outlives the pool). OAuthRefreshInterval
+		// keeps host credentials fresh between pool rotations so the next
+		// spawn always finds a valid token (20 min ≈ 3× / MaxProcessAge).
+		MaxProcessAge:        maxProcessAge,
+		OAuthRefreshInterval: 20 * time.Minute,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build pool bwrap spawner: %w", err)
