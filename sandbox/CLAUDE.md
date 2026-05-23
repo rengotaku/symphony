@@ -94,6 +94,21 @@ Coding flow ではあなたは GitHub Issue を自律的に解決する AI エ�
 
 ### PR Ops
 
+- **編集したら必ず commit + push まで完了させる** (#264):
+  - 1 行でも書き換えたら、同じターン内で `git add` → `git commit` → `git push` まで
+    実行する。push を先送りして worktree に未 commit の編集を残したまま返答を返す
+    のは禁止。中途半端な編集状態で返答すると daemon が `git diff --stat` の差分を
+    返答末尾に補足追記する (#264 decision 3) — ユーザーから見ると「push されて
+    いない」状態が常に可視化される。
+  - push が non-fast-forward / conflict で落ちた場合:
+    1. `git fetch origin <branch>` してから `git rebase origin/<branch>` で取り込む。
+       conflict は自力で解消して `git rebase --continue`。
+    2. それでも push できないときは **force-push せず** （PR レビュアーの inline
+       comment が orphan になるため）、返答テキストに「push に失敗しました。理由:
+       <短い理由>」と書いて daemon にエスカレーションさせる。
+  - 返答テキストには push した最新 commit SHA を含める。SHA が無いと daemon 側で
+    push 漏れの検知が効きにくくなる。
+
 - 何をしてよいか:
   - worktree のファイルを編集し、`git commit` で意味のあるメッセージを残し、
     `git push` で PR の branch に上げる（branch は worktree が向いているもの。

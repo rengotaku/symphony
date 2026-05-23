@@ -429,16 +429,34 @@ properties of the thread, not of the operational mode.
 
 ## Credential model
 
-The bot's sandbox `GH_TOKEN` is a freshly-minted GitHub App installation
-token (~1h TTL) for **every mode** (#76). The pre-#76 split where Q&A
-used a separate read-only Fine-grained PAT (`SYMPHONY_SANDBOX_BOT_PAT`)
-is gone — that env var is no longer read by anything, and the matching
-`SandboxBotPAT` config field has been removed.
+The bot's sandbox `GH_TOKEN` is, by default, a freshly-minted GitHub App
+installation token (~1h TTL) for **every mode** (#76).
 
-- **All modes** (`qa` / `issue_ops` / `pr_ops`) — the same App
-  installation token is forwarded into the sandbox's `GH_TOKEN`. `gh`,
-  `git push`, and the GraphQL clients all run as the App's `[bot]`
-  identity.
+**#264 escape hatch — `SYMPHONY_SANDBOX_BOT_PAT`:** when set, the
+sandbox's `GH_TOKEN` is sourced from this long-lived Fine-grained PAT
+instead of the installation token. The daemon still mints installation
+tokens for the worktree clone / `git fetch` codepaths (#102) — only the
+sandbox-side `GH_TOKEN` changes. This closes a TTL race seen on long PR
+Ops turns: the installation token snapshot baked at bwrap exec expires
+~1h later, and `git push` / `gh api` calls at the tail of a long claude
+run started returning 401 once the run exceeded that window (PR #258
+discussion `r3291604004`). Daemon-side worktree clone keeps the App
+identity (least privilege, short-lived); sandbox-side keeps a stable
+long-lived identity (one PAT instead of a refresh dance at exec time).
+
+Recommended PAT scope (Fine-grained, **1-year expiry**):
+
+- Repository access: **All repositories owned by you**
+- Permissions: Contents R&W, Pull requests R&W, Issues R&W, Actions R&W
+- Discussions: **excluded** intentionally
+
+The PAT is read from `SYMPHONY_SANDBOX_BOT_PAT` env or
+`[bot] sandbox_pat = "..."` in `~/.config/symphony/config.toml`. When
+unset, the legacy #76 installation-token-only path is preserved.
+
+- **All modes** (`qa` / `issue_ops` / `pr_ops`) — the sandbox `GH_TOKEN`
+  is the PAT when configured, otherwise the App installation token. `gh`,
+  `git push`, and the GraphQL clients all run as the configured identity.
 - **Issue Ops / PR Ops only** — `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are
   also pre-populated from `SYMPHONY_BOT_NAME` so commits do not inherit
   the worktree's git config identity. Q&A keeps these unset because it
@@ -468,6 +486,28 @@ The installation token is **never persisted** (no SQLite row, no on-disk
 cache). Runs that outlive the freshly-minted token's TTL rely on the
 snapshot at sandbox launch — the 10-minute floor is the only freshness
 guarantee, no mid-run refresh.
+
+When `SYMPHONY_SANDBOX_BOT_PAT` is configured the freshness floor still
+applies to the daemon-side mint (worktree clone), but the sandbox-side
+`GH_TOKEN` becomes the long-lived PAT and the floor is moot for the
+sandbox — the PAT outlives any single claude run by an order of
+magnitude.
+
+## Dirty-worktree footer (#264)
+
+After a PR Ops claude turn completes, the dispatcher runs
+`git status --porcelain` inside the worktree and, when uncommitted edits
+remain, appends a `git diff --stat` block (wrapped in a `<details>`
+toggle) to the reply that gets posted on the PR thread. The point is
+to make a "claude edited but forgot to push" mistake visible to the
+human reviewer in the same comment they would otherwise read past.
+
+The detection is best-effort: a missing `git` binary, an unreadable
+worktree, or a Q&A / Issue Ops mention (which is not supposed to edit
+files) yields no footer. Pool-path turns (`pool_enabled=true`) are out
+of scope for the initial cut — the dispatcher does not have direct
+access to the pool process's worktree path at reply time. The non-pool
+dispatch path is the default (`pool_enabled` defaults to `false`).
 
 ### Worktree create / fetch (#102)
 

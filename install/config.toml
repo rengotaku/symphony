@@ -93,9 +93,15 @@ mise_trusted_config_paths = [
 # private_key_path = "~/.config/symphony/github-app.pem"
 
 # [bot] は GitHub bot 機能（mention 検知 → Claude 継続セッション返信）の
-# on/off と poll 間隔を制御する。デフォルト off。`SYMPHONY_SANDBOX_BOT_PAT`
-# は #76 で廃止され、bot サンドボックスの GH_TOKEN も coding 経路と同じ
-# installation token で統一された。
+# on/off と poll 間隔を制御する。デフォルト off。サンドボックスの GH_TOKEN は
+# 既定では GitHub App installation token (#76)。`SYMPHONY_SANDBOX_BOT_PAT`
+# (#264) を設定すると、サンドボックス内の GH_TOKEN はその Fine-grained PAT
+# に切り替わる（daemon 側 worktree clone は引き続き installation token を
+# 使う）。長時間 PR Ops で installation token の ~1h TTL が枯渇して
+# `git push` / `gh api` が 401 になる事象（PR #258 discussion_r3291604004）
+# を構造的に解消するための escape hatch。PAT scope: All repositories owned
+# by you / Contents R&W / Pull requests R&W / Issues R&W / Actions R&W /
+# Discussions 除外 / 1 年期限を推奨。
 # env でも上書き可:
 #   SYMPHONY_BOT_ENABLED              (true/false)
 #   SYMPHONY_BOT_POLL_INTERVAL        (例: 60s, 2m)
@@ -178,6 +184,8 @@ mise_trusted_config_paths = [
 # allowed_authors = ["rengotaku"]  # 未設定だと repo owner のみ。case-insensitive
 # bot_name = "symphony-bot-acme"  # GitHub App の bot login。`[bot]` 接尾辞は付けない
 # project_status_processing = "ad82d645"  # 8 桁 hex の Status option ID
+# sandbox_pat = "github_pat_..."  # #264 escape hatch: 長期 Fine-grained PAT。
+#                                 # サンドボックス内 GH_TOKEN を切り替える
 #
 # モデル選択 (#55):
 #   コメント先頭行が `@symphony:<alias>` の場合、ここで定義した alias →
