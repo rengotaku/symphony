@@ -807,6 +807,22 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		// PR thread so the reply lands where the user is talking.
 		stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, num, c.IsPullRequest(), SourceKindPRConversation, scope)
 		if !ok {
+			// #270: surface scope-missing drops so a mention that was
+			// fetched but skipped (because the parent Issue's Project
+			// item is not currently in scope — typically a GraphQL
+			// eventual-consistency hiccup) is greppable in operator
+			// logs. The cursor still advances per A決定 in #270, so
+			// the recovery is manual re-post by the author.
+			if !c.IsPullRequest() {
+				slog.WarnContext(ctx, "bot: Issue mention scope missing, dropped",
+					"repo", repo,
+					"issue_number", num,
+					"comment_id", c.ID,
+					"cursor_was", cursor.LastSeenCommentID,
+					"html_url", c.HTMLURL,
+					"author", login,
+				)
+			}
 			continue
 		}
 		ev := MentionEvent{
@@ -1153,7 +1169,10 @@ func (p *Poller) resolveTopic(ctx context.Context, repo string, num int, isPR bo
 		// Parent Issue is not in Backlog/InReview scope (or not in this
 		// Project). Per #37 論点 14 the PR mention is silently ignored —
 		// the bot only acts when the parent Issue is actively being worked.
-		slog.DebugContext(ctx, "bot: PR mention parent Issue not in scope, skipping",
+		// #270 A決定: upgraded to WarnContext so internal PRs whose
+		// parent Issue is transiently missing from scope (GraphQL
+		// eventual-consistency hiccup) are greppable in operator logs.
+		slog.WarnContext(ctx, "bot: PR mention parent Issue not in scope, skipping",
 			"repo", repo, "pr_number", num, "parent_issue", parent)
 		return ThreadKey{}, ThreadKey{}, "", Item{}, false
 	}

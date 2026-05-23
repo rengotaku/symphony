@@ -1,7 +1,9 @@
 package bot
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"strconv"
 	"sync"
 	"testing"
@@ -253,6 +255,58 @@ func TestPoller_RepoStream_DropsOutOfScopeComments(t *testing.T) {
 	c, _, err := repos.Get(context.Background(), "owner/repo")
 	require.NoError(t, err)
 	assert.Equal(t, int64(301), c.LastSeenCommentID, "cursor watermark must include out-of-scope comments so they are not re-evaluated next tick")
+}
+
+// TestPoller_RepoStream_LogsScopeMissingWarn verifies #270: when a bot
+// mention on an Issue is dropped because the parent Issue is not in scope
+// (typically a GraphQL eventual-consistency hiccup), the poller emits a
+// WarnContext log with comment_id, issue_number, and the cursor watermark
+// at the time of the drop so operators can grep for lost mentions.
+func TestPoller_RepoStream_LogsScopeMissingWarn(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	origDefault := slog.Default()
+	slog.SetDefault(logger)
+	t.Cleanup(func() { slog.SetDefault(origDefault) })
+
+	inScope := ThreadKey{NameWithOwner: "owner/repo", Number: 1}
+	outOfScope := ThreadKey{NameWithOwner: "owner/repo", Number: 99}
+	pc := botProjectClient(backlogItem(inScope))
+	repos := newMemRepoStore()
+	require.NoError(t, repos.Upsert(context.Background(), RepoCursor{
+		Repo:              "owner/repo",
+		LastPolledAt:      time.Now().Add(-1 * time.Hour),
+		LastETag:          `W/"prev"`,
+		LastSeenCommentID: 100,
+	}))
+	commenter := newFakeRepoCommenter()
+	commenter.queue("owner/repo", FetchResult{
+		StatusCode: 200,
+		NewETag:    `W/"e3"`,
+		Comments: []Comment{
+			{
+				ID:       301,
+				Body:     "@symphony\nlost mention",
+				IssueURL: issueAPIURL(outOfScope),
+				HTMLURL:  "https://github.com/owner/repo/issues/99#issuecomment-301",
+				User:     &CommentUser{Login: "alice"},
+			},
+		},
+	})
+	sink := &captureSink{}
+	cfg := botTestConfig()
+
+	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
+	require.NoError(t, p.tick(context.Background()))
+
+	require.Empty(t, sink.snapshot(), "out-of-scope mention must not dispatch")
+
+	out := buf.String()
+	assert.Contains(t, out, "Issue mention scope missing, dropped", "warn log message must be present")
+	assert.Contains(t, out, "comment_id=301", "warn log must include comment_id")
+	assert.Contains(t, out, "issue_number=99", "warn log must include issue_number")
+	assert.Contains(t, out, "cursor_was=100", "warn log must include the cursor watermark before this tick")
+	assert.Contains(t, out, "author=alice", "warn log must include the comment author for triage")
 }
 
 // TestPoller_RepoStream_304DoesNotCallSink verifies that a 304 response
