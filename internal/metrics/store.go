@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 7
+const BinarySchemaVersion = 8
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -170,6 +170,14 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
     PRIMARY KEY (thread_key, worktree_path)
 );
 CREATE INDEX IF NOT EXISTS idx_bot_sessions_thread ON bot_sessions(thread_key);
+
+CREATE TABLE IF NOT EXISTS github_rate_limits (
+    resource    TEXT PRIMARY KEY,
+    limit_val   INTEGER NOT NULL DEFAULT 0,
+    remaining   INTEGER NOT NULL DEFAULT 0,
+    reset_at    TEXT NOT NULL DEFAULT '',
+    observed_at TEXT NOT NULL DEFAULT ''
+);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column
@@ -1074,4 +1082,104 @@ LIMIT ?`
 		stats = append(stats, st)
 	}
 	return stats, rows.Err()
+}
+
+// GitHubRateLimit is one row of the github_rate_limits table.
+type GitHubRateLimit struct {
+	Resource   string
+	Limit      int
+	Remaining  int
+	ResetAt    string // RFC3339
+	ObservedAt string // RFC3339
+}
+
+// GitHubAPICallStat is one row of the sys_events GROUP BY summary.
+type GitHubAPICallStat struct {
+	Op         string
+	Count      int64
+	ErrorCount int64
+}
+
+// githubAPIOps is the fixed set of sys_events.op values that represent GitHub
+// API calls. Callers that add new GitHub-backed ops must extend this list.
+var githubAPIOps = []string{
+	"projects.FetchItems",
+	"projects.UpdateStatus",
+	"issues.PostComment",
+	"issues.FetchComments",
+}
+
+// UpsertGitHubRateLimit writes (or overwrites) a rate limit snapshot for the
+// given resource (e.g. "graphql", "core"). Called by the rate-limit-capturing
+// transport on every GitHub API response that carries X-RateLimit-* headers.
+func (s *Store) UpsertGitHubRateLimit(ctx context.Context, resource string, limit, remaining int, resetAt time.Time) error {
+	const q = `INSERT INTO github_rate_limits (resource, limit_val, remaining, reset_at, observed_at)
+	    VALUES (?, ?, ?, ?, ?)
+	    ON CONFLICT(resource) DO UPDATE SET
+	        limit_val   = excluded.limit_val,
+	        remaining   = excluded.remaining,
+	        reset_at    = excluded.reset_at,
+	        observed_at = excluded.observed_at`
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, q, resource, limit, remaining,
+		resetAt.UTC().Format(time.RFC3339), now,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert github_rate_limits: %w", err)
+	}
+	return nil
+}
+
+// ListGitHubRateLimits returns all stored rate limit snapshots ordered by resource name.
+func (s *Store) ListGitHubRateLimits(ctx context.Context) ([]GitHubRateLimit, error) {
+	const q = `SELECT resource, limit_val, remaining, reset_at, observed_at
+	           FROM github_rate_limits ORDER BY resource`
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("list github_rate_limits: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []GitHubRateLimit
+	for rows.Next() {
+		var r GitHubRateLimit
+		if scanErr := rows.Scan(&r.Resource, &r.Limit, &r.Remaining, &r.ResetAt, &r.ObservedAt); scanErr != nil {
+			return nil, fmt.Errorf("scan github_rate_limits: %w", scanErr)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SummarizeGitHubAPICalls aggregates sys_events rows whose op is a known
+// GitHub API op and whose ts >= since. Returns one row per op with total call
+// count and error count (phase='error' or level='ERROR').
+func (s *Store) SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([]GitHubAPICallStat, error) {
+	placeholders := strings.Repeat("?,", len(githubAPIOps))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := []any{since.UTC().Format(time.RFC3339Nano)}
+	for _, op := range githubAPIOps {
+		args = append(args, op)
+	}
+	q := `SELECT op,
+	             COUNT(*) AS count,
+	             SUM(CASE WHEN phase = 'error' OR level = 'ERROR' THEN 1 ELSE 0 END) AS error_count
+	      FROM sys_events
+	      WHERE ts >= ? AND op IN (` + placeholders + `)
+	        AND phase IN ('ok', 'error', 'heartbeat')
+	      GROUP BY op
+	      ORDER BY op`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("summarize github api calls: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []GitHubAPICallStat
+	for rows.Next() {
+		var st GitHubAPICallStat
+		if scanErr := rows.Scan(&st.Op, &st.Count, &st.ErrorCount); scanErr != nil {
+			return nil, fmt.Errorf("scan github api call stat: %w", scanErr)
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
 }

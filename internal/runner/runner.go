@@ -115,6 +115,10 @@ type Runner struct {
 	// the SYMPHONY_POOL_ENABLED=false default path, where no pool exists
 	// to destroy.
 	poolDestroyer PoolDestroyer
+	// rateLimitSink receives GitHub API rate limit observations captured from
+	// X-RateLimit-* response headers. nil disables recording (observability
+	// only; core dispatch is unaffected).
+	rateLimitSink projects.RateLimitSink
 }
 
 // NewRunner creates a Runner.
@@ -175,6 +179,14 @@ func (r *Runner) WithRateLimitState(s *ratelimit.State) *Runner {
 // behavior (no pool, no destroy).
 func (r *Runner) WithPoolDestroyer(d PoolDestroyer) *Runner {
 	r.poolDestroyer = d
+	return r
+}
+
+// WithRateLimitSink wires the GitHub API rate limit recording sink. When set,
+// every REST and GraphQL call made by this runner captures X-RateLimit-*
+// response headers and forwards them to sink. nil disables recording.
+func (r *Runner) WithRateLimitSink(sink projects.RateLimitSink) *Runner {
+	r.rateLimitSink = sink
 	return r
 }
 
@@ -294,7 +306,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 
 	// Post startup comment so branch is traceable from the issue even on retry.
 	if branchName != "" {
-		if postErr := newIssueCommenter(r.cfg.GHClassicToken).postComment(
+		if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(
 			ctx, owner, repo, item.Number,
 			formatStartComment(branchName),
 		); postErr != nil {
@@ -306,7 +318,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// For impl phase: only issue body + Tasks comment (no discussion history).
 	// For QA phase: full comments + related issues/PRs.
 	// Context file is required; failure aborts the run so Claude always has full context.
-	fetcher := newContextFetcher(r.cfg.GHClassicToken)
+	fetcher := newContextFetcher(r.cfg.GHClassicToken, r.rateLimitSink)
 	var contextFile string
 	var fetchErr error
 	if opts.Phase == PhaseImpl {
@@ -720,7 +732,7 @@ func (r *Runner) postPreClaudeFailureComment(ctx context.Context, item projects.
 	maxAttempts := r.cfg.Runner.Retry.MaxAttempts
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatPreClaudeFailureCommentWithGuidance(stage, stageToSummary(stage), attempt, maxAttempts)
-	if postErr := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
+	if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
 		slog.WarnContext(ctx, "post pre-claude failure comment failed", "stage", stage, "error", postErr)
 	}
 }
@@ -737,7 +749,7 @@ func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exi
 	}
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatFailureComment(exitCode, cause, rateLimitWaits, modifiedFiles, attempt, maxAttempts, rateLimitResetAt)
-	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.ErrorContext(ctx, "post failure comment failed", "error", err)
 	}
 }
@@ -749,7 +761,7 @@ func (r *Runner) postSuccessComment(ctx context.Context, item projects.Item, prU
 	maxAttempts := r.cfg.Runner.Retry.MaxAttempts
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatSuccessComment(prURL, attempt, maxAttempts)
-	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post success comment failed", "error", err)
 	}
 }
@@ -781,7 +793,7 @@ func (r *Runner) buildRateLimitNotify() func(string, time.Time) {
 func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatWarningComment(prURL, message)
-	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post warning comment failed", "error", err)
 	}
 }
@@ -791,7 +803,7 @@ func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prU
 func (r *Runner) postLinkReportComment(ctx context.Context, item projects.Item, prURL string, issueNumber int) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatLinkReportComment(prURL, issueNumber)
-	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post auto-link report comment failed", "error", err)
 	}
 }

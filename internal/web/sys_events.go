@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -14,6 +15,8 @@ import (
 type sysEventsStore interface {
 	ListSysEvents(ctx context.Context, f metrics.SysEventsFilter) ([]metrics.SysEvent, error)
 	CountSysEvents(ctx context.Context, f metrics.SysEventsFilter) (int64, error)
+	ListGitHubRateLimits(ctx context.Context) ([]metrics.GitHubRateLimit, error)
+	SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([]metrics.GitHubAPICallStat, error)
 }
 
 // SysEventsAPI wires the GET /api/sys-events endpoint.
@@ -25,6 +28,7 @@ type SysEventsAPI struct {
 
 func (a *SysEventsAPI) register(r *gin.Engine) {
 	r.GET("/api/sys-events", a.list)
+	r.GET("/api/sys-events/summary", a.summary)
 }
 
 const (
@@ -130,4 +134,89 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"data": out, "total": total})
+}
+
+// rateLimitRow is the JSON shape for one github_rate_limits snapshot.
+type rateLimitRow struct {
+	Resource   string `json:"resource"`
+	Limit      int    `json:"limit"`
+	Remaining  int    `json:"remaining"`
+	ResetAt    string `json:"reset_at"`
+	ObservedAt string `json:"observed_at"`
+}
+
+// apiCallStatRow is the JSON shape for one sys_events GROUP BY op summary row.
+type apiCallStatRow struct {
+	Op         string `json:"op"`
+	Count      int64  `json:"count"`
+	ErrorCount int64  `json:"error_count"`
+}
+
+const defaultSummaryWindow = time.Hour
+
+// summary handles GET /api/sys-events/summary with optional ?window=<duration>
+// (e.g. "1h", "15m", "6h"). Returns:
+//
+//	{
+//	  "window": "1h",
+//	  "rate_limit": [{resource, limit, remaining, reset_at, observed_at}...],
+//	  "api_calls":  [{op, count, error_count}...]
+//	}
+func (a *SysEventsAPI) summary(c *gin.Context) {
+	window := defaultSummaryWindow
+	if ws := c.Query("window"); ws != "" {
+		if d, err := time.ParseDuration(ws); err == nil && d > 0 {
+			window = d
+		}
+	}
+
+	if a.Store == nil {
+		c.JSON(http.StatusOK, gin.H{
+			"window":     window.String(),
+			"rate_limit": []rateLimitRow{},
+			"api_calls":  []apiCallStatRow{},
+		})
+		return
+	}
+
+	ctx := c.Request.Context()
+	since := time.Now().Add(-window)
+
+	rateLimits, err := a.Store.ListGitHubRateLimits(ctx)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		return
+	}
+
+	apiCalls, err := a.Store.SummarizeGitHubAPICalls(ctx, since)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		return
+	}
+
+	rlOut := make([]rateLimitRow, 0, len(rateLimits))
+	for _, r := range rateLimits {
+		rlOut = append(rlOut, rateLimitRow{
+			Resource:   r.Resource,
+			Limit:      r.Limit,
+			Remaining:  r.Remaining,
+			ResetAt:    r.ResetAt,
+			ObservedAt: r.ObservedAt,
+		})
+	}
+
+	acOut := make([]apiCallStatRow, 0, len(apiCalls))
+	for _, ac := range apiCalls {
+		acOut = append(acOut, apiCallStatRow{
+			Op:         ac.Op,
+			Count:      ac.Count,
+			ErrorCount: ac.ErrorCount,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"window":     window.String(),
+		"rate_limit": rlOut,
+		"api_calls":  acOut,
+	})
 }

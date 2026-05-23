@@ -128,7 +128,10 @@ func daemonCmd() *cobra.Command {
 				)
 			}
 
-			client := projects.NewClient(cfg.GHClassicToken)
+			// #298: record GitHub API rate limit headers. The same store is
+			// used as both writer (daemon) and reader (web server via the
+			// github_rate_limits table) so no IPC is needed.
+			client := projects.NewClientWithRateLimitSink(cfg.GHClassicToken, store)
 			state := symphony.NewState()
 			r, err := runner.NewRunner(cfg, rec, tokenSource)
 			if err != nil {
@@ -155,6 +158,9 @@ func daemonCmd() *cobra.Command {
 				cfg.Runner.RateLimitMaxWait,
 			)
 			r = r.WithRateLimitState(rlState)
+			// #298: wire the same store so REST calls (PostComment, FetchComments)
+			// also capture X-RateLimit-* headers.
+			r = r.WithRateLimitSink(store)
 
 			// #167: surface Ready / In progress / In review / Failed
 			// transitions on the Issues page timeline. The same recorder

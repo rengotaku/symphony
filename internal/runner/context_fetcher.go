@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"symphony/internal/config"
+	"symphony/internal/projects"
 )
 
 // ErrNoTasksLinkMarker is returned by WriteImplContext when the issue body
@@ -77,11 +78,13 @@ type contextFetcher struct {
 	baseURL string // overridable for tests; default "https://api.github.com"
 }
 
-func newContextFetcher(token string) *contextFetcher {
+func newContextFetcher(token string, sink projects.RateLimitSink) *contextFetcher {
+	var transport http.RoundTripper = &bearerTransport{token: token, base: http.DefaultTransport}
+	if sink != nil {
+		transport = &projects.RateLimitCapturingTransport{Base: transport, Sink: sink}
+	}
 	return &contextFetcher{
-		client: &http.Client{
-			Transport: &bearerTransport{token: token, base: http.DefaultTransport},
-		},
+		client:  &http.Client{Transport: transport},
 		baseURL: "https://api.github.com",
 	}
 }

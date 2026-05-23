@@ -56,6 +56,19 @@ func newClientWithEndpoint(token, endpoint string) *Client {
 	return &Client{gql: graphql.NewClient(endpoint, hc)}
 }
 
+// NewClientWithRateLimitSink creates a Client that records GitHub API rate
+// limit headers into sink after each GraphQL response. Pass a nil sink to
+// skip recording (equivalent to NewClient).
+func NewClientWithRateLimitSink(token string, sink RateLimitSink) *Client {
+	var base http.RoundTripper = http.DefaultTransport
+	if sink != nil {
+		base = &RateLimitCapturingTransport{Base: http.DefaultTransport, Sink: sink}
+	}
+	transport := &authTransport{token: token, base: base}
+	hc := &http.Client{Transport: transport}
+	return &Client{gql: graphql.NewClient(githubGraphQLEndpoint, hc)}
+}
+
 // FetchItems fetches all items in the project, returning those whose Status matches any of the given option IDs.
 // Pass nil or empty slice to return all items.
 // Pagination is handled automatically. If the project exceeds maxFetchPages*100 items, a warning is logged
