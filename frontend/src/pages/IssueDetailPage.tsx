@@ -513,25 +513,46 @@ function GroupedEventRow({ item }: { item: GroupedEventItem }) {
 }
 
 function EventRow({ ev }: { ev: IssueEvent }) {
-  return (
-    <li className="rounded-md border p-3">
-      <div className="flex items-baseline justify-between gap-3">
-        <span className="font-mono text-sm">{ev.event}</span>
-        <span className="text-xs text-muted-foreground" title={ev.at}>
-          {formatAbsoluteTime(ev.at)}
+  const [expanded, setExpanded] = useState(false);
+  const hasBody = Boolean(ev.body);
+
+  const summary = (
+    <div className="flex items-baseline gap-3">
+      {hasBody && (
+        <span aria-hidden="true" className="shrink-0 text-xs">
+          {expanded ? "▼" : "▶"}
         </span>
-      </div>
-      <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
-        <span>{ev.actor || "—"}</span>
-        {ev.comment_id ? (
-          <span className="font-mono">comment #{ev.comment_id}</span>
-        ) : null}
-      </div>
-      {ev.body ? (
-        <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 text-xs">
+      )}
+      <span className="font-mono text-sm">{ev.event}</span>
+      <span className="text-xs text-muted-foreground">{ev.actor || "—"}</span>
+      {ev.comment_id ? (
+        <span className="font-mono text-xs text-muted-foreground">#{ev.comment_id}</span>
+      ) : null}
+      <span className="ml-auto text-xs text-muted-foreground" title={ev.at}>
+        {formatAbsoluteTime(ev.at)}
+      </span>
+    </div>
+  );
+
+  if (!hasBody) {
+    return <li className="rounded-md border p-3">{summary}</li>;
+  }
+
+  return (
+    <li className="rounded-md border">
+      <button
+        type="button"
+        className="w-full rounded-md p-3 text-left hover:bg-muted/40"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+      >
+        {summary}
+      </button>
+      {expanded && (
+        <pre className="mx-3 mb-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 text-xs">
           {ev.body}
         </pre>
-      ) : null}
+      )}
     </li>
   );
 }
