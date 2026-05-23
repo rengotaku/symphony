@@ -71,7 +71,12 @@ export function ContextDocPage() {
           Loading…
         </p>
       ) : (
-        <ContextDocsViewer owner={owner} repo={repo} number={number} list={listQuery.data} />
+        <ContextDocsViewer
+          owner={owner}
+          repo={repo}
+          number={number}
+          list={listQuery.data}
+        />
       )}
     </div>
   );
@@ -106,10 +111,7 @@ function ContextDocsViewer({
       ) : (
         <div className="flex gap-4 rounded-md border">
           {/* Left pane: file tree */}
-          <nav
-            className="w-48 shrink-0 border-r p-3"
-            aria-label="Context doc files"
-          >
+          <nav className="w-48 shrink-0 border-r p-3" aria-label="Context doc files">
             <ul className="space-y-1">
               {list.files.map((f) => (
                 <li key={f.name}>
@@ -140,7 +142,9 @@ function ContextDocsViewer({
                 name={selectedFile}
               />
             ) : (
-              <p className="text-sm text-muted-foreground">ファイルを選択してください。</p>
+              <p className="text-sm text-muted-foreground">
+                ファイルを選択してください。
+              </p>
             )}
           </div>
         </div>

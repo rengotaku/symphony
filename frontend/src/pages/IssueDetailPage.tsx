@@ -562,8 +562,7 @@ function ContextDocsSection({
           <p className="text-muted-foreground">取得に失敗しました。</p>
         ) : !query.data.exists || query.data.files.length === 0 ? (
           <p className="text-muted-foreground">
-            未生成 —{" "}
-            <span className="break-all font-mono text-xs">{query.data.dir}</span>
+            未生成 — <span className="break-all font-mono text-xs">{query.data.dir}</span>
           </p>
         ) : (
           <div className="flex items-center justify-between gap-3">

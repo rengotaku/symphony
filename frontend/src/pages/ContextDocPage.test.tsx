@@ -7,7 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { render, screen } from "@testing-library/react";
 import { createTestQueryClient } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
-import { mockContextDocsList, mockContextDocContents } from "@/test/mocks/handlers";
+import { mockContextDocsList } from "@/test/mocks/handlers";
 import { ContextDocPage } from "./ContextDocPage";
 
 const API_BASE = "http://localhost:8080";
@@ -48,9 +48,7 @@ describe("ContextDocPage", () => {
   it("shows context dir path", async () => {
     renderPage("/issues/rengotaku/symphony/165/context");
 
-    expect(
-      await screen.findByText(mockContextDocsList.dir)
-    ).toBeInTheDocument();
+    expect(await screen.findByText(mockContextDocsList.dir)).toBeInTheDocument();
   });
 
   it("loads and shows file content when a file is clicked", async () => {
