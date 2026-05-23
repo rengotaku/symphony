@@ -37,6 +37,16 @@ type FirstThingInput struct {
 	// ParentIssue is non-nil. Open siblings are intentionally excluded because
 	// their scope is still changing.
 	DoneSiblings []IssueRef
+
+	// ContextDocsDir is the absolute sandbox path of the per-top-level-parent
+	// context documents directory (#261). When non-empty the prompt instructs
+	// Claude to read `<dir>/_index.md` and the matching sub-issue file before
+	// answering. Empty preserves the legacy inline-only behavior.
+	ContextDocsDir string
+	// TopLevelParentIssueNumber is the issue number whose folder contains the
+	// context docs. It is used to point Claude at `_index.md` and the matching
+	// sub-issue file inside ContextDocsDir.
+	TopLevelParentIssueNumber int
 }
 
 // firstThingMaxBodyBytes is the maximum byte length of any single body section
@@ -57,6 +67,15 @@ func BuildFirstThingPrompt(in FirstThingInput) string {
 	b.WriteString("issue 本文内の **仕様の穴**（未確定 marker / 曖昧表現 / 自己矛盾 / 親 issue との衝突 / 完了済み兄弟との対立 / 未言及の外部影響）のみを検出してください。\n")
 	if len(in.DoneSiblings) > 0 {
 		b.WriteString("完了済み兄弟 sub-issue がある場合、それらの DoD / 「やってはいけないこと」と本 issue のスコープがずれていないかも確認してください。\n")
+	}
+	if in.ContextDocsDir != "" && in.TopLevelParentIssueNumber > 0 {
+		fmt.Fprintf(&b,
+			"\n## 参照ドキュメント (#261)\n本 issue のトップレベル親 #%d の現状把握ドキュメントが以下のパスに展開されています。\n"+
+				"- `%s/_index.md`: 親 issue の Goal / Adopted Design / Decision Log / Sub-issues / Invariants\n"+
+				"- `%s/%d.md`: 本 issue 自身のサマリー（DoD / 実装詳細 / テスト結果 / 局所的な設計決定）\n\n"+
+				"これらは AI 作業用の内部ドキュメントです。inline injection の本文と矛盾する記述があった場合は **issue 本文を真実とみなして** 仕様の穴を抽出してください。\n",
+			in.TopLevelParentIssueNumber, in.ContextDocsDir, in.ContextDocsDir, in.IssueNumber,
+		)
 	}
 	b.WriteString("\n")
 	b.WriteString(firstThingPromptTemplate)

@@ -356,6 +356,33 @@ func TestBuildBwrapArgs_ContextFile(t *testing.T) {
 	}
 }
 
+func TestBuildBwrapArgs_ContextDocsDir(t *testing.T) {
+	home := "/home/user"
+	docsDir := "/home/user/.symphony/context/owner/repo/216"
+
+	// Present → ro-bind appears
+	cfg := WorkSandboxConfig{
+		WorktreePath:   "/home/user/repos/proj",
+		Home:           home,
+		ContextFile:    "/tmp/symphony-context-test.md",
+		ContextDocsDir: docsDir,
+	}
+	args := buildBwrapArgsForTest(t, cfg)
+	argStr := strings.Join(args, " ")
+	want := "--ro-bind " + docsDir + " " + docsDir
+	if !strings.Contains(argStr, want) {
+		t.Errorf("context docs ro-bind missing, want %q in args:\n%s", want, argStr)
+	}
+
+	// Empty → no mention of the path
+	cfg.ContextDocsDir = ""
+	args = buildBwrapArgsForTest(t, cfg)
+	argStr = strings.Join(args, " ")
+	if strings.Contains(argStr, "/.symphony/context/") {
+		t.Errorf("empty ContextDocsDir should not produce a bind, got args:\n%s", argStr)
+	}
+}
+
 func TestBuildBwrapArgs_PATH(t *testing.T) {
 	cfg := WorkSandboxConfig{Home: "/home/user", ContextFile: "/tmp/symphony-context-test.md"}
 	args := buildBwrapArgsForTest(t, cfg)
