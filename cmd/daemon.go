@@ -819,7 +819,7 @@ func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSourc
 func daemonRepoOwnerLookup(ctx context.Context, store *metrics.Store) bot.RepoOwnerLookup {
 	owners := map[string]string{}
 	if store != nil {
-		summaries, err := store.ListThreadSummaries(ctx, 0)
+		summaries, err := store.ListThreadSummaries(ctx, 0, 0)
 		if err != nil {
 			slog.WarnContext(ctx, "daemon: thread summary read failed; backfill will skip ambiguous repos",
 				"err", err,

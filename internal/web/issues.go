@@ -16,7 +16,8 @@ import (
 // Defined as an interface so tests can inject a fake without spinning up
 // a real SQLite file.
 type issuesStore interface {
-	ListThreadSummaries(ctx context.Context, limit int) ([]metrics.ThreadSummary, error)
+	ListThreadSummaries(ctx context.Context, limit, offset int) ([]metrics.ThreadSummary, error)
+	CountThreadSummaries(ctx context.Context) (int64, error)
 	GetThreadSummary(ctx context.Context, threadKey string) (metrics.ThreadSummary, bool, error)
 	ListBotEvents(ctx context.Context, threadKey string, limit int) ([]metrics.BotEvent, error)
 	ItemIDForIssueURL(ctx context.Context, issueURL string) (string, error)
@@ -103,27 +104,55 @@ type IssuePR struct {
 	CreatedAt string `json:"created_at"`
 }
 
+// IssueDetailMeta carries pagination/truncation hints for the detail endpoint.
+type IssueDetailMeta struct {
+	EventsTruncated bool `json:"events_truncated"`
+}
+
 // IssueDetail is the payload for GET /api/issues/:owner/:repo/:number.
 type IssueDetail struct {
 	Summary   IssueSummary       `json:"summary"`
 	PRs       []IssuePR          `json:"prs"`
 	Worktrees []IssueWorktreeRow `json:"worktrees"`
 	Events    []IssueEvent       `json:"events"`
+	Meta      IssueDetailMeta    `json:"meta"`
 }
 
 const (
-	defaultIssueListLimit  = 200
-	defaultIssueEventLimit = 500
+	defaultIssueListLimit  = 20
+	defaultIssueEventLimit = 20
+	maxIssueEventLimit     = 500
 )
 
-// list returns the latest bot_threads as IssueSummary rows. A nil store
-// yields `{"data": []}` so a fresh install renders cleanly.
+// list returns the latest bot_threads as IssueSummary rows with pagination.
+// A nil store yields `{"data": [], "meta": {...}}` so a fresh install renders cleanly.
 func (a *IssuesAPI) list(c *gin.Context) {
+	limit := defaultIssueListLimit
+	if lStr := c.Query("limit"); lStr != "" {
+		if l, err := strconv.Atoi(lStr); err == nil && l > 0 {
+			limit = l
+		}
+	}
+	page := 1
+	if pStr := c.Query("page"); pStr != "" {
+		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
+			page = p
+		}
+	}
+	offset := (page - 1) * limit
+
+	emptyMeta := gin.H{"total": int64(0), "page": page, "limit": limit}
 	if a.Store == nil {
-		c.JSON(http.StatusOK, gin.H{"data": []IssueSummary{}})
+		c.JSON(http.StatusOK, gin.H{"data": []IssueSummary{}, "meta": emptyMeta})
 		return
 	}
-	summaries, err := a.Store.ListThreadSummaries(c.Request.Context(), defaultIssueListLimit)
+
+	total, err := a.Store.CountThreadSummaries(c.Request.Context())
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		return
+	}
+	summaries, err := a.Store.ListThreadSummaries(c.Request.Context(), limit, offset)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
 		return
@@ -136,7 +165,10 @@ func (a *IssuesAPI) list(c *gin.Context) {
 		}
 		out = append(out, row)
 	}
-	c.JSON(http.StatusOK, gin.H{"data": out})
+	c.JSON(http.StatusOK, gin.H{
+		"data": out,
+		"meta": gin.H{"total": total, "page": page, "limit": limit},
+	})
 }
 
 // detail joins the persisted ThreadSummary, filesystem worktrees, and the
@@ -208,12 +240,28 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 		return
 	}
 
+	eventsLimit := defaultIssueEventLimit
+	if elStr := c.Query("events_limit"); elStr != "" {
+		if el, err := strconv.Atoi(elStr); err == nil && el > 0 {
+			if el > maxIssueEventLimit {
+				el = maxIssueEventLimit
+			}
+			eventsLimit = el
+		}
+	}
+
 	events := []IssueEvent{}
+	eventsTruncated := false
 	if a.Store != nil {
-		raw, err := a.Store.ListBotEvents(c.Request.Context(), threadKey, defaultIssueEventLimit)
+		// Fetch one extra row to detect truncation without a COUNT query.
+		raw, err := a.Store.ListBotEvents(c.Request.Context(), threadKey, eventsLimit+1)
 		if err != nil {
 			writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
 			return
+		}
+		eventsTruncated = len(raw) > eventsLimit
+		if eventsTruncated {
+			raw = raw[:eventsLimit]
 		}
 		for _, e := range raw {
 			events = append(events, IssueEvent{
@@ -232,6 +280,7 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 		PRs:       prs,
 		Worktrees: worktrees,
 		Events:    events,
+		Meta:      IssueDetailMeta{EventsTruncated: eventsTruncated},
 	})
 }
 
@@ -324,6 +373,7 @@ func toIssueSummary(s metrics.ThreadSummary) (IssueSummary, bool) {
 		ImplInputTokens:   s.ImplInputTokens,
 		ImplOutputTokens:  s.ImplOutputTokens,
 		LastActionAt:      s.LastActionAt,
+		ItemID:            s.ItemID,
 		PRNumber:          s.PRNumber,
 		PRURL:             buildPRURL(owner, repo, s.PRNumber),
 	}, true
