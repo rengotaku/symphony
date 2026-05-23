@@ -319,4 +319,60 @@ describe("IssueDetailPage", () => {
       expect(screen.getByText("bot.dispatch.received")).toBeInTheDocument();
     });
   });
+
+  describe("EventRow — toggle behavior", () => {
+    it("collapses body by default — event name visible but body hidden", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+      await screen.findByText("bot.dispatch.replied");
+      // body "ok" should not be in the document until expanded
+      expect(screen.queryByText("ok")).not.toBeInTheDocument();
+    });
+
+    it("renders as button when ev.body is non-empty", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+      const button = await screen.findByRole("button", { name: /bot\.dispatch\.replied/i });
+      expect(button).toBeInTheDocument();
+      expect(button).toHaveAttribute("aria-expanded", "false");
+    });
+
+    it("expands body on click and updates aria-expanded", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+      const button = await screen.findByRole("button", { name: /bot\.dispatch\.replied/i });
+      await userEvent.click(button);
+      expect(screen.getByText("ok")).toBeInTheDocument();
+      expect(button).toHaveAttribute("aria-expanded", "true");
+    });
+
+    it("collapses body back when clicked again", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+      const button = await screen.findByRole("button", { name: /bot\.dispatch\.replied/i });
+      await userEvent.click(button);
+      expect(screen.getByText("ok")).toBeInTheDocument();
+      await userEvent.click(button);
+      expect(screen.queryByText("ok")).not.toBeInTheDocument();
+    });
+
+    it("renders as div (not button) when ev.body is empty", async () => {
+      server.use(
+        http.get(`${API_BASE}/api/issues/:owner/:repo/:number`, () =>
+          HttpResponse.json({
+            ...mockIssueDetail,
+            events: [
+              {
+                id: 1,
+                event: "status.transition",
+                actor: "system",
+                comment_id: 0,
+                body: "",
+                at: "2026-05-18T10:00:00Z",
+              },
+            ],
+          })
+        )
+      );
+      renderPage("/issues/rengotaku/symphony/165");
+      await screen.findByText("status.transition");
+      expect(screen.queryByRole("button", { name: /status\.transition/i })).not.toBeInTheDocument();
+    });
+  });
 });
