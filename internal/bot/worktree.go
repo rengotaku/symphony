@@ -358,6 +358,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		}
 		path = p
 		m.recordIssueWorktreeLink(ctx, key, path, addedBranch)
+		_ = worktree.WriteWorktreeMeta(path, "daemon") // best-effort: informational only
 	case config.StatusInReview:
 		p, findErr := m.findExistingWorktree(repo, key.Number)
 		if findErr != nil {
@@ -374,6 +375,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			}
 			p = recreated
 			m.recordIssueWorktreeLink(ctx, key, p, recreatedBranch)
+			_ = worktree.WriteWorktreeMeta(p, "daemon") // best-effort: informational only
 		}
 		path = p
 	default:

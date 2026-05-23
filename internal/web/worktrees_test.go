@@ -370,6 +370,183 @@ func TestWorktreesAPI_Clone_409UnderConcurrentLoad(t *testing.T) {
 	assert.GreaterOrEqual(t, got[http.StatusConflict], 1, "expected at least one 409 Conflict, got %v", got)
 }
 
+// --- new tests for #293 UX improvements ---
+
+func TestSortWorktreeRows(t *testing.T) {
+	rows := []WorktreeRow{
+		{Branch: "feat/issue-42-abc", CreatedAt: "2024-01-01T10:00:00Z"},
+		{Branch: "main", CreatedAt: "2024-01-01T08:00:00Z"},
+		{Branch: "feat/issue-43-def", CreatedAt: "2024-01-01T12:00:00Z"},
+		{Branch: "feat/issue-41-xyz", CreatedAt: "2024-01-01T09:00:00Z"},
+	}
+	sortWorktreeRows(rows)
+	require.Len(t, rows, 4)
+	assert.Equal(t, "main", rows[0].Branch, "main must be pinned at top")
+	assert.Equal(t, "feat/issue-43-def", rows[1].Branch, "newest first after main")
+	assert.Equal(t, "feat/issue-42-abc", rows[2].Branch)
+	assert.Equal(t, "feat/issue-41-xyz", rows[3].Branch, "oldest last")
+}
+
+func TestSortWorktreeRows_TwoMainBranches(t *testing.T) {
+	// Edge case: multiple rows with branch=="main" (shouldn't happen in prod,
+	// but sort must not panic and both stay at the top).
+	rows := []WorktreeRow{
+		{Branch: "feat/issue-1-aaa", CreatedAt: "2024-01-01T12:00:00Z"},
+		{Branch: "main", CreatedAt: "2024-01-01T08:00:00Z", Repo: "repo-a"},
+		{Branch: "main", CreatedAt: "2024-01-01T07:00:00Z", Repo: "repo-b"},
+	}
+	sortWorktreeRows(rows)
+	assert.Equal(t, "main", rows[0].Branch)
+	assert.Equal(t, "main", rows[1].Branch)
+	assert.Equal(t, "feat/issue-1-aaa", rows[2].Branch)
+}
+
+func TestOwnerFromOriginURL(t *testing.T) {
+	cases := []struct {
+		url  string
+		want string
+	}{
+		{"https://github.com/alice/myrepo.git", "alice"},
+		{"https://github.com/bob/other", "bob"},
+		{"git@github.com:carol/repo.git", "carol"},
+		{"file:///tmp/local.git", ""},
+		{"https://gitlab.com/dave/proj", ""},
+		{"", ""},
+		{"not-a-url", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.url, func(t *testing.T) {
+			assert.Equal(t, tc.want, ownerFromOriginURL(tc.url))
+		})
+	}
+}
+
+func TestRepoOwnerFromMainDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+
+	t.Run("github https url", func(t *testing.T) {
+		dir := t.TempDir()
+		mustRunWeb(t, dir, "git", "init")
+		mustRunWeb(t, dir, "git", "remote", "add", "origin", "https://github.com/testowner/testrepo.git")
+		assert.Equal(t, "testowner", repoOwnerFromMainDir(t.Context(), dir))
+	})
+
+	t.Run("non-github url returns empty", func(t *testing.T) {
+		dir := t.TempDir()
+		mustRunWeb(t, dir, "git", "init")
+		mustRunWeb(t, dir, "git", "remote", "add", "origin", "file:///tmp/test.git")
+		assert.Equal(t, "", repoOwnerFromMainDir(t.Context(), dir))
+	})
+
+	t.Run("no remote returns empty", func(t *testing.T) {
+		dir := t.TempDir()
+		mustRunWeb(t, dir, "git", "init")
+		assert.Equal(t, "", repoOwnerFromMainDir(t.Context(), dir))
+	})
+}
+
+// TestWorktreesAPI_Add_WritesManualMeta extends the round-trip test to verify
+// that POST /api/worktrees writes .symphony-meta.json with created_by=manual.
+func TestWorktreesAPI_Add_WritesManualMeta(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	workspaceDir := t.TempDir()
+	bare := setupBareOriginForWebTest(t)
+
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/owner/repo.git\n", bare)
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	api := NewWorktreesAPI(workspaceDir, nil)
+	h := newWorktreesHandler(t, api)
+
+	// Clone first
+	cloneReq := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"owner/repo"}`))
+	cloneReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, cloneReq)
+	require.Equal(t, http.StatusCreated, rec.Code)
+
+	// Add issue worktree
+	addReq := httptest.NewRequest(http.MethodPost, "/api/worktrees",
+		strings.NewReader(`{"issue_url":"https://github.com/owner/repo/issues/55"}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, addReq)
+	require.Equal(t, http.StatusCreated, rec.Code, "add body=%s", rec.Body.String())
+
+	var addBody struct {
+		Data struct {
+			Path string `json:"path"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &addBody))
+
+	metaPath := filepath.Join(addBody.Data.Path, ".symphony-meta.json")
+	metaBytes, err := os.ReadFile(metaPath)
+	require.NoError(t, err, ".symphony-meta.json must exist after manual add")
+	assert.Contains(t, string(metaBytes), `"manual"`)
+}
+
+// TestWorktreesAPI_List_SortedDescending verifies that the list endpoint returns
+// worktrees sorted by created_at descending with main pinned at the top.
+func TestWorktreesAPI_List_SortedDescending(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	workspaceDir := t.TempDir()
+	bare := setupBareOriginForWebTest(t)
+
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/owner/repo.git\n", bare)
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	api := NewWorktreesAPI(workspaceDir, nil)
+	h := newWorktreesHandler(t, api)
+
+	// Clone main
+	cloneReq := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"owner/repo"}`))
+	cloneReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, cloneReq)
+	require.Equal(t, http.StatusCreated, rec.Code)
+
+	// Add two issue worktrees
+	for _, issue := range []string{"10", "11"} {
+		addReq := httptest.NewRequest(http.MethodPost, "/api/worktrees",
+			strings.NewReader(`{"issue_url":"https://github.com/owner/repo/issues/`+issue+`"}`))
+		addReq.Header.Set("Content-Type", "application/json")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, addReq)
+		require.Equal(t, http.StatusCreated, rec.Code, "add issue %s body=%s", issue, rec.Body.String())
+	}
+
+	// List and verify order
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/worktrees", http.NoBody))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var listBody struct {
+		Data []WorktreeRow `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listBody))
+	require.Len(t, listBody.Data, 3)
+
+	assert.Equal(t, "main", listBody.Data[0].Branch, "main must be pinned at top")
+	// The second-added worktree (issue 11) has a later mtime than the first (issue 10)
+	assert.True(t, listBody.Data[1].CreatedAt >= listBody.Data[2].CreatedAt,
+		"rows after main must be sorted newest-first")
+}
+
 // --- helpers copied from internal/worktree/worktree_test.go ---
 // We can't import the worktree test fixtures (internal test code is not
 // re-exported), but the setup is small enough to inline.

@@ -136,6 +136,66 @@ describe("WorktreesPage", () => {
     expect(await screen.findByText(/Removed/)).toBeInTheDocument();
   });
 
+  it("renders a link to the issue page for symphony-convention branches", async () => {
+    renderPage();
+    const link = await screen.findByRole("link", { name: /feat\/issue-9-abc123/i });
+    expect(link).toHaveAttribute("href", "/issues/rengotaku/symphony/9");
+  });
+
+  it("renders a daemon origin badge when origin is daemon", async () => {
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+    expect(screen.getByText("daemon")).toBeInTheDocument();
+  });
+
+  it("does not render a link for the main branch", async () => {
+    renderPage();
+    await screen.findByText("main");
+    const mainCell = screen.getByText("main");
+    expect(mainCell.closest("a")).toBeNull();
+  });
+
+  it("renders a duplicate badge when the same issue has multiple worktrees", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/main",
+              branch: "main",
+              head: "aaa",
+              created_at: "2026-05-01T08:00:00Z",
+              origin: "",
+            },
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/symphony--feat-issue-9-abc123",
+              branch: "feat/issue-9-abc123",
+              head: "bbb",
+              created_at: "2026-05-10T12:00:00Z",
+              origin: "daemon",
+            },
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/symphony--feat-issue-9-def456",
+              branch: "feat/issue-9-def456",
+              head: "ccc",
+              created_at: "2026-05-11T09:00:00Z",
+              origin: "manual",
+            },
+          ],
+        })
+      )
+    );
+    renderPage();
+    const badges = await screen.findAllByText(/2 worktrees for #9/i);
+    expect(badges.length).toBeGreaterThanOrEqual(2);
+  });
+
   it("shows the API error message on clone failure", async () => {
     const user = userEvent.setup();
     server.use(

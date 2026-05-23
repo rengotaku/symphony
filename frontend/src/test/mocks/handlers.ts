@@ -178,26 +178,32 @@ export const mockHeartbeat = {
 
 export interface MockWorktree {
   repo: string;
+  owner?: string;
   path: string;
   branch: string;
   head: string;
   created_at: string;
+  origin?: string;
 }
 
 export const mockWorktrees: MockWorktree[] = [
   {
     repo: "symphony",
+    owner: "rengotaku",
     path: "/home/u/Workspace/symphony/main",
     branch: "main",
     head: "deadbeef0000000000000000000000000000feed",
     created_at: "2026-05-01T08:00:00Z",
+    origin: "",
   },
   {
     repo: "symphony",
+    owner: "rengotaku",
     path: "/home/u/Workspace/symphony/symphony--feat-issue-9-abc123",
     branch: "feat/issue-9-abc123",
     head: "cafebabe0000000000000000000000000000beef",
     created_at: "2026-05-10T12:34:00Z",
+    origin: "daemon",
   },
 ];
 
