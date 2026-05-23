@@ -675,9 +675,11 @@ func TestReadyFlipInFlightDedup(t *testing.T) {
 	assert.Len(t, dispatcher.started, 1, "in-flight dedup must suppress the second dispatch")
 }
 
-// TestTickOrderBacklogBeforeReadyFlip verifies that processBacklogRocketItems
-// is called before processReadyFlipItems starts its goroutine (#257).
-func TestTickOrderBacklogBeforeReadyFlip(t *testing.T) {
+// TestBacklogAndReadyFlipBothDispatched verifies that both processBacklogRocketItems
+// and processReadyFlipItems dispatch their respective items within a single tick.
+// Both are now async (#300 / #257) so strict completion order is not asserted;
+// only that both dispatches happen.
+func TestBacklogAndReadyFlipBothDispatched(t *testing.T) {
 	backlogItem := projects.Item{
 		ID:             "PVTI_backlog_order",
 		URL:            "https://github.com/owner/repo/issues/50",
@@ -718,8 +720,92 @@ func TestTickOrderBacklogBeforeReadyFlip(t *testing.T) {
 	mu.Unlock()
 
 	require.Len(t, order, 2)
-	assert.Equal(t, "backlog", order[0], "backlog rocket must be dispatched before ready flip")
-	assert.Equal(t, "ready", order[1])
+	assert.ElementsMatch(t, []string{"backlog", "ready"}, order, "both dispatchers must be called within the tick")
+}
+
+// TestBacklogRocketInFlightDedup verifies that a second tick does not
+// double-dispatch a Backlog item whose goroutine is still in-flight (#300).
+func TestBacklogRocketInFlightDedup(t *testing.T) {
+	backlogItem := projects.Item{
+		ID:             "PVTI_backlog_dedup",
+		URL:            "https://github.com/owner/repo/issues/42",
+		NameWithOwner:  "owner/repo",
+		Number:         42,
+		StatusOptionID: config.StatusBacklog,
+	}
+	client := &fakeProjectClient{all: []projects.Item{backlogItem}}
+	cfg := botTestConfig()
+
+	unblock := make(chan struct{})
+	dispatcher := &fakeBlockingBacklogRocketDispatcher{
+		started: make(chan struct{}, 1),
+		unblock: unblock,
+	}
+
+	p := NewPoller(client, cfg).WithBacklogRocketDispatcher(dispatcher)
+
+	// tick 1 — goroutine starts but does not finish yet
+	require.NoError(t, p.tick(context.Background()))
+
+	// tick 2 — same item is in-flight; must NOT launch a second goroutine
+	require.NoError(t, p.tick(context.Background()))
+
+	// release the goroutine and wait for shutdown drain
+	close(unblock)
+	p.inFlightWg.Wait()
+
+	// only one Dispatch should have been started
+	assert.Len(t, dispatcher.started, 1, "in-flight dedup must suppress the second dispatch")
+}
+
+type fakeBlockingBacklogRocketDispatcher struct {
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (f *fakeBlockingBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item) error {
+	select {
+	case f.started <- struct{}{}:
+	default:
+	}
+	<-f.unblock
+	return nil
+}
+
+// TestTick_PollFailureContinuesCommentPolling verifies that comment polling
+// continues with the last-known scope when Poll fails, so @-mention detection
+// is not blocked when GraphQL ProjectV2 is temporarily down (#300).
+func TestTick_PollFailureContinuesCommentPolling(t *testing.T) {
+	backlogItem := projects.Item{
+		ID:             "PVTI_bl_fallback",
+		URL:            "https://github.com/owner/repo/issues/10",
+		NameWithOwner:  "owner/repo",
+		Number:         10,
+		StatusOptionID: config.StatusBacklog,
+	}
+	client := &fakeProjectClient{all: []projects.Item{backlogItem}}
+	polledRepos := &captureRepoStore{}
+	comments := &fakeMentionFetcher{}
+
+	p := NewPoller(client, botTestConfig()).WithCommentPolling(polledRepos, comments, LogSink{})
+
+	// First tick: successful Poll populates lastKnownItems cache.
+	require.NoError(t, p.tick(context.Background()))
+	assert.True(t, polledRepos.wasQueried("owner/repo"), "repo must be polled on the first (successful) tick")
+
+	// Inject Poll error for the second tick.
+	client.mu.Lock()
+	client.err = errors.New("graphql down")
+	client.mu.Unlock()
+
+	err := p.tick(context.Background())
+	require.Error(t, err, "tick must return the Poll error")
+
+	// Comment polling must have been called again (using cached items).
+	polledRepos.mu.Lock()
+	totalCalls := len(polledRepos.queried)
+	polledRepos.mu.Unlock()
+	assert.Equal(t, 2, totalCalls, "comment polling must run on both ticks (second uses cached items)")
 }
 
 type fakeOrderedBacklogRocketDispatcher struct {

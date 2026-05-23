@@ -166,19 +166,37 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 
 	allowed := resolveAllowedAuthors(r.cfg.BotAllowedAuthors, owner)
 
+	// #300: fetch body speculatively in parallel with reactions to save ~1 RTT
+	// on the happy path. bodyCtx is cancelled early when no rocket is found so
+	// the speculative fetch is abandoned without side effects.
+	bodyCtx, cancelBody := context.WithCancel(ctx)
+	defer cancelBody()
+	type bodyResult struct {
+		body string
+		err  error
+	}
+	bodyCh := make(chan bodyResult, 1)
+	go func() {
+		body, err := FetchIssueBody(bodyCtx, r.hc, owner, repo, item.Thread.Number)
+		bodyCh <- bodyResult{body, err}
+	}()
+
 	reactions, err := FetchIssueReactions(ctx, r.hc, owner, repo, item.Thread.Number)
 	if err != nil {
 		return fmt.Errorf("backlog rocket: fetch reactions: %w", err)
 	}
 	if !HasAllowedRocketReaction(reactions, allowed) {
-		return nil
+		return nil // bodyCtx cancelled via defer; speculative fetch abandoned
 	}
 
-	body, err := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
-	if err != nil {
-		return fmt.Errorf("backlog rocket: fetch body: %w", err)
+	// Rocket detected: wait for speculative body fetch (likely already done).
+	res := <-bodyCh
+	if res.err != nil {
+		return fmt.Errorf("backlog rocket: fetch body: %w", res.err)
 	}
-	// Idempotent guard: if marker already present, do not re-flip (论点 / spec:
+	body := res.body
+
+	// Idempotent guard: if marker already present, do not re-flip (spec:
 	// "body に skip marker 既存なら Phase 1 を skip").
 	if HasSkipTasksMarker(body) {
 		slog.DebugContext(ctx, "backlog rocket: skip-tasks marker already present, skipping",
