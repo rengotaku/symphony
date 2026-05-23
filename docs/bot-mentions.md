@@ -1,5 +1,7 @@
 # Bot Mention Grammar (unified slash form)
 
+> クイックスタート（操作概要）: [`docs/bot-quickstart.md`](bot-quickstart.md)
+
 This document is the canonical reference for the `@<bot>` mention syntax after
 the #195 unification. The previous grammar had two incompatible forms — bare
 `@alias` with `/<command>` vs. `@alias:model` with a bare `command` token —

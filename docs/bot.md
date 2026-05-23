@@ -1,5 +1,7 @@
 # GitHub Bot — Mention Dispatch
 
+> クイックスタート（操作概要）: [`docs/bot-quickstart.md`](bot-quickstart.md)
+
 This document describes the bot feature that responds to `@<bot>` mentions on
 issues and pull requests. It is operationally independent from the symphony
 coding daemon, but they share the same SQLite store and worktree workspace.
