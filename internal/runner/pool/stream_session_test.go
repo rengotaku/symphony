@@ -307,6 +307,50 @@ func TestStreamSession_SerialContractRejectsReentrantSend(t *testing.T) {
 	}
 }
 
+// TestStreamSession_Auth401_SetsIsAuth401 verifies that a result event with
+// is_error=true and api_error_status=401 sets Result.IsAuth401=true so the
+// dispatcher can route to the fallback path (#280) instead of posting the
+// raw authentication error text to GitHub.
+func TestStreamSession_Auth401_SetsIsAuth401(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-auth-flag")
+	const errText = "Failed to authenticate. API Error: 401 Invalid authentication credentials"
+	fc.enqueue(fakeReply{assistantText: errText, isError: true, apiErrorStatus: 401})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err == nil {
+		t.Fatalf("Send: expected error on 401 result, got nil")
+	}
+	if !res.IsAuth401 {
+		t.Errorf("IsAuth401 = false, want true for api_error_status=401")
+	}
+	if res.AssistantText != errText {
+		t.Errorf("AssistantText = %q, want raw error text still accessible (for log context)", errText)
+	}
+}
+
+// TestStreamSession_NonAuth_IsAuth401False verifies that non-401 errors do
+// NOT set IsAuth401 so the dispatcher does not misclassify other error types.
+func TestStreamSession_NonAuth_IsAuth401False(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-500")
+	fc.enqueue(fakeReply{isError: true, apiErrorStatus: 500})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err == nil {
+		t.Fatalf("expected error on is_error=true, got nil")
+	}
+	if res.IsAuth401 {
+		t.Errorf("IsAuth401 = true for api_error_status=500, want false")
+	}
+}
+
 func TestStreamSession_LargeAssistantConcat(t *testing.T) {
 	fc, stdin, stdout := newFakeClaude("sess-big")
 	// fakeClaude only emits one assistant event per turn, so verify that

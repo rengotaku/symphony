@@ -257,3 +257,63 @@ func TestDispatcher_PoolPath_EmptyReplyPostsFallback(t *testing.T) {
 	require.Len(t, poster.posts, 1)
 	assert.Contains(t, poster.posts[0], "pool empty reply")
 }
+
+// TestDispatcher_PoolPath_RawAPIErrorGuard_BlocksPost verifies the last-resort
+// output guard (#280 / #276): when AssistantText contains a raw Anthropic API
+// error pattern ("Failed to authenticate. API Error: ..."), the dispatcher must
+// NOT post it to GitHub and must instead call postFallback. This guard catches
+// any path that lets authentication errors slip through as assistant replies.
+func TestDispatcher_PoolPath_RawAPIErrorGuard_BlocksPost(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{
+			AssistantText: "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+		},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err, "raw API error guard must return an error to the poller")
+
+	require.Len(t, poster.posts, 1, "must post exactly one fallback comment")
+	// The fallback comment must NOT contain the raw authentication error text.
+	rawErrText := "Failed to authenticate. API Error:"
+	assert.NotContains(t, poster.posts[0], rawErrText,
+		"fallback comment must not expose raw authentication error text to GitHub")
+}
+
+// TestDispatcher_PoolPath_RawAPIErrorGuard_DoesNotBlockNormalReply ensures that
+// normal assistant replies that happen to contain the word "authenticate" are
+// not accidentally blocked by the output guard.
+func TestDispatcher_PoolPath_RawAPIErrorGuard_DoesNotBlockNormalReply(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		// Normal reply that mentions authentication but is NOT a raw API error.
+		res: pool.Result{AssistantText: "You need to authenticate via OAuth."},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	require.Len(t, poster.posts, 1)
+	assert.Equal(t, "You need to authenticate via OAuth.", poster.posts[0])
+}

@@ -418,6 +418,91 @@ func TestDispatch_PerKeyFallbackIsolation(t *testing.T) {
 	}
 }
 
+// TestDispatch_Auth401PoolFallback verifies that when the pool process returns
+// a Result with IsAuth401=true (OAuth token expired inside the sandbox), the
+// manager routes to the fallback path rather than returning the raw error text
+// as AssistantText. An async-warm is also triggered so the next mention can
+// use a freshly spawned pool (#280).
+func TestDispatch_Auth401PoolFallback(t *testing.T) {
+	m, sp := newTestManager(t)
+	key := qaKey(10)
+
+	if err := m.GetOrWarm(context.Background(), key); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	// Make the pool process return a 401 auth error result.
+	sp.current().respond = func(turn Turn) Result {
+		return Result{
+			AssistantText: "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+			Err:           fmt.Errorf("stream session: claude reported error (api_status=401)"),
+			IsAuth401:     true,
+		}
+	}
+
+	fallbackCalled := atomic.Int64{}
+	fallback := func(_ context.Context, _ Key, prompt string) (Result, error) {
+		fallbackCalled.Add(1)
+		return Result{AssistantText: "fallback-after-401:" + prompt}, nil
+	}
+
+	hookSuccess := atomic.Int64{}
+	hooks := DispatchHooks{
+		OnFallbackSuccess: func() { hookSuccess.Add(1) },
+	}
+
+	res, src, err := m.DispatchWithFallback(context.Background(), key, "ping", fallback, hooks)
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if src != DispatchSourceFallback {
+		t.Errorf("source = %v, want fallback (401 must not use pool path)", src)
+	}
+	if res.AssistantText != "fallback-after-401:ping" {
+		t.Errorf("AssistantText = %q, want fallback reply (not raw 401 error)", res.AssistantText)
+	}
+	if fallbackCalled.Load() != 1 {
+		t.Errorf("fallback called %d times, want 1", fallbackCalled.Load())
+	}
+	if hookSuccess.Load() != 1 {
+		t.Errorf("OnFallbackSuccess fired %d times, want 1", hookSuccess.Load())
+	}
+	// Async warm must have fired: the manager should respawn for this key.
+	if !waitFor(1*time.Second, func() bool { return sp.spawnCount() >= 2 }) {
+		t.Errorf("expected async warm after 401 fallback (spawn count=%d, want >=2)", sp.spawnCount())
+	}
+}
+
+// TestDispatch_Auth401DoesNotPostRawText is a non-regression check: the
+// AssistantText returned from DispatchWithFallback must be the fallback reply,
+// not the raw "Failed to authenticate. API Error: ..." string.
+func TestDispatch_Auth401DoesNotPostRawText(t *testing.T) {
+	m, sp := newTestManager(t)
+	key := qaKey(11)
+
+	if err := m.GetOrWarm(context.Background(), key); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	const rawErrText = "Failed to authenticate. API Error: 401 Invalid authentication credentials"
+	sp.current().respond = func(_ Turn) Result {
+		return Result{AssistantText: rawErrText, Err: errors.New("auth 401"), IsAuth401: true}
+	}
+
+	fallback := func(_ context.Context, _ Key, _ string) (Result, error) {
+		return Result{AssistantText: "safe-fallback-reply"}, nil
+	}
+
+	res, _, err := m.DispatchWithFallback(context.Background(), key, "hi", fallback, DispatchHooks{})
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if res.AssistantText == rawErrText {
+		t.Errorf("AssistantText = raw 401 error text — must be blocked and replaced by fallback reply")
+	}
+	if res.AssistantText != "safe-fallback-reply" {
+		t.Errorf("AssistantText = %q, want safe-fallback-reply", res.AssistantText)
+	}
+}
+
 // waitFor polls fn every 5ms up to d, returning true if fn ever returns
 // true. Used to absorb async-warm scheduling jitter without sleeping
 // blindly.

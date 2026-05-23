@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,6 +70,21 @@ type BwrapSpawnerConfig struct {
 	// events.jsonl land. Empty → defaults to
 	// <Home>/.config/symphony/logs/pool. Created on demand.
 	ProcessLogDir string
+
+	// MaxProcessAge is the maximum wall-clock lifetime of a single pool
+	// process (mirrors ManagerConfig.MaxProcessAge). When > 0 it drives
+	// the spawn-time OAuth refresh margin so the access token is guaranteed
+	// to outlive the process. 0 disables the spawn-time refresh guard.
+	MaxProcessAge time.Duration
+
+	// OAuthRefreshInterval, when > 0, starts a host-side goroutine that
+	// calls EnsureOAuthForPool at the given interval for the lifetime of
+	// the pool process. This keeps host credentials fresh between pool
+	// rotations so the next spawn always finds a valid token. The current
+	// sandbox's bind-mounted credentials are frozen at exec time and are
+	// unaffected; the guard serves future spawns only.
+	// 0 disables the periodic ticker.
+	OAuthRefreshInterval time.Duration
 }
 
 // BwrapSpawner is the production Spawner: it launches one long-running
@@ -110,6 +126,17 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 	worktreePath, err := s.cfg.Worktrees.Resolve(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("resolve worktree for %s: %w", key, err)
+	}
+
+	// Refresh OAuth credentials on the host before starting bwrap so the
+	// access token mounted read-only into the sandbox remains valid for the
+	// full pool process lifetime (MaxProcessAge). The coding path performs
+	// the same guard; this closes the analogous gap on the pool path.
+	// See #280 for the full race description.
+	if s.cfg.MaxProcessAge > 0 {
+		if err := runner.EnsureOAuthForPool(ctx, s.cfg.Home, s.cfg.MaxProcessAge); err != nil {
+			return nil, fmt.Errorf("pool spawn %s: oauth refresh: %w", key, err)
+		}
 	}
 
 	// Pre-create claude's per-cwd JSONL directory with chmod 700 so other
@@ -268,11 +295,17 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 		"events_log", eventsLogPath,
 	)
 
-	return &bwrapProcess{
+	bp := &bwrapProcess{
 		claudeProcess: cp,
 		proxy:         pm,
 		contextFile:   ctxFilePath,
-	}, nil
+	}
+	if s.cfg.OAuthRefreshInterval > 0 && s.cfg.MaxProcessAge > 0 {
+		bp.stopRefresh = make(chan struct{})
+		bp.refreshDone = make(chan struct{})
+		go bp.runOAuthRefreshTicker(s.cfg.Home, s.cfg.MaxProcessAge, s.cfg.OAuthRefreshInterval)
+	}
+	return bp, nil
 }
 
 // bwrapProcess wraps claudeProcess with per-spawn cleanup the base
@@ -283,10 +316,22 @@ type bwrapProcess struct {
 	*claudeProcess
 	proxy       *proxy.Manager
 	contextFile string
+
+	// stopRefresh / refreshDone manage the periodic OAuth ticker goroutine.
+	// Both are nil when OAuthRefreshInterval was 0 at spawn time.
+	stopRefresh chan struct{}
+	refreshDone chan struct{}
+	stopOnce    sync.Once
 }
 
 // Close shadows claudeProcess.Close to add proxy + tmpfile cleanup.
+// It also stops the periodic OAuth refresh goroutine before closing the
+// underlying process so the goroutine never outlives the bwrapProcess.
 func (b *bwrapProcess) Close(ctx context.Context, grace time.Duration) CloseReport {
+	if b.stopRefresh != nil {
+		b.stopOnce.Do(func() { close(b.stopRefresh) })
+		<-b.refreshDone
+	}
 	report := b.claudeProcess.Close(ctx, grace)
 	if b.proxy != nil {
 		b.proxy.Stop()
@@ -295,6 +340,31 @@ func (b *bwrapProcess) Close(ctx context.Context, grace time.Duration) CloseRepo
 		_ = os.Remove(b.contextFile)
 	}
 	return report
+}
+
+// runOAuthRefreshTicker periodically calls runner.EnsureOAuthForPool so host
+// credentials stay fresh between pool rotations. Errors are warn-logged and
+// not fatal — the spawn-time refresh (G1) already guarantees the current
+// sandbox's token is valid; this goroutine serves only future spawns.
+// Exits when b.stopRefresh is closed.
+func (b *bwrapProcess) runOAuthRefreshTicker(home string, maxAge, interval time.Duration) {
+	defer close(b.refreshDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-b.stopRefresh:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if err := runner.EnsureOAuthForPool(ctx, home, maxAge); err != nil {
+				slog.Warn("pool: periodic oauth refresh failed", "err", err)
+			} else {
+				slog.Debug("pool: periodic oauth refresh succeeded")
+			}
+			cancel()
+		}
+	}
 }
 
 // claudeProjectsDirFor mirrors runner.claudeProjectsDirFor /
