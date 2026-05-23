@@ -29,11 +29,11 @@ type IssueContext struct {
 }
 
 // BuildPrompt renders the per-turn instruction piped to `claude -p` over
-// stdin. Output shape (Japanese is the team's working language for bot
-// directives; the role file tells claude to mirror the user's language in
-// the actual reply):
+// stdin. Behavioral rules (output reply text only; no direct GitHub posting)
+// are covered by sandbox/CLAUDE.md loaded as system context, so the prompt
+// carries only the per-invocation specifics:
 //
-//	下記のメンションを確認して owner/repo#42 (issue) にコメントで返信せよ。
+//	owner/repo#42 (issue)
 //
 //	@alice:
 //	@symphony-bot-rengotaku なんで CI が落ちてる？
@@ -56,7 +56,7 @@ func BuildPrompt(ctx IssueContext) string {
 	body := strings.TrimSpace(ctx.Trigger.Body)
 
 	return fmt.Sprintf(
-		"下記のメンションを確認して %s (%s) にコメントで返信せよ。\n\n@%s:\n%s\n",
+		"%s (%s)\n\n@%s:\n%s\n",
 		target.String(), label, author, body,
 	)
 }
@@ -69,47 +69,41 @@ func BuildPrompt(ctx IssueContext) string {
 // The prompt deliberately avoids "do more work" framing. Re-running the
 // original mention would risk an infinite no-op loop on threads where
 // the model has decided the request is unactionable. Instead we ask
-// claude to commit to one of three outcomes and post AT MOST one
-// status comment so the user always sees something:
+// claude to commit to one of three outcomes and output AT MOST one
+// line of reply text (daemon posts it):
 //
-//	(1) the previous turn already completed the work → say nothing
+//	(1) the previous turn already completed the work → output nothing
 //	    (the existing artifact is the answer; a duplicate would just
 //	    be noise).
-//	(2) the previous turn tried and was blocked → post a 1-line
-//	    "対応できませんでした / 理由: <…>" comment.
+//	(2) the previous turn tried and was blocked → output a 1-line
+//	    "対応できませんでした / 理由: <…>" text.
 //	(3) the previous turn judged the mention as needing no further
-//	    action (chit-chat, ack-only) → post a 1-line "確認しました /
-//	    追加対応は不要と判断しました" comment.
+//	    action (chit-chat, ack-only) → output a 1-line "確認しました /
+//	    追加対応は不要と判断しました" text.
 //
-// When claude picks (2) or (3) record-action.sh sees the
-// `gh issue comment` (or equivalent) Bash call and the salvage flag
-// stays cleared on the second turn. When claude picks (1) the flag
-// stays set; the dispatcher detects that and posts the generic
-// fallback so the user is never left silent.
+// Plan B (#253): claude must NOT call `gh issue comment` directly.
+// It outputs the reply text only; daemon posts it via postReply.
+// When claude picks (1) the dispatcher detects empty Reply and posts
+// the generic fallback so the user is never left silent.
 func BuildSalvageRetryPrompt(ev MentionEvent) string {
 	target := ev.ResolvedSource()
 	author := strings.TrimSpace(ev.AuthorLogin)
 	if author == "" {
 		author = "unknown"
 	}
-	return fmt.Sprintf(
-		`直前のターンで GitHub/git の書き込み (コメント / コミット / push / PR 編集) が一切記録されなかった。
-以下のいずれか 1 つの判断を行い、対応する操作だけを実行せよ。新たな調査・実装・修正は禁止する。
-
-(1) すでに依頼内容を完了済みだった場合
-    → 何もしない。新規コメントもコミットも push も禁止。
-
-(2) 作業を試みたが失敗・ブロックされた場合
-    → %s に %s 宛の 1 通だけコメントせよ。本文は次の 1 行に限定する。
-       "@%s 〜のため対応できませんでした。理由: <短い理由>"
-
-(3) 意図的に応答不要と判断した（雑談 / ack のみ等）場合
-    → %s に %s 宛の 1 通だけコメントせよ。本文は次の 1 行に限定する。
-       "@%s 確認しました。追加対応は不要と判断しました。"
-
-判断と、最大 1 通のコメント送信以外は一切行うな。
-`,
-		target.String(), author, author,
-		target.String(), author, author,
+	const tmpl = "直前のターンで GitHub/git の書き込み (コメント / コミット / push / PR 編集) が一切記録されなかった。\n" +
+		"以下のいずれか 1 つの判断を行い、対応する操作だけを実行せよ。新たな調査・実装・修正は禁止する。\n\n" +
+		"(1) すでに依頼内容を完了済みだった場合\n" +
+		"    → 何もしない。テキスト出力も禁止。\n\n" +
+		"(2) 作業を試みたが失敗・ブロックされた場合\n" +
+		"    → 次の 1 行だけを出力せよ（GitHub への直接コメント投稿は禁止。daemon が %s に投稿する）。\n" +
+		"       \"@%s 〜のため対応できませんでした。理由: <短い理由>\"\n\n" +
+		"(3) 意図的に応答不要と判断した（雑談 / ack のみ等）場合\n" +
+		"    → 次の 1 行だけを出力せよ（GitHub への直接コメント投稿は禁止。daemon が %s に投稿する）。\n" +
+		"       \"@%s 確認しました。追加対応は不要と判断しました。\"\n\n" +
+		"判断と、最大 1 行のテキスト出力以外は一切行うな。\n"
+	return fmt.Sprintf(tmpl,
+		target.String(), author,
+		target.String(), author,
 	)
 }

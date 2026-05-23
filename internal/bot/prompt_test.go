@@ -100,3 +100,58 @@ func TestBuildPrompt_FallbackAuthorWhenLoginMissing(t *testing.T) {
 	})
 	assert.Contains(t, prompt, "@unknown:", "missing AuthorLogin renders as @unknown rather than a stray @ symbol")
 }
+
+// TestBuildPrompt_DoesNotInstructDirectPost verifies that the prompt does NOT
+// instruct claude to post a comment directly. With Plan B (#253) claude outputs
+// reply text only; the daemon posts it via postReply. A direct `gh issue comment`
+// call inside the sandbox would create a 1st comment, and the daemon posting
+// out.Reply would create a 2nd — this test guards against that regression.
+func TestBuildPrompt_DoesNotInstructDirectPost(t *testing.T) {
+	prompt := BuildPrompt(IssueContext{
+		Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		Trigger: MentionEvent{
+			Thread:      ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+			AuthorLogin: "alice",
+			Body:        "@symphony なんで CI が落ちてる？",
+		},
+	})
+	assert.NotContains(t, prompt, "コメントで返信せよ",
+		"prompt must not instruct direct comment posting; daemon posts the reply")
+	assert.NotContains(t, prompt, "gh issue comment",
+		"prompt must not reference gh issue comment directly")
+}
+
+// TestBuildSalvageRetryPrompt_DoesNotInstructDirectPost verifies the salvage
+// retry prompt does NOT instruct claude to call `gh issue comment` or similar.
+// With Plan B (#253) all comments are posted by the daemon; the salvage prompt
+// must tell claude to output text only so the daemon can post exactly 1 comment.
+func TestBuildSalvageRetryPrompt_DoesNotInstructDirectPost(t *testing.T) {
+	ev := MentionEvent{
+		Thread:      ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		Source:      ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		SourceKind:  SourceKindPRConversation,
+		AuthorLogin: "bob",
+	}
+	prompt := BuildSalvageRetryPrompt(ev)
+	assert.NotContains(t, prompt, "コメントせよ",
+		"salvage prompt must not instruct direct comment posting")
+	assert.NotContains(t, prompt, "gh issue comment",
+		"salvage prompt must not reference gh issue comment")
+	assert.NotContains(t, prompt, "コメント送信",
+		"salvage prompt must not mention comment sending")
+}
+
+// TestBuildSalvageRetryPrompt_OutputsReplyTextForOptions verifies that salvage
+// prompt options (2) and (3) instruct claude to output text (for daemon to post)
+// rather than calling gh issue comment directly.
+func TestBuildSalvageRetryPrompt_OutputsReplyTextForOptions(t *testing.T) {
+	ev := MentionEvent{
+		Thread:      ThreadKey{NameWithOwner: "o/r", Number: 5},
+		AuthorLogin: "alice",
+	}
+	prompt := BuildSalvageRetryPrompt(ev)
+	assert.Contains(t, prompt, "出力せよ",
+		"salvage prompt must instruct text output for options (2) and (3)")
+	assert.Contains(t, prompt, "直前のターン",
+		"salvage prompt must reference the prior turn context")
+}
