@@ -145,6 +145,15 @@ type Poller struct {
 	// while its goroutine is still running.
 	readyFlipMu       sync.Mutex
 	readyFlipInFlight map[string]bool
+	// #300: in-flight set for async backlog-rocket goroutines. backlogRocketMu guards
+	// backlogRocketInFlight so concurrent ticks cannot double-dispatch the same item
+	// while its goroutine is still running.
+	backlogRocketMu       sync.Mutex
+	backlogRocketInFlight map[string]bool
+	// #300: items from the last successful Poll. Used to continue comment polling
+	// when Poll fails so @-mention detection is not blocked when GraphQL
+	// ProjectV2 is temporarily down.
+	lastKnownItems []Item
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -455,10 +464,17 @@ func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync
 
 func (p *Poller) tick(ctx context.Context) error {
 	p.resetTickState()
-	items, err := p.Poll(ctx)
-	if err != nil {
-		return err
+	items, pollErr := p.Poll(ctx)
+	if pollErr != nil {
+		// #300: item processing is skipped but comment polling continues with
+		// the last-known scope so @-mention detection is not blocked when
+		// GraphQL ProjectV2 is temporarily down.
+		slog.WarnContext(ctx, "bot poll: FetchItems failed; item processing skipped, comment polling continues with cached scope",
+			"error", pollErr, "cached_items", len(p.lastKnownItems))
+		p.runCommentPolling(ctx, p.lastKnownItems)
+		return pollErr
 	}
+	p.lastKnownItems = items
 	slog.DebugContext(ctx, "bot poll fetched items", "count", len(items))
 
 	// Dispatch First thing verification (#124/#136). First thing items remain
@@ -466,9 +482,10 @@ func (p *Poller) tick(ctx context.Context) error {
 	// dispatcher (verification and Q&A share the same worktree).
 	p.processFirstThingItems(ctx, filterFirstThing(items, p.cfg.StatusFirstThingID))
 
-	// Dispatch Backlog 🚀 reaction handler (#206) first — lightweight sync ops
-	// (reaction check + body PATCH + status flip) that must not be delayed by
-	// the heavy Ready-flip claude run. #257: processing order fix.
+	// Dispatch Backlog 🚀 reaction handler (#206) asynchronously (#300). Each
+	// item runs in its own goroutine with in-flight dedup to prevent concurrent
+	// double-dispatch. Called before processReadyFlipItems so backlog goroutines
+	// are launched first. #257: processing order.
 	p.processBacklogRocketItems(ctx, items)
 
 	// Dispatch Ready 🚀 guide-comment handler (#255). Posts a one-time comment
@@ -493,16 +510,24 @@ func (p *Poller) tick(ctx context.Context) error {
 		return nil
 	}
 
-	p.initWorkerPool()
-	scope, repos := buildScope(commentItems)
+	p.runCommentPolling(ctx, commentItems)
+	return nil
+}
 
-	// tickWg tracks every Handle goroutine launched in this tick across all
-	// repos. Cursor advances are deferred until after tickWg.Wait() so the
-	// at-least-once delivery invariant is preserved: a failed Handle is logged
-	// but the cursor still advances (same behaviour as the pre-#138 serial
-	// path). Cross-repo parallelism is achieved because events from all repos
-	// are submitted before waiting — goroutines from repo1 and repo2 can run
-	// concurrently as long as the semaphore has free slots.
+// runCommentPolling runs per-repo comment polling for the given items.
+// Does nothing when items is empty or comment polling is not configured.
+// tickWg tracks every Handle goroutine launched across all repos; cursor
+// advances are deferred until after tickWg.Wait() to preserve the
+// at-least-once delivery invariant.
+func (p *Poller) runCommentPolling(ctx context.Context, items []Item) {
+	if !p.commentPollingEnabled() || len(items) == 0 {
+		return
+	}
+	p.initWorkerPool()
+	scope, repos := buildScope(items)
+
+	// Cross-repo parallelism: events from all repos are submitted before
+	// waiting so goroutines from repo1 and repo2 run concurrently.
 	var tickWg sync.WaitGroup
 	var advances []func()
 
@@ -523,11 +548,9 @@ func (p *Poller) tick(ctx context.Context) error {
 	}
 
 	tickWg.Wait()
-
 	for _, adv := range advances {
 		adv()
 	}
-	return nil
 }
 
 // filterFirstThing returns the subset of items whose status matches firstThingID.
@@ -608,9 +631,11 @@ func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
 }
 
 // processBacklogRocketItems dispatches the Phase 1 (#206) handler for each
-// Backlog item. The runner itself checks for a 🚀 reaction and skip-tasks
-// marker idempotency; the poller just forwards every Backlog item each tick.
-// Errors are logged at warn level so one failing item does not block the rest.
+// Backlog item asynchronously (#300). Each item is launched in its own goroutine
+// so a slow API call for one item cannot delay the ack for another. An in-flight
+// set (backlogRocketInFlight) prevents the same item from being dispatched again
+// while its goroutine is still running. All goroutines are tracked via inFlightWg
+// so Run() can wait for them on graceful shutdown.
 func (p *Poller) processBacklogRocketItems(ctx context.Context, items []Item) {
 	if p.backlogRocketDispatcher == nil {
 		return
@@ -619,10 +644,35 @@ func (p *Poller) processBacklogRocketItems(ctx context.Context, items []Item) {
 		if it.StatusOptionID != config.StatusBacklog {
 			continue
 		}
-		if err := p.backlogRocketDispatcher.Dispatch(ctx, it); err != nil {
-			slog.WarnContext(ctx, "bot poller: backlog rocket dispatch failed",
-				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
+		p.backlogRocketMu.Lock()
+		if p.backlogRocketInFlight == nil {
+			p.backlogRocketInFlight = make(map[string]bool)
 		}
+		if p.backlogRocketInFlight[it.ProjectItemID] {
+			p.backlogRocketMu.Unlock()
+			slog.DebugContext(ctx, "bot poller: backlog rocket already in-flight, skipping",
+				"thread", it.Thread.String(), "item", it.ProjectItemID)
+			continue
+		}
+		p.backlogRocketInFlight[it.ProjectItemID] = true
+		p.backlogRocketMu.Unlock()
+
+		slog.InfoContext(ctx, "bot poller: dispatching backlog rocket (async)",
+			"thread", it.Thread.String(), "item", it.ProjectItemID)
+		item := it
+		p.inFlightWg.Add(1)
+		go func() {
+			defer p.inFlightWg.Done()
+			defer func() {
+				p.backlogRocketMu.Lock()
+				delete(p.backlogRocketInFlight, item.ProjectItemID)
+				p.backlogRocketMu.Unlock()
+			}()
+			if err := p.backlogRocketDispatcher.Dispatch(context.Background(), item); err != nil {
+				slog.WarnContext(context.Background(), "bot poller: backlog rocket dispatch failed",
+					"thread", item.Thread.String(), "item", item.ProjectItemID, "error", err)
+			}
+		}()
 	}
 }
 
