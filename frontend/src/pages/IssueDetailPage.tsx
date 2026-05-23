@@ -2,6 +2,9 @@ import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 
+import { listContextDocs } from "@/api/context_docs";
+import type { ContextDocsList } from "@/schemas/context_docs";
+
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -94,6 +97,7 @@ export function IssueDetailPage() {
       ) : (
         <>
           <SummaryCard detail={query.data} />
+          <ContextDocsSection owner={owner} repo={repo} number={number} />
           <PullRequestSection detail={query.data} />
           <WorktreesTable detail={query.data} />
           <PastRunsSection itemId={query.data.summary.item_id} />
@@ -529,5 +533,52 @@ function EventRow({ ev }: { ev: IssueEvent }) {
         </pre>
       ) : null}
     </li>
+  );
+}
+
+function ContextDocsSection({
+  owner,
+  repo,
+  number,
+}: {
+  owner: string;
+  repo: string;
+  number: number;
+}) {
+  const contextPath = `/issues/${owner}/${repo}/${number}/context`;
+
+  const query = useQuery<ContextDocsList>({
+    queryKey: ["context-docs", owner, repo, number],
+    queryFn: () => listContextDocs(owner, repo, number),
+  });
+
+  return (
+    <section className="space-y-2">
+      <h2 className="text-lg font-medium">Context Docs</h2>
+      <div className="rounded-md border p-4 text-sm">
+        {query.isPending ? (
+          <p className="text-muted-foreground">Loading…</p>
+        ) : query.isError ? (
+          <p className="text-muted-foreground">取得に失敗しました。</p>
+        ) : !query.data.exists || query.data.files.length === 0 ? (
+          <p className="text-muted-foreground">
+            未生成 —{" "}
+            <span className="break-all font-mono text-xs">{query.data.dir}</span>
+          </p>
+        ) : (
+          <div className="flex items-center justify-between gap-3">
+            <span className="break-all font-mono text-xs text-muted-foreground">
+              {query.data.dir}
+            </span>
+            <Link
+              to={contextPath}
+              className="shrink-0 text-primary underline-offset-2 hover:underline"
+            >
+              View files →
+            </Link>
+          </div>
+        )}
+      </div>
+    </section>
   );
 }

@@ -442,4 +442,35 @@ export const handlers = [
     }
     return HttpResponse.json({ ...mockIssueDetail, summary: match });
   }),
+
+  http.get(`${API_BASE}/api/issues/:owner/:repo/:number/context`, () =>
+    HttpResponse.json(mockContextDocsList)
+  ),
+
+  http.get(`${API_BASE}/api/issues/:owner/:repo/:number/context/file`, ({ request }) => {
+    const url = new URL(request.url);
+    const name = url.searchParams.get("name") ?? "";
+    const file = mockContextDocsList.files.find((f) => f.name === name);
+    if (!file) {
+      return HttpResponse.json(
+        { error: { code: "NOT_FOUND", message: "file not found" } },
+        { status: 404 }
+      );
+    }
+    return HttpResponse.json({
+      name: file.name,
+      content: mockContextDocContents[file.name] ?? "",
+    });
+  }),
 ];
+
+export const mockContextDocsList = {
+  dir: "/home/user/.symphony/context/rengotaku/symphony/165",
+  exists: true,
+  files: [{ name: "_index.md" }, { name: "166.md" }],
+};
+
+export const mockContextDocContents: Record<string, string> = {
+  "_index.md": "# Parent Issue #165\n\n## Goal\n\nSome goal text here.",
+  "166.md": "# Sub Issue #166\n\n## Status\n\nIn progress.",
+};

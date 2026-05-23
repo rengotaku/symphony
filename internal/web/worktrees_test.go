@@ -23,7 +23,7 @@ import (
 // Routes(...) call.
 func newWorktreesHandler(t *testing.T, api *WorktreesAPI) http.Handler {
 	t.Helper()
-	return Routes(staticStub(), nil, nil, api, nil, nil)
+	return Routes(staticStub(), nil, nil, api, nil, nil, nil)
 }
 
 func TestWorktreesAPI_ParseOwnerRepo(t *testing.T) {
