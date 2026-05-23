@@ -153,9 +153,20 @@ func daemonCmd() *cobra.Command {
 			// is shared with the bot subsystem below; nil store yields a
 			// nil recorder so the call sites stay no-op.
 			eventRec := bot.NewEventRecorder(store)
-			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec)
+			// #271: share one retry.Scheduler between the poller (auto-retry
+			// of Failed items) and the bot dispatcher (`/retry` slash
+			// command). Without this the bot path could not see the same
+			// per-item attempt quota the poller enforces.
+			retrySched := retry.NewScheduler(store, cfg.Runner.Retry).
+				WithResetBuffer(cfg.Runner.RateLimitResetBuffer)
+			slog.InfoContext(ctx, "retry scheduler enabled",
+				"max_attempts", cfg.Runner.Retry.MaxAttempts,
+				"window_secs", cfg.Runner.Retry.WindowSecs,
+				"max_per_window", cfg.Runner.Retry.MaxPerWindow,
+			)
+			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 
-			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r)
+			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched)
 			if err != nil {
 				return err
 			}
@@ -578,7 +589,7 @@ func startPoolManagerIfEnabled(
 // hc and tokenSource are built once at the daemon level (#76: the same
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner) (<-chan struct{}, error) {
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler) (<-chan struct{}, error) {
 	if !cfg.BotEnabled {
 		return nil, nil
 	}
@@ -676,6 +687,18 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		return nil, err
 	}
 
+	// #271: project status flipper shared between the First thing runner
+	// (success/failure → Discussion/Backlog rollback) and the bot
+	// dispatcher's `/retry` slash command (Failed → Ready). Constructed
+	// here so DispatcherDeps.StatusFlipper has a wired implementation;
+	// previously this was nil and `/retry` short-circuited to a 😕
+	// reaction on every mention.
+	ftProjectUpdater := &firstThingProjectUpdater{
+		client:    botProjects,
+		projectID: cfg.ProjectID,
+		fieldID:   cfg.StatusFieldID,
+	}
+
 	deps := bot.DispatcherDeps{
 		Sessions:           bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
 		Worktrees:          worktreeResolver,
@@ -710,7 +733,21 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// resolution as the WorktreeManager above so the dispatcher and
 		// the runner agree on where impl worktrees live.
 		WorkspaceDir: workspaceDir,
+		// #271: `/retry` slash command dependencies. The same scheduler
+		// instance the poller uses for auto-retry; the metrics store for
+		// last-run lookup; the projects updater (shared with the First
+		// thing runner) for the Failed → Ready status flip. All three
+		// must be non-nil for the handler to accept retry mentions.
+		RetryStore:     store,
+		RetryScheduler: retrySched,
+		StatusFlipper:  ftProjectUpdater,
 	}
+	slog.InfoContext(ctx, "bot retry path enabled",
+		"event", "bot.retry.wired",
+		"retry_store", "metrics.Store",
+		"retry_scheduler", "retry.Scheduler",
+		"status_flipper", "projects.Client",
+	)
 	if poolMgr != nil {
 		deps.Pool = poolMgr
 		deps.Breaker = poolBreaker
@@ -732,12 +769,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// re-flips are capped at one verification run. The shared worktreeResolver
 	// ensures verification and subsequent @-mention Q&A use the same worktree.
 	// #146: Project updater enables automatic status transitions (success →
-	// Discussion, failure → Backlog rollback).
-	ftProjectUpdater := &firstThingProjectUpdater{
-		client:    botProjects,
-		projectID: cfg.ProjectID,
-		fieldID:   cfg.StatusFieldID,
-	}
+	// Discussion, failure → Backlog rollback). The updater is constructed
+	// above (#271) so the bot dispatcher can share it as its StatusFlipper.
 	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource, worktreeResolver).
 		WithProjectUpdater(ftProjectUpdater).
 		WithEventRecorder(eventRec)
@@ -839,14 +872,15 @@ func daemonRepoOwnerLookup(ctx context.Context, store *metrics.Store) bot.RepoOw
 	}
 }
 
-// buildPollerForDaemon creates a retry.Scheduler from the store + config and
-// wires it into a new Poller along with the other daemon-level collaborators.
-// Extracting this into a function makes it testable: the test asserts that the
-// returned Poller has a non-nil scheduler, catching any future accidental
-// de-wiring before it reaches production (#192).
+// buildPollerForDaemon wires a Poller around the provided collaborators.
+// The retry.Scheduler is shared with the bot dispatcher (#271) so the
+// auto-retry path and the `/retry` slash command enforce the same per-item
+// quota; the daemon constructs it once and passes the same instance to
+// both subsystems. A nil scheduler is rejected upstream — the test
+// guarantees this function always sees a non-nil one (#192).
 func buildPollerForDaemon(
-	ctx context.Context,
-	store *metrics.Store,
+	_ context.Context,
+	_ *metrics.Store,
 	daemonCfg *config.Config,
 	client symphony.ProjectClient,
 	r symphony.Runner,
@@ -854,14 +888,8 @@ func buildPollerForDaemon(
 	eventRec symphony.EventLogger,
 	rlState *ratelimit.State,
 	sysRec *sysevent.Recorder,
+	sched *retry.Scheduler,
 ) *symphony.Poller {
-	sched := retry.NewScheduler(store, daemonCfg.Runner.Retry).
-		WithResetBuffer(daemonCfg.Runner.RateLimitResetBuffer)
-	slog.InfoContext(ctx, "retry scheduler enabled",
-		"max_attempts", daemonCfg.Runner.Retry.MaxAttempts,
-		"window_secs", daemonCfg.Runner.Retry.WindowSecs,
-		"max_per_window", daemonCfg.Runner.Retry.MaxPerWindow,
-	)
 	return symphony.NewPoller(client, r, state, daemonCfg).
 		WithScheduler(sched).
 		WithEventLogger(eventRec).
