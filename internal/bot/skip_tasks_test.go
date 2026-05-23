@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -222,7 +223,9 @@ func TestBacklogRocketRunner_Dispatch_HappyPath(t *testing.T) {
 	require.Len(t, updater.flips, 1)
 	assert.Equal(t, "item-1", updater.flips[0].itemID)
 	assert.Equal(t, "ready-id", updater.flips[0].optionID)
-	assert.Empty(t, poster.posts, "no warning when body is non-empty")
+	// #257: ack comment is posted immediately on 🚀 detection.
+	require.Len(t, poster.posts, 1, "ack comment must be posted when 🚀 is detected")
+	assert.Contains(t, poster.posts[0], "受理")
 }
 
 func TestBacklogRocketRunner_Dispatch_Idempotent(t *testing.T) {
@@ -253,6 +256,45 @@ func TestBacklogRocketRunner_Dispatch_EmptyBodyPostsWarning(t *testing.T) {
 
 	require.Equal(t, 1, env.patchCalls, "marker still added even when body is empty")
 	require.Len(t, updater.flips, 1, "still flips to Ready when body is empty")
-	require.Len(t, poster.posts, 1)
-	assert.Contains(t, poster.posts[0], "issue body が空")
+	// #257: ack comment + empty body warning = 2 posts.
+	require.Len(t, poster.posts, 2)
+	assert.Contains(t, poster.posts[0], "受理", "first post is the ack comment")
+	assert.Contains(t, poster.posts[1], "issue body が空")
+}
+
+// TestBacklogRocketRunner_Dispatch_AckComment verifies that an ack comment is
+// posted immediately when a 🚀 reaction is detected (#257), before the body
+// PATCH and status flip.
+func TestBacklogRocketRunner_Dispatch_AckComment(t *testing.T) {
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "rocket", User: &commentUser{Login: "alice"}},
+	}, "# Implement X")
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	err := r.Dispatch(context.Background(), rocketTestItem())
+	require.NoError(t, err)
+
+	require.Len(t, poster.posts, 1, "exactly one ack comment must be posted")
+	assert.Contains(t, poster.posts[0], "受理", "ack comment must contain 受理")
+	assert.Contains(t, poster.posts[0], "処理中", "ack comment must tell user processing is underway")
+}
+
+// TestBacklogRocketRunner_Dispatch_AckFailureDoesNotBlockFlip verifies that a
+// poster error when posting the ack comment does not prevent the status flip
+// from completing (#257).
+func TestBacklogRocketRunner_Dispatch_AckFailureDoesNotBlockFlip(t *testing.T) {
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "rocket", User: &commentUser{Login: "alice"}},
+	}, "# Implement X")
+	poster := &fakePoster{err: errors.New("network error")}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	err := r.Dispatch(context.Background(), rocketTestItem())
+	require.NoError(t, err, "ack post failure must not propagate as Dispatch error")
+
+	require.Equal(t, 1, env.patchCalls, "body must still be PATCHed after ack failure")
+	require.Len(t, updater.flips, 1, "status must still be flipped after ack failure")
 }
