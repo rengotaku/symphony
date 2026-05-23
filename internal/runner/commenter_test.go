@@ -291,8 +291,23 @@ func TestAssertNoLeak(t *testing.T) {
 		{"absolute home path", "open /home/takuya/.config: no such file", true},
 		{"Workspace path", "path: ~/Workspace/repo/repo--feat", true},
 		{".ssh reference", "cp ~/.ssh/id_rsa /tmp/key", true},
-		{"GH_CLASSIC_TOKEN env name", "set GH_CLASSIC_TOKEN=...", true},
-		{"SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH env name", "SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH is missing", true},
+		// #269: env var names by themselves are legitimate discussion topics
+		// (issue/PR threads talk about which token to set) and must pass.
+		{"bare env var name", "set GH_CLASSIC_TOKEN to authenticate", false},
+		{"env var name with PATH suffix", "SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH is missing", false},
+		{"env var name in markdown code", "`SYMPHONY_SANDBOX_BOT_PAT` を設定する", false},
+		{"shell ref to env var", "GH_TOKEN=$SYMPHONY_SANDBOX_BOT_PAT", false},
+		{"placeholder value after =", "set GH_CLASSIC_TOKEN=...", false},
+		// KEY=value with a realistic-looking value still blocks.
+		{"env var with real value", "GH_TOKEN=ghp_FjPLAi9xQ7K1abcdef", true},
+		{"env var with quoted value", `export FOO_SECRET="abcdef123456"`, true},
+		{"env var with colon real value", "MY_API_KEY: abcdef123456789", true},
+		// Known secret prefixes match standalone (no env var context).
+		{"github server token prefix", "token ghs_FjPLAi9xQ7K1abcdefgh exposed", true},
+		{"github personal token prefix", "token ghp_FjPLAi9xQ7K1abcdefgh exposed", true},
+		{"github fine-grained pat prefix", "token github_pat_11ABCDEFG0abcdefghijkl exposed", true},
+		{"openai-style key prefix", "key sk-proj_abcdefghijklmnopqrstuv exposed", true},
+		{"aws access key prefix", "key AKIAIOSFODNN7EXAMPLE exposed", true},
 		{"branch name with feat", "branch: `feat/issue-42-abc123`", false},
 		{"rate limit section", "### Rate Limit 待機\n- `token_limit`", false},
 	}
