@@ -330,14 +330,18 @@ describe("IssueDetailPage", () => {
 
     it("renders as button when ev.body is non-empty", async () => {
       renderPage("/issues/rengotaku/symphony/165");
-      const button = await screen.findByRole("button", { name: /bot\.dispatch\.replied/i });
+      const button = await screen.findByRole("button", {
+        name: /bot\.dispatch\.replied/i,
+      });
       expect(button).toBeInTheDocument();
       expect(button).toHaveAttribute("aria-expanded", "false");
     });
 
     it("expands body on click and updates aria-expanded", async () => {
       renderPage("/issues/rengotaku/symphony/165");
-      const button = await screen.findByRole("button", { name: /bot\.dispatch\.replied/i });
+      const button = await screen.findByRole("button", {
+        name: /bot\.dispatch\.replied/i,
+      });
       await userEvent.click(button);
       expect(screen.getByText("ok")).toBeInTheDocument();
       expect(button).toHaveAttribute("aria-expanded", "true");
@@ -345,7 +349,9 @@ describe("IssueDetailPage", () => {
 
     it("collapses body back when clicked again", async () => {
       renderPage("/issues/rengotaku/symphony/165");
-      const button = await screen.findByRole("button", { name: /bot\.dispatch\.replied/i });
+      const button = await screen.findByRole("button", {
+        name: /bot\.dispatch\.replied/i,
+      });
       await userEvent.click(button);
       expect(screen.getByText("ok")).toBeInTheDocument();
       await userEvent.click(button);
@@ -372,7 +378,9 @@ describe("IssueDetailPage", () => {
       );
       renderPage("/issues/rengotaku/symphony/165");
       await screen.findByText("status.transition");
-      expect(screen.queryByRole("button", { name: /status\.transition/i })).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /status\.transition/i })
+      ).not.toBeInTheDocument();
     });
   });
 });
