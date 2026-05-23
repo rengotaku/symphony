@@ -199,3 +199,123 @@ func TestStore_CountIssueWorktrees(t *testing.T) {
 		t.Errorf("count = %d; want 3", n3)
 	}
 }
+
+// TestStore_BotSession_UpsertAndList verifies the round-trip for a single
+// bot_sessions row: upsert creates the row, list returns the mapping, and
+// a second upsert with a different session_id updates in-place.
+func TestStore_BotSession_UpsertAndList(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	if err := s.UpsertBotSession(ctx, "o/r#1", "/wt/a", "sess-111"); err != nil {
+		t.Fatalf("UpsertBotSession (insert): %v", err)
+	}
+
+	got, err := s.ListBotSessionsByThread(ctx, "o/r#1")
+	if err != nil {
+		t.Fatalf("ListBotSessionsByThread: %v", err)
+	}
+	if got["/wt/a"] != "sess-111" {
+		t.Errorf("session_id = %q; want sess-111", got["/wt/a"])
+	}
+
+	// Update same worktree with a new session.
+	if err := s.UpsertBotSession(ctx, "o/r#1", "/wt/a", "sess-222"); err != nil {
+		t.Fatalf("UpsertBotSession (update): %v", err)
+	}
+
+	got2, err := s.ListBotSessionsByThread(ctx, "o/r#1")
+	if err != nil {
+		t.Fatalf("ListBotSessionsByThread (after update): %v", err)
+	}
+	if got2["/wt/a"] != "sess-222" {
+		t.Errorf("session_id after update = %q; want sess-222", got2["/wt/a"])
+	}
+	if len(got2) != 1 {
+		t.Errorf("map len = %d; want 1 (upsert must not duplicate)", len(got2))
+	}
+}
+
+// TestStore_BotSession_MultipleWorktrees verifies that a single thread can
+// hold multiple worktree→session_id mappings without cross-contamination.
+func TestStore_BotSession_MultipleWorktrees(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	pairs := [][2]string{
+		{"/wt/a", "sess-aaa"},
+		{"/wt/b", "sess-bbb"},
+		{"/wt/c", "sess-ccc"},
+	}
+	for _, p := range pairs {
+		if err := s.UpsertBotSession(ctx, "o/r#2", p[0], p[1]); err != nil {
+			t.Fatalf("UpsertBotSession(%s): %v", p[0], err)
+		}
+	}
+
+	got, err := s.ListBotSessionsByThread(ctx, "o/r#2")
+	if err != nil {
+		t.Fatalf("ListBotSessionsByThread: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len = %d; want 3", len(got))
+	}
+	for _, p := range pairs {
+		if got[p[0]] != p[1] {
+			t.Errorf("%s → %q; want %q", p[0], got[p[0]], p[1])
+		}
+	}
+}
+
+// TestStore_BotSession_IsolatedByThread confirms that sessions for different
+// threads do not bleed into each other.
+func TestStore_BotSession_IsolatedByThread(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	_ = s.UpsertBotSession(ctx, "o/r#10", "/wt/x", "sess-x")
+	_ = s.UpsertBotSession(ctx, "o/r#11", "/wt/y", "sess-y")
+
+	got10, _ := s.ListBotSessionsByThread(ctx, "o/r#10")
+	got11, _ := s.ListBotSessionsByThread(ctx, "o/r#11")
+
+	if _, ok := got10["/wt/y"]; ok {
+		t.Error("thread o/r#10 must not see session for o/r#11")
+	}
+	if _, ok := got11["/wt/x"]; ok {
+		t.Error("thread o/r#11 must not see session for o/r#10")
+	}
+	if got10["/wt/x"] != "sess-x" {
+		t.Errorf("o/r#10 /wt/x = %q; want sess-x", got10["/wt/x"])
+	}
+	if got11["/wt/y"] != "sess-y" {
+		t.Errorf("o/r#11 /wt/y = %q; want sess-y", got11["/wt/y"])
+	}
+}
+
+// TestStore_BotSession_EmptyThreadKey returns an empty map without error.
+func TestStore_BotSession_EmptyThreadKey(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	got, err := s.ListBotSessionsByThread(ctx, "")
+	if err != nil {
+		t.Fatalf("ListBotSessionsByThread(empty): %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("expected empty map; got %v", got)
+	}
+}
+
+// TestStore_BotSession_Validation rejects empty thread_key or worktree_path.
+func TestStore_BotSession_Validation(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	if err := s.UpsertBotSession(ctx, "", "/wt/a", "sess"); err == nil {
+		t.Error("empty thread_key must error")
+	}
+	if err := s.UpsertBotSession(ctx, "o/r#1", "", "sess"); err == nil {
+		t.Error("empty worktree_path must error")
+	}
+}

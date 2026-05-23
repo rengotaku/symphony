@@ -23,6 +23,7 @@ type issuesStore interface {
 	ItemIDForIssueURL(ctx context.Context, issueURL string) (string, error)
 	ListIssuePRs(ctx context.Context, threadKey string) ([]metrics.IssuePR, error)
 	ListIssueWorktrees(ctx context.Context, threadKey string, activeOnly bool) ([]metrics.IssueWorktreeRow, error)
+	ListBotSessionsByThread(ctx context.Context, threadKey string) (map[string]string, error)
 }
 
 // IssuesAPI wires the `/api/issues*` endpoints (#154 / #165).
@@ -81,6 +82,7 @@ type IssueWorktreeRow struct {
 	Path      string `json:"path"`
 	Branch    string `json:"branch"`
 	Head      string `json:"head"`
+	SessionID string `json:"session_id"`
 	CreatedAt string `json:"created_at"`
 }
 
@@ -291,6 +293,9 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 // `feat/issue-<N>-<hash>` convention. The DB-backed read is authoritative:
 // rows are inserted at worktree create / recreate and soft-deleted at
 // orphan-invalidate.
+//
+// Each row is enriched with the session_id from bot_sessions (#307).
+// Worktrees that pre-date the bot_sessions migration return empty string.
 func (a *IssuesAPI) loadIssueWorktrees(ctx context.Context, threadKey string) ([]IssueWorktreeRow, error) {
 	if a.Store == nil {
 		return []IssueWorktreeRow{}, nil
@@ -299,12 +304,17 @@ func (a *IssuesAPI) loadIssueWorktrees(ctx context.Context, threadKey string) ([
 	if err != nil {
 		return nil, fmt.Errorf("list issue worktrees: %w", err)
 	}
+	sessions, err := a.Store.ListBotSessionsByThread(ctx, threadKey)
+	if err != nil {
+		return nil, fmt.Errorf("list bot sessions: %w", err)
+	}
 	out := make([]IssueWorktreeRow, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, IssueWorktreeRow{
 			Path:      r.Path,
 			Branch:    r.Branch,
 			Head:      r.Head,
+			SessionID: sessions[r.Path],
 			CreatedAt: r.CreatedAt,
 		})
 	}

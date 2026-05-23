@@ -192,6 +192,10 @@ func (s *ThreadStore) ClearSession(ctx context.Context, key ThreadKey) error {
 // dispatch path does not depend on the comment poller having seen the
 // thread first. Cursor columns are left at their existing values (or
 // defaults for a brand-new row).
+//
+// When worktree_path and session_id are both non-empty, also upserts to
+// bot_sessions so the worktree→session mapping is preserved even after
+// bot_threads.session_id is overwritten by a later session.
 func (s *ThreadStore) UpsertSession(ctx context.Context, st ThreadState) error {
 	const q = `
 INSERT INTO bot_threads (thread_key, session_id, worktree_path, status, pr_number, created_at, updated_at)
@@ -210,6 +214,27 @@ ON CONFLICT(thread_key) DO UPDATE SET
 		st.PRNumber,
 	); err != nil {
 		return fmt.Errorf("upsert bot_threads session: %w", err)
+	}
+	if st.WorktreePath != "" && st.SessionID != "" {
+		if err := s.upsertBotSession(ctx, st.ThreadKey.String(), st.WorktreePath, st.SessionID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// upsertBotSession writes or refreshes the worktree→session_id mapping in
+// bot_sessions. Called from UpsertSession whenever a concrete worktree path
+// and session id are both known.
+func (s *ThreadStore) upsertBotSession(ctx context.Context, threadKey, worktreePath, sessionID string) error {
+	const q = `
+INSERT INTO bot_sessions (thread_key, worktree_path, session_id, created_at, updated_at)
+VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key, worktree_path) DO UPDATE SET
+    session_id = excluded.session_id,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q, threadKey, worktreePath, sessionID); err != nil {
+		return fmt.Errorf("upsert bot_sessions: %w", err)
 	}
 	return nil
 }

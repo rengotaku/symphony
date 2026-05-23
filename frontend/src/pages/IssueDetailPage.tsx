@@ -261,6 +261,7 @@ function WorktreesTable({ detail }: { detail: IssueDetail }) {
                 <TableHead>Branch</TableHead>
                 <TableHead>Path</TableHead>
                 <TableHead className="w-24">Head</TableHead>
+                <TableHead>Session ID</TableHead>
                 <TableHead className="w-44">作成日</TableHead>
               </TableRow>
             </TableHeader>
@@ -271,6 +272,9 @@ function WorktreesTable({ detail }: { detail: IssueDetail }) {
                   <TableCell className="break-all font-mono text-xs">{wt.path}</TableCell>
                   <TableCell className="font-mono text-xs">
                     {wt.head ? wt.head.slice(0, 7) : "—"}
+                  </TableCell>
+                  <TableCell className="break-all font-mono text-xs">
+                    {wt.session_id || "—"}
                   </TableCell>
                   <TableCell className="text-xs">
                     <div>{formatAbsoluteTime(wt.created_at)}</div>
