@@ -216,6 +216,20 @@ func formatWarningComment(prURL, message string) string {
 	return fmt.Sprintf("## Symphony 警告\n\n**PR:** %s\n\n%s", prURL, message)
 }
 
+// formatLinkReportComment assembles the report comment body posted after the
+// runner successfully auto-links a PR back to its source issue by appending
+// `Closes #N` to the PR body.
+func formatLinkReportComment(prURL string, issueNumber int) string {
+	return fmt.Sprintf(
+		"## Symphony 自動リンク\n\n"+
+			"**PR:** %s\n\n"+
+			"`closingIssuesReferences` が空だったため、本 Issue `#%d` を closing issue として自動でリンクしました。"+
+			"PR がマージされると本 Issue も自動 close されます。\n\n"+
+			"（PR body 末尾に `Closes #%d` を追記しました）",
+		prURL, issueNumber, issueNumber,
+	)
+}
+
 // bearerTransport injects the Authorization: bearer header.
 type bearerTransport struct {
 	token string

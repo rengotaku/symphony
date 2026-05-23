@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -840,6 +841,82 @@ func prClosesIssue(ctx context.Context, prURL string) bool {
 		return true // fail-open
 	}
 	return len(pr.ClosingIssuesReferences) > 0
+}
+
+// linkPRToIssue appends `Closes #<issueNumber>` to the PR body via `gh pr edit`
+// so GitHub registers the development link. Returns the issue number that was
+// linked, or an error if the bot lacks edit permission or the gh call fails.
+//
+// Idempotent: if the PR body already contains `Closes #<issueNumber>`
+// (case-insensitive, allowing `closes`/`fixes`/`resolves`), it is treated as a
+// no-op and the issue number is returned without invoking `gh pr edit`.
+func linkPRToIssue(ctx context.Context, prURL string, issueNumber int) (int, error) {
+	body, err := fetchPRBody(ctx, prURL)
+	if err != nil {
+		return 0, fmt.Errorf("fetch PR body: %w", err)
+	}
+	if prBodyClosesIssue(body, issueNumber) {
+		return issueNumber, nil
+	}
+	newBody := appendClosesLine(body, issueNumber)
+	if err := editPRBody(ctx, prURL, newBody); err != nil {
+		return 0, fmt.Errorf("edit PR body: %w", err)
+	}
+	return issueNumber, nil
+}
+
+// fetchPRBody returns the current PR body via `gh pr view --json body`.
+func fetchPRBody(ctx context.Context, prURL string) (string, error) {
+	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "body").Output()
+	if err != nil {
+		return "", err
+	}
+	var pr struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(out, &pr); err != nil {
+		return "", err
+	}
+	return pr.Body, nil
+}
+
+// editPRBody updates the PR body via `gh pr edit <url> --body <new>`.
+func editPRBody(ctx context.Context, prURL, body string) error {
+	cmd := exec.CommandContext(ctx, "gh", "pr", "edit", prURL, "--body", body)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// closesRefPattern matches GitHub's recognized closing-issue keywords followed
+// by `#<n>`. Keywords: close[s|d], fix[es|ed], resolve[s|d]. Case-insensitive.
+var closesRefPattern = regexp.MustCompile(`(?i)\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]?|ing)?|resolv(?:e[sd]?|ing))\s+#(\d+)`)
+
+// prBodyClosesIssue reports whether body already contains a closing reference
+// for the given issue number (e.g. `Closes #42`).
+func prBodyClosesIssue(body string, issueNumber int) bool {
+	for _, m := range closesRefPattern.FindAllStringSubmatch(body, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		n, err := strconv.Atoi(m[1])
+		if err == nil && n == issueNumber {
+			return true
+		}
+	}
+	return false
+}
+
+// appendClosesLine returns body with `\n\nCloses #<issueNumber>` appended,
+// trimming only trailing whitespace so the existing body is preserved verbatim.
+func appendClosesLine(body string, issueNumber int) string {
+	trimmed := strings.TrimRight(body, " \t\r\n")
+	suffix := fmt.Sprintf("Closes #%d", issueNumber)
+	if trimmed == "" {
+		return suffix
+	}
+	return trimmed + "\n\nCloses #" + strconv.Itoa(issueNumber)
 }
 
 func currentBranch(ctx context.Context, worktreePath string) (string, error) {

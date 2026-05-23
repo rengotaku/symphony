@@ -538,11 +538,19 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	r.recordIssuePR(ctx, item, prURL)
 
 	// 8. Check that the PR has a closing issue reference (Closes #N).
-	// If missing, post a warning comment on the issue so the operator can fix it manually.
-	// This is non-fatal: the run still succeeds.
+	// If missing, append `Closes #<item.Number>` to the PR body so GitHub auto-closes
+	// the issue on merge, then post a report comment. If the auto-link fails
+	// (e.g. permission denied), fall back to the legacy manual-hint warning.
+	// This step is non-fatal: the run still succeeds either way.
 	if !prClosesIssue(ctx, prURL) {
-		r.postWarningComment(ctx, item, prURL,
-			"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。")
+		if linkedN, linkErr := linkPRToIssue(ctx, prURL, item.Number); linkErr == nil {
+			r.postLinkReportComment(ctx, item, prURL, linkedN)
+		} else {
+			slog.WarnContext(ctx, "runner: auto-link failed, posting manual hint",
+				"pr", prURL, "issue", item.Number, "error", linkErr)
+			r.postWarningComment(ctx, item, prURL,
+				"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。")
+		}
 	}
 
 	r.recordRun(ctx, item, taskType, res, attempt, startedAt, finishedAt, prURL, worktreePath, nil)
@@ -760,5 +768,15 @@ func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prU
 	body := formatWarningComment(prURL, message)
 	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post warning comment failed", "error", err)
+	}
+}
+
+// postLinkReportComment posts a non-fatal report on the issue confirming that
+// the runner auto-linked the PR back to this issue via `Closes #N`.
+func (r *Runner) postLinkReportComment(ctx context.Context, item projects.Item, prURL string, issueNumber int) {
+	owner, repo := splitNameWithOwner(item.NameWithOwner)
+	body := formatLinkReportComment(prURL, issueNumber)
+	if err := newIssueCommenter(r.cfg.GHClassicToken).postComment(ctx, owner, repo, item.Number, body); err != nil {
+		slog.WarnContext(ctx, "post auto-link report comment failed", "error", err)
 	}
 }
