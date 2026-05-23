@@ -1,0 +1,201 @@
+package metrics
+
+import (
+	"context"
+	"testing"
+)
+
+// TestStore_IssuePR_InsertAndList covers the round-trip for a single
+// PR link: insert is idempotent (INSERT OR IGNORE), the list call
+// returns the row, and an empty thread_key yields an empty slice.
+func TestStore_IssuePR_InsertAndList(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	if err := s.RecordIssuePR(ctx, "o/r#1", 42, "https://github.com/o/r/pull/42"); err != nil {
+		t.Fatalf("RecordIssuePR: %v", err)
+	}
+	// Idempotent: second insert must not error and must not duplicate.
+	if err := s.RecordIssuePR(ctx, "o/r#1", 42, "https://github.com/o/r/pull/42-newer"); err != nil {
+		t.Fatalf("RecordIssuePR (re-record): %v", err)
+	}
+
+	got, err := s.ListIssuePRs(ctx, "o/r#1")
+	if err != nil {
+		t.Fatalf("ListIssuePRs: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len=%d; want 1 (INSERT OR IGNORE must dedupe)", len(got))
+	}
+	if got[0].PRNumber != 42 {
+		t.Errorf("pr_number = %d; want 42", got[0].PRNumber)
+	}
+	if got[0].PRURL != "https://github.com/o/r/pull/42" {
+		t.Errorf("pr_url = %q; want original (IGNORE preserves first write)", got[0].PRURL)
+	}
+
+	empty, err := s.ListIssuePRs(ctx, "")
+	if err != nil {
+		t.Fatalf("ListIssuePRs(empty): %v", err)
+	}
+	if empty == nil {
+		t.Error("ListIssuePRs(empty) returned nil; want empty slice")
+	}
+}
+
+// TestStore_IssuePR_MultiplePRs verifies one issue can hold N PRs.
+// Ordering is newest-first by pr_number.
+func TestStore_IssuePR_MultiplePRs(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	for _, pr := range []int{10, 20, 15} {
+		if err := s.RecordIssuePR(ctx, "o/r#5", pr, "irrelevant"); err != nil {
+			t.Fatalf("RecordIssuePR(%d): %v", pr, err)
+		}
+	}
+	got, err := s.ListIssuePRs(ctx, "o/r#5")
+	if err != nil {
+		t.Fatalf("ListIssuePRs: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len=%d; want 3", len(got))
+	}
+	wantOrder := []int{20, 15, 10}
+	for i, w := range wantOrder {
+		if got[i].PRNumber != w {
+			t.Errorf("got[%d].pr_number = %d; want %d (desc by pr_number)", i, got[i].PRNumber, w)
+		}
+	}
+}
+
+// TestStore_IssuePR_Validation rejects empty thread_key and non-positive pr_number.
+func TestStore_IssuePR_Validation(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	if err := s.RecordIssuePR(ctx, "", 1, "u"); err == nil {
+		t.Error("empty thread_key must error")
+	}
+	if err := s.RecordIssuePR(ctx, "o/r#1", 0, "u"); err == nil {
+		t.Error("pr_number=0 must error")
+	}
+	if err := s.RecordIssuePR(ctx, "o/r#1", -1, "u"); err == nil {
+		t.Error("pr_number<0 must error")
+	}
+}
+
+// TestStore_IssueWorktree_RoundTrip records a worktree, lists it, marks
+// it removed, and confirms activeOnly filtering.
+func TestStore_IssueWorktree_RoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	if err := s.RecordIssueWorktree(ctx, "o/r#7",
+		"/wt/o/r--feat-issue-7-abc",
+		"feat/issue-7-abc",
+		"deadbeef",
+	); err != nil {
+		t.Fatalf("RecordIssueWorktree: %v", err)
+	}
+
+	active, err := s.ListIssueWorktrees(ctx, "o/r#7", true)
+	if err != nil {
+		t.Fatalf("ListIssueWorktrees(active): %v", err)
+	}
+	if len(active) != 1 {
+		t.Fatalf("active len=%d; want 1", len(active))
+	}
+	if active[0].Branch != "feat/issue-7-abc" {
+		t.Errorf("branch = %q; want feat/issue-7-abc", active[0].Branch)
+	}
+	if active[0].RemovedAt != "" {
+		t.Errorf("removed_at = %q; want empty on fresh insert", active[0].RemovedAt)
+	}
+
+	// Soft-delete.
+	if err := s.MarkIssueWorktreeRemoved(ctx, "o/r#7", "/wt/o/r--feat-issue-7-abc"); err != nil {
+		t.Fatalf("MarkIssueWorktreeRemoved: %v", err)
+	}
+
+	active2, err := s.ListIssueWorktrees(ctx, "o/r#7", true)
+	if err != nil {
+		t.Fatalf("ListIssueWorktrees(active2): %v", err)
+	}
+	if len(active2) != 0 {
+		t.Errorf("after soft-delete activeOnly len=%d; want 0", len(active2))
+	}
+
+	all, err := s.ListIssueWorktrees(ctx, "o/r#7", false)
+	if err != nil {
+		t.Fatalf("ListIssueWorktrees(all): %v", err)
+	}
+	if len(all) != 1 {
+		t.Fatalf("all len=%d; want 1", len(all))
+	}
+	if all[0].RemovedAt == "" {
+		t.Error("removed_at is still empty after MarkIssueWorktreeRemoved")
+	}
+}
+
+// TestStore_IssueWorktree_MultipleWorktrees ensures a single thread can
+// hold N rows (one per path) and INSERT OR IGNORE dedupes by (thread, path).
+func TestStore_IssueWorktree_MultipleWorktrees(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	paths := []string{"/wt/a", "/wt/b", "/wt/c"}
+	for _, p := range paths {
+		if err := s.RecordIssueWorktree(ctx, "o/r#3", p, "feat/issue-3-x", ""); err != nil {
+			t.Fatalf("RecordIssueWorktree(%s): %v", p, err)
+		}
+	}
+	// Re-record one of the paths — must not duplicate.
+	if err := s.RecordIssueWorktree(ctx, "o/r#3", "/wt/b", "feat/issue-3-x", ""); err != nil {
+		t.Fatalf("RecordIssueWorktree(dup): %v", err)
+	}
+
+	got, err := s.ListIssueWorktrees(ctx, "o/r#3", true)
+	if err != nil {
+		t.Fatalf("ListIssueWorktrees: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len=%d; want 3", len(got))
+	}
+}
+
+// TestStore_IssueWorktree_MarkRemoved_NoRow is a no-op when no row
+// matches — protects against duplicate `worktree.invalidated` events
+// that race after a manual rm.
+func TestStore_IssueWorktree_MarkRemoved_NoRow(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+	if err := s.MarkIssueWorktreeRemoved(ctx, "o/r#9", "/wt/missing"); err != nil {
+		t.Errorf("MarkIssueWorktreeRemoved on missing row must not error; got %v", err)
+	}
+}
+
+// TestStore_CountIssueWorktrees feeds the backfill no-op guard (#274 D).
+func TestStore_CountIssueWorktrees(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	n0, err := s.CountIssueWorktrees(ctx)
+	if err != nil {
+		t.Fatalf("CountIssueWorktrees (empty): %v", err)
+	}
+	if n0 != 0 {
+		t.Errorf("count on empty DB = %d; want 0", n0)
+	}
+
+	_ = s.RecordIssueWorktree(ctx, "o/r#1", "/wt/a", "b", "")
+	_ = s.RecordIssueWorktree(ctx, "o/r#1", "/wt/b", "b", "")
+	_ = s.RecordIssueWorktree(ctx, "o/r#2", "/wt/c", "b", "")
+	n3, err := s.CountIssueWorktrees(ctx)
+	if err != nil {
+		t.Fatalf("CountIssueWorktrees (seeded): %v", err)
+	}
+	if n3 != 3 {
+		t.Errorf("count = %d; want 3", n3)
+	}
+}

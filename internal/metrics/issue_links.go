@@ -1,0 +1,150 @@
+package metrics
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+)
+
+// IssuePR is one row of `bot_issue_prs` — a single PR attached to an
+// issue thread. Multiple PRs may share the same thread_key when a run
+// is retried after a previous PR is closed without being merged (#274).
+type IssuePR struct {
+	ThreadKey string
+	PRNumber  int
+	PRURL     string
+	CreatedAt string
+}
+
+// IssueWorktreeRow is one row of `bot_issue_worktrees` — a single
+// worktree directory associated with an issue thread. RemovedAt is
+// empty for live worktrees; the row is soft-deleted (RemovedAt set to
+// the invalidation time) when WorktreeManager fires
+// `worktree.invalidated` so the timeline remains queryable.
+type IssueWorktreeRow struct {
+	ThreadKey string
+	Path      string
+	Branch    string
+	Head      string
+	CreatedAt string
+	RemovedAt string
+}
+
+// RecordIssuePR upserts one (thread_key, pr_number) link. Calling this
+// twice with the same pair is a no-op — `INSERT OR IGNORE` keeps the
+// original created_at so the timeline order is preserved across runner
+// retries that observe the same PR.
+func (s *Store) RecordIssuePR(ctx context.Context, threadKey string, prNumber int, prURL string) error {
+	if threadKey == "" || prNumber <= 0 {
+		return fmt.Errorf("bot_issue_prs: thread_key and pr_number are required")
+	}
+	const q = `INSERT OR IGNORE INTO bot_issue_prs (thread_key, pr_number, pr_url) VALUES (?, ?, ?)`
+	if _, err := s.db.ExecContext(ctx, q, threadKey, prNumber, prURL); err != nil {
+		return fmt.Errorf("insert bot_issue_prs: %w", err)
+	}
+	return nil
+}
+
+// ListIssuePRs returns every PR linked to the thread, newest first.
+// Empty slice (not nil) when none exist so JSON encoders emit `[]`.
+func (s *Store) ListIssuePRs(ctx context.Context, threadKey string) ([]IssuePR, error) {
+	out := []IssuePR{}
+	if threadKey == "" {
+		return out, nil
+	}
+	const q = `SELECT thread_key, pr_number, pr_url, created_at
+	           FROM bot_issue_prs
+	           WHERE thread_key = ?
+	           ORDER BY pr_number DESC`
+	rows, err := s.db.QueryContext(ctx, q, threadKey)
+	if err != nil {
+		return nil, fmt.Errorf("query bot_issue_prs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var p IssuePR
+		if scanErr := rows.Scan(&p.ThreadKey, &p.PRNumber, &p.PRURL, &p.CreatedAt); scanErr != nil {
+			return nil, fmt.Errorf("scan bot_issue_prs: %w", scanErr)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// RecordIssueWorktree inserts one (thread_key, path) link. Re-running
+// with the same path is a no-op (INSERT OR IGNORE); to refresh a
+// previously-removed row, callers should re-record explicitly via
+// ReopenIssueWorktree.
+func (s *Store) RecordIssueWorktree(ctx context.Context, threadKey, path, branch, head string) error {
+	if threadKey == "" || path == "" {
+		return fmt.Errorf("bot_issue_worktrees: thread_key and path are required")
+	}
+	const q = `INSERT OR IGNORE INTO bot_issue_worktrees (thread_key, path, branch, head)
+	           VALUES (?, ?, ?, ?)`
+	if _, err := s.db.ExecContext(ctx, q, threadKey, path, branch, head); err != nil {
+		return fmt.Errorf("insert bot_issue_worktrees: %w", err)
+	}
+	return nil
+}
+
+// MarkIssueWorktreeRemoved soft-deletes a worktree row by stamping
+// `removed_at`. Missing rows are silently ignored so a stale event
+// firing after a manual rm cannot 500.
+func (s *Store) MarkIssueWorktreeRemoved(ctx context.Context, threadKey, path string) error {
+	if threadKey == "" || path == "" {
+		return nil
+	}
+	const q = `UPDATE bot_issue_worktrees
+	           SET removed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+	           WHERE thread_key = ? AND path = ? AND removed_at = ''`
+	if _, err := s.db.ExecContext(ctx, q, threadKey, path); err != nil {
+		return fmt.Errorf("update bot_issue_worktrees: %w", err)
+	}
+	return nil
+}
+
+// ListIssueWorktrees returns every worktree currently linked to the
+// thread. `activeOnly` filters out soft-deleted rows; pass false to
+// include historical entries (e.g. for the timeline view).
+func (s *Store) ListIssueWorktrees(ctx context.Context, threadKey string, activeOnly bool) ([]IssueWorktreeRow, error) {
+	out := []IssueWorktreeRow{}
+	if threadKey == "" {
+		return out, nil
+	}
+	q := `SELECT thread_key, path, branch, head, created_at, removed_at
+	      FROM bot_issue_worktrees
+	      WHERE thread_key = ?`
+	if activeOnly {
+		q += ` AND removed_at = ''`
+	}
+	q += ` ORDER BY created_at DESC, path ASC`
+	rows, err := s.db.QueryContext(ctx, q, threadKey)
+	if err != nil {
+		return nil, fmt.Errorf("query bot_issue_worktrees: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var w IssueWorktreeRow
+		if scanErr := rows.Scan(&w.ThreadKey, &w.Path, &w.Branch, &w.Head, &w.CreatedAt, &w.RemovedAt); scanErr != nil {
+			return nil, fmt.Errorf("scan bot_issue_worktrees: %w", scanErr)
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// CountIssueWorktrees returns the number of bot_issue_worktrees rows
+// for the active worktrees seen across all threads. Used by the
+// daemon-startup backfill (#274) so it can no-op when seeded data
+// already exists.
+func (s *Store) CountIssueWorktrees(ctx context.Context) (int, error) {
+	const q = `SELECT COUNT(*) FROM bot_issue_worktrees`
+	var n int
+	if err := s.db.QueryRowContext(ctx, q).Scan(&n); err != nil {
+		if err == sql.ErrNoRows {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("count bot_issue_worktrees: %w", err)
+	}
+	return n, nil
+}

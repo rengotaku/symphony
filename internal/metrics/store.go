@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 5
+const BinarySchemaVersion = 6
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -140,6 +140,26 @@ CREATE TABLE IF NOT EXISTS sys_events (
 CREATE INDEX IF NOT EXISTS idx_sys_events_ts ON sys_events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_sys_events_target ON sys_events(target_repo, target_number, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_sys_events_op ON sys_events(op, ts DESC);
+
+CREATE TABLE IF NOT EXISTS bot_issue_prs (
+    thread_key TEXT NOT NULL,
+    pr_number  INTEGER NOT NULL,
+    pr_url     TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (thread_key, pr_number)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_issue_prs_thread ON bot_issue_prs(thread_key);
+
+CREATE TABLE IF NOT EXISTS bot_issue_worktrees (
+    thread_key TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    branch     TEXT NOT NULL DEFAULT '',
+    head       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    removed_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (thread_key, path)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_issue_worktrees_thread ON bot_issue_worktrees(thread_key);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column

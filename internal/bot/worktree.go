@@ -43,13 +43,26 @@ type WorktreeStore interface {
 	UpsertSession(ctx context.Context, st ThreadState) error
 }
 
+// IssueLinkRecorder persists issue↔worktree links so the Issues detail
+// page can render an accurate per-issue worktree list without filename
+// scanning (#274). Wired via WithIssueLinkRecorder; nil disables
+// persistence and the manager keeps its previous slog-only behaviour.
+type IssueLinkRecorder interface {
+	RecordIssueWorktree(ctx context.Context, threadKey, path, branch, head string) error
+	MarkIssueWorktreeRemoved(ctx context.Context, threadKey, path string) error
+}
+
 // WorktreeRecreator recreates an In Review worktree from the remote when the
 // local directory has been externally deleted. Invoked by GetOrCreate only
 // when findExistingWorktree returns zero matches for StatusInReview. The
 // implementation fetches the remote branch and runs `git worktree add`.
 // Returning an error causes GetOrCreate to surface a combined message so
 // operators can distinguish a missing-branch failure from other errors.
-type WorktreeRecreator func(ctx context.Context, repo string, issueNumber int, opts worktree.AddOptions) (worktreePath string, err error)
+//
+// The branch name is returned alongside the path so the manager can persist
+// the issue↔worktree link with branch metadata (#274) without re-running
+// `git rev-parse` on the freshly created tree.
+type WorktreeRecreator func(ctx context.Context, repo string, issueNumber int, opts worktree.AddOptions) (worktreePath, branch string, err error)
 
 // WorktreeAdder creates a new worktree for the given issue and returns the
 // worktree's absolute path and the branch name allocated by the worktree
@@ -110,6 +123,10 @@ type WorktreeManager struct {
 
 	// sysev records worktree lifecycle events to sys_events. nil is a no-op.
 	sysev *sysevent.Recorder
+
+	// issueLinks persists issue↔worktree links so the SPA can list per-issue
+	// worktrees without filename scanning (#274). nil disables recording.
+	issueLinks IssueLinkRecorder
 }
 
 // NewWorktreeManager builds a manager rooted at workspaceDir. Callers pass
@@ -203,6 +220,13 @@ func (m *WorktreeManager) WithSysEventRecorder(r *sysevent.Recorder) *WorktreeMa
 	return m
 }
 
+// WithIssueLinkRecorder wires the per-issue worktree link recorder
+// (#274). nil keeps the manager's slog-only behaviour.
+func (m *WorktreeManager) WithIssueLinkRecorder(r IssueLinkRecorder) *WorktreeManager {
+	m.issueLinks = r
+	return m
+}
+
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
 // Under #89's unification, Backlog, First thing, Discussion, and In Review
@@ -282,6 +306,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			WithEventActor("system"),
 			WithEventBody(clearedPath),
 		)
+		m.markIssueWorktreeRemoved(ctx, key, clearedPath)
 		m.maybePostOrphanComment(ctx, key, clearedPath)
 	} else {
 		slog.DebugContext(ctx, "worktree state",
@@ -322,7 +347,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		addTarget := int64(key.Number)
 		sysevAddEnd := m.sysev.Start(ctx, "worktree.AddIssueWorktree", sysevent.ScopeIssue,
 			key.NameWithOwner, &addTarget, nil)
-		p, _, addErr := m.addWorktree(ctx, worktree.AddOptions{
+		p, addedBranch, addErr := m.addWorktree(ctx, worktree.AddOptions{
 			IssueURL:     issueURL,
 			WorkspaceDir: m.workspaceDir,
 			Token:        token,
@@ -332,6 +357,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			return "", fmt.Errorf("worktree create: %w", addErr)
 		}
 		path = p
+		m.recordIssueWorktreeLink(ctx, key, path, addedBranch)
 	case config.StatusInReview:
 		p, findErr := m.findExistingWorktree(repo, key.Number)
 		if findErr != nil {
@@ -339,7 +365,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			// the remote branch (feat/issue-N-hash naming convention). If
 			// recreation also fails, report both errors so operators can
 			// distinguish "no remote branch" from other failures.
-			recreated, recreateErr := m.recreateWorktree(ctx, repo, key.Number, worktree.AddOptions{
+			recreated, recreatedBranch, recreateErr := m.recreateWorktree(ctx, repo, key.Number, worktree.AddOptions{
 				WorkspaceDir: m.workspaceDir,
 				Token:        token,
 			})
@@ -347,6 +373,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 				return "", fmt.Errorf("worktree find: %w; worktree recreate: %v", findErr, recreateErr)
 			}
 			p = recreated
+			m.recordIssueWorktreeLink(ctx, key, p, recreatedBranch)
 		}
 		path = p
 	default:
@@ -448,9 +475,8 @@ func defaultEnsureMain(ctx context.Context, owner, repo string, opts worktree.Ad
 }
 
 // defaultWorktreeRecreate delegates to internal/worktree.RecreateIssueWorktree.
-func defaultWorktreeRecreate(ctx context.Context, repo string, issueNumber int, opts worktree.AddOptions) (string, error) {
-	path, _, err := worktree.RecreateIssueWorktree(ctx, repo, issueNumber, opts)
-	return path, err
+func defaultWorktreeRecreate(ctx context.Context, repo string, issueNumber int, opts worktree.AddOptions) (worktreePath, branch string, err error) {
+	return worktree.RecreateIssueWorktree(ctx, repo, issueNumber, opts)
 }
 
 // maybePostOrphanComment best-effort posts a one-line warning to the
@@ -555,6 +581,46 @@ func isValidWorktree(path string) bool {
 func ClaudeProjectsDir(home, worktreePath string) string {
 	encoded := strings.ReplaceAll(strings.ReplaceAll(worktreePath, "/", "-"), ".", "-")
 	return filepath.Join(home, ".claude", "projects", encoded)
+}
+
+// recordIssueWorktreeLink best-effort persists a freshly created or
+// recreated worktree to bot_issue_worktrees so the Issues detail page can
+// list it (#274). A nil issueLinks is treated as "persistence disabled" —
+// the manager still works without the recorder so unit tests don't need
+// to wire one. Insertion failures are logged at WARN but do not block the
+// caller because the worktree itself is already on disk and the row can
+// be repaired by the startup backfill.
+func (m *WorktreeManager) recordIssueWorktreeLink(ctx context.Context, key ThreadKey, path, branch string) {
+	if m.issueLinks == nil || path == "" {
+		return
+	}
+	if err := m.issueLinks.RecordIssueWorktree(ctx, key.String(), path, branch, ""); err != nil {
+		slog.WarnContext(ctx, "record issue-worktree link failed",
+			"thread", key.String(),
+			"event", "issue_worktree.record_failed",
+			"path", path,
+			"err", err,
+		)
+	}
+}
+
+// markIssueWorktreeRemoved best-effort flips removed_at on the row matching
+// (thread_key, path) when an orphan worktree is invalidated. A nil
+// issueLinks or a missing row is a no-op (MarkIssueWorktreeRemoved itself
+// is idempotent), so duplicate invalidations and pre-#274 worktrees do not
+// surface errors.
+func (m *WorktreeManager) markIssueWorktreeRemoved(ctx context.Context, key ThreadKey, path string) {
+	if m.issueLinks == nil || path == "" {
+		return
+	}
+	if err := m.issueLinks.MarkIssueWorktreeRemoved(ctx, key.String(), path); err != nil {
+		slog.WarnContext(ctx, "mark issue-worktree removed failed",
+			"thread", key.String(),
+			"event", "issue_worktree.mark_removed_failed",
+			"path", path,
+			"err", err,
+		)
+	}
 }
 
 // EnsureClaudeProjectsDir creates the host-side directory the sandbox will
