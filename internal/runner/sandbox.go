@@ -92,6 +92,15 @@ type WorkSandboxConfig struct {
 	// and a missing file makes bwrap abort with a clear "no such file"
 	// error rather than silently running with no instructions.
 	ClaudeMdPath string
+
+	// ContextDocsDir is the host path of the per-parent-issue context
+	// document directory (~/.symphony/context/<owner>/<repo>/<parent>/).
+	// When non-empty it is ro-bound at the same path inside the sandbox
+	// so claude can read `_index.md` and the per sub-issue files without
+	// re-fetching the GitHub API on every run (#261). Empty skips the
+	// bind, preserving the current inline-injection behavior for callers
+	// that don't yet plumb the directory through.
+	ContextDocsDir string
 }
 
 // BuildBwrapArgs is the exported wrapper around buildBwrapArgs. The bot pool
@@ -327,6 +336,14 @@ func buildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
 	// ContextFile は必須。空文字の場合は runner.go の事前バリデーションで abort 済み
 	args = append(args, "--ro-bind", cfg.ContextFile, cfg.ContextFile)
 
+	// Context docs directory: ~/.symphony/context/<owner>/<repo>/<parent>/ → same path inside sandbox.
+	// ro-bind (not rw) — Claude reads context docs but does not write them
+	// directly during a first_thing / mention run. Updates go through a
+	// separate Claude run with rw access (future work).
+	if cfg.ContextDocsDir != "" {
+		args = append(args, "--ro-bind", cfg.ContextDocsDir, cfg.ContextDocsDir)
+	}
+
 	// Read-only binds from config (DL13: symlinks resolved to real paths)
 	for _, rel := range cfg.RoBinds {
 		hostPath := filepath.Join(cfg.Home, rel)
@@ -492,6 +509,9 @@ type WorkSandboxInputs struct {
 	NoActionFlagPath  string
 	GitAuthorName     string
 	GitAuthorEmail    string
+	// ContextDocsDir is the host path of the per-parent-issue context
+	// docs directory. Empty skips the sandbox mount (#261).
+	ContextDocsDir string
 }
 
 // BuildWorkSandboxConfig assembles a WorkSandboxConfig from caller-side
@@ -520,6 +540,7 @@ func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 		ClaudeMdPath:      filepath.Join(sandboxBaseDir, "CLAUDE.md"),
 		GitAuthorName:     in.GitAuthorName,
 		GitAuthorEmail:    in.GitAuthorEmail,
+		ContextDocsDir:    in.ContextDocsDir,
 	}
 	if in.Cfg != nil {
 		cfg.CacheDirs = in.Cfg.Sandbox.CacheDirs

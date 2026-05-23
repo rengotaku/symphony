@@ -1,0 +1,240 @@
+package contextdoc
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// Issue is the minimal slice of GitHub Issue fields we need to render a
+// context document. Body is left empty (not fetched) for siblings the caller
+// never plans to write — see FetchTree's `withBodies` argument.
+type Issue struct {
+	Owner          string
+	Repo           string
+	Number         int
+	Title          string
+	Body           string
+	State          string // "open" / "closed"
+	ParentIssueURL string // empty when this is a top-level issue
+}
+
+// Tree is the result of walking up to the top-level parent and back down
+// through all sub-issues (depth-first). Children flat-includes every
+// descendant — grandchildren are not nested separately.
+type Tree struct {
+	TopLevel Issue
+	Children []Issue
+}
+
+// HTTPDoer is the small slice of *http.Client used by FetchTree. Tests inject
+// a custom Doer (e.g. one that redirects api.github.com → httptest.Server).
+type HTTPDoer interface {
+	Do(req *http.Request) (*http.Response, error)
+}
+
+// FetchTree resolves the top-level parent of startNumber and returns the
+// flat list of every descendant of that top-level parent. The descendant
+// list excludes the top-level itself.
+//
+// The walk strategy:
+//  1. Fetch startNumber's issue payload.
+//  2. While ParentIssueURL is non-empty, fetch the parent and recurse.
+//     The top-level is the first issue with an empty ParentIssueURL.
+//  3. From the top-level, walk /sub_issues recursively, collecting every
+//     descendant into a flat slice.
+//
+// The walk has a depth cap of 16 to short-circuit pathological self-referential
+// chains rather than infinite-loop. In practice issue trees are 2–3 levels deep.
+func FetchTree(ctx context.Context, doer HTTPDoer, owner, repo string, startNumber int) (*Tree, error) {
+	start, err := fetchIssue(ctx, doer, owner, repo, startNumber)
+	if err != nil {
+		return nil, fmt.Errorf("contextdoc: fetch start #%d: %w", startNumber, err)
+	}
+
+	top, err := resolveTopLevel(ctx, doer, *start)
+	if err != nil {
+		return nil, fmt.Errorf("contextdoc: resolve top-level: %w", err)
+	}
+
+	descendants, err := collectDescendants(ctx, doer, top.Owner, top.Repo, top.Number)
+	if err != nil {
+		return nil, fmt.Errorf("contextdoc: collect descendants: %w", err)
+	}
+
+	return &Tree{TopLevel: *top, Children: descendants}, nil
+}
+
+const maxParentDepth = 16
+
+// resolveTopLevel walks up parent_issue_url until it finds an issue with no
+// parent. Returns an error when the chain exceeds maxParentDepth.
+func resolveTopLevel(ctx context.Context, doer HTTPDoer, start Issue) (*Issue, error) {
+	current := start
+	for depth := 0; depth < maxParentDepth; depth++ {
+		if current.ParentIssueURL == "" {
+			return &current, nil
+		}
+		parentNum, parentOwner, parentRepo, err := ParseGitHubIssueURL(current.ParentIssueURL)
+		if err != nil {
+			return nil, fmt.Errorf("parent URL: %w", err)
+		}
+		parent, fetchErr := fetchIssue(ctx, doer, parentOwner, parentRepo, parentNum)
+		if fetchErr != nil {
+			return nil, fmt.Errorf("fetch parent #%d: %w", parentNum, fetchErr)
+		}
+		current = *parent
+	}
+	return nil, fmt.Errorf("parent chain exceeded depth %d (cycle?)", maxParentDepth)
+}
+
+// collectDescendants flattens every sub-issue descendant of (owner, repo, parent).
+// Both open and closed sub-issues are included — the context document needs all
+// of them so Claude can see open work in progress alongside finished work.
+func collectDescendants(ctx context.Context, doer HTTPDoer, owner, repo string, parent int) ([]Issue, error) {
+	var out []Issue
+	seen := map[int]struct{}{parent: {}} // guard against accidental self-reference
+
+	var walk func(number int, depth int) error
+	walk = func(number int, depth int) error {
+		if depth > maxParentDepth {
+			return fmt.Errorf("descendant tree exceeded depth %d (cycle?)", maxParentDepth)
+		}
+		subs, err := fetchSubIssues(ctx, doer, owner, repo, number)
+		if err != nil {
+			return err
+		}
+		for _, s := range subs {
+			if _, dup := seen[s.Number]; dup {
+				continue
+			}
+			seen[s.Number] = struct{}{}
+			out = append(out, s)
+			if err := walk(s.Number, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(parent, 0); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// fetchIssue returns one issue's title/body/state/parent_issue_url.
+func fetchIssue(ctx context.Context, doer HTTPDoer, owner, repo string, number int) (*Issue, error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := doer.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("do request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
+		return nil, fmt.Errorf("GitHub API %d for %s/%s#%d: %s",
+			resp.StatusCode, owner, repo, number, body)
+	}
+
+	var p struct {
+		Number         int    `json:"number"`
+		Title          string `json:"title"`
+		Body           string `json:"body"`
+		State          string `json:"state"`
+		ParentIssueURL string `json:"parent_issue_url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	return &Issue{
+		Owner:          owner,
+		Repo:           repo,
+		Number:         p.Number,
+		Title:          p.Title,
+		Body:           p.Body,
+		State:          p.State,
+		ParentIssueURL: p.ParentIssueURL,
+	}, nil
+}
+
+// fetchSubIssues lists direct sub-issues (both open and closed) of (owner,
+// repo, parent). A 404 response is treated as "no sub-issues" rather than an
+// error, since the GitHub sub-issues feature returns 404 for issues that do
+// not use it.
+func fetchSubIssues(ctx context.Context, doer HTTPDoer, owner, repo string, parent int) ([]Issue, error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d/sub_issues?per_page=100",
+		owner, repo, parent)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("build sub_issues request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := doer.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("do sub_issues request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
+		return nil, fmt.Errorf("GitHub API sub_issues %d for %s/%s#%d: %s",
+			resp.StatusCode, owner, repo, parent, body)
+	}
+
+	var raw []struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+		State  string `json:"state"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, fmt.Errorf("decode sub_issues: %w", err)
+	}
+
+	out := make([]Issue, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, Issue{
+			Owner:  owner,
+			Repo:   repo,
+			Number: r.Number,
+			Title:  r.Title,
+			Body:   r.Body,
+			State:  r.State,
+		})
+	}
+	return out, nil
+}
+
+// ParseGitHubIssueURL extracts (number, owner, repo) from a GitHub issue URL
+// such as "https://github.com/owner/repo/issues/42". Exported so callers
+// that already have a URL string can reuse the same parser.
+func ParseGitHubIssueURL(u string) (number int, owner, repo string, err error) {
+	s := strings.TrimPrefix(u, "https://github.com/")
+	s = strings.TrimPrefix(s, "http://github.com/")
+	parts := strings.Split(s, "/")
+	if len(parts) < 4 || parts[2] != "issues" {
+		return 0, "", "", fmt.Errorf("invalid GitHub issue URL: %q", u)
+	}
+	n, parseErr := strconv.Atoi(parts[3])
+	if parseErr != nil {
+		return 0, "", "", fmt.Errorf("issue number in URL %q: %w", u, parseErr)
+	}
+	return n, parts[0], parts[1], nil
+}

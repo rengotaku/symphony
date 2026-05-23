@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"symphony/internal/config"
+	"symphony/internal/contextdoc"
 	"symphony/internal/metrics"
 	"symphony/internal/runner"
 )
@@ -228,16 +229,52 @@ func (r *FirstThingRunner) Dispatch(ctx context.Context, item Item) error {
 		}
 	}
 
+	// #261: ensure the per-top-level-parent context document directory
+	// exists on disk so the sandbox ro-bind in runVerification has
+	// something to mount. Failures here are non-fatal — the first_thing
+	// run still proceeds with inline-injected bodies.
+	if syncRes, syncErr := r.syncContextDocs(ctx, owner, repo, item.Thread.Number, issuePayload); syncErr != nil {
+		slog.WarnContext(ctx, "first thing: context docs sync failed, continuing without context dir",
+			"item", item.ProjectItemID, "error", syncErr)
+	} else if syncRes != nil {
+		input.ContextDocsDir = syncRes.Dir
+		input.TopLevelParentIssueNumber = syncRes.TopLevel.Number
+		if syncRes.WroteIndex {
+			slog.InfoContext(ctx, "first thing: context docs generated",
+				"item", item.ProjectItemID,
+				"top_parent", syncRes.TopLevel.Number,
+				"sub_count", len(syncRes.WroteSubIssue),
+				"event", "bot.first_thing.context_docs.write")
+		}
+	}
+
 	slog.DebugContext(ctx, "first thing: running verification",
 		"item", item.ProjectItemID,
 		"thread", item.Thread.String(),
 		"event", "bot.first_thing.start",
 		"has_parent", input.ParentIssue != nil,
 		"done_siblings", len(input.DoneSiblings),
+		"context_docs_dir", input.ContextDocsDir,
 	)
 	r.events.Record(ctx, item.Thread, "bot.first_thing.start", WithEventActor("bot"))
 
 	return r.runVerification(ctx, item, input)
+}
+
+// syncContextDocs resolves the top-level parent of the dispatched item and
+// materializes the per-parent-issue context directory under
+// ~/.symphony/context/<owner>/<repo>/<parent>/ when it does not already
+// exist. Returns nil when the GitHub fetch fails or no top-level parent
+// can be resolved — the caller treats nil as "no context dir available"
+// and skips the sandbox ro-bind.
+func (r *FirstThingRunner) syncContextDocs(ctx context.Context, owner, repo string, issueNumber int, fetched *ghIssuePayload) (*contextdoc.SyncResult, error) {
+	// Reuse the data we already have from fetchIssue when possible: if the
+	// payload already shows ParentIssueURL we can skip an extra issue fetch
+	// inside FetchTree (it would re-fetch the same issue immediately). The
+	// generic flow still works because FetchTree starts by fetching
+	// startNumber — but giving it our own number is fine.
+	_ = fetched // signature kept for symmetry; the actual walk uses the GH API
+	return contextdoc.SyncFromGitHub(ctx, r.hc, r.home, owner, repo, issueNumber, false)
 }
 
 // runVerification executes Claude and posts the verification result.
@@ -319,6 +356,7 @@ func (r *FirstThingRunner) runVerification(ctx context.Context, item Item, input
 		Timeout:           DefaultBotTimeout,
 		InstallationToken: installToken,
 		ModelAlias:        firstThingModelAlias,
+		ContextDocsDir:    input.ContextDocsDir,
 	})
 	finishedAt := time.Now()
 

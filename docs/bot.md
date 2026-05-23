@@ -706,6 +706,15 @@ assignments are never surfaced in GitHub.
 The `HasFirstThingRun` query on the metrics store uses `issue_kind =
 'first_thing'` so it is fully isolated from the bot turn-quota counters.
 
+### Context docs (#261)
+
+Before each `first_thing` dispatch the runner ensures that
+`~/.symphony/context/<owner>/<repo>/<top-level-parent>/` exists with an
+`_index.md` (parent summary) and one `<number>.md` per descendant. The
+directory is `--ro-bind` mounted into the sandbox and the prompt points
+Claude at it. See [`docs/context-docs.md`](./context-docs.md) for the
+folder layout, section schemas, and update policy.
+
 ## GitHub reactions 凡例 (#250)
 
 The bot communicates state changes through GitHub reaction emojis. Each

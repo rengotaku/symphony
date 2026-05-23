@@ -115,6 +115,12 @@ type BotRunOptions struct {
 	// comment URL so In Progress runs have access to the task breakdown
 	// without having to search for it.
 	AppendSystemPrompt string
+
+	// ContextDocsDir is the host path of the per-parent-issue context
+	// document directory. Empty skips the sandbox ro-bind, leaving claude
+	// reliant on the inline-injected issue bodies in the prompt.
+	// Plumbed through to WorkSandboxConfig.ContextDocsDir (#261).
+	ContextDocsDir string
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -244,6 +250,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		EventsLogPath:     opts.EventsLogPath,
 		GitAuthorName:     opts.GitAuthorName,
 		GitAuthorEmail:    opts.GitAuthorEmail,
+		ContextDocsDir:    opts.ContextDocsDir,
 	})
 
 	resolvedModel := ResolveModel(opts.Cfg, opts.ModelAlias)
