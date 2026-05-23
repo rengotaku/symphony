@@ -26,9 +26,7 @@ function formatResetIn(resetAt: string): string {
   const diff = new Date(resetAt).getTime() - Date.now();
   if (diff <= 0) return "まもなく";
   const mins = Math.ceil(diff / 60_000);
-  return mins >= 60
-    ? `${Math.floor(mins / 60)}h ${mins % 60}m 後`
-    : `${mins}m 後`;
+  return mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m 後` : `${mins}m 後`;
 }
 
 function RateLimitBar({ row }: { row: RateLimitRow }) {
@@ -65,9 +63,7 @@ function GitHubAPISummaryCard({
   return (
     <div className="rounded-lg border bg-card p-4 space-y-4">
       <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">
-          GitHub API (直近 {summary.window})
-        </h2>
+        <h2 className="text-sm font-semibold">GitHub API (直近 {summary.window})</h2>
         {summary.rate_limit.length === 0 && summary.api_calls.length === 0 && (
           <span className="text-xs text-muted-foreground">
             データなし（daemon 起動後に更新されます）
@@ -166,10 +162,7 @@ export function SystemLogPage() {
       </p>
 
       {summaryQuery.data && (
-        <GitHubAPISummaryCard
-          summary={summaryQuery.data}
-          onOpClick={handleOpClick}
-        />
+        <GitHubAPISummaryCard summary={summaryQuery.data} onOpClick={handleOpClick} />
       )}
 
       {opFilter && (

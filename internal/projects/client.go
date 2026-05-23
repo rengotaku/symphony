@@ -60,7 +60,7 @@ func newClientWithEndpoint(token, endpoint string) *Client {
 // limit headers into sink after each GraphQL response. Pass a nil sink to
 // skip recording (equivalent to NewClient).
 func NewClientWithRateLimitSink(token string, sink RateLimitSink) *Client {
-	var base http.RoundTripper = http.DefaultTransport
+	base := http.DefaultTransport
 	if sink != nil {
 		base = &RateLimitCapturingTransport{Base: http.DefaultTransport, Sink: sink}
 	}

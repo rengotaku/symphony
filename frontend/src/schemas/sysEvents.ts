@@ -48,6 +48,4 @@ export const sysEventsSummaryResponseSchema = z.object({
   api_calls: z.array(apiCallStatRowSchema),
 });
 
-export type SysEventsSummaryResponse = z.infer<
-  typeof sysEventsSummaryResponseSchema
->;
+export type SysEventsSummaryResponse = z.infer<typeof sysEventsSummaryResponseSchema>;

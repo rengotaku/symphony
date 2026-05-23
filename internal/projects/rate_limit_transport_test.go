@@ -39,7 +39,7 @@ func TestRateLimitCapturingTransport_CapturesHeaders(t *testing.T) {
 	transport := &RateLimitCapturingTransport{Base: http.DefaultTransport, Sink: sink}
 	client := &http.Client{Transport: transport}
 
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -78,7 +78,7 @@ func TestRateLimitCapturingTransport_DefaultsResourceToCore(t *testing.T) {
 	transport := &RateLimitCapturingTransport{Base: http.DefaultTransport, Sink: sink}
 	client := &http.Client{Transport: transport}
 
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -103,7 +103,7 @@ func TestRateLimitCapturingTransport_SkipsWhenHeadersMissing(t *testing.T) {
 	transport := &RateLimitCapturingTransport{Base: http.DefaultTransport, Sink: sink}
 	client := &http.Client{Transport: transport}
 
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -128,7 +128,7 @@ func TestRateLimitCapturingTransport_NilSinkIsNoop(t *testing.T) {
 	transport := &RateLimitCapturingTransport{Base: http.DefaultTransport, Sink: nil}
 	client := &http.Client{Transport: transport}
 
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -151,7 +151,7 @@ func TestRateLimitCapturingTransport_PassesThroughResponseUnchanged(t *testing.T
 	transport := &RateLimitCapturingTransport{Base: http.DefaultTransport, Sink: sink}
 	client := &http.Client{Transport: transport}
 
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
