@@ -165,8 +165,3 @@ type errWorktreeResolver struct {
 func (e *errWorktreeResolver) Resolve(_ context.Context, _ Key) (string, error) {
 	return "", e.err
 }
-
-// stubWorktreeErrResolver always returns the configured error. Distinct from
-// errWorktreeResolver to keep the names obviously different (the latter is
-// used above; this is a helper for MaxProcessAge tests).
-type stubWorktreeErrResolver = errWorktreeResolver
