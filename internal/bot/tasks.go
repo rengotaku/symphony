@@ -308,12 +308,6 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 		return r.postError(ctx, item, runErr)
 	}
 
-	if leakErr := AssertNoLeak(res.Reply); leakErr != nil {
-		slog.WarnContext(ctx, "tasks: reply failed leak guard",
-			"item", item.ProjectItemID, "error", leakErr)
-		return r.postError(ctx, item, leakErr)
-	}
-
 	var commentBody string
 	if res.Reply == "" {
 		commentBody = fmt.Sprintf("%s (model: %s)\n\nタスクリストを生成できませんでした。issue 本文を確認のうえ手動で作成してください。",

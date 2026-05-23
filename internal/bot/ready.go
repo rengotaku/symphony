@@ -228,12 +228,6 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 		return r.postError(ctx, item, runErr)
 	}
 
-	if leakErr := AssertNoLeak(res.Reply); leakErr != nil {
-		slog.WarnContext(ctx, "ready flip: reply failed leak guard",
-			"item", item.ProjectItemID, "error", leakErr)
-		return r.postError(ctx, item, leakErr)
-	}
-
 	if res.Reply == "" {
 		slog.InfoContext(ctx, "ready flip: run complete (no reply to post)",
 			"item", item.ProjectItemID, "thread", item.Thread.String())

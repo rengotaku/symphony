@@ -48,34 +48,62 @@ func TestIssueResponseClient_FailsWith4xxBodyInError(t *testing.T) {
 	assert.Contains(t, err.Error(), "Validation failed")
 }
 
-func TestAssertNoLeak_BlocksHostPathsAndSecrets(t *testing.T) {
-	cases := []string{
-		"/home/takuya/.ssh/id_rsa",
-		"check Workspace/symphony for details",
-		"export GITHUB_TOKEN=foo",
-	}
-	for _, c := range cases {
-		require.Error(t, AssertNoLeak(c), "must trip on %q", c)
-	}
-	require.NoError(t, AssertNoLeak("ふつうの返信です"))
+func TestSanitizeLeak_MasksHostHomePath(t *testing.T) {
+	sanitized, hits := SanitizeLeak("see /home/takuya/.symphony/foo for details")
+	assert.Equal(t, "see ~/.symphony/foo for details", sanitized)
+	require.Len(t, hits, 1)
+	assert.Equal(t, "/home/takuya", hits[0])
 }
 
-func TestIssueResponseClient_RefusesToPostLeakyBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
-		t.Fatal("server must not be hit when leak guard tripped")
+func TestSanitizeLeak_MasksTokenAssignment(t *testing.T) {
+	sanitized, hits := SanitizeLeak("export GITHUB_TOKEN=ghp_xxx")
+	assert.Equal(t, "export GITHUB_TOKEN=***", sanitized)
+	require.Len(t, hits, 1)
+	assert.Equal(t, "GITHUB_TOKEN=ghp_xxx", hits[0])
+}
+
+func TestSanitizeLeak_CleanBodyUntouched(t *testing.T) {
+	sanitized, hits := SanitizeLeak("ふつうの返信です")
+	assert.Equal(t, "ふつうの返信です", sanitized)
+	assert.Nil(t, hits)
+}
+
+// TestSanitizeLeak_WorktreePathQuote covers the #276 regression: a bot
+// reply quoting a worktree path used to be blocked outright. It must now
+// pass after the username is masked.
+func TestSanitizeLeak_WorktreePathQuote(t *testing.T) {
+	body := "worktree は /home/takuya/.symphony/symphony/symphony--feat-issue-270 です"
+	sanitized, hits := SanitizeLeak(body)
+	assert.Equal(t, "worktree は ~/.symphony/symphony/symphony--feat-issue-270 です", sanitized)
+	require.Len(t, hits, 1)
+}
+
+// TestIssueResponseClient_SanitizesLeakyBody verifies that the leak guard
+// is now a sanitizer: the request still fires and the posted body is the
+// masked version (#276 — previously the entire reply was dropped).
+func TestIssueResponseClient_SanitizesLeakyBody(t *testing.T) {
+	var capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		capturedBody = string(buf)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":1}`)
 	}))
 	defer srv.Close()
 
 	c := NewIssueResponseClient(srv.Client()).withBaseURL(srv.URL)
-	err := c.Post(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 1}, "see /home/takuya/secrets")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "leak guard")
+	require.NoError(t, c.Post(context.Background(), ThreadKey{NameWithOwner: "owner/repo", Number: 1}, "see /home/takuya/secrets"))
+
+	var got map[string]string
+	require.NoError(t, json.Unmarshal([]byte(capturedBody), &got))
+	assert.Equal(t, "see ~/secrets", got["body"])
 }
 
 func TestFormatFallback_NonEmptyAndNoLeak(t *testing.T) {
 	body := FormatFallback("worktree resolve")
 	assert.NotEmpty(t, strings.TrimSpace(body))
-	require.NoError(t, AssertNoLeak(body))
+	_, hits := SanitizeLeak(body)
+	assert.Empty(t, hits)
 }
 
 func TestFormatFallback_ContainsStage(t *testing.T) {
@@ -95,7 +123,7 @@ func TestFormatFallback_GenericStage_NoWorktreeHint(t *testing.T) {
 	assert.NotContains(t, body, "git worktree add")
 }
 
-func TestAssertNoLeak_TokenNameAlone_Passes(t *testing.T) {
+func TestSanitizeLeak_TokenNameAlone_Passes(t *testing.T) {
 	cases := []string{
 		"GH_TOKEN",
 		"GITHUB_TOKEN の使い方を説明します",
@@ -103,7 +131,9 @@ func TestAssertNoLeak_TokenNameAlone_Passes(t *testing.T) {
 		"you need a GITHUB_TOKEN to authenticate",
 	}
 	for _, c := range cases {
-		require.NoError(t, AssertNoLeak(c), "must pass on token name alone: %q", c)
+		sanitized, hits := SanitizeLeak(c)
+		assert.Equal(t, c, sanitized, "body must be unchanged: %q", c)
+		assert.Empty(t, hits, "no hits expected for token name alone: %q", c)
 	}
 }
 
@@ -413,14 +443,19 @@ func TestIssueResponseClient_PostReviewReply_RejectsZeroID(t *testing.T) {
 	assert.Contains(t, err.Error(), "in_reply_to id required")
 }
 
-func TestAssertNoLeak_TokenWithValue_Blocks(t *testing.T) {
-	cases := []string{
-		"GH_TOKEN=ghp_xxxxxxxxxxxx",
-		`export FOO_SECRET="abc123"`,
-		"MY_API_KEY: ghp_abcdefg",
-		"export GITHUB_TOKEN=foo",
+func TestSanitizeLeak_TokenWithValue_Masks(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"GH_TOKEN=ghp_xxxxxxxxxxxx", "GH_TOKEN=***"},
+		{`export FOO_SECRET="abc123"`, `export FOO_SECRET=***`},
+		{"MY_API_KEY: ghp_abcdefg", "MY_API_KEY: ***"},
+		{"export GITHUB_TOKEN=foo", "export GITHUB_TOKEN=***"},
 	}
-	for _, c := range cases {
-		require.Error(t, AssertNoLeak(c), "must block token with value: %q", c)
+	for _, tc := range cases {
+		sanitized, hits := SanitizeLeak(tc.in)
+		assert.Equal(t, tc.want, sanitized, "body must be masked: %q", tc.in)
+		assert.NotEmpty(t, hits, "hits expected for: %q", tc.in)
 	}
 }

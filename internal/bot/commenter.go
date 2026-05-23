@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 )
@@ -36,30 +37,68 @@ func (c *IssueResponseClient) withBaseURL(u string) *IssueResponseClient {
 	return c
 }
 
-// botLeakPattern catches content that must not appear in a GitHub comment.
-// Path guards (home, .ssh, Workspace) block host-specific paths unconditionally.
-// Token guards require a value to follow the identifier (= or : separator) so
-// that discussing a token name like GH_TOKEN in prose is allowed while actual
-// assignments such as GH_TOKEN=ghp_... are still blocked.
-var botLeakPattern = regexp.MustCompile(`(?i)/home/[^/\s]+|Workspace/|\.ssh/|[A-Z][A-Z_]*_(TOKEN|PAT|SECRET|KEY)\s*[=:]\s*\S+`)
+// botLeakHostHomePattern matches host home-directory prefixes such as
+// /home/takuya. Replaced with ~ so /home/takuya/.symphony/foo becomes
+// ~/.symphony/foo — the path structure stays, the operator-specific
+// username disappears. Worktree / log / sandbox paths are routinely
+// quoted in bot replies, so this is sanitized rather than blocked (#276).
+var botLeakHostHomePattern = regexp.MustCompile(`(?i)/home/[^/\s]+`)
 
-// AssertNoLeak returns an error when body matches a forbidden pattern. The
-// dispatcher should call this before posting any reply built from claude
-// output.
-func AssertNoLeak(body string) error {
-	if loc := botLeakPattern.FindString(body); loc != "" {
-		return fmt.Errorf("comment leak guard: %q matched", loc)
+// botLeakTokenAssignmentPattern matches secret-bearing env-var assignments
+// (TOKEN/PAT/SECRET/KEY suffix followed by `=` or `:` and a value). The
+// value is redacted to *** while the variable name and separator are
+// preserved so "GH_TOKEN=ghp_xxx" becomes "GH_TOKEN=***". Bare token
+// names without a separator ("GH_TOKEN is required") do not match — the
+// dispatcher must be able to discuss env vars by name (#269).
+var botLeakTokenAssignmentPattern = regexp.MustCompile(`([A-Z][A-Z_]*_(?:TOKEN|PAT|SECRET|KEY))(\s*[=:]\s*)(\S+)`)
+
+// SanitizeLeak returns body with leak-pattern matches replaced by safe
+// placeholders, along with the list of original matches that were replaced.
+//
+// Replaces:
+//   - /home/<user>          → ~
+//   - VAR_TOKEN=<value>     → VAR_TOKEN=*** (same for PAT/SECRET/KEY, with = or :)
+//
+// Returns (body, nil) when nothing matches. Issue #276: the previous
+// AssertNoLeak blocked posts entirely, which discarded bot replies that
+// merely quoted worktree paths or env-var names. Sanitizing instead lets
+// the reply through after redaction, so users keep their answer and
+// operators still see what was masked in the structured log.
+func SanitizeLeak(body string) (string, []string) {
+	var hits []string
+	sanitized := botLeakHostHomePattern.ReplaceAllStringFunc(body, func(match string) string {
+		hits = append(hits, match)
+		return "~"
+	})
+	sanitized = botLeakTokenAssignmentPattern.ReplaceAllStringFunc(sanitized, func(match string) string {
+		sub := botLeakTokenAssignmentPattern.FindStringSubmatch(match)
+		hits = append(hits, match)
+		return sub[1] + sub[2] + "***"
+	})
+	return sanitized, hits
+}
+
+// sanitizeAndLogLeak runs SanitizeLeak on body and emits a structured warn
+// log when any hits were redacted. Returns the sanitized body so callers
+// can post it as-is. operation/thread are included so operators can trace
+// which comment surface tripped the guard.
+func sanitizeAndLogLeak(ctx context.Context, body, operation string, thread ThreadKey) string {
+	sanitized, hits := SanitizeLeak(body)
+	if len(hits) > 0 {
+		slog.WarnContext(ctx, "bot comment sanitized for leak",
+			"operation", operation,
+			"thread", thread.String(),
+			"hits", hits,
+		)
 	}
-	return nil
+	return sanitized
 }
 
 // Post creates a new comment on the given thread. Returns an error when the
 // HTTP status is not 2xx; the body of non-2xx responses is included so
 // 422 / 403 are easy to diagnose without re-running.
 func (c *IssueResponseClient) Post(ctx context.Context, thread ThreadKey, body string) error {
-	if err := AssertNoLeak(body); err != nil {
-		return err
-	}
+	body = sanitizeAndLogLeak(ctx, body, "Post", thread)
 
 	endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", c.baseURL, thread.NameWithOwner, thread.Number)
 
@@ -101,9 +140,7 @@ type ghCommentID struct {
 // comment ID in bot_threads.tasks_comment_id so the dispatcher can later
 // inject the comment URL as --append-system-prompt for In Progress turns.
 func (c *IssueResponseClient) PostGetID(ctx context.Context, thread ThreadKey, body string) (int64, error) {
-	if err := AssertNoLeak(body); err != nil {
-		return 0, err
-	}
+	body = sanitizeAndLogLeak(ctx, body, "PostGetID", thread)
 
 	endpoint := fmt.Sprintf("%s/repos/%s/issues/%d/comments", c.baseURL, thread.NameWithOwner, thread.Number)
 
@@ -150,12 +187,10 @@ func (c *IssueResponseClient) PostGetID(ctx context.Context, thread ThreadKey, b
 // /repos/{owner}/{repo}/pulls/{N}/comments/{review_comment_id}/replies —
 // GitHub returns 201 with the new comment payload, which we discard.
 func (c *IssueResponseClient) PostReviewReply(ctx context.Context, pr ThreadKey, inReplyToID int64, body string) error {
-	if err := AssertNoLeak(body); err != nil {
-		return err
-	}
 	if inReplyToID <= 0 {
 		return fmt.Errorf("post review reply: in_reply_to id required")
 	}
+	body = sanitizeAndLogLeak(ctx, body, "PostReviewReply", pr)
 
 	endpoint := fmt.Sprintf("%s/repos/%s/pulls/%d/comments/%d/replies",
 		c.baseURL, pr.NameWithOwner, pr.Number, inReplyToID)
