@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Layout } from "@/components";
 import {
   ChartsPage,
+  ContextDocPage,
   HistoryRunDetailPage,
   IssueDetailPage,
   IssueEventsAllPage,
@@ -45,6 +46,10 @@ function App() {
             <Route
               path="issues/:owner/:repo/:number/events"
               element={<IssueEventsAllPage />}
+            />
+            <Route
+              path="issues/:owner/:repo/:number/context"
+              element={<ContextDocPage />}
             />
             <Route path="system-log" element={<SystemLogPage />} />
             <Route path="*" element={<NotFoundPage />} />

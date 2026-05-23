@@ -103,7 +103,7 @@ func (f *fakeIssuesStore) ListIssueWorktrees(_ context.Context, key string, acti
 
 func newIssuesHandler(t *testing.T, api *IssuesAPI) http.Handler {
 	t.Helper()
-	return Routes(staticStub(), nil, nil, nil, api, nil)
+	return Routes(staticStub(), nil, nil, nil, api, nil, nil)
 }
 
 // TestIssuesAPI_List_NilStore_EmptyArray covers the fresh-install case:

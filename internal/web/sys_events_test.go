@@ -34,7 +34,7 @@ func (f *fakeSysEventsStore) CountSysEvents(_ context.Context, _ metrics.SysEven
 }
 
 func newSysEventsHandler(api *SysEventsAPI) http.Handler {
-	return Routes(staticStub(), nil, nil, nil, nil, api)
+	return Routes(staticStub(), nil, nil, nil, nil, api, nil)
 }
 
 func TestSysEventsAPI_ListEmpty(t *testing.T) {

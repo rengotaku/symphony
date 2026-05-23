@@ -7,7 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { render, screen } from "@testing-library/react";
 import { createTestQueryClient } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
-import { mockIssueDetail } from "@/test/mocks/handlers";
+import { mockIssueDetail, mockContextDocsList } from "@/test/mocks/handlers";
 import { IssueDetailPage } from "./IssueDetailPage";
 
 const API_BASE = "http://localhost:8080";
@@ -64,6 +64,38 @@ describe("IssueDetailPage", () => {
     expect(screen.getByText("rengotaku/symphony#165")).toBeInTheDocument();
     expect(screen.getByText("bot.dispatch.replied")).toBeInTheDocument();
     expect(screen.getByText("bot.dispatch.received")).toBeInTheDocument();
+  });
+
+  describe("ContextDocsSection", () => {
+    it("shows View files link when context docs exist", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+
+      const link = await screen.findByRole("link", { name: "View files →" });
+      expect(link).toBeInTheDocument();
+      expect(link).toHaveAttribute("href", "/issues/rengotaku/symphony/165/context");
+    });
+
+    it("shows the context dir path", async () => {
+      renderPage("/issues/rengotaku/symphony/165");
+
+      expect(await screen.findByText(mockContextDocsList.dir)).toBeInTheDocument();
+    });
+
+    it("shows 未生成 when context docs do not exist", async () => {
+      server.use(
+        http.get(`${API_BASE}/api/issues/:owner/:repo/:number/context`, () =>
+          HttpResponse.json({
+            dir: "/home/user/.symphony/context/rengotaku/symphony/165",
+            exists: false,
+            files: [],
+          })
+        )
+      );
+      renderPage("/issues/rengotaku/symphony/165");
+
+      expect(await screen.findByText(/未生成/)).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "View files →" })).toBeNull();
+    });
   });
 
   describe("PullRequestSection", () => {

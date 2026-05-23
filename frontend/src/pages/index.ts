@@ -7,5 +7,6 @@ export { WorktreesPage } from "./WorktreesPage";
 export { IssuesPage } from "./IssuesPage";
 export { IssueDetailPage } from "./IssueDetailPage";
 export { IssueEventsAllPage } from "./IssueEventsAllPage";
+export { ContextDocPage } from "./ContextDocPage";
 export { SystemLogPage } from "./SystemLogPage";
 export { NotFoundPage } from "./NotFoundPage";

@@ -51,6 +51,11 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 
 	sysEventsAPI := &SysEventsAPI{Store: api.store}
 
+	contextDocsAPI, err := openContextDocsAPI()
+	if err != nil {
+		return err
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		// WriteTimeout deliberately omitted from this handler chain: the
@@ -58,7 +63,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}
@@ -144,6 +149,18 @@ func openRunsAPI(store *metrics.Store) (*RunsAPI, error) {
 		LogsDir: filepath.Join(base, "logs"),
 		Metrics: store, // nil when metrics.db does not exist yet
 	}, nil
+}
+
+// openContextDocsAPI resolves the home directory and wires the context doc
+// viewer endpoints (#287). The home directory must be resolvable at startup;
+// missing context doc directories are not an error — the handlers return
+// exists=false for directories that haven't been generated yet.
+func openContextDocsAPI() (*ContextDocsAPI, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home dir for context docs: %w", err)
+	}
+	return &ContextDocsAPI{Home: home}, nil
 }
 
 // openIssuesAPI wires the Issues HTTP surface (#154 / #165). The store
