@@ -726,6 +726,140 @@ func TestArchiveQAWorktreesForce_CleanUsesPlainSuffix(t *testing.T) {
 	assert.Empty(t, dirty, "clean worktree must NOT use the dirty marker")
 }
 
+// TestIsArchivedWorktreePath covers the marker shapes the helper must
+// recognize so all three callers (impl-archive, bot find-existing,
+// snapshot enumeration) skip archived dirs uniformly (#317).
+func TestIsArchivedWorktreePath(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		want bool
+	}{
+		{"live worktree", "/ws/repo/repo--feat-issue-7-abcd1234", false},
+		{"qa archive", "/ws/repo/repo--feat-issue-7-abcd1234_archive_qa_1700000000", true},
+		{"dirty qa archive", "/ws/repo/repo--feat-issue-7-abcd1234_archive_dirty_qa_1700000000", true},
+		{"review archive", "/ws/repo/repo--feat-issue-7-abcd1234_archive_review_1700000000", true},
+		{"parent dir contains _archive_ but base does not", "/ws/_archive_old/repo/repo--feat-issue-7-abcd1234", false},
+		{"empty", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsArchivedWorktreePath(tc.path))
+		})
+	}
+}
+
+// TestArchiveQAWorktrees_OnlyArchivedSiblingIsNoOp reproduces #317: when
+// the workspace contains only `_archive_dirty_qa_*` entries from a prior
+// `/retry force`, the next impl tick must not re-fire ErrDirtyWorktree
+// (archives are off the live path by definition).
+//
+// Before the fix, the `<repo>--feat-issue-<N>-*` glob absorbed the
+// `_archive_dirty_qa_<ts>` suffix and the dirty check re-blocked impl.
+func TestArchiveQAWorktrees_OnlyArchivedSiblingIsNoOp(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 317
+
+	// Simulate a `/retry force` result: dirty worktree renamed to
+	// `_archive_dirty_qa_<ts>` with the dirty content preserved inside.
+	archivePath := filepath.Join(workspaceDir, repo,
+		fmt.Sprintf("%s--feat-issue-%d-abcd1234_archive_dirty_qa_1700000000", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(archivePath, 0o755))
+	mustRun(t, archivePath, "git", "init", "-b", "main")
+	mustRun(t, archivePath, "git", "commit", "--allow-empty", "-m", "init")
+	require.NoError(t, os.WriteFile(filepath.Join(archivePath, "wip.txt"), []byte("uncommitted"), 0o644))
+
+	err := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	assert.NoError(t, err, "archive-only state must be no-op, not ErrDirtyWorktree")
+
+	// Archive must still be present untouched (we never rename or delete it).
+	_, statErr := os.Stat(archivePath)
+	assert.NoError(t, statErr, "archive directory must remain intact")
+	wipBytes, readErr := os.ReadFile(filepath.Join(archivePath, "wip.txt"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "uncommitted", string(wipBytes), "archive contents must not be mutated")
+}
+
+// TestArchiveQAWorktreesForce_DoesNotDoubleArchive verifies the
+// idempotence side of #317: a second `/retry force` on a workspace that
+// already contains only archive dirs must not produce a doubly-suffixed
+// name like `..._archive_dirty_qa_<ts1>_archive_dirty_qa_<ts2>`.
+func TestArchiveQAWorktreesForce_DoesNotDoubleArchive(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 3170
+
+	archivePath := filepath.Join(workspaceDir, repo,
+		fmt.Sprintf("%s--feat-issue-%d-abcd1234_archive_dirty_qa_1700000000", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(archivePath, 0o755))
+	mustRun(t, archivePath, "git", "init", "-b", "main")
+	mustRun(t, archivePath, "git", "commit", "--allow-empty", "-m", "init")
+	require.NoError(t, os.WriteFile(filepath.Join(archivePath, "wip.txt"), []byte("uncommitted"), 0o644))
+
+	require.NoError(t, ArchiveQAWorktreesForce(ctx, workspaceDir, repo, issueNumber))
+
+	// No double-archive should be created.
+	doubled, globErr := filepath.Glob(archivePath + "_archive_*")
+	require.NoError(t, globErr)
+	assert.Empty(t, doubled, "second force must not produce a doubly-suffixed archive name")
+
+	// Original archive must remain.
+	_, statErr := os.Stat(archivePath)
+	assert.NoError(t, statErr, "the existing archive must still be in place")
+}
+
+// TestArchiveQAWorktrees_MixedLiveAndArchive verifies that when a live
+// worktree and an archive sibling coexist (the common state after a
+// prior `/retry force` followed by a fresh worktree create), only the
+// live one is considered — the archive is left untouched and never
+// blocks the impl phase.
+func TestArchiveQAWorktrees_MixedLiveAndArchive(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 31700
+
+	// Live, clean worktree.
+	livePath := filepath.Join(workspaceDir, repo,
+		fmt.Sprintf("%s--feat-issue-%d-livehash", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(livePath, 0o755))
+	mustRun(t, livePath, "git", "init", "-b", "main")
+	mustRun(t, livePath, "git", "commit", "--allow-empty", "-m", "init")
+
+	// Pre-existing dirty archive from an earlier `/retry force`.
+	archivePath := filepath.Join(workspaceDir, repo,
+		fmt.Sprintf("%s--feat-issue-%d-oldhash_archive_dirty_qa_1700000000", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(archivePath, 0o755))
+	mustRun(t, archivePath, "git", "init", "-b", "main")
+	mustRun(t, archivePath, "git", "commit", "--allow-empty", "-m", "init")
+	require.NoError(t, os.WriteFile(filepath.Join(archivePath, "wip.txt"), []byte("uncommitted"), 0o644))
+
+	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+
+	// Live worktree must have been archived.
+	_, statErr := os.Stat(livePath)
+	assert.True(t, os.IsNotExist(statErr), "live worktree must be renamed to archive")
+	newArchives, globErr := filepath.Glob(livePath + "_archive_qa_*")
+	require.NoError(t, globErr)
+	assert.NotEmpty(t, newArchives, "live worktree must have a fresh `_archive_qa_` entry")
+
+	// Pre-existing dirty archive must still exist untouched.
+	_, statErr2 := os.Stat(archivePath)
+	assert.NoError(t, statErr2, "pre-existing dirty archive must remain in place")
+}
+
 // TestIsAuth401 verifies that isAuth401 correctly identifies the two GitHub
 // authentication-failure patterns that appear in git's stderr output when an
 // installation token is invalid or revoked. Both patterns must be matched

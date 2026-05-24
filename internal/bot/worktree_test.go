@@ -606,6 +606,31 @@ func TestWorktreeManager_FindExistingWorktreeOrphanSkipped(t *testing.T) {
 	assert.Equal(t, valid, got, "orphan must be filtered even when its mtime would otherwise win")
 }
 
+// TestWorktreeManager_FindExistingWorktreeSkipsArchive verifies #317:
+// `_archive_*` siblings must be filtered before the mtime sort, even
+// when the archive is newer than the live worktree (the typical state
+// right after `/retry force`). Without the filter, the bot would
+// bind-mount the archive as if it were live and re-trigger the same
+// dirty failure.
+func TestWorktreeManager_FindExistingWorktreeSkipsArchive(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	repoDir := filepath.Join(workspaceDir, "r")
+	live := filepath.Join(repoDir, "r--feat-issue-317-livehash")
+	archive := filepath.Join(repoDir, "r--feat-issue-317-oldhash_archive_dirty_qa_1700000000")
+	require.NoError(t, os.MkdirAll(live, 0o700))
+	require.NoError(t, os.MkdirAll(archive, 0o700))
+	// Archive is newer so a naive mtime sort would prefer it.
+	future := time.Now().Add(1 * time.Hour)
+	require.NoError(t, os.Chtimes(archive, future, future))
+
+	mgr := NewWorktreeManager(newFakeWorktreeStore(), workspaceDir).
+		WithWorktreeValidator(func(string) bool { return true })
+	got, err := mgr.findExistingWorktree("r", 317)
+	require.NoError(t, err)
+	assert.Equal(t, live, got, "archive sibling must be filtered even when newer than the live worktree")
+}
+
 // TestWorktreeManager_FindExistingWorktreeAllOrphan verifies the
 // "every match is orphan" tail case: caller sees the "no symphony
 // worktree" error so the upstream paths fall through to recreate (In

@@ -428,6 +428,12 @@ func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (st
 	}
 	entries := make([]entry, 0, len(matches))
 	for _, p := range matches {
+		// #317: skip archived worktrees so a recent `_archive_*` entry
+		// does not win the mtime sort and get bind-mounted as if it
+		// were live.
+		if worktree.IsArchivedWorktreePath(p) {
+			continue
+		}
 		if !m.validate(p) {
 			continue
 		}
