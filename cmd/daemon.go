@@ -18,6 +18,7 @@ import (
 
 	"symphony/internal/bot"
 	"symphony/internal/config"
+	"symphony/internal/contextdoc"
 	"symphony/internal/daemonsock"
 	"symphony/internal/metrics"
 	"symphony/internal/observability"
@@ -481,32 +482,129 @@ func (a *runnerPoolDestroyer) DestroyQAPool(ctx context.Context, owner, repo str
 
 // botIssueCloseHandler adapts *pool.Manager + workspace dir onto
 // bot.IssueCloseHandler. On issue close: (1) tear down both qa and review
-// pools for the issue, (2) archive any review worktree on disk. Both ops
-// are best-effort and idempotent so an out-of-order retry from the
-// poller (across daemon restart) cannot harm a clean state.
+// pools for the issue, (2) archive any review worktree on disk, (3) best-effort
+// context doc update via claude --resume or static fallback. All ops are
+// idempotent so an out-of-order retry from the poller cannot harm clean state.
 type botIssueCloseHandler struct {
 	mgr          *pool.Manager
 	workspaceDir string
+	home         string
+	hc           contextdoc.HTTPDoer
+	poster       *bot.IssueResponseClient
 }
 
 func (h *botIssueCloseHandler) HandleIssueClose(ctx context.Context, owner, repo string, issueNumber int) {
+	thread := fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber)
 	slog.InfoContext(ctx, "issue close: destroying pools + archiving worktrees",
 		"event", "daemon.issue_close.start",
-		"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+		"thread", thread,
 	)
+
+	// Capture QA session ID BEFORE destroying pools so the goroutine can resume.
+	sessionID := h.mgr.QASessionIDForIssue(owner, repo, issueNumber)
+
 	reports := h.mgr.DestroyAllForIssue(ctx, owner, repo, issueNumber, "issue-close")
 	slog.InfoContext(ctx, "issue close: pools destroyed",
 		"event", "daemon.issue_close.pools_destroyed",
-		"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+		"thread", thread,
 		"count", len(reports),
 	)
 	if err := worktree.ArchiveReviewWorktrees(ctx, h.workspaceDir, repo, issueNumber); err != nil {
 		slog.WarnContext(ctx, "issue close: archive review worktrees failed",
 			"event", "daemon.issue_close.archive_failed",
-			"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+			"thread", thread,
 			"error", err,
 		)
 	}
+
+	if h.home != "" && h.hc != nil && h.poster != nil {
+		go h.updateContextDoc(owner, repo, issueNumber, sessionID)
+	}
+}
+
+// updateContextDoc is run in a goroutine after issue close. It summarizes
+// the closed sub-issue using the QA session (if available) or falls back to
+// a static GitHub-API-driven re-generation. The result is posted as a comment
+// on the closed sub-issue (best-effort; errors are logged only).
+func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber int, sessionID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	thread := bot.ThreadKey{
+		NameWithOwner: owner + "/" + repo,
+		Number:        issueNumber,
+	}
+
+	postComment := func(body string) {
+		if err := h.poster.Post(ctx, thread, body); err != nil {
+			slog.Warn("issue close: post context doc comment failed",
+				"event", "daemon.issue_close.comment_failed",
+				"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+				"err", err,
+			)
+		}
+	}
+
+	// Fetch the issue tree to resolve the top-level parent (owner of _index.md).
+	tree, err := contextdoc.FetchTree(ctx, h.hc, owner, repo, issueNumber)
+	if err != nil {
+		slog.Warn("issue close: fetch tree failed",
+			"event", "daemon.issue_close.fetch_tree_failed",
+			"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+			"err", err,
+		)
+		postComment(fmt.Sprintf("⚠️ Context Doc の自動更新に失敗しました。（理由: %v）", err))
+		return
+	}
+	top := tree.TopLevel
+
+	if sessionID != "" {
+		summary, serr := contextdoc.SummarizeWithClaude(ctx, sessionID)
+		if serr != nil {
+			slog.Warn("issue close: claude summarize failed, falling back to static sync",
+				"event", "daemon.issue_close.summarize_failed",
+				"session", sessionID,
+				"err", serr,
+			)
+			if _, ferr := contextdoc.SyncFromGitHub(ctx, h.hc, h.home, owner, repo, issueNumber, true); ferr != nil {
+				slog.Warn("issue close: fallback static sync failed",
+					"event", "daemon.issue_close.static_sync_failed",
+					"err", ferr,
+				)
+				postComment(fmt.Sprintf("⚠️ Context Doc の自動更新に失敗しました。（Claude 要約: %v）", serr))
+				return
+			}
+			postComment(fmt.Sprintf("⚠️ Claude 要約に失敗したため静的再生成で Context Doc を更新しました。（理由: %v）", serr))
+			return
+		}
+
+		sections := map[string]string{
+			"Status":         summary.Status,
+			"Goal":           summary.Goal,
+			"Adopted Design": summary.AdoptedDesign,
+		}
+		if uerr := contextdoc.UpdateIndexSections(h.home, top.Owner, top.Repo, top.Number, sections); uerr != nil {
+			slog.Warn("issue close: update index sections failed",
+				"event", "daemon.issue_close.update_sections_failed",
+				"err", uerr,
+			)
+			postComment(fmt.Sprintf("⚠️ Context Doc の自動更新に失敗しました。（理由: %v）", uerr))
+			return
+		}
+		postComment("✅ Context Doc を更新しました（Status / Goal / Adopted Design）")
+		return
+	}
+
+	// No QA session available: fall back to static re-generation.
+	if _, ferr := contextdoc.SyncFromGitHub(ctx, h.hc, h.home, owner, repo, issueNumber, true); ferr != nil {
+		slog.Warn("issue close: static sync failed",
+			"event", "daemon.issue_close.static_sync_failed",
+			"err", ferr,
+		)
+		postComment(fmt.Sprintf("⚠️ Context Doc の自動更新に失敗しました。（理由: %v）", ferr))
+		return
+	}
+	postComment("✅ Context Doc を静的再生成しました（Claude セッションなし）")
 }
 
 // startPoolManagerIfEnabled constructs the pool.Manager + Breaker pair when
@@ -822,7 +920,13 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// items from its emit stream, just no destroy fires.
 	var closeHandler bot.IssueCloseHandler
 	if poolMgr != nil {
-		closeHandler = &botIssueCloseHandler{mgr: poolMgr, workspaceDir: workspaceDir}
+		closeHandler = &botIssueCloseHandler{
+			mgr:          poolMgr,
+			workspaceDir: workspaceDir,
+			home:         home,
+			hc:           hc,
+			poster:       poster,
+		}
 	}
 	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, projectItems)
 	if !started {

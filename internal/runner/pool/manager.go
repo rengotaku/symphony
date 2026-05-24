@@ -330,6 +330,19 @@ func (m *Manager) Close(ctx context.Context) []CloseReport {
 	return reports
 }
 
+// QASessionIDForIssue returns the session ID of the QA pool process for the
+// given issue, or "" if no QA pool is alive. Call this BEFORE DestroyAllForIssue
+// so the session ID is captured before the pool is torn down.
+func (m *Manager) QASessionIDForIssue(owner, repo string, issueNumber int) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := Key{Owner: owner, Repo: repo, IssueNumber: issueNumber, Phase: PhaseQA}
+	if p, ok := m.pools[key]; ok {
+		return p.proc.SessionID()
+	}
+	return ""
+}
+
 // Size returns the current pool count. Test helper / observability.
 func (m *Manager) Size() int {
 	m.mu.Lock()
