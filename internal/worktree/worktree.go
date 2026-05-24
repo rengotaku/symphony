@@ -709,7 +709,7 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 	if len(targets) > 0 {
 		archivesDir := filepath.Join(workspaceDir, repo, "_archives")
 		if mkErr := os.MkdirAll(archivesDir, 0o700); mkErr != nil {
-			return fmt.Errorf("mkdir archives dir %s: %w", archivesDir, mkErr)
+			return nil, fmt.Errorf("mkdir archives dir %s: %w", archivesDir, mkErr)
 		}
 		for _, t := range targets {
 			archivePath := filepath.Join(archivesDir, filepath.Base(t.path)+"_archive_"+t.marker+"_"+ts)

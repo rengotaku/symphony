@@ -895,7 +895,8 @@ func TestArchiveQAWorktrees_ArchivesLandInSubdir(t *testing.T) {
 	mustRun(t, qaPath, "git", "init", "-b", "main")
 	mustRun(t, qaPath, "git", "commit", "--allow-empty", "-m", "init")
 
-	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+	_, archiveErr5 := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	require.NoError(t, archiveErr5)
 
 	// _archives/ dir must exist.
 	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
