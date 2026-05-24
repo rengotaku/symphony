@@ -633,6 +633,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	botProjects := projects.NewClient(cfg.GHClassicToken)
 	threads := bot.NewThreadStore(store.DB())
 	repoCursors := bot.NewRepoStore(store.DB())
+	projectItems := bot.NewProjectItemStore(store.DB())
 	comments := bot.NewCommentClient(hc)
 
 	home, err := os.UserHomeDir()
@@ -823,7 +824,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	if poolMgr != nil {
 		closeHandler = &botIssueCloseHandler{mgr: poolMgr, workspaceDir: workspaceDir}
 	}
-	started, done := bot.StartWithPRReviewBodyAndReadyFlip(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler)
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, projectItems)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.

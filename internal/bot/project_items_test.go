@@ -1,0 +1,411 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"symphony/internal/config"
+	"symphony/internal/metrics"
+	"symphony/internal/projects"
+)
+
+// openTestProjectItemStore returns a fresh in-memory SQLite-backed
+// ProjectItemStore. Tests close the underlying metrics.Store via t.Cleanup
+// so each subtest gets a clean schema without sharing rows.
+func openTestProjectItemStore(t *testing.T) *ProjectItemStore {
+	t.Helper()
+	ms, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ms.Close() })
+	return NewProjectItemStore(ms.DB())
+}
+
+func TestProjectItemStore_UpsertAndSelectByStatus(t *testing.T) {
+	store := openTestProjectItemStore(t)
+	ctx := context.Background()
+
+	items := []Item{
+		{
+			ProjectItemID:  "PVTI_a",
+			URL:            "https://github.com/owner/repo/issues/1",
+			Title:          "alpha",
+			StatusOptionID: config.StatusBacklog,
+			Thread:         ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+		},
+		{
+			ProjectItemID:  "PVTI_b",
+			URL:            "https://github.com/owner/repo/issues/2",
+			Title:          "bravo",
+			StatusOptionID: config.StatusInReview,
+			Thread:         ThreadKey{NameWithOwner: "owner/repo", Number: 2},
+		},
+		{
+			ProjectItemID:  "PVTI_c",
+			URL:            "https://github.com/owner/repo/issues/3",
+			Title:          "charlie",
+			StatusOptionID: config.StatusBacklog,
+			Thread:         ThreadKey{NameWithOwner: "owner/repo", Number: 3},
+		},
+	}
+	require.NoError(t, store.Upsert(ctx, items))
+
+	backlog, err := store.SelectByStatus(ctx, config.StatusBacklog)
+	require.NoError(t, err)
+	require.Len(t, backlog, 2)
+	ids := []string{backlog[0].ProjectItemID, backlog[1].ProjectItemID}
+	assert.Contains(t, ids, "PVTI_a")
+	assert.Contains(t, ids, "PVTI_c")
+
+	review, err := store.SelectByStatus(ctx, config.StatusInReview)
+	require.NoError(t, err)
+	require.Len(t, review, 1)
+	assert.Equal(t, "PVTI_b", review[0].ProjectItemID)
+	assert.Equal(t, "bravo", review[0].Title)
+	assert.Equal(t, "owner/repo", review[0].Thread.NameWithOwner)
+	assert.Equal(t, 2, review[0].Thread.Number)
+}
+
+func TestProjectItemStore_UpsertReplacesStatus(t *testing.T) {
+	store := openTestProjectItemStore(t)
+	ctx := context.Background()
+
+	original := []Item{{
+		ProjectItemID:  "PVTI_x",
+		Title:          "v1",
+		StatusOptionID: config.StatusBacklog,
+		Thread:         ThreadKey{NameWithOwner: "owner/repo", Number: 5},
+	}}
+	require.NoError(t, store.Upsert(ctx, original))
+
+	updated := []Item{{
+		ProjectItemID:  "PVTI_x",
+		Title:          "v2",
+		StatusOptionID: config.StatusInReview,
+		Thread:         ThreadKey{NameWithOwner: "owner/repo", Number: 5},
+	}}
+	require.NoError(t, store.Upsert(ctx, updated))
+
+	backlog, err := store.SelectByStatus(ctx, config.StatusBacklog)
+	require.NoError(t, err)
+	assert.Empty(t, backlog, "row's status changed; old status must return zero rows")
+
+	review, err := store.SelectByStatus(ctx, config.StatusInReview)
+	require.NoError(t, err)
+	require.Len(t, review, 1)
+	assert.Equal(t, "v2", review[0].Title, "title must reflect the latest upsert")
+}
+
+func TestProjectItemStore_MarkRemoved_LogicalDelete(t *testing.T) {
+	store := openTestProjectItemStore(t)
+	ctx := context.Background()
+
+	items := []Item{
+		{ProjectItemID: "PVTI_keep", StatusOptionID: config.StatusBacklog, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}},
+		{ProjectItemID: "PVTI_drop", StatusOptionID: config.StatusBacklog, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 2}},
+	}
+	require.NoError(t, store.Upsert(ctx, items))
+
+	// Only PVTI_keep is present in the latest fetch.
+	require.NoError(t, store.MarkRemoved(ctx, []string{"PVTI_keep"}))
+
+	backlog, err := store.SelectByStatus(ctx, config.StatusBacklog)
+	require.NoError(t, err)
+	require.Len(t, backlog, 1, "logically deleted rows must be excluded")
+	assert.Equal(t, "PVTI_keep", backlog[0].ProjectItemID)
+}
+
+func TestProjectItemStore_MarkRemoved_EmptyPresentSet(t *testing.T) {
+	store := openTestProjectItemStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.Upsert(ctx, []Item{
+		{ProjectItemID: "PVTI_a", StatusOptionID: config.StatusBacklog, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}},
+		{ProjectItemID: "PVTI_b", StatusOptionID: config.StatusInReview, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 2}},
+	}))
+
+	require.NoError(t, store.MarkRemoved(ctx, nil))
+
+	backlog, err := store.SelectByStatus(ctx, config.StatusBacklog)
+	require.NoError(t, err)
+	assert.Empty(t, backlog, "empty present set must mark every row as removed")
+
+	review, err := store.SelectByStatus(ctx, config.StatusInReview)
+	require.NoError(t, err)
+	assert.Empty(t, review)
+}
+
+func TestProjectItemStore_UpsertReactivatesRemoved(t *testing.T) {
+	store := openTestProjectItemStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.Upsert(ctx, []Item{
+		{ProjectItemID: "PVTI_a", StatusOptionID: config.StatusBacklog, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}},
+	}))
+	require.NoError(t, store.MarkRemoved(ctx, nil))
+
+	// Re-fetch sees the item again — upsert must clear removed_at so the
+	// item is visible to downstream goroutines on the next tick.
+	require.NoError(t, store.Upsert(ctx, []Item{
+		{ProjectItemID: "PVTI_a", StatusOptionID: config.StatusBacklog, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}},
+	}))
+
+	backlog, err := store.SelectByStatus(ctx, config.StatusBacklog)
+	require.NoError(t, err)
+	assert.Len(t, backlog, 1, "re-upserting a removed item must reactivate it")
+}
+
+func TestProjectItemStore_SelectByStatuses_MultipleStatuses(t *testing.T) {
+	store := openTestProjectItemStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.Upsert(ctx, []Item{
+		{ProjectItemID: "PVTI_a", StatusOptionID: config.StatusBacklog, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}},
+		{ProjectItemID: "PVTI_b", StatusOptionID: config.StatusInReview, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 2}},
+		{ProjectItemID: "PVTI_c", StatusOptionID: config.StatusFailed, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 3}},
+	}))
+
+	got, err := store.SelectByStatuses(ctx, []string{config.StatusBacklog, config.StatusInReview, ""})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	ids := []string{got[0].ProjectItemID, got[1].ProjectItemID}
+	assert.Contains(t, ids, "PVTI_a")
+	assert.Contains(t, ids, "PVTI_b")
+}
+
+// inMemoryProjectItemStore is a test-only ProjectItemRepository that mirrors
+// the SQLite store's behaviour without involving the DB. Used by tests that
+// want to drive the Poller's #316 paths under tight goroutine-level control.
+type inMemoryProjectItemStore struct {
+	mu          sync.Mutex
+	items       map[string]Item
+	removed     map[string]bool
+	upsertCalls int
+	markCalls   int
+}
+
+func newInMemoryProjectItemStore() *inMemoryProjectItemStore {
+	return &inMemoryProjectItemStore{
+		items:   make(map[string]Item),
+		removed: make(map[string]bool),
+	}
+}
+
+func (s *inMemoryProjectItemStore) Upsert(_ context.Context, items []Item) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upsertCalls++
+	for _, it := range items {
+		if it.ProjectItemID == "" {
+			continue
+		}
+		s.items[it.ProjectItemID] = it
+		delete(s.removed, it.ProjectItemID)
+	}
+	return nil
+}
+
+func (s *inMemoryProjectItemStore) SelectByStatus(_ context.Context, statusOptionID string) ([]Item, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []Item{}
+	for id, it := range s.items {
+		if s.removed[id] {
+			continue
+		}
+		if it.StatusOptionID == statusOptionID {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
+func (s *inMemoryProjectItemStore) SelectByStatuses(_ context.Context, statusOptionIDs []string) ([]Item, error) {
+	wanted := make(map[string]bool, len(statusOptionIDs))
+	for _, id := range statusOptionIDs {
+		if id != "" {
+			wanted[id] = true
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []Item{}
+	for id, it := range s.items {
+		if s.removed[id] {
+			continue
+		}
+		if wanted[it.StatusOptionID] {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
+func (s *inMemoryProjectItemStore) MarkRemoved(_ context.Context, presentIDs []string) error {
+	present := make(map[string]bool, len(presentIDs))
+	for _, id := range presentIDs {
+		present[id] = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.markCalls++
+	for id := range s.items {
+		if !present[id] {
+			s.removed[id] = true
+		}
+	}
+	return nil
+}
+
+func (s *inMemoryProjectItemStore) seed(items ...Item) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, it := range items {
+		s.items[it.ProjectItemID] = it
+	}
+}
+
+// recordingBacklogRocketDispatcher captures the items each Dispatch call
+// receives so #316 tests can assert which Backlog items were forwarded.
+type recordingBacklogRocketDispatcher struct {
+	mu         sync.Mutex
+	dispatched []Item
+}
+
+func (d *recordingBacklogRocketDispatcher) Dispatch(_ context.Context, it Item) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dispatched = append(d.dispatched, it)
+	return nil
+}
+
+func (d *recordingBacklogRocketDispatcher) calls() []Item {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]Item, len(d.dispatched))
+	copy(out, d.dispatched)
+	return out
+}
+
+// TestTick_FetchItemsFailureStillDispatchesBacklogFromDB verifies the
+// core #316 fix: with projectItems wired and a previous successful Poll
+// in the DB, a subsequent FetchItems failure does NOT stop Backlog rocket
+// dispatch — the goroutine reads from the DB and keeps running.
+func TestTick_FetchItemsFailureStillDispatchesBacklogFromDB(t *testing.T) {
+	backlogItem := projects.Item{
+		ID:             "PVTI_bl_dbdriven",
+		URL:            "https://github.com/owner/repo/issues/42",
+		NameWithOwner:  "owner/repo",
+		Number:         42,
+		StatusOptionID: config.StatusBacklog,
+	}
+	client := &fakeProjectClient{all: []projects.Item{backlogItem}}
+	projectItemsStore := newInMemoryProjectItemStore()
+	dispatcher := &recordingBacklogRocketDispatcher{}
+
+	p := NewPoller(client, botTestConfig()).
+		WithProjectItemStore(projectItemsStore).
+		WithBacklogRocketDispatcher(dispatcher)
+
+	// First tick: Poll succeeds, items written to DB, Backlog dispatched.
+	require.NoError(t, p.tick(context.Background()))
+	require.Eventually(t, func() bool { return len(dispatcher.calls()) == 1 }, eventuallyDelay, eventuallyTick)
+
+	// Now break FetchItems. The DB still holds PVTI_bl_dbdriven in Backlog.
+	client.mu.Lock()
+	client.err = errors.New("graphql ProjectV2 down")
+	client.mu.Unlock()
+
+	// Second tick: Poll fails, but Backlog rocket dispatch still fires
+	// because the goroutine reads from the DB, not from this Poll's result.
+	require.NoError(t, p.tick(context.Background()), "tick must not surface Poll failure")
+	require.Eventually(t, func() bool { return len(dispatcher.calls()) == 2 }, eventuallyDelay, eventuallyTick)
+}
+
+// TestTick_FetchItemsFailureDoesNotMarkItemsRemoved guards against a footgun:
+// a FetchItems error must NOT trigger logical deletion of every DB row.
+// Otherwise a single GraphQL hiccup would zombie-flag the entire scope
+// and downstream goroutines would silently process zero items.
+func TestTick_FetchItemsFailureDoesNotMarkItemsRemoved(t *testing.T) {
+	projectItemsStore := newInMemoryProjectItemStore()
+	projectItemsStore.seed(Item{
+		ProjectItemID:  "PVTI_seeded",
+		Title:          "seeded",
+		StatusOptionID: config.StatusBacklog,
+		Thread:         ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+	})
+
+	client := &fakeProjectClient{err: errors.New("graphql down")}
+	dispatcher := &recordingBacklogRocketDispatcher{}
+
+	p := NewPoller(client, botTestConfig()).
+		WithProjectItemStore(projectItemsStore).
+		WithBacklogRocketDispatcher(dispatcher)
+
+	require.NoError(t, p.tick(context.Background()))
+
+	projectItemsStore.mu.Lock()
+	markCalls := projectItemsStore.markCalls
+	upsertCalls := projectItemsStore.upsertCalls
+	projectItemsStore.mu.Unlock()
+	assert.Zero(t, markCalls, "MarkRemoved must not run when FetchItems failed")
+	assert.Zero(t, upsertCalls, "Upsert must not run when FetchItems failed")
+
+	require.Eventually(t, func() bool { return len(dispatcher.calls()) == 1 }, eventuallyDelay, eventuallyTick,
+		"the seeded DB item must still be dispatched")
+}
+
+// TestTick_FetchItemsSuccessUpsertsAndMarksRemoved is the happy path: a
+// successful Poll writes the returned items to the DB and flags any
+// previously-known item that did not come back as removed.
+func TestTick_FetchItemsSuccessUpsertsAndMarksRemoved(t *testing.T) {
+	first := projects.Item{
+		ID:             "PVTI_first",
+		URL:            "https://github.com/owner/repo/issues/1",
+		NameWithOwner:  "owner/repo",
+		Number:         1,
+		StatusOptionID: config.StatusBacklog,
+	}
+	second := projects.Item{
+		ID:             "PVTI_second",
+		URL:            "https://github.com/owner/repo/issues/2",
+		NameWithOwner:  "owner/repo",
+		Number:         2,
+		StatusOptionID: config.StatusBacklog,
+	}
+	client := &fakeProjectClient{all: []projects.Item{first, second}}
+
+	projectItemsStore := newInMemoryProjectItemStore()
+	p := NewPoller(client, botTestConfig()).
+		WithProjectItemStore(projectItemsStore)
+
+	require.NoError(t, p.tick(context.Background()))
+
+	got, err := projectItemsStore.SelectByStatus(context.Background(), config.StatusBacklog)
+	require.NoError(t, err)
+	assert.Len(t, got, 2)
+
+	// Now PVTI_first disappears from the Project board.
+	client.mu.Lock()
+	client.all = []projects.Item{second}
+	client.mu.Unlock()
+	require.NoError(t, p.tick(context.Background()))
+
+	got, err = projectItemsStore.SelectByStatus(context.Background(), config.StatusBacklog)
+	require.NoError(t, err)
+	require.Len(t, got, 1, "PVTI_first must have been marked removed")
+	assert.Equal(t, "PVTI_second", got[0].ProjectItemID)
+}
+
+// eventuallyDelay / eventuallyTick are the time bounds passed to require.Eventually
+// for #316 tests. The dispatchers are synchronous in our fakes but Backlog rocket
+// dispatch spawns a goroutine; Eventually shields the assertion from that lag.
+const (
+	eventuallyDelay = 500 * time.Millisecond
+	eventuallyTick  = 10 * time.Millisecond
+)

@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 8
+const BinarySchemaVersion = 9
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -178,6 +178,21 @@ CREATE TABLE IF NOT EXISTS github_rate_limits (
     reset_at    TEXT NOT NULL DEFAULT '',
     observed_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS bot_project_items (
+    project_item_id  TEXT PRIMARY KEY,
+    name_with_owner  TEXT NOT NULL,
+    number           INTEGER NOT NULL,
+    url              TEXT NOT NULL DEFAULT '',
+    title            TEXT NOT NULL DEFAULT '',
+    status_option_id TEXT NOT NULL,
+    fetched_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    removed_at       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bot_project_items_status
+    ON bot_project_items(status_option_id);
+CREATE INDEX IF NOT EXISTS idx_bot_project_items_removed
+    ON bot_project_items(removed_at);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column

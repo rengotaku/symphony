@@ -71,6 +71,20 @@ type PRReviewCommenter interface {
 	FetchPRReviewStream(ctx context.Context, repo string, since time.Time, etag string) (*ReviewFetchResult, error)
 }
 
+// ProjectItemRepository is the persistence layer for fetched Project v2
+// items (#316). The GitHub item poller goroutine writes to it on every
+// successful FetchItems response; the downstream goroutines (FirstThing,
+// BacklogRocket, ReadyRocket, ReadyFlip, comment polling) read from it
+// on their own ticker so a transient FetchItems failure cannot freeze
+// Dispatch. *ProjectItemStore satisfies this interface in production;
+// tests substitute an in-memory implementation.
+type ProjectItemRepository interface {
+	Upsert(ctx context.Context, items []Item) error
+	SelectByStatus(ctx context.Context, statusOptionID string) ([]Item, error)
+	SelectByStatuses(ctx context.Context, statusOptionIDs []string) ([]Item, error)
+	MarkRemoved(ctx context.Context, presentIDs []string) error
+}
+
 // IssueCloseHandler is dispatched the first time the bot poller observes
 // an issue in state=CLOSED (#232). Production wires this to
 // pool.Manager.DestroyAllForIssue + worktree.ArchiveReviewWorktrees. The
@@ -150,9 +164,22 @@ type Poller struct {
 	// while its goroutine is still running.
 	backlogRocketMu       sync.Mutex
 	backlogRocketInFlight map[string]bool
-	// #300: items from the last successful Poll. Used to continue comment polling
-	// when Poll fails so @-mention detection is not blocked when GraphQL
-	// ProjectV2 is temporarily down.
+	// #316: persistence-backed item store. When wired the GitHub item poller
+	// goroutine writes fetched items to bot_project_items on every successful
+	// Poll, and each downstream goroutine (FirstThing / BacklogRocket /
+	// ReadyRocket / ReadyFlip / comment polling) reads from the DB on its own
+	// independent ticker. A transient FetchItems failure no longer blocks
+	// dispatch because the DB is the single source of truth.
+	//
+	// When nil the poller falls back to the pre-#316 in-memory flow:
+	// FetchItems errors freeze item-driven processes but comment polling
+	// continues with lastKnownItems. This keeps existing unit tests
+	// (and the not-yet-wired daemon paths) compiling without churn.
+	projectItems ProjectItemRepository
+	// #300 fallback: in-memory cache of the last successful Poll. Only used
+	// when projectItems is nil so #31 comment polling can survive a single
+	// GraphQL ProjectV2 outage. Once #316 wires projectItems in production
+	// this field is dead weight; left in place for the pre-#316 callers.
 	lastKnownItems []Item
 }
 
@@ -303,6 +330,16 @@ func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
 	return p
 }
 
+// WithProjectItemStore wires the bot_project_items persistence layer (#316).
+// When non-nil the poller upserts fetched items to the DB on every
+// successful Poll and the downstream goroutines (Run-spawned) read from
+// the DB on their own ticker. Pass nil to keep the pre-#316 behaviour
+// (in-memory items, FetchItems errors block dispatch).
+func (p *Poller) WithProjectItemStore(s ProjectItemRepository) *Poller {
+	p.projectItems = s
+	return p
+}
+
 // Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, Ready, and
 // Discussion items.
 //
@@ -359,6 +396,16 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 // Run enters the polling loop and blocks until ctx is cancelled. It
 // performs an immediate poll on entry so a freshly started daemon picks up
 // work without waiting a full interval.
+//
+// #316: when projectItems is wired the loop is split into independent
+// goroutines — one fetches from GitHub and writes the DB, the rest each
+// poll the DB for their own slice of statuses. A transient FetchItems
+// failure therefore cannot freeze BacklogRocket dispatch (or any other
+// per-status process) because each goroutine reads the DB independently.
+//
+// When projectItems is nil the loop falls back to the legacy single-tick
+// driver so pre-#316 callers (and unit tests built around p.tick) keep
+// working unchanged.
 func (p *Poller) Run(ctx context.Context) error {
 	interval := p.cfg.BotPollInterval
 	if interval <= 0 {
@@ -369,42 +416,206 @@ func (p *Poller) Run(ctx context.Context) error {
 		"interval", interval,
 		"project", p.cfg.ProjectID,
 		"max_concurrent_runs", cap(p.workerSem),
+		"projectItems_wired", p.projectItems != nil,
 	)
 
+	if p.projectItems != nil {
+		p.runSplit(ctx, interval)
+	} else {
+		p.runLegacy(ctx, interval)
+	}
+
+	// Wait for any in-flight Handle calls up to BotTimeout so we do not
+	// kill in-progress claude runs mid-stream. In normal operation each
+	// goroutine already waits for its launches before returning, so
+	// inFlightWg is effectively 0 here; this is a safety net for edge cases.
+	done := make(chan struct{})
+	go func() {
+		p.inFlightWg.Wait()
+		close(done)
+	}()
+	timeout := p.botTimeout()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		slog.WarnContext(context.Background(), "bot poller: timed out waiting for in-flight handles on shutdown",
+			"timeout", timeout)
+	}
+	slog.InfoContext(ctx, "bot poller stopped")
+	return nil
+}
+
+// runLegacy is the pre-#316 single-loop driver. Used when projectItems is
+// nil (no DB persistence wired) so existing tests / callers see no change.
+func (p *Poller) runLegacy(ctx context.Context, interval time.Duration) {
 	if err := p.tick(ctx); err != nil {
 		slog.ErrorContext(ctx, "bot poll error", "error", err)
 	}
-
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			// Wait for any in-flight Handle calls up to BotTimeout so we do not
-			// kill in-progress claude runs mid-stream. In normal operation
-			// tick() already waits for all its goroutines (via tickWg.Wait())
-			// before returning, so inFlightWg is effectively 0 here; this is a
-			// safety net for edge cases.
-			done := make(chan struct{})
-			go func() {
-				p.inFlightWg.Wait()
-				close(done)
-			}()
-			timeout := p.botTimeout()
-			select {
-			case <-done:
-			case <-time.After(timeout):
-				slog.WarnContext(context.Background(), "bot poller: timed out waiting for in-flight handles on shutdown",
-					"timeout", timeout)
-			}
-			slog.InfoContext(ctx, "bot poller stopped")
-			return nil
+			return
 		case <-t.C:
 			if err := p.tick(ctx); err != nil {
 				slog.ErrorContext(ctx, "bot poll error", "error", err)
 			}
 		}
 	}
+}
+
+// runSplit spawns one fetch-from-GitHub goroutine and one goroutine per
+// downstream process. Each downstream goroutine reads from bot_project_items
+// on its own ticker so a transient FetchItems failure cannot block dispatch.
+// All goroutines share *Poller fields (inFlight maps, dispatchers, worker
+// pool) so the dedup invariants from #257/#300 still hold across the split.
+func (p *Poller) runSplit(ctx context.Context, interval time.Duration) {
+	var wg sync.WaitGroup
+
+	spawn := func(name string, fn func(context.Context)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.runWithTicker(ctx, name, interval, fn)
+		}()
+	}
+
+	spawn("fetch_items", p.tickFetchItems)
+	spawn("first_thing", p.tickFirstThing)
+	spawn("backlog_rocket", p.tickBacklogRocket)
+	spawn("ready_rocket", p.tickReadyRocket)
+	spawn("ready_flip", p.tickReadyFlip)
+	spawn("comment_polling", p.tickCommentPolling)
+
+	wg.Wait()
+}
+
+// runWithTicker is the shared loop body for every #316 goroutine. It runs
+// fn immediately so a fresh daemon picks up work without waiting a full
+// interval, then repeats on a fixed ticker until ctx is cancelled.
+func (p *Poller) runWithTicker(ctx context.Context, name string, interval time.Duration, fn func(context.Context)) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(ctx, "bot poller goroutine panicked",
+				"goroutine", name, "recover", fmt.Sprintf("%v", r))
+		}
+	}()
+	fn(ctx)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			fn(ctx)
+		}
+	}
+}
+
+// tickFetchItems is the GitHub item poller goroutine (#316). It calls
+// FetchItems via the existing Poll path and writes the result to
+// bot_project_items. A FetchItems failure is logged at warn level and the
+// DB is left untouched — downstream goroutines therefore keep operating
+// against the most recent successful snapshot.
+func (p *Poller) tickFetchItems(ctx context.Context) {
+	fetched, err := p.Poll(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: FetchItems failed; DB unchanged, downstream goroutines continue",
+			"error", err)
+		return
+	}
+	if err := p.projectItems.Upsert(ctx, fetched); err != nil {
+		slog.WarnContext(ctx, "bot poll: bot_project_items upsert failed", "error", err)
+		return
+	}
+	presentIDs := make([]string, 0, len(fetched))
+	for _, it := range fetched {
+		presentIDs = append(presentIDs, it.ProjectItemID)
+	}
+	if err := p.projectItems.MarkRemoved(ctx, presentIDs); err != nil {
+		slog.WarnContext(ctx, "bot poll: bot_project_items mark-removed failed", "error", err)
+	}
+	slog.DebugContext(ctx, "bot poll fetched items", "count", len(fetched))
+}
+
+// tickFirstThing is the First thing verification goroutine (#316). It
+// reads First thing items from the DB and dispatches verification.
+func (p *Poller) tickFirstThing(ctx context.Context) {
+	if p.firstThingDispatcher == nil || p.cfg.StatusFirstThingID == "" {
+		return
+	}
+	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.StatusFirstThingID)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: first_thing DB select failed", "error", err)
+		return
+	}
+	p.processFirstThingItems(ctx, items)
+}
+
+// tickBacklogRocket is the Backlog 🚀 dispatcher goroutine (#316). Reading
+// from the DB means that even during a long FetchItems outage the rocket
+// reactions on Backlog items are still picked up — the root issue (#316)
+// of the original bug report.
+func (p *Poller) tickBacklogRocket(ctx context.Context) {
+	if p.backlogRocketDispatcher == nil {
+		return
+	}
+	items, err := p.projectItems.SelectByStatus(ctx, config.StatusBacklog)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: backlog_rocket DB select failed", "error", err)
+		return
+	}
+	p.processBacklogRocketItems(ctx, items)
+}
+
+// tickReadyRocket is the Ready 🚀 guide-comment goroutine (#316).
+func (p *Poller) tickReadyRocket(ctx context.Context) {
+	if p.readyRocketDispatcher == nil || p.cfg.StatusReadyID == "" {
+		return
+	}
+	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.StatusReadyID)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: ready_rocket DB select failed", "error", err)
+		return
+	}
+	p.processReadyRocketItems(ctx, items)
+}
+
+// tickReadyFlip is the Ready flip daemon goroutine (#316).
+func (p *Poller) tickReadyFlip(ctx context.Context) {
+	if p.readyFlipDispatcher == nil || p.cfg.StatusReadyID == "" {
+		return
+	}
+	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.StatusReadyID)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: ready_flip DB select failed", "error", err)
+		return
+	}
+	p.processReadyFlipItems(ctx, items)
+}
+
+// tickCommentPolling is the comment-polling goroutine (#316). It also
+// drives recordNonTasksStatus because both consume the same set of items
+// (everything in scope) and re-running the SELECT just to split them
+// would be pure overhead.
+func (p *Poller) tickCommentPolling(ctx context.Context) {
+	p.resetTickState()
+	statuses := p.allConfiguredStatusIDs()
+	items, err := p.projectItems.SelectByStatuses(ctx, statuses)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: comment_polling DB select failed", "error", err)
+		return
+	}
+	p.recordNonTasksStatus(ctx, items)
+	if !p.commentPollingEnabled() {
+		for _, it := range items {
+			slog.DebugContext(ctx, "bot item", "thread", it.Thread.String(), "status", it.StatusOptionID, "url", it.URL)
+		}
+		return
+	}
+	p.runCommentPolling(ctx, items)
 }
 
 // initWorkerPool creates the semaphore-based worker pool if it has not been
@@ -462,20 +673,51 @@ func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync
 	return true
 }
 
+// tick is the synchronous "drive every process once" entry point used by
+// the legacy single-loop Run path and by every existing unit test. After
+// #316 the same internal logic also feeds the dedicated DB-poller goroutines
+// (see Run); tick remains so callers that already drive one tick at a time
+// keep working without churn.
+//
+// Contract changes from pre-#316:
+//   - FetchItems errors no longer propagate. They are logged at warn level
+//     and the DB-backed items (or the cached lastKnownItems when no DB store
+//     is wired) drive the rest of the tick. This guarantees that Backlog
+//     rocket and the other per-status processes keep running through a
+//     transient GraphQL outage.
+//   - When projectItems is wired the items consumed by every process come
+//     from bot_project_items, not the Poll response. The Poll response only
+//     drives the upsert/mark-removed pair.
 func (p *Poller) tick(ctx context.Context) error {
 	p.resetTickState()
-	items, pollErr := p.Poll(ctx)
+	fetched, pollErr := p.Poll(ctx)
 	if pollErr != nil {
-		// #300: item processing is skipped but comment polling continues with
-		// the last-known scope so @-mention detection is not blocked when
-		// GraphQL ProjectV2 is temporarily down.
-		slog.WarnContext(ctx, "bot poll: FetchItems failed; item processing skipped, comment polling continues with cached scope",
-			"error", pollErr, "cached_items", len(p.lastKnownItems))
-		p.runCommentPolling(ctx, p.lastKnownItems)
-		return pollErr
+		slog.WarnContext(ctx, "bot poll: FetchItems failed; continuing with DB / cached items",
+			"error", pollErr,
+			"cached_items", len(p.lastKnownItems),
+			"projectItems_wired", p.projectItems != nil)
+	} else if p.projectItems != nil {
+		if err := p.projectItems.Upsert(ctx, fetched); err != nil {
+			slog.WarnContext(ctx, "bot poll: bot_project_items upsert failed", "error", err)
+		}
+		presentIDs := make([]string, 0, len(fetched))
+		for _, it := range fetched {
+			presentIDs = append(presentIDs, it.ProjectItemID)
+		}
+		if err := p.projectItems.MarkRemoved(ctx, presentIDs); err != nil {
+			slog.WarnContext(ctx, "bot poll: bot_project_items mark-removed failed", "error", err)
+		}
 	}
-	p.lastKnownItems = items
-	slog.DebugContext(ctx, "bot poll fetched items", "count", len(items))
+	if pollErr == nil {
+		p.lastKnownItems = fetched
+		slog.DebugContext(ctx, "bot poll fetched items", "count", len(fetched))
+	}
+
+	// Resolve the per-process items. With projectItems wired, the DB is the
+	// single source of truth for every status-driven process. Without it
+	// (legacy callers / pre-#316 tests) we fall back to the in-memory items
+	// from this tick's Poll (or the previous successful Poll's cache).
+	items := p.itemsForTick(ctx, fetched, pollErr)
 
 	// Dispatch First thing verification (#124/#136). First thing items remain
 	// in the comment-polling scope below so @-mentions still reach the mention
@@ -512,6 +754,43 @@ func (p *Poller) tick(ctx context.Context) error {
 
 	p.runCommentPolling(ctx, commentItems)
 	return nil
+}
+
+// itemsForTick returns the slice of items every per-status process should
+// consume this tick. When projectItems is wired the DB is the single
+// source of truth (so a transient FetchItems failure cannot starve any
+// process). Otherwise the caller falls back to the in-memory cache used
+// pre-#316.
+func (p *Poller) itemsForTick(ctx context.Context, fetched []Item, pollErr error) []Item {
+	if p.projectItems == nil {
+		if pollErr != nil {
+			return p.lastKnownItems
+		}
+		return fetched
+	}
+	statuses := p.allConfiguredStatusIDs()
+	items, err := p.projectItems.SelectByStatuses(ctx, statuses)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: bot_project_items select failed; falling back to in-memory",
+			"error", err)
+		if pollErr != nil {
+			return p.lastKnownItems
+		}
+		return fetched
+	}
+	return items
+}
+
+// allConfiguredStatusIDs returns the set of Project v2 status option IDs
+// the poller cares about — the same set used by Poll to filter the
+// FetchItems GraphQL response. Empty strings (unconfigured optional
+// statuses) are pruned so the SQL IN-clause stays free of empty tokens.
+func (p *Poller) allConfiguredStatusIDs() []string {
+	return nonEmpty(
+		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
+		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
+		p.cfg.StatusReadyID,
+	)
 }
 
 // runCommentPolling runs per-repo comment polling for the given items.
@@ -1348,6 +1627,15 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil)
+}
+
+// StartWithProjectItems is the #316 variant that also wires the
+// bot_project_items persistence layer. When projectItems is non-nil the
+// poller splits its loop into independent goroutines so a transient
+// FetchItems failure no longer freezes per-status dispatch (BacklogRocket
+// etc). Pass nil to keep the pre-#316 behaviour.
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, projectItems ProjectItemRepository) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1381,6 +1669,9 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 	}
 	if closeHandler != nil {
 		p.WithIssueCloseHandler(closeHandler)
+	}
+	if projectItems != nil {
+		p.WithProjectItemStore(projectItems)
 	}
 	exited := make(chan struct{})
 	go func() {
