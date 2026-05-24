@@ -8,7 +8,23 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// RateLimitError is returned when the GitHub API responds with a rate-limit
+// status: 403 with X-RateLimit-Remaining: 0, or 429 (secondary rate limit).
+// Callers can use errors.As to detect this and stop making further API calls.
+type RateLimitError struct {
+	StatusCode int
+	RetryAfter time.Duration // 0 when Retry-After header is absent
+}
+
+func (e *RateLimitError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("GitHub API rate limit (status %d, retry after %s)", e.StatusCode, e.RetryAfter)
+	}
+	return fmt.Sprintf("GitHub API rate limit (status %d)", e.StatusCode)
+}
 
 // Issue is the minimal slice of GitHub Issue fields we need to render a
 // context document. Body is left empty (not fetched) for siblings the caller
@@ -142,6 +158,9 @@ func fetchIssue(ctx context.Context, doer HTTPDoer, owner, repo string, number i
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if rl := rateLimitError(resp); rl != nil {
+		return nil, rl
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
 		return nil, fmt.Errorf("GitHub API %d for %s/%s#%d: %s",
@@ -192,6 +211,9 @@ func fetchSubIssues(ctx context.Context, doer HTTPDoer, owner, repo string, pare
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
+	if rl := rateLimitError(resp); rl != nil {
+		return nil, rl
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
 		return nil, fmt.Errorf("GitHub API sub_issues %d for %s/%s#%d: %s",
@@ -220,6 +242,33 @@ func fetchSubIssues(ctx context.Context, doer HTTPDoer, owner, repo string, pare
 		})
 	}
 	return out, nil
+}
+
+// rateLimitError returns a *RateLimitError when resp indicates a GitHub API
+// rate limit (status 429, or 403 with X-RateLimit-Remaining: 0). Returns nil
+// for all other responses. The caller is responsible for draining resp.Body.
+func rateLimitError(resp *http.Response) *RateLimitError {
+	isRateLimit := resp.StatusCode == http.StatusTooManyRequests ||
+		(resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0")
+	if !isRateLimit {
+		return nil
+	}
+	ra := parseRetryAfter(resp.Header.Get("Retry-After"))
+	_, _ = io.Copy(io.Discard, resp.Body) // drain so the connection can be reused
+	return &RateLimitError{StatusCode: resp.StatusCode, RetryAfter: ra}
+}
+
+// parseRetryAfter converts a Retry-After header value (integer seconds) to a
+// time.Duration. Returns 0 when the header is absent or non-numeric.
+func parseRetryAfter(s string) time.Duration {
+	if s == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(s)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // ParseGitHubIssueURL extracts (number, owner, repo) from a GitHub issue URL
