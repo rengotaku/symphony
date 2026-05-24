@@ -823,8 +823,8 @@ func TestTick_PollFailureContinuesCommentPolling(t *testing.T) {
 // tickCommentPolling) calls via atomic counters. Used to verify interval
 // separation in runSplit (#320).
 type countingProjectItemStore struct {
-	upsert          atomic.Int64
-	selectByStatus  atomic.Int64
+	upsert           atomic.Int64
+	selectByStatus   atomic.Int64
 	selectByStatuses atomic.Int64
 }
 
