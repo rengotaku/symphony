@@ -252,4 +252,3 @@ type errorTransport struct{}
 func (errorTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, assert.AnError
 }
-
