@@ -4,6 +4,7 @@ import { Layout } from "@/components";
 import {
   ChartsPage,
   ContextDocPage,
+  DetectionLogPage,
   HistoryRunDetailPage,
   IssueDetailPage,
   IssueEventsAllPage,
@@ -52,6 +53,7 @@ function App() {
               element={<ContextDocPage />}
             />
             <Route path="system-log" element={<SystemLogPage />} />
+            <Route path="detection-log" element={<DetectionLogPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/detectionevent"
 )
 
 // SkipTasksMarker is the HTML comment marker appended to an issue body to
@@ -46,8 +47,10 @@ const RocketReaction = "rocket"
 
 // ghReaction is one entry from GET /repos/{o}/{r}/issues/{n}/reactions.
 type ghReaction struct {
-	Content string       `json:"content"`
-	User    *commentUser `json:"user,omitempty"`
+	ID        int64        `json:"id"`
+	Content   string       `json:"content"`
+	User      *commentUser `json:"user,omitempty"`
+	CreatedAt time.Time    `json:"created_at"`
 }
 
 // FetchIssueReactions returns all reactions on a GitHub issue body.
@@ -121,11 +124,12 @@ type BacklogRocketProjectUpdater interface {
 //     also posts an "empty_issue_body" failure comment so the operator knows
 //     to fix it before re-flipping.
 type BacklogRocketRunner struct {
-	cfg     *config.Config
-	hc      *http.Client
-	poster  CommentPoster
-	updater BacklogRocketProjectUpdater
-	events  *EventRecorder
+	cfg       *config.Config
+	hc        *http.Client
+	poster    CommentPoster
+	updater   BacklogRocketProjectUpdater
+	events    *EventRecorder
+	detection *detectionevent.Recorder
 
 	// nowFn lets tests freeze timestamps in log lines.
 	nowFn func() time.Time
@@ -148,6 +152,12 @@ func NewBacklogRocketRunner(cfg *config.Config, poster CommentPoster, updater Ba
 // WithEventRecorder attaches a bot_events recorder.
 func (r *BacklogRocketRunner) WithEventRecorder(ev *EventRecorder) *BacklogRocketRunner {
 	r.events = ev
+	return r
+}
+
+// WithDetectionRecorder attaches a detection lag recorder.
+func (r *BacklogRocketRunner) WithDetectionRecorder(d *detectionevent.Recorder) *BacklogRocketRunner {
+	r.detection = d
 	return r
 }
 
@@ -185,6 +195,7 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 	if err != nil {
 		return fmt.Errorf("backlog rocket: fetch reactions: %w", err)
 	}
+	r.recordReactions(ctx, reactions, item.Thread.NameWithOwner, item.Thread.Number)
 	if !HasAllowedRocketReaction(reactions, allowed) {
 		return nil // bodyCtx cancelled via defer; speculative fetch abandoned
 	}
@@ -247,4 +258,22 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	return nil
+}
+
+// recordReactions records all reactions into the detection_events table.
+func (r *BacklogRocketRunner) recordReactions(ctx context.Context, reactions []ghReaction, nameWithOwner string, issueNumber int) {
+	if r.detection == nil {
+		return
+	}
+	threadKey := fmt.Sprintf("%s#%d", nameWithOwner, issueNumber)
+	for _, rx := range reactions {
+		if rx.ID == 0 || rx.CreatedAt.IsZero() {
+			continue
+		}
+		var login string
+		if rx.User != nil {
+			login = rx.User.Login
+		}
+		r.detection.RecordReaction(ctx, threadKey, fmt.Sprintf("%d", rx.ID), rx.CreatedAt, "issues.FetchReactions", rx.Content, login)
+	}
 }

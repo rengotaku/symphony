@@ -1,0 +1,305 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
+
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { listDetectionEvents } from "@/api";
+import { formatAbsoluteTime, formatRelativeTime } from "@/lib/format";
+import type { DetectionEventsListResponse } from "@/schemas";
+
+const PAGE_LIMIT = 50;
+
+// Lag threshold above which the row is shown in red (1 hour or more = stale/startup artifact → gray).
+const LAG_RED_MS = 60_000;
+const LAG_GRAY_MS = 3_600_000;
+
+function formatLag(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem > 0 ? `${m}m${rem}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h}h${remM}m` : `${h}h`;
+}
+
+function lagClass(ms: number): string {
+  if (ms >= LAG_GRAY_MS) return "text-muted-foreground";
+  if (ms >= LAG_RED_MS) return "font-semibold text-destructive";
+  return "";
+}
+
+function KindBadge({ kind }: { kind: string }) {
+  const label = kind === "reaction" ? "reaction" : "comment";
+  const cls =
+    kind === "reaction"
+      ? "rounded px-1.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800"
+      : "rounded px-1.5 py-0.5 text-xs font-medium bg-blue-100 text-blue-800";
+  return <span className={cls}>{label}</span>;
+}
+
+function attrsUser(attrs: string): string {
+  try {
+    const parsed = JSON.parse(attrs) as Record<string, unknown>;
+    if (typeof parsed.user_login === "string") return parsed.user_login;
+  } catch {
+    // ignore
+  }
+  return "—";
+}
+
+function attrsContent(kind: string, attrs: string): string {
+  if (kind !== "reaction") return "—";
+  try {
+    const parsed = JSON.parse(attrs) as Record<string, unknown>;
+    if (typeof parsed.content === "string") return parsed.content;
+  } catch {
+    // ignore
+  }
+  return "—";
+}
+
+export function DetectionLogPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [offset, setOffset] = useState(0);
+
+  const kindFilter = searchParams.get("kind") ?? "";
+  const threadKeyFilter = searchParams.get("thread_key") ?? "";
+  const [minLagInput, setMinLagInput] = useState(searchParams.get("min_lag_ms") ?? "");
+
+  const minLagMs =
+    minLagInput !== "" && !Number.isNaN(Number(minLagInput))
+      ? Number(minLagInput)
+      : undefined;
+
+  const query = useQuery<DetectionEventsListResponse>({
+    queryKey: [
+      "detection-events",
+      { limit: PAGE_LIMIT, offset, kindFilter, threadKeyFilter, minLagMs },
+    ],
+    queryFn: () =>
+      listDetectionEvents({
+        limit: PAGE_LIMIT,
+        offset,
+        kind: kindFilter || undefined,
+        thread_key: threadKeyFilter || undefined,
+        min_lag_ms: minLagMs,
+      }),
+    placeholderData: (previous) => previous,
+    refetchInterval: offset === 0 ? 15_000 : false,
+  });
+
+  function setKind(k: string) {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (k) next.set("kind", k);
+      else next.delete("kind");
+      return next;
+    });
+    setOffset(0);
+  }
+
+  function clearFilters() {
+    setSearchParams({});
+    setMinLagInput("");
+    setOffset(0);
+  }
+
+  const hasFilters = !!kindFilter || !!threadKeyFilter || minLagMs !== undefined;
+
+  return (
+    <div className="space-y-6">
+      <header className="flex items-center justify-between">
+        <h1 className="text-2xl font-semibold tracking-tight">Detection Log</h1>
+        <span className="text-xs text-muted-foreground">
+          {query.isFetching ? "取得中…" : ""}
+        </span>
+      </header>
+
+      <p className="text-sm text-muted-foreground">
+        GitHub イベント（reaction / comment）が投稿された時刻と daemon
+        が検知した時刻のラグ履歴。 ラグが{" "}
+        <span className="font-semibold text-destructive">赤</span> = 60s 超、
+        <span className="text-muted-foreground"> グレー</span> = 1h
+        超（再起動直後の古い観測）。
+      </p>
+
+      {/* Filters */}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-1">
+          <span className="text-xs text-muted-foreground">種別:</span>
+          {(["", "reaction", "issue_comment"] as const).map((k) => (
+            <Button
+              key={k}
+              size="sm"
+              variant={kindFilter === k ? "default" : "outline"}
+              className="h-7 px-2 text-xs"
+              onClick={() => setKind(k)}
+            >
+              {k === "" ? "すべて" : k === "reaction" ? "reaction" : "comment"}
+            </Button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-1">
+          <span className="text-xs text-muted-foreground">ラグ ≥ (ms):</span>
+          <Input
+            className="h-7 w-28 text-xs"
+            placeholder="例: 60000"
+            value={minLagInput}
+            onChange={(e) => {
+              setMinLagInput(e.target.value);
+              setOffset(0);
+            }}
+          />
+        </div>
+
+        {hasFilters && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-xs"
+            onClick={clearFilters}
+          >
+            フィルタをクリア
+          </Button>
+        )}
+      </div>
+
+      {query.isError ? (
+        <Alert variant="destructive">
+          <AlertTitle>Detection Log の取得に失敗しました</AlertTitle>
+          <AlertDescription className="flex items-center justify-between gap-3">
+            <span className="break-all">
+              {query.error instanceof Error ? query.error.message : "Unknown error"}
+            </span>
+            <Button size="sm" variant="outline" onClick={() => query.refetch()}>
+              Retry
+            </Button>
+          </AlertDescription>
+        </Alert>
+      ) : query.isPending ? (
+        <p className="text-sm text-muted-foreground" role="status">
+          Loading…
+        </p>
+      ) : query.data.data.length === 0 ? (
+        <p
+          className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
+          role="status"
+        >
+          {hasFilters
+            ? "フィルタ条件に一致する検知履歴がありません。"
+            : "まだ検知履歴がありません。daemon が起動すると自動的に記録されます。"}
+        </p>
+      ) : (
+        <>
+          <div className="flex items-center justify-between">
+            <p className="text-xs text-muted-foreground">
+              全 {query.data.total} 件中 {offset + 1}〜{offset + query.data.data.length}{" "}
+              件を表示
+            </p>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={offset === 0}
+                onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_LIMIT))}
+              >
+                Prev
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={offset + query.data.data.length >= query.data.total}
+                onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-52">観測時刻</TableHead>
+                  <TableHead className="w-24">種別</TableHead>
+                  <TableHead>Issue</TableHead>
+                  <TableHead className="w-48">GitHub 時刻</TableHead>
+                  <TableHead className="w-24 text-right">ラグ</TableHead>
+                  <TableHead>Op</TableHead>
+                  <TableHead className="w-24">user</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {query.data.data.map((row) => (
+                  <TableRow key={row.id}>
+                    <TableCell className="font-mono text-xs" title={row.detected_at}>
+                      {formatAbsoluteTime(row.detected_at)}
+                      <span className="ml-1 text-muted-foreground">
+                        ({formatRelativeTime(row.detected_at)})
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1">
+                        <KindBadge kind={row.kind} />
+                        {row.kind === "reaction" && (
+                          <span className="text-xs text-muted-foreground">
+                            {attrsContent(row.kind, row.attrs)}
+                          </span>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      <button
+                        className="hover:underline"
+                        onClick={() =>
+                          setSearchParams((prev) => {
+                            const next = new URLSearchParams(prev);
+                            if (next.get("thread_key") === row.thread_key) {
+                              next.delete("thread_key");
+                            } else {
+                              next.set("thread_key", row.thread_key);
+                            }
+                            return next;
+                          })
+                        }
+                        title={`${row.thread_key} でフィルタ`}
+                      >
+                        {row.thread_key}
+                      </button>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {formatAbsoluteTime(row.github_created_at)}
+                    </TableCell>
+                    <TableCell
+                      className={`text-right font-mono text-xs ${lagClass(row.lag_ms)}`}
+                    >
+                      {formatLag(row.lag_ms)}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {row.op}
+                    </TableCell>
+                    <TableCell className="text-xs">{attrsUser(row.attrs)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
