@@ -775,6 +775,14 @@ func (f *fakeBlockingBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item
 // TestTick_PollFailureContinuesCommentPolling verifies that comment polling
 // continues with the last-known scope when Poll fails, so @-mention detection
 // is not blocked when GraphQL ProjectV2 is temporarily down (#300).
+//
+// #316: tick() no longer propagates the Poll error to its caller. Per the
+// refactor, downstream processes (FirstThing / BacklogRocket / comment
+// polling / etc.) must continue against the DB (or in-memory cache when no
+// store is wired) regardless of whether FetchItems succeeded, so callers
+// cannot key off the error to know "did the GraphQL call work" — they
+// inspect logs or sysevent instead. This test covers the in-memory cache
+// fallback path used when projectItems is nil.
 func TestTick_PollFailureContinuesCommentPolling(t *testing.T) {
 	backlogItem := projects.Item{
 		ID:             "PVTI_bl_fallback",
@@ -798,8 +806,9 @@ func TestTick_PollFailureContinuesCommentPolling(t *testing.T) {
 	client.err = errors.New("graphql down")
 	client.mu.Unlock()
 
-	err := p.tick(context.Background())
-	require.Error(t, err, "tick must return the Poll error")
+	// #316: Poll error is logged but no longer surfaced to the tick caller —
+	// downstream processes (including comment polling) must continue.
+	require.NoError(t, p.tick(context.Background()), "tick must not surface the Poll error after #316")
 
 	// Comment polling must have been called again (using cached items).
 	polledRepos.mu.Lock()
