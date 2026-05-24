@@ -486,7 +486,8 @@ func TestRunner_ImplPhase_CreatesNewWorktree(t *testing.T) {
 	mustRun(t, qaPath, "git", "init", "-b", "main")
 	mustRun(t, qaPath, "git", "commit", "--allow-empty", "-m", "init")
 
-	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+	_, archiveErr := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	require.NoError(t, archiveErr)
 
 	// Original path must be gone (archived).
 	_, err := os.Stat(qaPath)
@@ -498,9 +499,10 @@ func TestRunner_ImplPhase_CreatesNewWorktree(t *testing.T) {
 	assert.NotEmpty(t, matches, "archive directory must exist after ArchiveQAWorktrees")
 }
 
-// TestArchiveQAWorktrees_DirtyFails verifies that ArchiveQAWorktrees returns
-// ErrDirtyWorktree when a QA worktree has uncommitted changes (#175).
-func TestArchiveQAWorktrees_DirtyFails(t *testing.T) {
+// TestArchiveQAWorktrees_DirtyReturnsPathsNotError verifies that ArchiveQAWorktrees
+// does NOT return an error when a QA worktree has uncommitted changes (#335).
+// Instead it returns the dirty paths so the caller can warn the user and continue.
+func TestArchiveQAWorktrees_DirtyReturnsPathsNotError(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found on PATH")
 	}
@@ -517,10 +519,11 @@ func TestArchiveQAWorktrees_DirtyFails(t *testing.T) {
 	// Leave an untracked file to make the worktree dirty.
 	require.NoError(t, os.WriteFile(filepath.Join(qaPath, "dirty.txt"), []byte("work in progress"), 0o644))
 
-	err := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
-	assert.ErrorIs(t, err, ErrDirtyWorktree, "dirty worktree must block impl phase")
+	dirtyPaths, err := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	require.NoError(t, err, "dirty worktree must not block impl phase (#335)")
+	assert.Equal(t, []string{qaPath}, dirtyPaths, "dirty path must be returned to caller for notification")
 
-	// Original path must still be present (not archived).
+	// Original path must still be present (not archived — left for user inspection).
 	_, statErr := os.Stat(qaPath)
 	assert.NoError(t, statErr, "dirty worktree must not be archived")
 }
@@ -606,7 +609,8 @@ func TestArchiveQAWorktrees_SymphonyOwnedFilesIgnored(t *testing.T) {
 		0o600,
 	))
 
-	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+	_, archiveErr2 := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	require.NoError(t, archiveErr2)
 
 	// Original path must be archived.
 	_, err := os.Stat(qaPath)
@@ -640,7 +644,8 @@ func TestArchiveQAWorktrees_SymphonyFilesRemovedBeforeArchive(t *testing.T) {
 		0o600,
 	))
 
-	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+	_, archiveErr3 := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	require.NoError(t, archiveErr3)
 
 	matches, globErr := filepath.Glob(qaPath + "_archive_qa_*")
 	require.NoError(t, globErr)
@@ -657,8 +662,9 @@ func TestArchiveQAWorktrees_SymphonyFilesRemovedBeforeArchive(t *testing.T) {
 func TestArchiveQAWorktrees_NoExistingWorktrees(t *testing.T) {
 	ctx := context.Background()
 	workspaceDir := t.TempDir()
-	err := ArchiveQAWorktrees(ctx, workspaceDir, "repo", 99)
+	dirtyPaths, err := ArchiveQAWorktrees(ctx, workspaceDir, "repo", 99)
 	assert.NoError(t, err, "no existing worktrees must be a no-op")
+	assert.Empty(t, dirtyPaths, "no existing worktrees must return no dirty paths")
 }
 
 // TestArchiveQAWorktreesForce_RenamesDirtyWithDirtySuffix verifies the #252
@@ -774,8 +780,9 @@ func TestArchiveQAWorktrees_OnlyArchivedSiblingIsNoOp(t *testing.T) {
 	mustRun(t, archivePath, "git", "commit", "--allow-empty", "-m", "init")
 	require.NoError(t, os.WriteFile(filepath.Join(archivePath, "wip.txt"), []byte("uncommitted"), 0o644))
 
-	err := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	dirtyPaths2, err := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
 	assert.NoError(t, err, "archive-only state must be no-op, not ErrDirtyWorktree")
+	assert.Empty(t, dirtyPaths2, "archive-only state must return no dirty paths")
 
 	// Archive must still be present untouched (we never rename or delete it).
 	_, statErr := os.Stat(archivePath)
@@ -846,7 +853,8 @@ func TestArchiveQAWorktrees_MixedLiveAndArchive(t *testing.T) {
 	mustRun(t, archivePath, "git", "commit", "--allow-empty", "-m", "init")
 	require.NoError(t, os.WriteFile(filepath.Join(archivePath, "wip.txt"), []byte("uncommitted"), 0o644))
 
-	require.NoError(t, ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber))
+	_, archiveErr4 := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	require.NoError(t, archiveErr4)
 
 	// Live worktree must have been archived.
 	_, statErr := os.Stat(livePath)
