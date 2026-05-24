@@ -416,16 +416,21 @@ func (p *Poller) Run(ctx context.Context) error {
 		reactionInterval = interval
 	}
 	p.initWorkerPool()
+	fetchInterval := p.cfg.BotFetchInterval
+	if fetchInterval <= 0 {
+		fetchInterval = interval
+	}
 	slog.InfoContext(ctx, "bot poller started",
 		"interval", interval,
 		"reaction_interval", reactionInterval,
+		"fetch_interval", fetchInterval,
 		"project", p.cfg.ProjectID,
 		"max_concurrent_runs", cap(p.workerSem),
 		"projectItems_wired", p.projectItems != nil,
 	)
 
 	if p.projectItems != nil {
-		p.runSplit(ctx, interval, reactionInterval)
+		p.runSplit(ctx, fetchInterval, reactionInterval)
 	} else {
 		p.runLegacy(ctx, interval)
 	}
@@ -480,8 +485,8 @@ func (p *Poller) runLegacy(ctx context.Context, interval time.Duration) {
 // reactionInterval controls the DB item pollers (first_thing, backlog_rocket,
 // ready_rocket, ready_flip, comment_polling) which only do SQLite SELECTs and
 // can safely run at a shorter interval without affecting the GraphQL rate limit.
-// When BotReactionInterval is unset, Run passes the same value for both so
-// the pre-#321 behaviour is preserved.
+// When BotReactionInterval/BotFetchInterval are unset, Run passes the same
+// value for both so the pre-#321/#320 behaviour is preserved.
 func (p *Poller) runSplit(ctx context.Context, fetchInterval, reactionInterval time.Duration) {
 	var wg sync.WaitGroup
 
