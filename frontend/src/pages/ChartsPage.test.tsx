@@ -77,4 +77,17 @@ describe("ChartsPage", () => {
     renderChartsPage();
     expect(await screen.findByText(/Failed to load aggregate/i)).toBeInTheDocument();
   });
+
+  it("renders split charts when groupBy is model", async () => {
+    const user = userEvent.setup();
+    renderChartsPage();
+    await screen.findByTestId("token-chart");
+    await user.click(screen.getByRole("tab", { name: "Model" }));
+    expect(await screen.findByTestId("token-chart-split")).toBeInTheDocument();
+  });
+
+  it("renders split charts when groupBy is repo", async () => {
+    renderChartsPage(["/charts?groupBy=repo"]);
+    expect(await screen.findByTestId("token-chart-split")).toBeInTheDocument();
+  });
 });
