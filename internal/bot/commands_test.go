@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -291,12 +292,20 @@ func TestDispatcher_Codereset_DoesNotRunClaude(t *testing.T) {
 	assert.Empty(t, run.inputs, "claude runner must not be invoked for /codereset")
 }
 
-// TestDispatcher_Codereset_ProcessingSkip verifies the #93 in-process mutex
-// skip applies to `/codereset` — a concurrent Q&A run on the same thread
-// must not be raced by a codereset wiping the worktree mid-flight.
-func TestDispatcher_Codereset_ProcessingSkip(t *testing.T) {
-	fg := newFakeGit(t)
+// TestDispatcher_Codereset_QueuedBehindHeldLock verifies the #339 per-thread
+// FIFO queue: when another goroutine already holds the lock for the thread,
+// `/codereset` waits and then executes after the lock is released — instead
+// of being silent-dropped as it was under the #93 TryLock behaviour. This
+// keeps the codereset safe (no worktree wipe mid-flight) while honouring
+// the user's intent (the reset still runs).
+func TestDispatcher_Codereset_QueuedBehindHeldLock(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "origin/main\n"}, // symbolic-ref
+		gitResult{out: ""},              // reset --hard
+		gitResult{out: ""},              // clean
+	)
 	withFakeGit(t, fg)
+	withFakeFetch(t, nil)
 
 	poster := &fakePoster{}
 	d := NewDispatcher(DispatcherDeps{
@@ -311,11 +320,23 @@ func TestDispatcher_Codereset_ProcessingSkip(t *testing.T) {
 	// Simulate another goroutine holding the lock for this thread.
 	mu := d.threadMutex(ev.Thread)
 	mu.Lock()
-	defer mu.Unlock()
 
-	require.NoError(t, d.Handle(context.Background(), ev))
-	assert.Empty(t, fg.calls, "locked thread must skip git operations")
-	assert.Empty(t, poster.posts, "locked thread must not post anything")
+	handleDone := make(chan error, 1)
+	go func() {
+		handleDone <- d.Handle(context.Background(), ev)
+	}()
+
+	// While the lock is held, codereset must NOT have run yet.
+	require.Never(t, func() bool {
+		return len(fg.calls) > 0
+	}, 100*time.Millisecond, 10*time.Millisecond,
+		"codereset must wait for the lock holder; git ops must not have started")
+	assert.Empty(t, fg.calls, "locked thread holds the queue; no git ops yet")
+
+	// Release the lock — codereset now drains the queue and runs.
+	mu.Unlock()
+	require.NoError(t, <-handleDone)
+	assert.NotEmpty(t, fg.calls, "codereset must run once the lock is released")
 }
 
 // TestFormatCoderesetFailure_Truncation verifies the failure formatter

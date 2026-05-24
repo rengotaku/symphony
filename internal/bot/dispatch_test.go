@@ -733,55 +733,80 @@ func TestDispatcher_ClaudeAuth401_IsDistinctFromSalvageRetry(t *testing.T) {
 		"401 retry must NOT use the salvage prompt")
 }
 
-// TestDispatcher_ConcurrentSameThread_SecondDropped verifies the #93
-// in-process mutex: when two goroutines call Handle concurrently on the
-// same thread, the second must be silently dropped (no claude run, no
-// post) while the first completes normally. This replaces the former
-// Project v2 Processing-flip mutex.
-func TestDispatcher_ConcurrentSameThread_SecondDropped(t *testing.T) {
-	// Use channels to hold the first Handle goroutine inside Run()
-	// while we fire the second one.
-	unblock := make(chan struct{})
-	firstStarted := make(chan struct{})
+// TestDispatcher_ConcurrentSameThread_QueuedAndProcessed verifies the #339
+// per-thread FIFO queue: when two goroutines call Handle concurrently on
+// the same thread, the second waits for the first to finish and then
+// proceeds (pre-#339 the second was silent-dropped with 😕). Both replies
+// must be posted, in order.
+func TestDispatcher_ConcurrentSameThread_QueuedAndProcessed(t *testing.T) {
+	starts := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	unblocks := []chan struct{}{make(chan struct{}), make(chan struct{})}
 
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
 	poster := &fakePoster{}
 
-	// Blocking runner: signals when it starts, then waits for unblock.
-	blockingRun := &blockingFakeRunner{
-		started: firstStarted,
-		unblock: unblock,
-		out:     BotRunOutput{Reply: "first reply"},
+	run := &queuedFakeRunner{
+		starts:   starts,
+		unblocks: unblocks,
+		outs: []BotRunOutput{
+			{Reply: "first reply"},
+			{Reply: "second reply"},
+		},
 	}
 
 	d := NewDispatcher(DispatcherDeps{
-		Sessions: sess, Worktrees: wt, Runner: blockingRun, Poster: poster,
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster,
 	})
 
-	// Start first Handle — it will block inside Run().
+	ev1 := sampleEvent()
+	ev2 := sampleEvent()
+	ev2.CommentID = ev1.CommentID + 1 // distinct comment id, same thread
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+		require.NoError(t, d.Handle(context.Background(), ev1))
+	}()
+	<-starts[0]
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		require.NoError(t, d.Handle(context.Background(), ev2))
 	}()
 
-	// Wait until the first goroutine has acquired the mutex and entered Run().
-	<-firstStarted
+	// Second mention must stay blocked at mu.Lock() — no claude run yet.
+	require.Never(t, func() bool {
+		return run.runCalls.Load() > 1
+	}, 100*time.Millisecond, 10*time.Millisecond,
+		"second mention must wait while first holds the thread mutex")
+	require.Equal(t, int32(1), run.runCalls.Load())
+	posterLen := func() int {
+		poster.mu.Lock()
+		defer poster.mu.Unlock()
+		return len(poster.posts)
+	}
+	require.Equal(t, 0, posterLen(), "first reply not yet posted (runner still blocked)")
 
-	// Second Handle on same thread — must be silently dropped.
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
-	assert.Equal(t, int32(1), blockingRun.runCalls.Load(), "only one claude run must start while the mutex is held")
-	assert.Empty(t, poster.posts, "second mention must produce no post while first is running")
+	// Release the first turn; the second goroutine must now enter Run().
+	close(unblocks[0])
+	<-starts[1]
+	require.Eventually(t, func() bool {
+		return posterLen() == 1
+	}, time.Second, 10*time.Millisecond, "first reply posted after first runner returns")
 
-	// Release the first goroutine.
-	close(unblock)
+	// Release the second turn.
+	close(unblocks[1])
 	wg.Wait()
 
-	// First goroutine completed — its reply should have been posted.
-	require.Len(t, poster.posts, 1)
+	poster.mu.Lock()
+	defer poster.mu.Unlock()
+	require.Len(t, poster.posts, 2, "both queued mentions must produce a reply")
 	assert.Equal(t, "first reply", poster.posts[0])
+	assert.Equal(t, "second reply", poster.posts[1])
+	assert.Equal(t, int32(2), run.runCalls.Load())
 }
 
 // TestDispatcher_ConcurrentDifferentThreads_BothRun verifies that the
@@ -844,4 +869,22 @@ func (b *blockingFakeRunner) Run(_ context.Context, _ BotRunInput) (BotRunOutput
 	close(b.started)
 	<-b.unblock
 	return b.out, nil
+}
+
+// queuedFakeRunner is a test double for the #339 per-thread queue test.
+// Each Run() consumes one (starts, unblocks, outs) slot in arrival order,
+// so callers can sequence multiple sequential turns through the same
+// runner without colliding on a single shared `started` channel.
+type queuedFakeRunner struct {
+	starts   []chan struct{}
+	unblocks []chan struct{}
+	outs     []BotRunOutput
+	runCalls atomic.Int32
+}
+
+func (q *queuedFakeRunner) Run(_ context.Context, _ BotRunInput) (BotRunOutput, error) {
+	idx := int(q.runCalls.Add(1)) - 1
+	close(q.starts[idx])
+	<-q.unblocks[idx]
+	return q.outs[idx], nil
 }

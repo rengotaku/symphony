@@ -123,8 +123,11 @@ type GuardStore interface {
 // existing comment poller can plug it in unchanged.
 //
 // On every mention it:
-//  1. Acquires a per-thread in-process mutex (#93) so concurrent mentions on
-//     the same thread are excluded without touching Project v2 Status.
+//  1. Acquires a per-thread in-process mutex (#93, #339) so concurrent
+//     mentions on the same thread are serialised as a FIFO queue without
+//     touching Project v2 Status. A burst of `@s:opus` comments on the
+//     same command-board issue is processed in order (pre-#339 the second
+//     and later contenders were silent-dropped with 😕).
 //  2. Resolves the per-thread session_id (new on first call, resume after).
 //  3. Mints a GitHub App installation token (≥10m TTL) for the worktree
 //     resolver's clone/fetch — Backlog mentions may create a new worktree
@@ -423,19 +426,16 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return errors.New("dispatcher: missing dependencies (sessions/worktrees/runner/poster)")
 	}
 
-	// #93: in-process mutex — acquire exclusive lock for this thread key so
-	// concurrent mentions on the same thread are serialised without touching
-	// Project v2 Status. If TryLock fails another goroutine is already
-	// running a mention on this thread; silent-drop and add 😕 reaction so
-	// the user gets some feedback (same reaction as cooldown skip per #93
-	// decision (2)).
+	// #339: in-process mutex — acquire exclusive lock for this thread key so
+	// concurrent mentions on the same thread are processed as a FIFO queue.
+	// Lock() blocks until the in-flight mention releases, so a burst of
+	// `@s:opus` comments on the same command-board issue is no longer
+	// silent-dropped (the pre-#339 behaviour added 😕 to every contender
+	// after the first). Go's sync.Mutex enters starvation-avoidance mode
+	// once a waiter exceeds 1ms, which is trivially the case here (mentions
+	// take seconds-to-minutes), so the queue is effectively FIFO.
 	mu := d.threadMutex(ev.Thread)
-	if !mu.TryLock() {
-		slog.InfoContext(ctx, "bot dispatch: skipped (concurrent processing on same thread)",
-			"thread", ev.Thread.String(), "comment_id", ev.CommentID)
-		d.tryReactCooldown(ctx, ev)
-		return nil
-	}
+	mu.Lock()
 	defer mu.Unlock()
 
 	// #236: record mention lifecycle before any GitHub-visible work.
@@ -1059,8 +1059,9 @@ func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source Thre
 // threadMutex returns the per-thread *sync.Mutex for the given key,
 // creating it if necessary. The mutex lives for the lifetime of the
 // Dispatcher; it is never removed (threads are finite in practice and
-// the overhead is negligible). Callers use TryLock to detect concurrent
-// processing and Unlock via defer to release when done.
+// the overhead is negligible). Callers Lock() it to serialise concurrent
+// mentions on the same thread as a FIFO queue (#339) and Unlock via defer
+// to release when done.
 func (d *Dispatcher) threadMutex(key ThreadKey) *sync.Mutex {
 	v, _ := d.processingLocks.LoadOrStore(key.String(), &sync.Mutex{})
 	return v.(*sync.Mutex)
