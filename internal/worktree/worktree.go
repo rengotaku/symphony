@@ -535,7 +535,8 @@ var symphonyOwnedUntracked = map[string]struct{}{
 
 // ArchiveQAWorktrees locates all existing worktrees for the given issue
 // (pattern <workspaceDir>/<repo>/<repo>--feat-issue-<N>-*), checks each for
-// uncommitted changes, and renames clean ones to <path>_archive_qa_<unix-ts>.
+// uncommitted changes, and renames clean ones to
+// <workspaceDir>/<repo>/_archives/<basename>_archive_qa_<unix-ts> (#324).
 //
 // Called before AddIssueWorktree in the impl phase (#175) to ensure the impl
 // worktree starts from a clean state without Q&A residue.
@@ -614,12 +615,12 @@ const (
 // archive marker (`_archive_qa_`, `_archive_dirty_qa_`, `_archive_review_`,
 // etc.) and should therefore be excluded from live-worktree discovery.
 //
-// The `<repo>--feat-issue-<N>-*` glob used to enumerate worktrees cannot
-// distinguish live worktrees from archives — `_archive_<marker>_<ts>`
-// suffixes are absorbed by the trailing `*`. Every caller that wants live
-// worktrees (impl-phase archive, bot find-existing, snapshot enumeration)
-// must filter the glob result through this helper or risk treating an
-// archive as a live worktree (#317).
+// New archives (#324) land in <workspaceDir>/<repo>/_archives/ and are never
+// matched by the <repo>--feat-issue-<N>-* glob, so no filtering is needed for
+// them. This helper remains necessary for backward compatibility: old flat
+// archives (written before #324) still reside in the repo root and are still
+// caught by that glob — retaining this filter ensures they are not treated as
+// live worktrees until the operator cleans them up.
 //
 // Matching is done on filepath.Base(path) so a workspace dir whose parent
 // path happens to contain `_archive_` does not cause false positives.
@@ -700,13 +701,22 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 		targets = append(targets, archiveTarget{path: p, marker: suffix})
 	}
 
-	// Second pass: rename worktrees to archive paths.
+	// Second pass: rename worktrees into _archives/ (#324).
+	// All archives for a repo share a single subdirectory so the live-worktree
+	// glob (<repo>--feat-issue-<N>-*) never matches them, removing the need to
+	// filter them in discovery callers going forward.
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	for _, t := range targets {
-		archivePath := t.path + "_archive_" + t.marker + "_" + ts
-		if renameErr := os.Rename(t.path, archivePath); renameErr != nil {
-			slog.WarnContext(ctx, "worktree archive rename failed",
-				"path", t.path, "archive", archivePath, "error", renameErr)
+	if len(targets) > 0 {
+		archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+		if mkErr := os.MkdirAll(archivesDir, 0o700); mkErr != nil {
+			return nil, fmt.Errorf("mkdir archives dir %s: %w", archivesDir, mkErr)
+		}
+		for _, t := range targets {
+			archivePath := filepath.Join(archivesDir, filepath.Base(t.path)+"_archive_"+t.marker+"_"+ts)
+			if renameErr := os.Rename(t.path, archivePath); renameErr != nil {
+				slog.WarnContext(ctx, "worktree archive rename failed",
+					"path", t.path, "archive", archivePath, "error", renameErr)
+			}
 		}
 	}
 	return dirtyPaths, nil

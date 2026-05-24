@@ -276,7 +276,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// running pool process releases file handles before the worktree
 	// rename — see #220 design comment about ordering. Dirty worktrees are
 	// a hard fail (user must clean up before proceeding); clean ones are
-	// renamed to <path>_archive_qa_<ts>.
+	// renamed to _archives/<basename>_archive_qa_<ts> (#324).
 	if opts.Phase == PhaseImpl {
 		r.destroyQAPoolBestEffort(ctx, owner, repo, item.Number)
 		dirtyPaths, archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number)

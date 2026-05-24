@@ -493,10 +493,11 @@ func TestRunner_ImplPhase_CreatesNewWorktree(t *testing.T) {
 	_, err := os.Stat(qaPath)
 	assert.True(t, os.IsNotExist(err), "QA worktree must be archived (renamed), not present at original path")
 
-	// An archive entry must exist.
-	matches, globErr := filepath.Glob(qaPath + "_archive_qa_*")
+	// An archive entry must exist under _archives/ (#324).
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	matches, globErr := filepath.Glob(filepath.Join(archivesDir, filepath.Base(qaPath)+"_archive_qa_*"))
 	require.NoError(t, globErr)
-	assert.NotEmpty(t, matches, "archive directory must exist after ArchiveQAWorktrees")
+	assert.NotEmpty(t, matches, "archive directory must exist under _archives/ after ArchiveQAWorktrees")
 }
 
 // TestArchiveQAWorktrees_DirtyReturnsPathsNotError verifies that ArchiveQAWorktrees
@@ -550,9 +551,10 @@ func TestArchiveReviewWorktrees_RenamesWithReviewSuffix(t *testing.T) {
 	_, err := os.Stat(wtPath)
 	assert.True(t, os.IsNotExist(err), "worktree must be archived after ArchiveReviewWorktrees")
 
-	matches, globErr := filepath.Glob(wtPath + "_archive_review_*")
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	matches, globErr := filepath.Glob(filepath.Join(archivesDir, filepath.Base(wtPath)+"_archive_review_*"))
 	require.NoError(t, globErr)
-	assert.NotEmpty(t, matches, "review-archive directory must exist")
+	assert.NotEmpty(t, matches, "review-archive directory must exist under _archives/")
 }
 
 // TestArchiveReviewWorktrees_DirtyDoesNotError verifies that a dirty
@@ -616,9 +618,10 @@ func TestArchiveQAWorktrees_SymphonyOwnedFilesIgnored(t *testing.T) {
 	_, err := os.Stat(qaPath)
 	assert.True(t, os.IsNotExist(err), "QA worktree must be archived despite symphony-owned untracked file")
 
-	matches, globErr := filepath.Glob(qaPath + "_archive_qa_*")
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	matches, globErr := filepath.Glob(filepath.Join(archivesDir, filepath.Base(qaPath)+"_archive_qa_*"))
 	require.NoError(t, globErr)
-	assert.NotEmpty(t, matches, "archive directory must exist")
+	assert.NotEmpty(t, matches, "archive directory must exist under _archives/")
 }
 
 // TestArchiveQAWorktrees_SymphonyFilesRemovedBeforeArchive verifies that
@@ -647,7 +650,8 @@ func TestArchiveQAWorktrees_SymphonyFilesRemovedBeforeArchive(t *testing.T) {
 	_, archiveErr3 := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
 	require.NoError(t, archiveErr3)
 
-	matches, globErr := filepath.Glob(qaPath + "_archive_qa_*")
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	matches, globErr := filepath.Glob(filepath.Join(archivesDir, filepath.Base(qaPath)+"_archive_qa_*"))
 	require.NoError(t, globErr)
 	require.NotEmpty(t, matches)
 	archived := matches[0]
@@ -692,9 +696,10 @@ func TestArchiveQAWorktreesForce_RenamesDirtyWithDirtySuffix(t *testing.T) {
 	_, statErr := os.Stat(qaPath)
 	assert.True(t, os.IsNotExist(statErr), "dirty worktree must be archived (renamed)")
 
-	matches, globErr := filepath.Glob(qaPath + "_archive_dirty_qa_*")
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	matches, globErr := filepath.Glob(filepath.Join(archivesDir, filepath.Base(qaPath)+"_archive_dirty_qa_*"))
 	require.NoError(t, globErr)
-	assert.NotEmpty(t, matches, "archive directory with `dirty_qa` marker must exist")
+	assert.NotEmpty(t, matches, "archive directory with `dirty_qa` marker must exist under _archives/")
 
 	// Dirty contents must be preserved inside the archive — the user can
 	// still recover their uncommitted work from the archived path.
@@ -724,10 +729,11 @@ func TestArchiveQAWorktreesForce_CleanUsesPlainSuffix(t *testing.T) {
 
 	require.NoError(t, ArchiveQAWorktreesForce(ctx, workspaceDir, repo, issueNumber))
 
-	clean, globErr := filepath.Glob(qaPath + "_archive_qa_*")
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	clean, globErr := filepath.Glob(filepath.Join(archivesDir, filepath.Base(qaPath)+"_archive_qa_*"))
 	require.NoError(t, globErr)
-	assert.NotEmpty(t, clean, "clean worktree must use plain `_archive_qa_` marker")
-	dirty, globErr2 := filepath.Glob(qaPath + "_archive_dirty_qa_*")
+	assert.NotEmpty(t, clean, "clean worktree must use plain `_archive_qa_` marker under _archives/")
+	dirty, globErr2 := filepath.Glob(filepath.Join(archivesDir, filepath.Base(qaPath)+"_archive_dirty_qa_*"))
 	require.NoError(t, globErr2)
 	assert.Empty(t, dirty, "clean worktree must NOT use the dirty marker")
 }
@@ -742,9 +748,12 @@ func TestIsArchivedWorktreePath(t *testing.T) {
 		want bool
 	}{
 		{"live worktree", "/ws/repo/repo--feat-issue-7-abcd1234", false},
-		{"qa archive", "/ws/repo/repo--feat-issue-7-abcd1234_archive_qa_1700000000", true},
-		{"dirty qa archive", "/ws/repo/repo--feat-issue-7-abcd1234_archive_dirty_qa_1700000000", true},
-		{"review archive", "/ws/repo/repo--feat-issue-7-abcd1234_archive_review_1700000000", true},
+		{"qa archive (flat legacy)", "/ws/repo/repo--feat-issue-7-abcd1234_archive_qa_1700000000", true},
+		{"dirty qa archive (flat legacy)", "/ws/repo/repo--feat-issue-7-abcd1234_archive_dirty_qa_1700000000", true},
+		{"review archive (flat legacy)", "/ws/repo/repo--feat-issue-7-abcd1234_archive_review_1700000000", true},
+		{"qa archive under _archives/ (#324)", "/ws/repo/_archives/repo--feat-issue-7-abcd1234_archive_qa_1700000000", true},
+		{"dirty qa archive under _archives/ (#324)", "/ws/repo/_archives/repo--feat-issue-7-abcd1234_archive_dirty_qa_1700000000", true},
+		{"_archives/ dir itself", "/ws/repo/_archives", false},
 		{"parent dir contains _archive_ but base does not", "/ws/_archive_old/repo/repo--feat-issue-7-abcd1234", false},
 		{"empty", "", false},
 	}
@@ -856,16 +865,56 @@ func TestArchiveQAWorktrees_MixedLiveAndArchive(t *testing.T) {
 	_, archiveErr4 := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
 	require.NoError(t, archiveErr4)
 
-	// Live worktree must have been archived.
+	// Live worktree must have been archived under _archives/ (#324).
 	_, statErr := os.Stat(livePath)
 	assert.True(t, os.IsNotExist(statErr), "live worktree must be renamed to archive")
-	newArchives, globErr := filepath.Glob(livePath + "_archive_qa_*")
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	newArchives, globErr := filepath.Glob(filepath.Join(archivesDir, filepath.Base(livePath)+"_archive_qa_*"))
 	require.NoError(t, globErr)
-	assert.NotEmpty(t, newArchives, "live worktree must have a fresh `_archive_qa_` entry")
+	assert.NotEmpty(t, newArchives, "live worktree must have a fresh `_archive_qa_` entry under _archives/")
 
 	// Pre-existing dirty archive must still exist untouched.
 	_, statErr2 := os.Stat(archivePath)
 	assert.NoError(t, statErr2, "pre-existing dirty archive must remain in place")
+}
+
+// TestArchiveQAWorktrees_ArchivesLandInSubdir verifies the #324 structural fix:
+// archives must be written to _archives/ and must not appear as siblings of
+// live worktrees. This ensures the live-worktree glob never matches them.
+func TestArchiveQAWorktrees_ArchivesLandInSubdir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 324
+
+	qaPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-abc324de", repo, issueNumber))
+	require.NoError(t, os.MkdirAll(qaPath, 0o755))
+	mustRun(t, qaPath, "git", "init", "-b", "main")
+	mustRun(t, qaPath, "git", "commit", "--allow-empty", "-m", "init")
+
+	_, archiveErr5 := ArchiveQAWorktrees(ctx, workspaceDir, repo, issueNumber)
+	require.NoError(t, archiveErr5)
+
+	// _archives/ dir must exist.
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	fi, err := os.Stat(archivesDir)
+	require.NoError(t, err, "_archives/ must be created")
+	assert.True(t, fi.IsDir(), "_archives/ must be a directory")
+
+	// Archive must be inside _archives/, not as a sibling of the live worktree.
+	entries, readErr := os.ReadDir(archivesDir)
+	require.NoError(t, readErr)
+	assert.Len(t, entries, 1, "_archives/ must contain exactly one archive")
+	assert.Contains(t, entries[0].Name(), "_archive_qa_", "archive name must carry the qa marker")
+
+	// No archive sibling must exist in the repo root.
+	repoDir := filepath.Join(workspaceDir, repo)
+	siblings, globErr := filepath.Glob(filepath.Join(repoDir, fmt.Sprintf("%s--feat-issue-%d-*_archive_*", repo, issueNumber)))
+	require.NoError(t, globErr)
+	assert.Empty(t, siblings, "no flat archive sibling must exist in repo root after #324")
 }
 
 // TestIsAuth401 verifies that isAuth401 correctly identifies the two GitHub

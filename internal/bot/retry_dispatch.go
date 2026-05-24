@@ -260,6 +260,6 @@ func formatRetryForceSuccess(author string) string {
 		b.WriteString(author)
 		b.WriteString(" ")
 	}
-	b.WriteString("`/retry force` 完了: dirty worktree は `_archive_dirty_qa_<ts>` にリネームし、status を `Ready` に戻しました。次の poller tick で再走します。")
+	b.WriteString("`/retry force` 完了: dirty worktree は `_archives/` 以下にアーカイブし、status を `Ready` に戻しました。次の poller tick で再走します。")
 	return b.String()
 }
