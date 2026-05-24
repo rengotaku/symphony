@@ -411,16 +411,21 @@ func (p *Poller) Run(ctx context.Context) error {
 	if interval <= 0 {
 		interval = 60 * time.Second
 	}
+	reactionInterval := p.cfg.BotReactionInterval
+	if reactionInterval <= 0 {
+		reactionInterval = interval
+	}
 	p.initWorkerPool()
 	slog.InfoContext(ctx, "bot poller started",
 		"interval", interval,
+		"reaction_interval", reactionInterval,
 		"project", p.cfg.ProjectID,
 		"max_concurrent_runs", cap(p.workerSem),
 		"projectItems_wired", p.projectItems != nil,
 	)
 
 	if p.projectItems != nil {
-		p.runSplit(ctx, interval)
+		p.runSplit(ctx, interval, reactionInterval)
 	} else {
 		p.runLegacy(ctx, interval)
 	}
@@ -470,23 +475,38 @@ func (p *Poller) runLegacy(ctx context.Context, interval time.Duration) {
 // on its own ticker so a transient FetchItems failure cannot block dispatch.
 // All goroutines share *Poller fields (inFlight maps, dispatchers, worker
 // pool) so the dedup invariants from #257/#300 still hold across the split.
-func (p *Poller) runSplit(ctx context.Context, interval time.Duration) {
+//
+// fetchInterval controls how often fetch_items hits GitHub Projects v2.
+// reactionInterval controls the DB item pollers (first_thing, backlog_rocket,
+// ready_rocket, ready_flip, comment_polling) which only do SQLite SELECTs and
+// can safely run at a shorter interval without affecting the GraphQL rate limit.
+// When BotReactionInterval is unset, Run passes the same value for both so
+// the pre-#321 behaviour is preserved.
+func (p *Poller) runSplit(ctx context.Context, fetchInterval, reactionInterval time.Duration) {
 	var wg sync.WaitGroup
 
-	spawn := func(name string, fn func(context.Context)) {
+	spawnFetch := func(name string, fn func(context.Context)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			p.runWithTicker(ctx, name, interval, fn)
+			p.runWithTicker(ctx, name, fetchInterval, fn)
 		}()
 	}
 
-	spawn("fetch_items", p.tickFetchItems)
-	spawn("first_thing", p.tickFirstThing)
-	spawn("backlog_rocket", p.tickBacklogRocket)
-	spawn("ready_rocket", p.tickReadyRocket)
-	spawn("ready_flip", p.tickReadyFlip)
-	spawn("comment_polling", p.tickCommentPolling)
+	spawnReaction := func(name string, fn func(context.Context)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.runWithTicker(ctx, name, reactionInterval, fn)
+		}()
+	}
+
+	spawnFetch("fetch_items", p.tickFetchItems)
+	spawnReaction("first_thing", p.tickFirstThing)
+	spawnReaction("backlog_rocket", p.tickBacklogRocket)
+	spawnReaction("ready_rocket", p.tickReadyRocket)
+	spawnReaction("ready_flip", p.tickReadyFlip)
+	spawnReaction("comment_polling", p.tickCommentPolling)
 
 	wg.Wait()
 }

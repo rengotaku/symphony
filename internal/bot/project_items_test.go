@@ -409,3 +409,127 @@ const (
 	eventuallyDelay = 500 * time.Millisecond
 	eventuallyTick  = 10 * time.Millisecond
 )
+
+// countingBacklogRocketDispatcher records the number of Dispatch calls so
+// the interval test can compare reaction-goroutine call frequency with
+// fetch_items call frequency.
+type countingBacklogRocketDispatcher struct {
+	mu    sync.Mutex
+	count int
+}
+
+func (d *countingBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.count++
+	return nil
+}
+
+func (d *countingBacklogRocketDispatcher) n() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.count
+}
+
+// TestRunSplit_ReactionIntervalIndependentFromFetchInterval verifies (#321)
+// that when BotReactionInterval is shorter than BotPollInterval, the DB item
+// pollers (here: backlog_rocket) fire more often than fetch_items within the
+// same wall-clock window. When BotReactionInterval is zero the two intervals
+// collapse to the same value and call counts should be equal.
+func TestRunSplit_ReactionIntervalIndependentFromFetchInterval(t *testing.T) {
+	const (
+		fetchInterval    = 80 * time.Millisecond
+		reactionInterval = 20 * time.Millisecond
+		window           = 300 * time.Millisecond
+	)
+
+	backlogItem := projects.Item{
+		ID:             "PVTI_reaction_test",
+		URL:            "https://github.com/owner/repo/issues/99",
+		NameWithOwner:  "owner/repo",
+		Number:         99,
+		StatusOptionID: config.StatusBacklog,
+	}
+
+	t.Run("reaction_shorter_than_fetch", func(t *testing.T) {
+		client := &fakeProjectClient{all: []projects.Item{backlogItem}}
+		store := newInMemoryProjectItemStore()
+		dispatcher := &countingBacklogRocketDispatcher{}
+
+		cfg := botTestConfig()
+		cfg.BotPollInterval = fetchInterval
+		cfg.BotReactionInterval = reactionInterval
+
+		p := NewPoller(client, cfg).
+			WithProjectItemStore(store).
+			WithBacklogRocketDispatcher(dispatcher)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = p.Run(ctx)
+		}()
+
+		time.Sleep(window)
+		cancel()
+		<-done
+
+		client.mu.Lock()
+		fetchCalls := len(client.lastFilter) // non-zero only after at least one call
+		client.mu.Unlock()
+		_ = fetchCalls
+
+		// fetch_items fires every fetchInterval; backlog_rocket fires every reactionInterval.
+		// Over `window`, backlog_rocket should fire at least 3× more than fetch_items.
+		// We use store.upsertCalls as a proxy for fetch_items call count.
+		store.mu.Lock()
+		fetches := store.upsertCalls
+		store.mu.Unlock()
+		dispatches := dispatcher.n()
+
+		require.Greater(t, dispatches, fetches,
+			"backlog_rocket (reaction interval=%v) must fire more than fetch_items (fetch interval=%v) over %v; dispatches=%d fetches=%d",
+			reactionInterval, fetchInterval, window, dispatches, fetches)
+	})
+
+	t.Run("reaction_interval_zero_falls_back_to_poll_interval", func(t *testing.T) {
+		client := &fakeProjectClient{all: []projects.Item{backlogItem}}
+		store := newInMemoryProjectItemStore()
+		dispatcher := &countingBacklogRocketDispatcher{}
+
+		cfg := botTestConfig()
+		cfg.BotPollInterval = reactionInterval
+		cfg.BotReactionInterval = 0 // unset → fallback to BotPollInterval
+
+		p := NewPoller(client, cfg).
+			WithProjectItemStore(store).
+			WithBacklogRocketDispatcher(dispatcher)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = p.Run(ctx)
+		}()
+
+		time.Sleep(window)
+		cancel()
+		<-done
+
+		store.mu.Lock()
+		fetches := store.upsertCalls
+		store.mu.Unlock()
+		dispatches := dispatcher.n()
+
+		// Both goroutines share the same interval; call counts must be roughly equal.
+		// Allow ±1 slack for scheduling jitter; they cannot differ by more than 1.
+		diff := dispatches - fetches
+		if diff < 0 {
+			diff = -diff
+		}
+		assert.LessOrEqualf(t, diff, 1,
+			"with zero BotReactionInterval both goroutines use the same interval; dispatches=%d fetches=%d",
+			dispatches, fetches)
+	})
+}
