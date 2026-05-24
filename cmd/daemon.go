@@ -824,7 +824,11 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	if poolMgr != nil {
 		closeHandler = &botIssueCloseHandler{mgr: poolMgr, workspaceDir: workspaceDir}
 	}
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, projectItems)
+	// #328: context doc sweeper. Generates context docs for items that
+	// bypassed the first_thing flow (e.g. Backlog-only parent issues).
+	contextDocSweeper := bot.NewContextDocSweeper(cfg, home)
+
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, projectItems, contextDocSweeper)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.

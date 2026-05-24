@@ -181,6 +181,10 @@ type Poller struct {
 	// GraphQL ProjectV2 outage. Once #316 wires projectItems in production
 	// this field is dead weight; left in place for the pre-#316 callers.
 	lastKnownItems []Item
+	// #328: context doc sweeper. When non-nil the runSplit goroutine sweeps
+	// all in-scope items on each fetchInterval tick and generates context
+	// docs for items that do not have them yet (force=false).
+	contextDocSweeper *ContextDocSweeper
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -337,6 +341,14 @@ func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
 // (in-memory items, FetchItems errors block dispatch).
 func (p *Poller) WithProjectItemStore(s ProjectItemRepository) *Poller {
 	p.projectItems = s
+	return p
+}
+
+// WithContextDocSweeper wires the context doc sweeper (#328). When non-nil
+// the runSplit loop spawns a dedicated goroutine that generates context docs
+// for project items that do not have them yet on each fetchInterval tick.
+func (p *Poller) WithContextDocSweeper(s *ContextDocSweeper) *Poller {
+	p.contextDocSweeper = s
 	return p
 }
 
@@ -507,6 +519,7 @@ func (p *Poller) runSplit(ctx context.Context, fetchInterval, reactionInterval t
 	}
 
 	spawnFetch("fetch_items", p.tickFetchItems)
+	spawnFetch("context_doc_sweep", p.tickContextDocSweep)
 	spawnReaction("first_thing", p.tickFirstThing)
 	spawnReaction("backlog_rocket", p.tickBacklogRocket)
 	spawnReaction("ready_rocket", p.tickReadyRocket)
@@ -641,6 +654,33 @@ func (p *Poller) tickCommentPolling(ctx context.Context) {
 		return
 	}
 	p.runCommentPolling(ctx, items)
+}
+
+// tickContextDocSweep is the context-doc generation goroutine (#328). It
+// reads all in-scope items from the DB and generates context docs for any
+// that do not have them yet (force=false). The ContextDocSweeper's confirmed
+// cache makes subsequent ticks cheap once docs are in place — only new items
+// without docs incur GitHub API calls.
+func (p *Poller) tickContextDocSweep(ctx context.Context) {
+	if p.contextDocSweeper == nil || p.projectItems == nil {
+		return
+	}
+	statuses := p.allConfiguredStatusIDs()
+	items, err := p.projectItems.SelectByStatuses(ctx, statuses)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: context_doc_sweep DB select failed", "error", err)
+		return
+	}
+	report := p.contextDocSweeper.Sweep(ctx, items)
+	if report.Generated > 0 || report.Failed > 0 {
+		slog.InfoContext(ctx, "context doc sweep done",
+			"event", "bot.context_doc_sweep.done",
+			"checked", report.Checked,
+			"generated", report.Generated,
+			"skipped", report.Skipped,
+			"failed", report.Failed,
+		)
+	}
 }
 
 // initWorkerPool creates the semaphore-based worker pool if it has not been
@@ -1648,11 +1688,12 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
+// (pre-#328, no context-doc sweeper). Use StartWithProjectItems directly to wire the sweeper.
 // that also wires the Ready flip daemon dispatcher (#159), Backlog 🚀 reaction
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil)
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1660,7 +1701,11 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // poller splits its loop into independent goroutines so a transient
 // FetchItems failure no longer freezes per-status dispatch (BacklogRocket
 // etc). Pass nil to keep the pre-#316 behaviour.
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, projectItems ProjectItemRepository) (started bool, done <-chan struct{}) {
+//
+// sweeper (#328): when non-nil the poller also runs a context-doc generation
+// goroutine on each fetchInterval tick, generating docs for items that do not
+// have them yet. Pass nil to disable the sweep.
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, projectItems ProjectItemRepository, sweeper *ContextDocSweeper) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1697,6 +1742,9 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if projectItems != nil {
 		p.WithProjectItemStore(projectItems)
+	}
+	if sweeper != nil {
+		p.WithContextDocSweeper(sweeper)
 	}
 	exited := make(chan struct{})
 	go func() {
