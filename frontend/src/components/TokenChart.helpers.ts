@@ -22,7 +22,9 @@ function formatKey(key: string, groupBy: AggregateGroupBy): string {
   return `${month}/${day}`;
 }
 
-function withPcts(datum: Omit<ChartDatum, "inputPct" | "outputPct" | "cachePct">): ChartDatum {
+function withPcts(
+  datum: Omit<ChartDatum, "inputPct" | "outputPct" | "cachePct">
+): ChartDatum {
   const total = datum.input + datum.output + datum.cache;
   if (total === 0) return { ...datum, inputPct: 0, outputPct: 0, cachePct: 0 };
   return {

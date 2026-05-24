@@ -117,14 +117,22 @@ describe("buildSplitChartData", () => {
 
   it("includes percentage fields", () => {
     const data = buildSplitChartData([
-      row({ key: "m", input_tokens: 100, output_tokens: 200, cache_read: 50, cache_write: 50 }),
+      row({
+        key: "m",
+        input_tokens: 100,
+        output_tokens: 200,
+        cache_read: 50,
+        cache_write: 50,
+      }),
     ]);
     // total = 400
     expect(data[0]).toMatchObject({ inputPct: 25, outputPct: 50, cachePct: 25 });
   });
 
   it("combines cache_read and cache_write into cache field", () => {
-    const data = buildSplitChartData([row({ key: "m", cache_read: 80, cache_write: 20 })]);
+    const data = buildSplitChartData([
+      row({ key: "m", cache_read: 80, cache_write: 20 }),
+    ]);
     expect(data[0].cache).toBe(100);
   });
 });
