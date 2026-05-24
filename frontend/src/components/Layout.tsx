@@ -35,6 +35,9 @@ export function Layout() {
             <NavLink to="/system-log" className={navLinkClass}>
               System Log
             </NavLink>
+            <NavLink to="/detection-log" className={navLinkClass}>
+              Detection Log
+            </NavLink>
           </nav>
         </div>
       </header>

@@ -1,0 +1,127 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"symphony/internal/metrics"
+)
+
+type fakeDetectionStore struct {
+	rows    []metrics.DetectionEvent
+	total   int64
+	listErr error
+}
+
+func (f *fakeDetectionStore) ListDetectionEvents(_ context.Context, _ metrics.DetectionEventsFilter) ([]metrics.DetectionEvent, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.rows, nil
+}
+
+func (f *fakeDetectionStore) CountDetectionEvents(_ context.Context, _ metrics.DetectionEventsFilter) (int64, error) {
+	if f.listErr != nil {
+		return 0, f.listErr
+	}
+	return f.total, nil
+}
+
+func newDetectionEventsHandler(api *DetectionEventsAPI) http.Handler {
+	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, api)
+}
+
+func TestDetectionEventsAPI_ListEmpty(t *testing.T) {
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: nil})
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, float64(0), body["total"])
+	data, ok := body["data"].([]any)
+	require.True(t, ok)
+	assert.Empty(t, data)
+}
+
+func TestDetectionEventsAPI_ListRows(t *testing.T) {
+	store := &fakeDetectionStore{
+		total: 1,
+		rows: []metrics.DetectionEvent{
+			{
+				ID:              1,
+				Kind:            "reaction",
+				ThreadKey:       "owner/repo#5",
+				ExternalID:      "react-10",
+				GithubCreatedAt: "2026-05-24T09:00:00Z",
+				DetectedAt:      "2026-05-24T09:00:05Z",
+				LagMs:           5000,
+				Op:              "issues.FetchReactions",
+				Attrs:           `{"content":"rocket","user_login":"alice"}`,
+			},
+		},
+	}
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: store})
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data  []DetectionEventRow `json:"data"`
+		Total int64               `json:"total"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, int64(1), body.Total)
+	require.Len(t, body.Data, 1)
+	row := body.Data[0]
+	assert.Equal(t, "reaction", row.Kind)
+	assert.Equal(t, "owner/repo#5", row.ThreadKey)
+	assert.Equal(t, int64(5000), row.LagMs)
+	assert.Equal(t, "issues.FetchReactions", row.Op)
+}
+
+func TestDetectionEventsAPI_InvalidLimit(t *testing.T) {
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: &fakeDetectionStore{}})
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events?limit=bad", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestDetectionEventsAPI_StoreError(t *testing.T) {
+	store := &fakeDetectionStore{listErr: assert.AnError}
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: store})
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+}
+
+func TestDetectionEventsAPI_FilterKind(t *testing.T) {
+	store := &fakeDetectionStore{
+		total: 0,
+		rows:  []metrics.DetectionEvent{},
+	}
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: store})
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events?kind=reaction", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestDetectionEventsAPI_InvalidMinLagMs(t *testing.T) {
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: &fakeDetectionStore{}})
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events?min_lag_ms=notanumber", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}

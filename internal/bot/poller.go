@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/detectionevent"
 	"symphony/internal/projects"
 	"symphony/internal/sysevent"
 )
@@ -140,6 +141,8 @@ type Poller struct {
 	inFlightWg sync.WaitGroup
 	// sysev records lifecycle events for the /system-log UI (#169).
 	sysev *sysevent.Recorder
+	// detection records GitHub event detection lag for the /detection-log UI (#313).
+	detection *detectionevent.Recorder
 	// #195: hint posting for unrecognized mentions (24h throttle per issue).
 	hintStore  HintStore
 	hintPoster CommentPoster
@@ -327,6 +330,13 @@ func (p *Poller) dispatchIssueCloseAsync(ctx context.Context, nameWithOwner stri
 
 func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
 	p.sysev = r
+	return p
+}
+
+// WithDetectionRecorder wires the detection lag recorder (#313). When non-nil
+// the poller records comment detections in detection_events.
+func (p *Poller) WithDetectionRecorder(r *detectionevent.Recorder) *Poller {
+	p.detection = r
 	return p
 }
 
@@ -1122,6 +1132,14 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		num, ok := c.IssueNumber()
 		if !ok {
 			continue
+		}
+		if p.detection != nil && !c.CreatedAt.IsZero() {
+			threadKey := fmt.Sprintf("%s#%d", repo, num)
+			var login string
+			if c.User != nil {
+				login = c.User.Login
+			}
+			p.detection.RecordComment(ctx, threadKey, fmt.Sprintf("%d", c.ID), c.CreatedAt, "issues.FetchComments", login)
 		}
 		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {

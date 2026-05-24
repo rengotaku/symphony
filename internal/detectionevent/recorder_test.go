@@ -1,0 +1,86 @@
+package detectionevent_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"symphony/internal/detectionevent"
+	"symphony/internal/metrics"
+)
+
+func openStore(t *testing.T) *metrics.Store {
+	t.Helper()
+	s, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestRecorder_NilSafe(t *testing.T) {
+	var r *detectionevent.Recorder
+	// nil receiver must not panic.
+	r.RecordReaction(context.Background(), "owner/repo#1", "42", time.Now().Add(-5*time.Second), "test.op", "rocket", "alice")
+	r.RecordComment(context.Background(), "owner/repo#1", "99", time.Now().Add(-5*time.Second), "test.op", "bob")
+}
+
+func TestRecorder_RecordReaction(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-3 * time.Second)
+	r.RecordReaction(ctx, "owner/repo#5", "react-10", github, "issues.FetchReactions", "rocket", "alice")
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	row := rows[0]
+	assert.Equal(t, "reaction", row.Kind)
+	assert.Equal(t, "owner/repo#5", row.ThreadKey)
+	assert.Equal(t, "react-10", row.ExternalID)
+	assert.Equal(t, "issues.FetchReactions", row.Op)
+	assert.GreaterOrEqual(t, row.LagMs, int64(3000))
+	assert.Contains(t, row.Attrs, "rocket")
+	assert.Contains(t, row.Attrs, "alice")
+}
+
+func TestRecorder_RecordComment(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-10 * time.Second)
+	r.RecordComment(ctx, "owner/repo#7", "comment-55", github, "issues.FetchComments", "bob")
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	row := rows[0]
+	assert.Equal(t, "issue_comment", row.Kind)
+	assert.Equal(t, "owner/repo#7", row.ThreadKey)
+	assert.Equal(t, "comment-55", row.ExternalID)
+	assert.Equal(t, "issues.FetchComments", row.Op)
+	assert.GreaterOrEqual(t, row.LagMs, int64(10000))
+	assert.Contains(t, row.Attrs, "bob")
+}
+
+func TestRecorder_FirstDetectionWins(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-5 * time.Second)
+	r.RecordReaction(ctx, "owner/repo#1", "r1", github, "first.op", "rocket", "alice")
+	r.RecordReaction(ctx, "owner/repo#1", "r1", github, "second.op", "rocket", "alice")
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "first.op", rows[0].Op)
+}

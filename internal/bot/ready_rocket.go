@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"symphony/internal/config"
+	"symphony/internal/detectionevent"
 )
 
 // RocketReadyWarnedMarker is the HTML comment appended to an issue body when
@@ -48,9 +49,10 @@ type ReadyRocketDispatcher interface {
 // the user to move the issue back to Backlog before re-applying the reaction.
 // The comment is suppressed on subsequent ticks via RocketReadyWarnedMarker.
 type ReadyRocketRunner struct {
-	cfg    *config.Config
-	hc     *http.Client
-	poster CommentPoster
+	cfg       *config.Config
+	hc        *http.Client
+	poster    CommentPoster
+	detection *detectionevent.Recorder
 }
 
 // NewReadyRocketRunner creates a ReadyRocketRunner.
@@ -69,6 +71,12 @@ func (r *ReadyRocketRunner) WithHTTPClient(hc *http.Client) *ReadyRocketRunner {
 	return r
 }
 
+// WithDetectionRecorder attaches a detection lag recorder.
+func (r *ReadyRocketRunner) WithDetectionRecorder(d *detectionevent.Recorder) *ReadyRocketRunner {
+	r.detection = d
+	return r
+}
+
 // Dispatch implements ReadyRocketDispatcher.
 func (r *ReadyRocketRunner) Dispatch(ctx context.Context, item Item) error {
 	owner, repo, ok := splitNameWithOwner(item.Thread.NameWithOwner)
@@ -82,6 +90,7 @@ func (r *ReadyRocketRunner) Dispatch(ctx context.Context, item Item) error {
 	if err != nil {
 		return fmt.Errorf("ready rocket: fetch reactions: %w", err)
 	}
+	r.recordReactions(ctx, reactions, item.Thread.NameWithOwner, item.Thread.Number)
 	if !HasAllowedRocketReaction(reactions, allowed) {
 		return nil
 	}
@@ -115,4 +124,22 @@ func (r *ReadyRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		"event", "bot.ready_rocket.warned",
 	)
 	return nil
+}
+
+// recordReactions records all reactions into the detection_events table.
+func (r *ReadyRocketRunner) recordReactions(ctx context.Context, reactions []ghReaction, nameWithOwner string, issueNumber int) {
+	if r.detection == nil {
+		return
+	}
+	threadKey := fmt.Sprintf("%s#%d", nameWithOwner, issueNumber)
+	for _, rx := range reactions {
+		if rx.ID == 0 || rx.CreatedAt.IsZero() {
+			continue
+		}
+		var login string
+		if rx.User != nil {
+			login = rx.User.Login
+		}
+		r.detection.RecordReaction(ctx, threadKey, fmt.Sprintf("%d", rx.ID), rx.CreatedAt, "issues.FetchReactions", rx.Content, login)
+	}
 }

@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 9
+const BinarySchemaVersion = 10
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -193,6 +193,22 @@ CREATE INDEX IF NOT EXISTS idx_bot_project_items_status
     ON bot_project_items(status_option_id);
 CREATE INDEX IF NOT EXISTS idx_bot_project_items_removed
     ON bot_project_items(removed_at);
+
+CREATE TABLE IF NOT EXISTS detection_events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind             TEXT NOT NULL,
+    thread_key       TEXT NOT NULL,
+    external_id      TEXT NOT NULL,
+    github_created_at TEXT NOT NULL,
+    detected_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    lag_ms           INTEGER NOT NULL DEFAULT 0,
+    op               TEXT NOT NULL DEFAULT '',
+    attrs            TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(kind, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_detection_events_detected ON detection_events(detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_detection_events_thread ON detection_events(thread_key, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_detection_events_kind ON detection_events(kind, detected_at DESC);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column
@@ -1197,4 +1213,137 @@ func (s *Store) SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([
 		out = append(out, st)
 	}
 	return out, rows.Err()
+}
+
+// DetectionEventInsert is the input shape for a single detection_events row.
+type DetectionEventInsert struct {
+	Kind            string    // "reaction" or "issue_comment"
+	ThreadKey       string    // "owner/repo#N"
+	ExternalID      string    // GitHub reaction ID or comment ID (as string)
+	GithubCreatedAt time.Time // from GitHub API
+	Op              string    // op name that detected the event
+	Attrs           string    // JSON extra info (content, user_login, etc.)
+}
+
+// DetectionEvent is one detection_events row as returned by ListDetectionEvents.
+type DetectionEvent struct {
+	ID              int64
+	Kind            string
+	ThreadKey       string
+	ExternalID      string
+	GithubCreatedAt string // RFC3339
+	DetectedAt      string // RFC3339
+	LagMs           int64
+	Op              string
+	Attrs           string
+}
+
+// DetectionEventsFilter holds query parameters for the /api/detection-events endpoint.
+type DetectionEventsFilter struct {
+	Kind      string // "" = all
+	ThreadKey string
+	Since     string // RFC3339 inclusive lower bound on detected_at
+	Until     string // RFC3339 exclusive upper bound on detected_at
+	MinLagMs  int64  // if > 0, only rows with lag_ms >= MinLagMs
+	Limit     int
+	Offset    int
+}
+
+// InsertDetectionEvent appends one row to detection_events using INSERT OR IGNORE
+// so duplicate (kind, external_id) pairs keep the first-detection timestamp.
+// lag_ms is computed at call time from GithubCreatedAt.
+func (s *Store) InsertDetectionEvent(ctx context.Context, ev DetectionEventInsert) error {
+	attrs := ev.Attrs
+	if attrs == "" {
+		attrs = "{}"
+	}
+	lagMs := time.Since(ev.GithubCreatedAt).Milliseconds()
+	if lagMs < 0 {
+		lagMs = 0
+	}
+	githubCreatedAt := ev.GithubCreatedAt.UTC().Format(time.RFC3339)
+	const q = `INSERT OR IGNORE INTO detection_events
+	    (kind, thread_key, external_id, github_created_at, lag_ms, op, attrs)
+	    VALUES (?, ?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q,
+		ev.Kind, ev.ThreadKey, ev.ExternalID, githubCreatedAt, lagMs, ev.Op, attrs,
+	)
+	if err != nil {
+		return fmt.Errorf("insert detection_events: %w", err)
+	}
+	return nil
+}
+
+// ListDetectionEvents returns rows matching f ordered by detected_at DESC, id DESC.
+func (s *Store) ListDetectionEvents(ctx context.Context, f DetectionEventsFilter) ([]DetectionEvent, error) {
+	where, args := detectionEventsWhere(f)
+	q := `SELECT id, kind, thread_key, external_id, github_created_at, detected_at, lag_ms, op, attrs
+	      FROM detection_events` + where + ` ORDER BY detected_at DESC, id DESC`
+	if f.Limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, f.Limit)
+		if f.Offset > 0 {
+			q += " OFFSET ?"
+			args = append(args, f.Offset)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list detection_events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DetectionEvent
+	for rows.Next() {
+		var e DetectionEvent
+		if scanErr := rows.Scan(
+			&e.ID, &e.Kind, &e.ThreadKey, &e.ExternalID,
+			&e.GithubCreatedAt, &e.DetectedAt, &e.LagMs, &e.Op, &e.Attrs,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan detection_events: %w", scanErr)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// CountDetectionEvents returns the total row count matching f (ignoring Limit/Offset).
+func (s *Store) CountDetectionEvents(ctx context.Context, f DetectionEventsFilter) (int64, error) {
+	cf := f
+	cf.Limit = 0
+	cf.Offset = 0
+	where, args := detectionEventsWhere(cf)
+	q := `SELECT COUNT(*) FROM detection_events` + where
+	var n int64
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count detection_events: %w", err)
+	}
+	return n, nil
+}
+
+func detectionEventsWhere(f DetectionEventsFilter) (where string, args []any) {
+	var clauses []string
+	if f.Kind != "" {
+		clauses = append(clauses, "kind = ?")
+		args = append(args, f.Kind)
+	}
+	if f.ThreadKey != "" {
+		clauses = append(clauses, "thread_key = ?")
+		args = append(args, f.ThreadKey)
+	}
+	if f.Since != "" {
+		clauses = append(clauses, "detected_at >= ?")
+		args = append(args, f.Since)
+	}
+	if f.Until != "" {
+		clauses = append(clauses, "detected_at < ?")
+		args = append(args, f.Until)
+	}
+	if f.MinLagMs > 0 {
+		clauses = append(clauses, "lag_ms >= ?")
+		args = append(args, f.MinLagMs)
+	}
+	if len(clauses) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(clauses, " AND "), args
 }
