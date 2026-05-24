@@ -560,6 +560,29 @@ func TestPoller_PRReviewBody_BotReviewIsSkipped(t *testing.T) {
 	assert.Empty(t, sink.snapshot(), "bot-authored review must not be dispatched")
 }
 
+// fakeIssuePRLister is a test double for IssuePRLister that returns canned
+// PR numbers keyed by thread key string ("owner/repo#N").
+type fakeIssuePRLister struct {
+	mu      sync.Mutex
+	byThread map[string][]int
+}
+
+func newFakeIssuePRLister() *fakeIssuePRLister {
+	return &fakeIssuePRLister{byThread: map[string][]int{}}
+}
+
+func (f *fakeIssuePRLister) set(threadKey string, prNumbers ...int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.byThread[threadKey] = prNumbers
+}
+
+func (f *fakeIssuePRLister) ListIssuePRsByThread(_ context.Context, threadKey string) ([]int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.byThread[threadKey], nil
+}
+
 // TestCollectPRNumbersFromScope verifies the helper that identifies PR items
 // within a scope map.
 func TestCollectPRNumbersFromScope(t *testing.T) {
@@ -578,9 +601,121 @@ func TestCollectPRNumbersFromScope(t *testing.T) {
 		},
 	}
 
-	prs := collectPRNumbersFromScope("owner/repo", scope)
-
+	// nil lister: only scope-URL-based discovery (pre-#311 behaviour).
+	prs := collectPRNumbersFromScope(context.Background(), nil, "owner/repo", scope)
 	assert.Equal(t, []int{5, 9}, prs, "must return sorted PR numbers for the given repo only")
+}
+
+// TestCollectPRNumbersFromScope_IssueViaLister verifies that Issue items in
+// scope resolve to linked PRs via IssuePRLister (#311 fix).
+func TestCollectPRNumbersFromScope_IssueViaLister(t *testing.T) {
+	scope := map[ThreadKey]Item{
+		// Issue items only — no PR items registered in the Project.
+		{NameWithOwner: "owner/repo", Number: 42}: {
+			URL: "https://github.com/owner/repo/issues/42",
+		},
+		{NameWithOwner: "owner/repo", Number: 55}: {
+			URL: "https://github.com/owner/repo/issues/55",
+		},
+		// Different repo — must be filtered out.
+		{NameWithOwner: "other/repo", Number: 1}: {
+			URL: "https://github.com/other/repo/issues/1",
+		},
+	}
+	lister := newFakeIssuePRLister()
+	lister.set("owner/repo#42", 101)
+	lister.set("owner/repo#55", 102, 103)
+	// other/repo#1 intentionally has no entry.
+
+	prs := collectPRNumbersFromScope(context.Background(), lister, "owner/repo", scope)
+	assert.Equal(t, []int{101, 102, 103}, prs, "must return sorted PR numbers from bot_issue_prs lookup")
+}
+
+// TestCollectPRNumbersFromScope_DeduplicatesAcrossPaths verifies that a PR
+// number present both as a direct Project item and via bot_issue_prs is only
+// included once.
+func TestCollectPRNumbersFromScope_DeduplicatesAcrossPaths(t *testing.T) {
+	scope := map[ThreadKey]Item{
+		// PR directly registered in the Project.
+		{NameWithOwner: "owner/repo", Number: 101}: {
+			URL: "https://github.com/owner/repo/pull/101",
+		},
+		// Issue whose bot_issue_prs row also points to PR #101.
+		{NameWithOwner: "owner/repo", Number: 42}: {
+			URL: "https://github.com/owner/repo/issues/42",
+		},
+	}
+	lister := newFakeIssuePRLister()
+	lister.set("owner/repo#42", 101)
+
+	prs := collectPRNumbersFromScope(context.Background(), lister, "owner/repo", scope)
+	assert.Equal(t, []int{101}, prs, "PR #101 must appear exactly once despite two discovery paths")
+}
+
+// TestPoller_PRReviewBody_IssueOnlyScope_DispatchesMention is the regression
+// test for #311: when the GitHub Project contains only Issue items (not PR
+// items), the review-submission poller must still dispatch @-mentions in PR
+// review bodies by resolving the PR via bot_issue_prs.
+//
+// Before the fix, collectPRNumbersFromScope returned [] because no scope item
+// URL contained "/pull/", causing pollPRReviewSubmissionStream to early-return
+// on every tick after firstPoll.
+func TestPoller_PRReviewBody_IssueOnlyScope_DispatchesMention(t *testing.T) {
+	// Only the parent Issue is registered in the Project — no PR item.
+	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 296}
+	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 306}
+
+	// botProjectClient receives only backlogItem(parent) — no prItem.
+	pc := botProjectClient(backlogItem(parent))
+	repos := newMemRepoStore()
+	require.NoError(t, repos.Upsert(context.Background(), RepoCursor{
+		Repo: "owner/repo", LastPolledAt: time.Now().Add(-1 * time.Hour),
+	}))
+	require.NoError(t, repos.Upsert(context.Background(), RepoCursor{
+		Repo: "owner/repo#pulls", LastPolledAt: time.Now().Add(-1 * time.Hour),
+	}))
+	require.NoError(t, repos.Upsert(context.Background(), RepoCursor{
+		Repo: "owner/repo#reviews", LastPolledAt: time.Now().Add(-1 * time.Hour),
+	}))
+
+	// bot_issue_prs knows that issue #296 is linked to PR #306.
+	issuePRLister := newFakeIssuePRLister()
+	issuePRLister.set("owner/repo#296", pr.Number)
+
+	fetcher := newFakePRReviewBodyFetcher()
+	fetcher.queue("owner/repo", pr.Number, PRReviewsFetchResult{
+		Reviews: []PRReview{
+			// Use "alice" — an allowed author in botTestConfig — so the allowlist
+			// filter does not mask the scope-discovery bug we are testing.
+			makeReview(4351527553, "COMMENTED", "@symphony\n確認して。必要があれば対応。", "alice"),
+		},
+	})
+
+	commenter := newFakeRepoCommenter()
+	commenter.queue("owner/repo", FetchResult{NotModified: true})
+	reviewer := newFakeReviewCommenter()
+
+	resolver := newFakePRResolver()
+	resolver.set(pr.Number, parent.Number)
+
+	sink := &captureSink{}
+	cfg := botTestConfig()
+
+	p := NewPoller(pc, cfg).
+		WithCommentPolling(repos, commenter, sink).
+		WithPRDirectMentions(resolver, reviewer).
+		WithPRReviewBodyMentions(fetcher).
+		WithIssuePRLookup(issuePRLister)
+	require.NoError(t, p.tick(context.Background()))
+
+	events := sink.snapshot()
+	require.Len(t, events, 1, "mention in review body must be dispatched even when scope contains only the Issue, not the PR")
+	ev := events[0]
+	assert.Equal(t, parent, ev.Thread, "state key must be the parent Issue #296")
+	assert.Equal(t, pr, ev.Source, "source must be PR #306")
+	assert.Equal(t, SourceKindPRReviewBody, ev.SourceKind)
+	assert.Equal(t, int64(4351527553), ev.CommentID)
+	assert.Equal(t, "alice", ev.AuthorLogin)
 }
 
 // TestPRReview_IsBot verifies bot detection on review submissions.

@@ -127,6 +127,7 @@ type Poller struct {
 	prResolver              PRResolver
 	prReviewComments        PRReviewCommenter
 	prReviewBodyFetcher     PRReviewBodyFetcher
+	issuePRLister           IssuePRLister  // #311: Issue thread → linked PR lookup
 	prParentCache           map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
 	firstThingDispatcher    FirstThingDispatcher
 	tasksDispatcher         TasksDispatcher
@@ -240,6 +241,16 @@ func (p *Poller) WithPRDirectMentions(resolver PRResolver, reviewComments PRRevi
 // events. Pass nil to keep the pre-#137 behaviour (review bodies are ignored).
 func (p *Poller) WithPRReviewBodyMentions(fetcher PRReviewBodyFetcher) *Poller {
 	p.prReviewBodyFetcher = fetcher
+	return p
+}
+
+// WithIssuePRLookup wires the bot_issue_prs reverse lookup (#311) so the
+// review-submission poller can find PRs linked to in-scope Issues even when
+// those PRs are not registered in the GitHub Project as Project items.
+// Pass nil to disable the lookup (pre-#311 fallback: only PR items in scope
+// are fetched).
+func (p *Poller) WithIssuePRLookup(lister IssuePRLister) *Poller {
+	p.issuePRLister = lister
 	return p
 }
 
@@ -1448,7 +1459,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 	firstPoll := !found || cursor.LastPolledAt.IsZero()
 	pollStartedAt := time.Now().UTC()
 
-	prNumbers := collectPRNumbersFromScope(repo, scope)
+	prNumbers := collectPRNumbersFromScope(ctx, p.issuePRLister, repo, scope)
 	if len(prNumbers) == 0 && !firstPoll {
 		// Nothing in scope; no cursor advance needed.
 		return nil
@@ -1711,7 +1722,7 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil)
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1720,10 +1731,15 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // FetchItems failure no longer freezes per-status dispatch (BacklogRocket
 // etc). Pass nil to keep the pre-#316 behaviour.
 //
+// issuePRLister (#311): when non-nil the review-submission poller resolves
+// in-scope Issue threads to their linked PRs via bot_issue_prs so @-mentions
+// in PR review bodies are dispatched even when the PR is not registered as a
+// Project item. Pass nil to keep the pre-#311 behaviour.
+//
 // sweeper (#328): when non-nil the poller also runs a context-doc generation
 // goroutine on each fetchInterval tick, generating docs for items that do not
 // have them yet. Pass nil to disable the sweep.
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, projectItems ProjectItemRepository, sweeper *ContextDocSweeper) (started bool, done <-chan struct{}) {
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1739,6 +1755,9 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if reviewBodyFetcher != nil {
 		p.WithPRReviewBodyMentions(reviewBodyFetcher)
+	}
+	if issuePRLister != nil {
+		p.WithIssuePRLookup(issuePRLister)
 	}
 	if ftDispatcher != nil {
 		p.WithFirstThingDispatcher(ftDispatcher)
