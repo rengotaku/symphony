@@ -547,6 +547,107 @@ func TestWorktreesAPI_List_SortedDescending(t *testing.T) {
 		"rows after main must be sorted newest-first")
 }
 
+// --- tests for #308: behind_main field ---
+
+func TestBehindMain_NoOriginMain(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	dir := t.TempDir()
+	mustRunWeb(t, dir, "git", "init", "-b", "main")
+	// No remote configured → merge-base will fail → returns nil
+	assert.Nil(t, behindMain(t.Context(), dir))
+}
+
+func TestBehindMain_UpToDate(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	bare := setupBareOriginForWebTest(t)
+	dir := t.TempDir()
+	mustRunWeb(t, "", "git", "clone", bare, dir)
+	// HEAD == origin/main → merge-base == HEAD → rev-list count == 0
+	result := behindMain(t.Context(), dir)
+	require.NotNil(t, result)
+	assert.Equal(t, 0, *result)
+}
+
+func TestBehindMain_WithLocalCommits(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	bare := setupBareOriginForWebTest(t)
+	dir := t.TempDir()
+	mustRunWeb(t, "", "git", "clone", bare, dir)
+
+	// Add 2 local commits (not pushed) to simulate a feature branch
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o644))
+	mustRunWeb(t, dir, "git", "add", ".")
+	mustRunWeb(t, dir, "git", "commit", "-m", "local commit 1")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "b.txt"), []byte("b"), 0o644))
+	mustRunWeb(t, dir, "git", "add", ".")
+	mustRunWeb(t, dir, "git", "commit", "-m", "local commit 2")
+
+	result := behindMain(t.Context(), dir)
+	require.NotNil(t, result)
+	assert.Equal(t, 2, *result)
+}
+
+func TestWorktreesAPI_List_BehindMainField(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	workspaceDir := t.TempDir()
+	bare := setupBareOriginForWebTest(t)
+
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/owner/repo.git\n", bare)
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	api := NewWorktreesAPI(workspaceDir, nil)
+	h := newWorktreesHandler(t, api)
+
+	// Clone and add an issue worktree
+	cloneReq := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"owner/repo"}`))
+	cloneReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, cloneReq)
+	require.Equal(t, http.StatusCreated, rec.Code)
+
+	addReq := httptest.NewRequest(http.MethodPost, "/api/worktrees",
+		strings.NewReader(`{"issue_url":"https://github.com/owner/repo/issues/99"}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, addReq)
+	require.Equal(t, http.StatusCreated, rec.Code, "add body=%s", rec.Body.String())
+
+	// List worktrees and check behind_main field
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/worktrees", http.NoBody))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var listBody struct {
+		Data []WorktreeRow `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listBody))
+	require.Len(t, listBody.Data, 2)
+
+	// main branch: behind_main must be nil
+	mainRow := listBody.Data[0]
+	assert.Equal(t, "main", mainRow.Branch)
+	assert.Nil(t, mainRow.BehindMain, "main branch should have nil behind_main")
+
+	// issue worktree: behind_main should be 0 (no local commits since branching)
+	issueRow := listBody.Data[1]
+	assert.NotEmpty(t, issueRow.Branch)
+	if issueRow.BehindMain != nil {
+		assert.Equal(t, 0, *issueRow.BehindMain, "fresh worktree should be 0 commits ahead of merge-base")
+	}
+}
+
 // --- helpers copied from internal/worktree/worktree_test.go ---
 // We can't import the worktree test fixtures (internal test code is not
 // re-exported), but the setup is small enough to inline.

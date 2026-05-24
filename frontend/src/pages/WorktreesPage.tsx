@@ -18,6 +18,7 @@ import { formatAbsoluteTime } from "@/lib/format";
 import type { WorktreeRow } from "@/schemas";
 
 const QUERY_KEY = ["worktrees"];
+const PAGE_SIZE = 20;
 
 interface Toast {
   kind: "success" | "error";
@@ -155,7 +156,9 @@ function WorktreeTable({
   pendingDelete,
   onRequestRemove,
 }: WorktreeTableProps) {
-  // Count worktrees per owner/repo#issue so we can show the duplicate badge.
+  const [currentPage, setCurrentPage] = useState(1);
+
+  // Compute issueCount from ALL rows so dup detection is not broken by paging.
   const issueCount = new Map<string, number>();
   for (const wt of rows) {
     const n = parseIssueNumber(wt.branch);
@@ -165,81 +168,174 @@ function WorktreeTable({
     }
   }
 
-  return (
-    <div className="overflow-x-auto rounded-md border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead className="w-32">Repo</TableHead>
-            <TableHead>Branch</TableHead>
-            <TableHead>Path</TableHead>
-            <TableHead className="w-28">Head</TableHead>
-            <TableHead className="w-40">作成日</TableHead>
-            <TableHead className="w-20" aria-label="actions" />
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.map((wt) => {
-            const issueNum = parseIssueNumber(wt.branch);
-            const issueKey =
-              issueNum !== null ? `${wt.owner ?? ""}/${wt.repo}#${issueNum}` : null;
-            const dupCount = issueKey !== null ? (issueCount.get(issueKey) ?? 0) : 0;
+  const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  const visibleRows = rows.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
 
-            return (
-              <TableRow key={wt.path}>
-                <TableCell>{wt.repo}</TableCell>
-                <TableCell className="font-mono text-xs">
-                  <div className="flex flex-wrap items-center gap-1">
-                    {issueNum !== null && wt.owner ? (
-                      <Link
-                        to={`/issues/${wt.owner}/${wt.repo}/${issueNum}`}
-                        className="text-blue-600 hover:underline dark:text-blue-400"
+  return (
+    <div className="space-y-2">
+      <div className="overflow-x-auto rounded-md border">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-32">Repo</TableHead>
+              <TableHead>Branch</TableHead>
+              <TableHead className="w-20">重複</TableHead>
+              <TableHead>Path</TableHead>
+              <TableHead className="w-28">Head</TableHead>
+              <TableHead className="w-28">vs main</TableHead>
+              <TableHead className="w-40">作成日</TableHead>
+              <TableHead className="w-20" aria-label="actions" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {visibleRows.map((wt) => {
+              const issueNum = parseIssueNumber(wt.branch);
+              const issueKey =
+                issueNum !== null ? `${wt.owner ?? ""}/${wt.repo}#${issueNum}` : null;
+              const dupCount = issueKey !== null ? (issueCount.get(issueKey) ?? 0) : 0;
+
+              return (
+                <TableRow key={wt.path}>
+                  <TableCell>{wt.repo}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {issueNum !== null && wt.owner ? (
+                        <Link
+                          to={`/issues/${wt.owner}/${wt.repo}/${issueNum}`}
+                          className="text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          {wt.branch}
+                        </Link>
+                      ) : (
+                        wt.branch
+                      )}
+                      {wt.origin === "daemon" && (
+                        <span className="inline-flex rounded-md border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+                          daemon
+                        </span>
+                      )}
+                      {wt.origin === "manual" && (
+                        <span className="inline-flex rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          manual
+                        </span>
+                      )}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    {dupCount > 1 && issueNum !== null ? (
+                      <span
+                        className="inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                        title={`${dupCount} worktrees for #${issueNum}`}
                       >
-                        {wt.branch}
-                      </Link>
-                    ) : (
-                      wt.branch
-                    )}
-                    {wt.origin === "daemon" && (
-                      <span className="inline-flex rounded-md border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
-                        daemon
+                        {dupCount}× #{issueNum}
                       </span>
-                    )}
-                    {wt.origin === "manual" && (
-                      <span className="inline-flex rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                        manual
-                      </span>
-                    )}
-                    {dupCount > 1 && issueNum !== null && (
-                      <span className="inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                        {dupCount} worktrees for #{issueNum}
-                      </span>
-                    )}
-                  </div>
-                </TableCell>
-                <TableCell className="break-all font-mono text-xs">{wt.path}</TableCell>
-                <TableCell className="font-mono text-xs">{wt.head.slice(0, 7)}</TableCell>
-                <TableCell className="text-xs">
-                  {wt.created_at ? formatAbsoluteTime(wt.created_at) : "—"}
-                </TableCell>
-                <TableCell>
-                  <Button
-                    size="sm"
-                    variant="destructive"
-                    disabled={
-                      wt.branch === "main" ||
-                      (removeMutation.isPending && pendingDelete?.path === wt.path)
-                    }
-                    onClick={() => onRequestRemove(wt)}
-                  >
-                    Remove
-                  </Button>
-                </TableCell>
-              </TableRow>
-            );
-          })}
-        </TableBody>
-      </Table>
+                    ) : null}
+                  </TableCell>
+                  <TableCell className="break-all font-mono text-xs">{wt.path}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {wt.head.slice(0, 7)}
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    <BehindMainCell branch={wt.branch} behindMain={wt.behind_main} />
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    {wt.created_at ? formatAbsoluteTime(wt.created_at) : "—"}
+                  </TableCell>
+                  <TableCell>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={
+                        wt.branch === "main" ||
+                        (removeMutation.isPending && pendingDelete?.path === wt.path)
+                      }
+                      onClick={() => onRequestRemove(wt)}
+                    >
+                      Remove
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      </div>
+      <WorktreePagination
+        page={currentPage}
+        totalPages={totalPages}
+        total={rows.length}
+        onPageChange={setCurrentPage}
+      />
+    </div>
+  );
+}
+
+function BehindMainCell({
+  branch,
+  behindMain,
+}: {
+  branch: string;
+  behindMain: number | null;
+}) {
+  if (branch === "main" || behindMain === null) {
+    return <span className="text-muted-foreground">—</span>;
+  }
+  if (behindMain === 0) {
+    return (
+      <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+        <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500" />
+        up to date
+      </span>
+    );
+  }
+  if (behindMain <= 10) {
+    return (
+      <span className="text-amber-600 dark:text-amber-400">-{behindMain} commits</span>
+    );
+  }
+  return (
+    <span className="text-red-600 dark:text-red-400" title="rebase recommended">
+      -{behindMain} commits
+    </span>
+  );
+}
+
+function WorktreePagination({
+  page,
+  totalPages,
+  total,
+  onPageChange,
+}: {
+  page: number;
+  totalPages: number;
+  total: number;
+  onPageChange: (p: number) => void;
+}) {
+  if (totalPages <= 1) return null;
+
+  return (
+    <div className="flex items-center justify-between text-sm">
+      <span className="text-muted-foreground">
+        全 {total} 件 / ページ {page} / {totalPages}
+      </span>
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={page <= 1}
+          onClick={() => onPageChange(page - 1)}
+        >
+          Prev
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={page >= totalPages}
+          onClick={() => onPageChange(page + 1)}
+        >
+          Next
+        </Button>
+      </div>
     </div>
   );
 }

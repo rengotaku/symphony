@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -83,14 +84,19 @@ func (a *WorktreesAPI) register(r *gin.Engine) {
 // Origin is "daemon" when the bot created the worktree automatically,
 // "manual" when the user added it via the web UI, and "" for existing
 // worktrees that pre-date .symphony-meta.json tracking.
+//
+// BehindMain is the number of commits on HEAD since it diverged from
+// origin/main (merge-base strategy, issue #308 案C). nil means the
+// calculation was skipped (main branch) or failed (no remote ref, git error).
 type WorktreeRow struct {
-	Repo      string `json:"repo"`
-	Owner     string `json:"owner"`
-	Path      string `json:"path"`
-	Branch    string `json:"branch"`
-	Head      string `json:"head"`
-	CreatedAt string `json:"created_at"`
-	Origin    string `json:"origin"`
+	Repo       string `json:"repo"`
+	Owner      string `json:"owner"`
+	Path       string `json:"path"`
+	Branch     string `json:"branch"`
+	Head       string `json:"head"`
+	CreatedAt  string `json:"created_at"`
+	Origin     string `json:"origin"`
+	BehindMain *int   `json:"behind_main"`
 }
 
 // list walks WorkspaceDir for `<repo>/main/.git` markers, then asks
@@ -137,19 +143,47 @@ func (a *WorktreesAPI) scanWorktrees(ctx context.Context, repoFilter string) ([]
 		}
 		owner := repoOwnerFromMainDir(ctx, mainDir)
 		for _, info := range infos {
+			var behind *int
+			if info.Branch != "main" {
+				behind = behindMain(ctx, info.Path)
+			}
 			out = append(out, WorktreeRow{
-				Repo:      repo,
-				Owner:     owner,
-				Path:      info.Path,
-				Branch:    info.Branch,
-				Head:      info.Head,
-				CreatedAt: worktreeCreatedAt(info.Path),
-				Origin:    worktree.ReadWorktreeMeta(info.Path),
+				Repo:       repo,
+				Owner:      owner,
+				Path:       info.Path,
+				Branch:     info.Branch,
+				Head:       info.Head,
+				CreatedAt:  worktreeCreatedAt(info.Path),
+				Origin:     worktree.ReadWorktreeMeta(info.Path),
+				BehindMain: behind,
 			})
 		}
 	}
 	sortWorktreeRows(out)
 	return out, nil
+}
+
+// behindMain counts commits on HEAD since it diverged from origin/main using
+// the merge-base strategy (issue #308, 案C). Returns nil when the calculation
+// is not applicable (no origin/main ref, git error, or empty output).
+func behindMain(ctx context.Context, path string) *int {
+	baseOut, err := exec.CommandContext(ctx, "git", "-C", path, "merge-base", "HEAD", "origin/main").Output()
+	if err != nil {
+		return nil
+	}
+	base := strings.TrimSpace(string(baseOut))
+	if base == "" {
+		return nil
+	}
+	countOut, err := exec.CommandContext(ctx, "git", "-C", path, "rev-list", "--count", base+"..HEAD").Output()
+	if err != nil {
+		return nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(countOut)))
+	if err != nil {
+		return nil
+	}
+	return &n
 }
 
 // sortWorktreeRows sorts rows in-place: main branch pinned to the top,
