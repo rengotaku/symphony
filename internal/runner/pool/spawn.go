@@ -80,6 +80,11 @@ type Process interface {
 	// Alive reports whether the process is still running. Used by the
 	// PoolManager idle goroutine for health checks before reusing a pool.
 	Alive() bool
+
+	// SessionID returns the claude session UUID captured from the first
+	// stream-json event. Empty before any event has arrived. Used by the
+	// issue-close handler to --resume the session for context doc summarization.
+	SessionID() string
 }
 
 // CloseReport captures the outcome of Process.Close so the caller (Pool)
