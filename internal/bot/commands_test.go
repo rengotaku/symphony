@@ -327,3 +327,110 @@ func TestFormatCoderesetFailure_Truncation(t *testing.T) {
 	assert.Contains(t, body, "(truncated)")
 	assert.Less(t, len(body), 5000, "failure body must be smaller than the original 5000-byte output")
 }
+
+// fakeSessionClearer records ClearSession calls and returns a canned error.
+type fakeSessionClearer struct {
+	cleared []ThreadKey
+	err     error
+}
+
+func (f *fakeSessionClearer) ClearSession(_ context.Context, key ThreadKey) error {
+	f.cleared = append(f.cleared, key)
+	return f.err
+}
+
+func clearEvent() MentionEvent {
+	return MentionEvent{
+		Thread:             ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		Source:             ThreadKey{NameWithOwner: "owner/repo", Number: 7},
+		SourceKind:         SourceKindIssueConversation,
+		CommentID:          300,
+		AuthorLogin:        "alice",
+		Body:               "@s /clear",
+		IssueTitle:         "Test issue",
+		ItemStatusOptionID: config.StatusBacklog,
+		ProjectItemID:      "PVTI_test_item",
+		SlashCmd:           "clear",
+	}
+}
+
+// TestDispatcher_Clear_HappyPath verifies that /clear calls ClearSession on
+// the right thread and posts a success comment.
+func TestDispatcher_Clear_HappyPath(t *testing.T) {
+	clearer := &fakeSessionClearer{}
+	poster := &fakePoster{}
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:       &fakeSessionResolver{},
+		Worktrees:      &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:         &fakeRunner{},
+		Poster:         poster,
+		SessionClearer: clearer,
+	})
+
+	require.NoError(t, d.Handle(context.Background(), clearEvent()))
+
+	require.Len(t, clearer.cleared, 1, "ClearSession must be called once")
+	assert.Equal(t, ThreadKey{NameWithOwner: "owner/repo", Number: 7}, clearer.cleared[0])
+
+	require.Len(t, poster.posts, 1, "expected one success post")
+	body := poster.posts[0]
+	assert.Contains(t, body, "@alice", "success post must @-mention the author")
+	assert.Contains(t, body, "/clear", "success post must reference the command")
+	assert.Contains(t, body, "完了", "success post must say 完了")
+}
+
+// TestDispatcher_Clear_NoClearer verifies that /clear without a SessionClearer
+// still posts a success comment (the session reset is skipped gracefully).
+func TestDispatcher_Clear_NoClearer(t *testing.T) {
+	poster := &fakePoster{}
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    &fakeRunner{},
+		Poster:    poster,
+		// SessionClearer intentionally nil
+	})
+
+	require.NoError(t, d.Handle(context.Background(), clearEvent()))
+
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], "完了")
+}
+
+// TestDispatcher_Clear_ClearerError verifies that a ClearSession error is
+// surfaced as a failure comment and returned as an error.
+func TestDispatcher_Clear_ClearerError(t *testing.T) {
+	clearer := &fakeSessionClearer{err: errors.New("db locked")}
+	poster := &fakePoster{}
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:       &fakeSessionResolver{},
+		Worktrees:      &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:         &fakeRunner{},
+		Poster:         poster,
+		SessionClearer: clearer,
+	})
+
+	err := d.Handle(context.Background(), clearEvent())
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "clear session")
+
+	require.Len(t, poster.posts, 1, "failure comment must be posted")
+	assert.Contains(t, poster.posts[0], "/clear", "failure post must reference the command")
+	assert.Contains(t, poster.posts[0], "失敗")
+}
+
+// TestDispatcher_Clear_NoClaudeRun verifies that /clear does NOT invoke the
+// claude runner (host-side only, same rule as /codereset).
+func TestDispatcher_Clear_NoClaudeRun(t *testing.T) {
+	run := &fakeRunner{}
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:       &fakeSessionResolver{},
+		Worktrees:      &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:         run,
+		Poster:         &fakePoster{},
+		SessionClearer: &fakeSessionClearer{},
+	})
+
+	require.NoError(t, d.Handle(context.Background(), clearEvent()))
+	assert.Empty(t, run.inputs, "claude runner must not be invoked for /clear")
+}

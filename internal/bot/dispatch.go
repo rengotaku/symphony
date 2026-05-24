@@ -165,6 +165,9 @@ type Dispatcher struct {
 	tasksCommandRunner *TasksRunner
 	// #169: sysevent lifecycle recorder.
 	sysev *sysevent.Recorder
+	// #326: optional — when non-nil the /clear command resets the thread's
+	// session so the next mention starts a blank conversation.
+	sessionClearer SessionClearer
 	// #236: optional — when non-nil the dispatcher records mention
 	// lifecycle (RECEIVED → IN_FLIGHT → RESPONDED / FAILED) so the
 	// #221 on-demand fallback path can skip mentions the pool already
@@ -261,6 +264,11 @@ type DispatcherDeps struct {
 	TasksCommandRunner *TasksRunner
 	// #169: optional — sysevent lifecycle recorder.
 	SysEventRecorder *sysevent.Recorder
+	// #326: optional — when non-nil enables the /clear slash command.
+	// Production wiring passes the same *SessionManager used by Sessions.
+	// Nil disables the command (the mention is silently dropped by the
+	// KnownSlashCommands parse gate before reaching dispatch).
+	SessionClearer SessionClearer
 	// #236: optional — when non-nil the dispatcher records the
 	// per-comment mention lifecycle so #221's on-demand fallback can
 	// skip already-answered mentions. Production wiring sets it; tests
@@ -326,6 +334,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		syncRunner:              deps.SyncRunner,
 		tasksCommandRunner:      deps.TasksCommandRunner,
 		sysev:                   deps.SysEventRecorder,
+		sessionClearer:          deps.SessionClearer,
 		mentions:                deps.MentionStore,
 		pool:                    deps.Pool,
 		breaker:                 deps.Breaker,
@@ -458,6 +467,13 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// (👀 on accept, 😕 on reject) inside handleRetry.
 	if ev.SlashCmd != "" && ev.SlashCmd != "retry" {
 		d.tryReact(ctx, ev)
+	}
+
+	// #326: /clear resets the thread's Claude session so the next mention
+	// starts a blank conversation. Host-side only — no sandbox, no claude,
+	// no guard/cost-cap machinery (same rationale as /codereset).
+	if ev.SlashCmd == "clear" {
+		return d.handleClear(ctx, ev)
 	}
 
 	// #78: slash-command early-route. `/codereset` is a host-side worktree
