@@ -51,6 +51,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 
 	sysEventsAPI := &SysEventsAPI{Store: api.store}
 	detectionEventsAPI := &DetectionEventsAPI{Store: api.store}
+	githubAPICallsAPI := &GitHubAPICallsAPI{Store: api.store}
 
 	contextDocsAPI, err := openContextDocsAPI()
 	if err != nil {
@@ -64,7 +65,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}

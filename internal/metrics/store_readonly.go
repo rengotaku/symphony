@@ -339,3 +339,50 @@ func (s *Store) AggregateByModel(ctx context.Context, f AggregateFilter) ([]Toke
 func (s *Store) AggregateByRepo(ctx context.Context, f AggregateFilter) ([]TokenAgg, error) {
 	return aggregateBy(ctx, s, "repo", f)
 }
+
+// GitHubAPICallAgg is one row of the github_api_calls daily aggregate.
+type GitHubAPICallAgg struct {
+	Date  string // YYYY-MM-DD
+	Count int64
+}
+
+// AggregateGitHubAPICallsByDay groups github_api_calls by called_at[:10].
+// Returns an empty slice when the table does not exist (old DB files created
+// before this feature was added).
+func (s *Store) AggregateGitHubAPICallsByDay(ctx context.Context, from, to string) ([]GitHubAPICallAgg, error) {
+	// Table may be absent in DB files created before schema version 11.
+	var tableExists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='github_api_calls'`).Scan(&tableExists); err != nil || tableExists == 0 {
+		return []GitHubAPICallAgg{}, nil
+	}
+
+	q := `SELECT substr(called_at, 1, 10) AS day, COUNT(*) AS count
+	      FROM github_api_calls WHERE 1=1`
+	var args []any
+	if from != "" {
+		q += " AND called_at >= ?"
+		args = append(args, from)
+	}
+	if to != "" {
+		q += " AND called_at < ?"
+		args = append(args, to)
+	}
+	q += " GROUP BY day ORDER BY day"
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate github api calls by day: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]GitHubAPICallAgg, 0)
+	for rows.Next() {
+		var a GitHubAPICallAgg
+		if err := rows.Scan(&a.Date, &a.Count); err != nil {
+			return nil, fmt.Errorf("scan github api call agg: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}

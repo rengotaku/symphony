@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/runner/ghclient"
 )
 
 // killCause represents the determined cause of claude process termination.
@@ -746,18 +747,25 @@ func captureDiagnostics(pid int, debugPath string) {
 }
 
 // findPRURL returns the URL of the first open PR with head == currentBranch, or "" if none.
-func findPRURL(ctx context.Context, repoNameWithOwner, worktreePath string) (string, error) {
+func findPRURL(ctx context.Context, gh *ghclient.Client, repoNameWithOwner, worktreePath string) (string, error) {
 	branch, err := currentBranch(ctx, worktreePath)
 	if err != nil || branch == "" {
 		return "", err
 	}
 
-	out, err := exec.CommandContext(ctx, "gh", "pr", "list",
+	args := []string{
+		"pr", "list",
 		"--repo", repoNameWithOwner,
 		"--head", branch,
 		"--json", "url",
 		"--limit", "1",
-	).Output()
+	}
+	var out []byte
+	if gh != nil {
+		out, err = gh.Output(ctx, args...)
+	} else {
+		out, err = exec.CommandContext(ctx, "gh", args...).Output()
+	}
 	if err != nil {
 		return "", nil // gh failure is non-fatal; we just have no PR URL
 	}
@@ -799,10 +807,17 @@ func parsePRNumberFromURL(prURL string) int {
 }
 
 // validatePRBase returns an error if the PR's base branch is not "main".
-func validatePRBase(ctx context.Context, prURL string) error {
-	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL,
-		"--json", "baseRefName",
-	).Output()
+func validatePRBase(ctx context.Context, gh *ghclient.Client, prURL string) error {
+	args := []string{"pr", "view", prURL, "--json", "baseRefName"}
+	var (
+		out []byte
+		err error
+	)
+	if gh != nil {
+		out, err = gh.Output(ctx, args...)
+	} else {
+		out, err = exec.CommandContext(ctx, "gh", args...).Output()
+	}
 	if err != nil {
 		return fmt.Errorf("gh pr view: %w", err)
 	}
@@ -819,16 +834,28 @@ func validatePRBase(ctx context.Context, prURL string) error {
 }
 
 // closePR closes a PR by URL (best-effort, ignores errors).
-func closePR(ctx context.Context, prURL string) {
-	_ = exec.CommandContext(ctx, "gh", "pr", "close", prURL, "--delete-branch=false").Run()
+func closePR(ctx context.Context, gh *ghclient.Client, prURL string) {
+	args := []string{"pr", "close", prURL, "--delete-branch=false"}
+	if gh != nil {
+		_ = gh.Run(ctx, args...)
+	} else {
+		_ = exec.CommandContext(ctx, "gh", args...).Run()
+	}
 }
 
 // prClosesIssue returns true if the PR has at least one closingIssuesReferences entry.
 // Returns true on API error (fail-open) so a transient gh failure does not block the run.
-func prClosesIssue(ctx context.Context, prURL string) bool {
-	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL,
-		"--json", "closingIssuesReferences",
-	).Output()
+func prClosesIssue(ctx context.Context, gh *ghclient.Client, prURL string) bool {
+	args := []string{"pr", "view", prURL, "--json", "closingIssuesReferences"}
+	var (
+		out []byte
+		err error
+	)
+	if gh != nil {
+		out, err = gh.Output(ctx, args...)
+	} else {
+		out, err = exec.CommandContext(ctx, "gh", args...).Output()
+	}
 	if err != nil {
 		return true // fail-open: assume linked if we cannot check
 	}
@@ -850,8 +877,8 @@ func prClosesIssue(ctx context.Context, prURL string) bool {
 // Idempotent: if the PR body already contains `Closes #<issueNumber>`
 // (case-insensitive, allowing `closes`/`fixes`/`resolves`), it is treated as a
 // no-op and the issue number is returned without invoking `gh pr edit`.
-func linkPRToIssue(ctx context.Context, prURL string, issueNumber int) (int, error) {
-	body, err := fetchPRBody(ctx, prURL)
+func linkPRToIssue(ctx context.Context, gh *ghclient.Client, prURL string, issueNumber int) (int, error) {
+	body, err := fetchPRBody(ctx, gh, prURL)
 	if err != nil {
 		return 0, fmt.Errorf("fetch PR body: %w", err)
 	}
@@ -859,15 +886,24 @@ func linkPRToIssue(ctx context.Context, prURL string, issueNumber int) (int, err
 		return issueNumber, nil
 	}
 	newBody := appendClosesLine(body, issueNumber)
-	if err := editPRBody(ctx, prURL, newBody); err != nil {
+	if err := editPRBody(ctx, gh, prURL, newBody); err != nil {
 		return 0, fmt.Errorf("edit PR body: %w", err)
 	}
 	return issueNumber, nil
 }
 
 // fetchPRBody returns the current PR body via `gh pr view --json body`.
-func fetchPRBody(ctx context.Context, prURL string) (string, error) {
-	out, err := exec.CommandContext(ctx, "gh", "pr", "view", prURL, "--json", "body").Output()
+func fetchPRBody(ctx context.Context, gh *ghclient.Client, prURL string) (string, error) {
+	args := []string{"pr", "view", prURL, "--json", "body"}
+	var (
+		out []byte
+		err error
+	)
+	if gh != nil {
+		out, err = gh.Output(ctx, args...)
+	} else {
+		out, err = exec.CommandContext(ctx, "gh", args...).Output()
+	}
 	if err != nil {
 		return "", err
 	}
@@ -881,9 +917,19 @@ func fetchPRBody(ctx context.Context, prURL string) (string, error) {
 }
 
 // editPRBody updates the PR body via `gh pr edit <url> --body <new>`.
-func editPRBody(ctx context.Context, prURL, body string) error {
-	cmd := exec.CommandContext(ctx, "gh", "pr", "edit", prURL, "--body", body)
-	if out, err := cmd.CombinedOutput(); err != nil {
+func editPRBody(ctx context.Context, gh *ghclient.Client, prURL, body string) error {
+	args := []string{"pr", "edit", prURL, "--body", body}
+	var (
+		out []byte
+		err error
+	)
+	if gh != nil {
+		out, err = gh.CombinedOutput(ctx, args...)
+	} else {
+		cmd := exec.CommandContext(ctx, "gh", args...)
+		out, err = cmd.CombinedOutput()
+	}
+	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil

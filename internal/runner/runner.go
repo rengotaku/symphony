@@ -19,6 +19,7 @@ import (
 	"symphony/internal/projects"
 	"symphony/internal/proxy"
 	"symphony/internal/ratelimit"
+	"symphony/internal/runner/ghclient"
 	"symphony/internal/runner/sandboxauth"
 	"symphony/internal/workflow"
 	"symphony/internal/worktree"
@@ -119,6 +120,10 @@ type Runner struct {
 	// X-RateLimit-* response headers. nil disables recording (observability
 	// only; core dispatch is unaffected).
 	rateLimitSink projects.RateLimitSink
+	// ghClient wraps gh CLI calls so each invocation is recorded in the
+	// github_api_calls table. nil disables recording (gh still works via
+	// plain exec).
+	ghClient *ghclient.Client
 }
 
 // NewRunner creates a Runner.
@@ -187,6 +192,14 @@ func (r *Runner) WithPoolDestroyer(d PoolDestroyer) *Runner {
 // response headers and forwards them to sink. nil disables recording.
 func (r *Runner) WithRateLimitSink(sink projects.RateLimitSink) *Runner {
 	r.rateLimitSink = sink
+	return r
+}
+
+// WithGhClient wires the gh CLI wrapper that records each gh invocation to
+// github_api_calls. When nil (the default), gh is called via plain exec and
+// no recording occurs.
+func (r *Runner) WithGhClient(c *ghclient.Client) *Runner {
+	r.ghClient = c
 	return r
 }
 
@@ -520,7 +533,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 				"id", item.ID, "retry_attempt", auth401Retry+1)
 			break
 		}
-		existingPR, _ := findPRURL(ctx, item.NameWithOwner, worktreePath)
+		existingPR, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, worktreePath)
 		if existingPR != "" {
 			slog.InfoContext(ctx, "runner: 401 detected but PR already created, skipping resume retry",
 				"id", item.ID, "pr", existingPR, "retry_attempt", auth401Retry+1)
@@ -544,7 +557,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	}
 
 	// 7. Find PR and validate base (DL18)
-	prURL, _ := findPRURL(ctx, item.NameWithOwner, worktreePath)
+	prURL, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, worktreePath)
 	if prURL == "" {
 		// No PR was created despite a successful claude run — treat as failure.
 		// This prevents issues from silently transitioning to "In review" without a PR.
@@ -557,8 +570,8 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		return noPRErr
 	}
 
-	if validateErr := validatePRBase(ctx, prURL); validateErr != nil {
-		closePR(ctx, prURL)
+	if validateErr := validatePRBase(ctx, r.ghClient, prURL); validateErr != nil {
+		closePR(ctx, r.ghClient, prURL)
 		slog.ErrorContext(ctx, "invalid PR base, closed PR", "url", prURL, "error", validateErr)
 		r.postFailureComment(ctx, item, 1, killCauseRuntime, res.rateLimitWaits, res.modifiedFiles, attempt)
 		rtRes := res
@@ -575,8 +588,8 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// the issue on merge, then post a report comment. If the auto-link fails
 	// (e.g. permission denied), fall back to the legacy manual-hint warning.
 	// This step is non-fatal: the run still succeeds either way.
-	if !prClosesIssue(ctx, prURL) {
-		if linkedN, linkErr := linkPRToIssue(ctx, prURL, item.Number); linkErr == nil {
+	if !prClosesIssue(ctx, r.ghClient, prURL) {
+		if linkedN, linkErr := linkPRToIssue(ctx, r.ghClient, prURL, item.Number); linkErr == nil {
 			r.postLinkReportComment(ctx, item, prURL, linkedN)
 		} else {
 			slog.WarnContext(ctx, "runner: auto-link failed, posting manual hint",

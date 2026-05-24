@@ -14,3 +14,4 @@ export { ConnectionStatusBadge } from "./ConnectionStatusBadge";
 export { HeartbeatPanel } from "./HeartbeatPanel";
 export { EventTimeline } from "./EventTimeline";
 export { PhaseTimeline } from "./PhaseTimeline";
+export { GitHubApiChart } from "./GitHubApiChart";

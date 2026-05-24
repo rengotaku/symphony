@@ -107,3 +107,20 @@ func (r *Recorder) RecordIssuePR(ctx context.Context, threadKey string, prNumber
 	}
 	return r.store.RecordIssuePR(ctx, threadKey, prNumber, prURL)
 }
+
+// RecordGitHubAPICall forwards a gh CLI call record to the store.
+// Implements the ghclient.Recorder interface. A nil receiver or nil store
+// is a no-op so callers do not need nil guards.
+func (r *Recorder) RecordGitHubAPICall(ctx context.Context, subcommand, endpoint, repo string, exitCode int, durationMs int64, calledAt time.Time) error {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	return r.store.RecordGitHubAPICall(ctx, GitHubAPICall{
+		CalledAt:   calledAt,
+		Subcommand: subcommand,
+		Endpoint:   endpoint,
+		Repo:       repo,
+		ExitCode:   exitCode,
+		DurationMs: durationMs,
+	})
+}

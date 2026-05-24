@@ -6,3 +6,4 @@ export * from "./issues";
 export * from "./sysEvents";
 export * from "./context_docs";
 export * from "./detectionEvents";
+export * from "./githubApiCalls";

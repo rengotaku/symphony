@@ -34,7 +34,7 @@ func (f *fakeDetectionStore) CountDetectionEvents(_ context.Context, _ metrics.D
 }
 
 func newDetectionEventsHandler(api *DetectionEventsAPI) http.Handler {
-	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, api)
+	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, api, nil)
 }
 
 func TestDetectionEventsAPI_ListEmpty(t *testing.T) {
