@@ -1,6 +1,6 @@
 ---
 name: Claude コマンドボード
-about: ターミナル不要で Claude に依頼する常設 Issue（1=N: 複数依頼を 1 つの Issue で管理）
+about: 'ターミナル不要で Claude に依頼する常設 Issue（1=N: 複数依頼を 1 つの Issue で管理）'
 title: 'Claude コマンドボード'
 labels: ['claude-command-board']
 assignees: ''
