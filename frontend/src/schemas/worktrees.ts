@@ -8,6 +8,7 @@ export const worktreeRowSchema = z.object({
   head: z.string(),
   created_at: z.string().default(""),
   origin: z.string().default(""),
+  behind_main: z.number().int().nullable().default(null),
 });
 
 export type WorktreeRow = z.infer<typeof worktreeRowSchema>;

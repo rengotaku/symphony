@@ -155,7 +155,7 @@ describe("WorktreesPage", () => {
     expect(mainCell.closest("a")).toBeNull();
   });
 
-  it("renders a duplicate badge when the same issue has multiple worktrees", async () => {
+  it("renders a duplicate badge in the 重複 column when the same issue has multiple worktrees", async () => {
     server.use(
       http.get(`${API_BASE}/api/worktrees`, () =>
         HttpResponse.json({
@@ -192,8 +192,162 @@ describe("WorktreesPage", () => {
       )
     );
     renderPage();
-    const badges = await screen.findAllByText(/2 worktrees for #9/i);
+    // New design: dup badge is in the 重複 column with short label "2× #9"
+    const badges = await screen.findAllByText(/2× #9/i);
     expect(badges.length).toBeGreaterThanOrEqual(2);
+    // title attribute carries the long form
+    expect(badges[0]).toHaveAttribute("title", "2 worktrees for #9");
+  });
+
+  it("does not render duplicate badge in Branch column", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/main",
+              branch: "main",
+              head: "aaa",
+              created_at: "2026-05-01T08:00:00Z",
+              origin: "",
+            },
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/symphony--feat-issue-9-abc123",
+              branch: "feat/issue-9-abc123",
+              head: "bbb",
+              created_at: "2026-05-10T12:00:00Z",
+              origin: "daemon",
+            },
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/symphony--feat-issue-9-def456",
+              branch: "feat/issue-9-def456",
+              head: "ccc",
+              created_at: "2026-05-11T09:00:00Z",
+              origin: "manual",
+            },
+          ],
+        })
+      )
+    );
+    renderPage();
+    await screen.findAllByText(/2× #9/i);
+    // The old inline "N worktrees for #X" text must not appear as visible content
+    expect(screen.queryByText(/2 worktrees for #9/i)).toBeNull();
+  });
+
+  it("hides pagination when rows fit on a single page", async () => {
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+    // Default mock has 2 rows (≤20) → no Prev/Next buttons
+    expect(screen.queryByRole("button", { name: /Prev/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Next/i })).toBeNull();
+  });
+
+  it("shows pagination when rows exceed PAGE_SIZE", async () => {
+    const manyRows = Array.from({ length: 25 }, (_, i) => ({
+      repo: "symphony",
+      owner: "rengotaku",
+      path: `/ws/symphony/symphony--feat-issue-${i + 100}-abc`,
+      branch: `feat/issue-${i + 100}-abc`,
+      head: `sha${i}`,
+      created_at: `2026-05-${String(i + 1).padStart(2, "0")}T08:00:00Z`,
+      origin: "daemon",
+    }));
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () => HttpResponse.json({ data: manyRows }))
+    );
+    renderPage();
+    // Wait for first row to render
+    await screen.findByText("feat/issue-100-abc");
+    expect(await screen.findByRole("button", { name: /Prev/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Next/i })).toBeInTheDocument();
+    // First page: rows 0-19 visible, row 20 not visible
+    expect(screen.getByText("feat/issue-100-abc")).toBeInTheDocument();
+    expect(screen.queryByText("feat/issue-120-abc")).toBeNull();
+  });
+
+  it("navigates to next page when Next is clicked", async () => {
+    const user = userEvent.setup();
+    const manyRows = Array.from({ length: 25 }, (_, i) => ({
+      repo: "symphony",
+      owner: "rengotaku",
+      path: `/ws/symphony/symphony--feat-issue-${i + 100}-abc`,
+      branch: `feat/issue-${i + 100}-abc`,
+      head: `sha${i}`,
+      created_at: `2026-05-${String(i + 1).padStart(2, "0")}T08:00:00Z`,
+      origin: "daemon",
+    }));
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () => HttpResponse.json({ data: manyRows }))
+    );
+    renderPage();
+    await screen.findByText("feat/issue-100-abc");
+    await user.click(await screen.findByRole("button", { name: /Next/i }));
+    // Page 2: only rows 20-24 visible
+    expect(await screen.findByText("feat/issue-120-abc")).toBeInTheDocument();
+    expect(screen.queryByText("feat/issue-100-abc")).toBeNull();
+  });
+
+  it("renders vs main column with up to date for behind_main=0", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/main",
+              branch: "main",
+              head: "aaa",
+              created_at: "2026-05-01T08:00:00Z",
+              origin: "",
+              behind_main: null,
+            },
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/symphony--feat-issue-9-abc123",
+              branch: "feat/issue-9-abc123",
+              head: "bbb",
+              created_at: "2026-05-10T12:00:00Z",
+              origin: "daemon",
+              behind_main: 0,
+            },
+          ],
+        })
+      )
+    );
+    renderPage();
+    expect(await screen.findByText("up to date")).toBeInTheDocument();
+  });
+
+  it("renders vs main column with commit count for behind_main>0", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              repo: "symphony",
+              owner: "rengotaku",
+              path: "/ws/symphony/symphony--feat-issue-9-abc123",
+              branch: "feat/issue-9-abc123",
+              head: "bbb",
+              created_at: "2026-05-10T12:00:00Z",
+              origin: "daemon",
+              behind_main: 5,
+            },
+          ],
+        })
+      )
+    );
+    renderPage();
+    expect(await screen.findByText("-5 commits")).toBeInTheDocument();
   });
 
   it("shows the API error message on clone failure", async () => {
