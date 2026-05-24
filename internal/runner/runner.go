@@ -279,9 +279,15 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// renamed to <path>_archive_qa_<ts>.
 	if opts.Phase == PhaseImpl {
 		r.destroyQAPoolBestEffort(ctx, owner, repo, item.Number)
-		if archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number); archiveErr != nil {
-			r.postPreClaudeFailureComment(ctx, item, "worktree_qa_dirty", archiveErr, attempt)
+		dirtyPaths, archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number)
+		if archiveErr != nil {
+			r.postPreClaudeFailureComment(ctx, item, "worktree_qa_archive", archiveErr, attempt)
 			return fmt.Errorf("archive QA worktrees: %w", archiveErr)
+		}
+		if len(dirtyPaths) > 0 {
+			slog.WarnContext(ctx, "QA worktrees were dirty; skipping archive and continuing impl",
+				"dirty_paths", dirtyPaths)
+			r.postDirtyQAWorktreeComment(ctx, item, dirtyPaths)
 		}
 	}
 
@@ -785,6 +791,18 @@ func (r *Runner) buildRateLimitNotify() func(string, time.Time) {
 		case "rejected":
 			s.RecordExceeded(time.Now(), resetAt)
 		}
+	}
+}
+
+// postDirtyQAWorktreeComment posts an informational comment when dirty QA
+// worktrees are detected at impl-phase start. The impl run is not aborted
+// (#335), but the user is notified so they can commit or inspect the changes.
+// Failures to post are logged as warnings and do not abort the caller.
+func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.Item, dirtyPaths []string) {
+	owner, repo := splitNameWithOwner(item.NameWithOwner)
+	body := formatDirtyQAWorktreeComment(dirtyPaths)
+	if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
+		slog.WarnContext(ctx, "post dirty QA worktree comment failed", "error", postErr)
 	}
 }
 

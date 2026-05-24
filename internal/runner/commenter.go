@@ -249,6 +249,21 @@ func formatLinkReportComment(prURL string, issueNumber int) string {
 	)
 }
 
+// formatDirtyQAWorktreeComment assembles the informational comment posted when
+// one or more QA worktrees have uncommitted changes at impl-phase start (#335).
+// The impl run is not blocked (AddIssueWorktree always uses a fresh path), but
+// the user is notified so they can inspect or commit the dirty contents.
+func formatDirtyQAWorktreeComment(dirtyPaths []string) string {
+	var lines string
+	for _, p := range dirtyPaths {
+		lines += fmt.Sprintf("- `%s`\n", p)
+	}
+	return "⚠️ QA worktree にコミットされていない変更が残っています（アーカイブをスキップして impl を続行します）:\n\n" +
+		lines +
+		"\n変更を保持したい場合は当該 worktree で `git add / git commit` を行ってください。" +
+		"impl とは別の worktree のため、今回の実装には影響しません。"
+}
+
 // bearerTransport injects the Authorization: bearer header.
 type bearerTransport struct {
 	token string

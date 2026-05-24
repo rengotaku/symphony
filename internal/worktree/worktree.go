@@ -540,16 +540,20 @@ var symphonyOwnedUntracked = map[string]struct{}{
 // Called before AddIssueWorktree in the impl phase (#175) to ensure the impl
 // worktree starts from a clean state without Q&A residue.
 //
-// Returns ErrDirtyWorktree when any worktree is dirty (caller should abort
-// and post a comment). Returns nil when no existing worktrees are found
-// (first impl run) or when all clean ones have been archived.
+// Dirty worktrees are left in place and their paths are returned as the first
+// return value so the caller can warn the user and continue (#335). The
+// AddIssueWorktree call that follows always uses a fresh hash-based path, so
+// the dirty QA worktree does not affect the impl run. Returns nil error when
+// no existing worktrees are found (first impl run) or when all clean ones
+// have been archived.
 //
 // #201: Symphony-owned untracked files (see symphonyOwnedUntracked) are
 // auto-removed before the archive rename so a stale `.symphony-events.jsonl`
 // left over from an earlier claude spawn path does not trip the dirty check.
-// User-owned untracked files still block as before.
-func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int) error {
-	return archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "qa", dirtyPolicyBlock)
+// User-owned untracked files are still reported as dirty (returned in the
+// first return value) but no longer block the impl phase.
+func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int) ([]string, error) {
+	return archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "qa", dirtyPolicyWarn)
 }
 
 // ArchiveReviewWorktrees mirrors ArchiveQAWorktrees but uses the
@@ -565,7 +569,8 @@ func ArchiveQAWorktrees(ctx context.Context, workspaceDir, repo string, issueNum
 // simply skipped with a warn log. The caller can investigate the
 // `_archive_dirty_review_<ts>` rename later if they want.
 func ArchiveReviewWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int) error {
-	return archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "review", dirtyPolicySkip)
+	_, err := archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "review", dirtyPolicySkip)
+	return err
 }
 
 // ArchiveQAWorktreesForce is the recovery path for #252: when a previous
@@ -575,7 +580,8 @@ func ArchiveReviewWorktrees(ctx context.Context, workspaceDir, repo string, issu
 // naming; dirty ones are renamed to `_archive_dirty_qa_<ts>` so the user
 // can still inspect what was left behind. Nothing is deleted.
 func ArchiveQAWorktreesForce(ctx context.Context, workspaceDir, repo string, issueNumber int) error {
-	return archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "qa", dirtyPolicyArchive)
+	_, err := archiveIssueWorktrees(ctx, workspaceDir, repo, issueNumber, "qa", dirtyPolicyArchive)
+	return err
 }
 
 // dirtyPolicy describes how archiveIssueWorktrees should handle a dirty
@@ -583,9 +589,9 @@ func ArchiveQAWorktreesForce(ctx context.Context, workspaceDir, repo string, iss
 type dirtyPolicy int
 
 const (
-	// dirtyPolicyBlock returns ErrDirtyWorktree so the caller aborts. Used
-	// by ArchiveQAWorktrees: the impl phase must not run on top of an
-	// in-progress QA worktree without the user's explicit acknowledgement.
+	// dirtyPolicyBlock returns ErrDirtyWorktree so the caller aborts.
+	// Retained for defensive use (e.g. bot/retry_dispatch.go guard), but
+	// no longer used by ArchiveQAWorktrees (#335).
 	dirtyPolicyBlock dirtyPolicy = iota
 	// dirtyPolicySkip leaves the dirty worktree in place and continues
 	// archiving the clean siblings. Used by ArchiveReviewWorktrees so
@@ -596,6 +602,12 @@ const (
 	// `/retry force` recovery path (#252) so the user can clear the
 	// blockage from GitHub without losing the dirty contents.
 	dirtyPolicyArchive
+	// dirtyPolicyWarn leaves the dirty worktree in place (like
+	// dirtyPolicySkip) but also collects the dirty paths and returns them
+	// to the caller so it can notify the user. Used by ArchiveQAWorktrees
+	// (#335): dirty QA worktrees no longer abort the impl phase; the
+	// runner receives the list and posts an informational comment.
+	dirtyPolicyWarn
 )
 
 // IsArchivedWorktreePath reports whether path's base name carries an
@@ -617,12 +629,14 @@ func IsArchivedWorktreePath(path string) bool {
 
 // archiveIssueWorktrees is the shared implementation for ArchiveQAWorktrees,
 // ArchiveReviewWorktrees, and ArchiveQAWorktreesForce. policy controls how a
-// dirty worktree is handled (block / skip / archive-with-dirty-suffix).
-func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int, suffix string, policy dirtyPolicy) error {
+// dirty worktree is handled (block / skip / archive-with-dirty-suffix / warn).
+// The first return value is the list of dirty paths collected under
+// dirtyPolicyWarn; it is nil for all other policies.
+func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issueNumber int, suffix string, policy dirtyPolicy) ([]string, error) {
 	pattern := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-*", repo, issueNumber))
 	matches, globErr := filepath.Glob(pattern)
 	if globErr != nil {
-		return fmt.Errorf("glob %q: %w", pattern, globErr)
+		return nil, fmt.Errorf("glob %q: %w", pattern, globErr)
 	}
 	// #317: drop already-archived entries so `/retry force` is idempotent
 	// (the rename only stamps a marker into the name; the next glob still
@@ -637,7 +651,7 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 	}
 	matches = filtered
 	if len(matches) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// archiveTarget pairs a worktree path with the archive subdir name the
@@ -650,6 +664,7 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 
 	// First pass: classify each match. Symphony-owned residue is removed
 	// regardless so the dirty check sees a truly-clean directory.
+	var dirtyPaths []string
 	targets := make([]archiveTarget, 0, len(matches))
 	for _, p := range matches {
 		if removeErr := removeSymphonyOwnedFiles(p); removeErr != nil {
@@ -665,7 +680,7 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 		if dirty {
 			switch policy {
 			case dirtyPolicyBlock:
-				return fmt.Errorf("%w: %s", ErrDirtyWorktree, p)
+				return nil, fmt.Errorf("%w: %s", ErrDirtyWorktree, p)
 			case dirtyPolicySkip:
 				slog.WarnContext(ctx, "worktree is dirty; skipping archive (issue-close path)",
 					"path", p)
@@ -674,6 +689,11 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 				slog.WarnContext(ctx, "worktree is dirty; archiving with dirty marker (force path)",
 					"path", p)
 				targets = append(targets, archiveTarget{path: p, marker: "dirty_" + suffix})
+				continue
+			case dirtyPolicyWarn:
+				slog.WarnContext(ctx, "worktree is dirty; skipping archive and notifying caller (impl phase)",
+					"path", p)
+				dirtyPaths = append(dirtyPaths, p)
 				continue
 			}
 		}
@@ -689,7 +709,7 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 				"path", t.path, "archive", archivePath, "error", renameErr)
 		}
 	}
-	return nil
+	return dirtyPaths, nil
 }
 
 // removeSymphonyOwnedFiles deletes every entry under path that matches a

@@ -216,6 +216,27 @@ func TestFormatWarningComment(t *testing.T) {
 	}
 }
 
+func TestFormatDirtyQAWorktreeComment(t *testing.T) {
+	paths := []string{"/workspace/repo/repo--feat-issue-7-deadbeef", "/workspace/repo/repo--feat-issue-7-cafebabe"}
+	body := formatDirtyQAWorktreeComment(paths)
+
+	if !strings.Contains(body, "⚠️") {
+		t.Errorf("expected warning emoji in comment, got:\n%s", body)
+	}
+	if !strings.Contains(body, paths[0]) {
+		t.Errorf("expected first path in comment, got:\n%s", body)
+	}
+	if !strings.Contains(body, paths[1]) {
+		t.Errorf("expected second path in comment, got:\n%s", body)
+	}
+	if !strings.Contains(body, "impl を続行") {
+		t.Errorf("expected continuation message in comment, got:\n%s", body)
+	}
+	if !strings.Contains(body, "git add / git commit") {
+		t.Errorf("expected git guidance in comment, got:\n%s", body)
+	}
+}
+
 func TestIssueCommenter_PostComment(t *testing.T) {
 	var gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
