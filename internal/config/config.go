@@ -90,6 +90,12 @@ type Config struct {
 	// limit. When unset (zero), falls back to BotPollInterval for backward compat.
 	// Override via SYMPHONY_BOT_REACTION_INTERVAL or [bot] reaction_interval in config.toml.
 	BotReactionInterval time.Duration `env:"SYMPHONY_BOT_REACTION_INTERVAL"`
+	// BotFetchInterval controls how often the fetch_items goroutine hits
+	// GitHub GraphQL (FetchItems). When zero (unset), it falls back to
+	// BotPollInterval so existing deployments see no behaviour change.
+	// Set via SYMPHONY_BOT_FETCH_INTERVAL or [bot] fetch_interval in
+	// config.toml to run GitHub polling faster than the DB-item pollers.
+	BotFetchInterval time.Duration `env:"SYMPHONY_BOT_FETCH_INTERVAL"`
 	// BotMaxConcurrentRuns caps the number of concurrent mention Handle calls
 	// the worker pool may execute in parallel per tick. Default 3 is safe for
 	// small-scale deployments; raise when Claude API rate limits and SQLite
@@ -410,6 +416,7 @@ type tomlFile struct {
 		Enabled           *bool  `toml:"enabled"`
 		Interval          string `toml:"interval"`
 		ReactionInterval  string `toml:"reaction_interval"`
+		FetchInterval     string `toml:"fetch_interval"`
 		Cooldown          string `toml:"cooldown"`
 		MaxTurnsPerWindow int    `toml:"max_turns_per_window"`
 		TurnWindow        string `toml:"turn_window"`
@@ -551,6 +558,7 @@ func Load(ctx context.Context) (*Config, error) {
 	}
 	applyTomlDuration("SYMPHONY_BOT_POLL_INTERVAL", tf.Bot.Interval, &cfg.BotPollInterval)
 	applyTomlDuration("SYMPHONY_BOT_REACTION_INTERVAL", tf.Bot.ReactionInterval, &cfg.BotReactionInterval)
+	applyTomlDuration("SYMPHONY_BOT_FETCH_INTERVAL", tf.Bot.FetchInterval, &cfg.BotFetchInterval)
 	applyTomlDuration("SYMPHONY_BOT_COOLDOWN", tf.Bot.Cooldown, &cfg.BotCooldown)
 	applyTomlInt("SYMPHONY_BOT_MAX_TURNS_PER_WINDOW", tf.Bot.MaxTurnsPerWindow, &cfg.BotMaxTurnsPerWindow)
 	applyTomlDuration("SYMPHONY_BOT_TURN_WINDOW", tf.Bot.TurnWindow, &cfg.BotTurnWindow)

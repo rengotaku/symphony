@@ -820,6 +820,58 @@ tool_idle_timeout = "-5m"
 	assert.Equal(t, 15*time.Minute, cfg.Runner.ToolIdleTimeout, "negative -> env default")
 }
 
+func TestLoad_BotFetchInterval_Default(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_FETCH_INTERVAL"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Zero(t, cfg.BotFetchInterval, "BotFetchInterval must be zero when unset — caller falls back to BotPollInterval")
+}
+
+func TestLoad_BotFetchInterval_FromEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_BOT_FETCH_INTERVAL", "30s")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Second, cfg.BotFetchInterval)
+}
+
+func TestLoad_BotFetchInterval_FromToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\nfetch_interval = \"30s\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_FETCH_INTERVAL"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Second, cfg.BotFetchInterval)
+}
+
+func TestLoad_BotFetchInterval_EnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\nfetch_interval = \"45s\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	t.Setenv("SYMPHONY_BOT_FETCH_INTERVAL", "20s")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, 20*time.Second, cfg.BotFetchInterval, "env should override toml")
+}
+
 func TestStatusName(t *testing.T) {
 	cases := []struct {
 		in   string

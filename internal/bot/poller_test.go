@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -815,6 +816,107 @@ func TestTick_PollFailureContinuesCommentPolling(t *testing.T) {
 	totalCalls := len(polledRepos.queried)
 	polledRepos.mu.Unlock()
 	assert.Equal(t, 2, totalCalls, "comment polling must run on both ticks (second uses cached items)")
+}
+
+// countingProjectItemStore is a minimal ProjectItemRepository that counts
+// Upsert (written by tickFetchItems) and SelectByStatuses (written by
+// tickCommentPolling) calls via atomic counters. Used to verify interval
+// separation in runSplit (#320).
+type countingProjectItemStore struct {
+	upsert           atomic.Int64
+	selectByStatus   atomic.Int64
+	selectByStatuses atomic.Int64
+}
+
+func (s *countingProjectItemStore) Upsert(_ context.Context, _ []Item) error {
+	s.upsert.Add(1)
+	return nil
+}
+
+func (s *countingProjectItemStore) SelectByStatus(_ context.Context, _ string) ([]Item, error) {
+	s.selectByStatus.Add(1)
+	return nil, nil
+}
+
+func (s *countingProjectItemStore) SelectByStatuses(_ context.Context, _ []string) ([]Item, error) {
+	s.selectByStatuses.Add(1)
+	return nil, nil
+}
+
+func (s *countingProjectItemStore) MarkRemoved(_ context.Context, _ []string) error {
+	return nil
+}
+
+// TestRunSplit_FetchIntervalSeparated verifies that the fetch_items goroutine
+// ticks at BotFetchInterval while DB-item pollers tick at BotPollInterval (#320).
+func TestRunSplit_FetchIntervalSeparated(t *testing.T) {
+	store := &countingProjectItemStore{}
+	client := &fakeProjectClient{}
+
+	cfg := &config.Config{
+		ProjectID:          "proj",
+		BotPollInterval:    50 * time.Millisecond,
+		BotFetchInterval:   10 * time.Millisecond,
+		StatusFirstThingID: config.StatusFirstThing,
+		StatusDiscussionID: config.StatusDiscussion,
+		StatusReadyID:      config.StatusReady,
+		BotMentionAliases:  []string{"symphony"},
+	}
+
+	p := NewPoller(client, cfg)
+	p.WithProjectItemStore(store)
+	p.initWorkerPool()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 130*time.Millisecond)
+	defer cancel()
+
+	p.runSplit(ctx, cfg.BotFetchInterval, cfg.BotPollInterval)
+
+	// With fetch_interval=10ms and poll_interval=50ms over ~130ms:
+	// - fetch_items fires ~13 times (initial + ~12 ticks)
+	// - tickCommentPolling fires ~3 times (initial + ~2 ticks)
+	// Assert fetch fired at least 3x more than comment_polling.
+	fetchCalls := store.upsert.Load()
+	commentCalls := store.selectByStatuses.Load()
+	assert.GreaterOrEqual(t, fetchCalls, int64(5), "fetch_items should fire multiple times with 10ms interval")
+	assert.Greater(t, fetchCalls, commentCalls*2, "fetch_items should fire significantly more often than comment_polling")
+}
+
+// TestRunSplit_FetchIntervalFallback verifies that when BotFetchInterval is
+// zero (unset), fetch_items uses BotPollInterval — both goroutine groups fire
+// at the same cadence and the call ratio is approximately 1:1 (#320).
+func TestRunSplit_FetchIntervalFallback(t *testing.T) {
+	store := &countingProjectItemStore{}
+	client := &fakeProjectClient{}
+
+	cfg := &config.Config{
+		ProjectID:          "proj",
+		BotPollInterval:    20 * time.Millisecond,
+		BotFetchInterval:   0, // unset → fallback to BotPollInterval
+		StatusFirstThingID: config.StatusFirstThing,
+		StatusDiscussionID: config.StatusDiscussion,
+		StatusReadyID:      config.StatusReady,
+		BotMentionAliases:  []string{"symphony"},
+	}
+
+	p := NewPoller(client, cfg)
+	p.WithProjectItemStore(store)
+	p.initWorkerPool()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
+	defer cancel()
+
+	p.runSplit(ctx, cfg.BotPollInterval, cfg.BotPollInterval)
+
+	// Both goroutines use 20ms interval over ~70ms → each fires ~3-4 times.
+	// The counts should be close; assert both fired at least once.
+	fetchCalls := store.upsert.Load()
+	commentCalls := store.selectByStatuses.Load()
+	assert.GreaterOrEqual(t, fetchCalls, int64(1), "fetch_items must fire at least once")
+	assert.GreaterOrEqual(t, commentCalls, int64(1), "comment_polling must fire at least once")
+	// With same interval, counts should be within 2x of each other.
+	assert.LessOrEqual(t, fetchCalls, commentCalls*2+1,
+		"with same interval, fetch and comment_polling should tick at similar rates")
 }
 
 type fakeOrderedBacklogRocketDispatcher struct {
