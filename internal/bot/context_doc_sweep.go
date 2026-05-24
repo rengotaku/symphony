@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -82,6 +83,16 @@ func (s *ContextDocSweeper) Sweep(ctx context.Context, items []Item) SweepContex
 		report.Checked++
 		res, err := contextdoc.SyncFromGitHub(ctx, s.hc, s.home, owner, repo, item.Thread.Number, false)
 		if err != nil {
+			var rlErr *contextdoc.RateLimitError
+			if errors.As(err, &rlErr) {
+				slog.WarnContext(ctx, "context doc sweep: GitHub rate limit hit, aborting sweep pass",
+					"thread", key,
+					"error", rlErr,
+					"event", "bot.context_doc_sweep.rate_limited",
+				)
+				report.Failed++
+				break
+			}
 			slog.WarnContext(ctx, "context doc sweep: sync failed",
 				"thread", key,
 				"error", err,

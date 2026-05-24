@@ -245,6 +245,40 @@ func TestPollerTickContextDocSweep_NoopWhenProjectItemsNil(t *testing.T) {
 	p.tickContextDocSweep(context.Background())
 }
 
+// TestContextDocSweeper_StopsOnRateLimit verifies that when a GitHub API
+// rate-limit response is received, Sweep aborts the remaining items and
+// records exactly one failure (the rate-limited item).
+func TestContextDocSweeper_StopsOnRateLimit(t *testing.T) {
+	requestCount := 0
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		// Always return 429 to simulate a rate limit.
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprintln(w, `{"message":"secondary rate limit"}`)
+	}))
+	defer ghServer.Close()
+
+	home := t.TempDir()
+	hc := &http.Client{Transport: &testServerRedirectTransport{server: ghServer}}
+	s := &ContextDocSweeper{hc: hc, home: home, confirmed: make(map[string]bool)}
+
+	// Two items — after the first rate-limit hit the second must be skipped.
+	items := []Item{
+		sweepTestItem("owner", "repo", 1),
+		sweepTestItem("owner", "repo", 2),
+	}
+	report := s.Sweep(context.Background(), items)
+
+	// Only the first item is counted — the loop breaks before reaching item 2.
+	assert.Equal(t, 1, report.Checked, "only the first item should be attempted")
+	assert.Equal(t, 1, report.Failed)
+	assert.Equal(t, 0, report.Generated)
+	assert.Equal(t, 0, report.Skipped)
+
+	// The server must receive at most one request — subsequent items are not tried.
+	assert.Equal(t, 1, requestCount, "Sweep must stop making API calls after rate limit")
+}
+
 // errorTransport is an http.RoundTripper that always returns an error — used
 // to assert that no HTTP calls are made in tests that should be pure no-ops.
 type errorTransport struct{}

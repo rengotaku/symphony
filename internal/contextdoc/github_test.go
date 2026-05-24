@@ -3,12 +3,14 @@ package contextdoc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // redirectTransport rewrites api.github.com requests to a local test server.
@@ -153,6 +155,77 @@ func TestFetchTree_TopLevelInput(t *testing.T) {
 	}
 	if len(tree.Children) != 0 {
 		t.Errorf("expected no children, got %d", len(tree.Children))
+	}
+}
+
+// TestFetchTree_RateLimitForbidden verifies that a 403 response with
+// X-RateLimit-Remaining: 0 is surfaced as a *RateLimitError.
+func TestFetchTree_RateLimitForbidden(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprintln(w, `{"message":"API rate limit exceeded"}`)
+	}))
+	defer server.Close()
+
+	_, err := FetchTree(context.Background(),
+		&http.Client{Transport: &redirectTransport{server: server}}, "o", "r", 1)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var rlErr *RateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected *RateLimitError, got %T: %v", err, err)
+	}
+	if rlErr.StatusCode != http.StatusForbidden {
+		t.Errorf("StatusCode = %d, want %d", rlErr.StatusCode, http.StatusForbidden)
+	}
+	if rlErr.RetryAfter != 60*time.Second {
+		t.Errorf("RetryAfter = %s, want 60s", rlErr.RetryAfter)
+	}
+}
+
+// TestFetchTree_RateLimitTooManyRequests verifies that a 429 response is
+// surfaced as a *RateLimitError regardless of the X-RateLimit-Remaining header.
+func TestFetchTree_RateLimitTooManyRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprintln(w, `{"message":"secondary rate limit"}`)
+	}))
+	defer server.Close()
+
+	_, err := FetchTree(context.Background(),
+		&http.Client{Transport: &redirectTransport{server: server}}, "o", "r", 1)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var rlErr *RateLimitError
+	if !errors.As(err, &rlErr) {
+		t.Fatalf("expected *RateLimitError, got %T: %v", err, err)
+	}
+	if rlErr.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("StatusCode = %d, want %d", rlErr.StatusCode, http.StatusTooManyRequests)
+	}
+}
+
+// TestFetchTree_Forbidden403NonRateLimit verifies that a plain 403 (without
+// X-RateLimit-Remaining: 0) is NOT treated as a RateLimitError.
+func TestFetchTree_Forbidden403NonRateLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprintln(w, `{"message":"forbidden"}`)
+	}))
+	defer server.Close()
+
+	_, err := FetchTree(context.Background(),
+		&http.Client{Transport: &redirectTransport{server: server}}, "o", "r", 1)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var rlErr *RateLimitError
+	if errors.As(err, &rlErr) {
+		t.Fatalf("plain 403 must not be *RateLimitError, got %v", rlErr)
 	}
 }
 
