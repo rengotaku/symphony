@@ -598,6 +598,23 @@ const (
 	dirtyPolicyArchive
 )
 
+// IsArchivedWorktreePath reports whether path's base name carries an
+// archive marker (`_archive_qa_`, `_archive_dirty_qa_`, `_archive_review_`,
+// etc.) and should therefore be excluded from live-worktree discovery.
+//
+// The `<repo>--feat-issue-<N>-*` glob used to enumerate worktrees cannot
+// distinguish live worktrees from archives — `_archive_<marker>_<ts>`
+// suffixes are absorbed by the trailing `*`. Every caller that wants live
+// worktrees (impl-phase archive, bot find-existing, snapshot enumeration)
+// must filter the glob result through this helper or risk treating an
+// archive as a live worktree (#317).
+//
+// Matching is done on filepath.Base(path) so a workspace dir whose parent
+// path happens to contain `_archive_` does not cause false positives.
+func IsArchivedWorktreePath(path string) bool {
+	return strings.Contains(filepath.Base(path), "_archive_")
+}
+
 // archiveIssueWorktrees is the shared implementation for ArchiveQAWorktrees,
 // ArchiveReviewWorktrees, and ArchiveQAWorktreesForce. policy controls how a
 // dirty worktree is handled (block / skip / archive-with-dirty-suffix).
@@ -607,6 +624,18 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 	if globErr != nil {
 		return fmt.Errorf("glob %q: %w", pattern, globErr)
 	}
+	// #317: drop already-archived entries so `/retry force` is idempotent
+	// (the rename only stamps a marker into the name; the next glob still
+	// matches the archive otherwise) and the impl restart does not re-fire
+	// ErrDirtyWorktree on a dir that is, by definition, off the live path.
+	filtered := matches[:0]
+	for _, p := range matches {
+		if IsArchivedWorktreePath(p) {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	matches = filtered
 	if len(matches) == 0 {
 		return nil
 	}

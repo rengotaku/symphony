@@ -111,6 +111,34 @@ func TestSnapshotter_MultipleRepos(t *testing.T) {
 	assert.Equal(t, []string{"a", "b"}, repos)
 }
 
+// TestSnapshotter_ExcludesArchivedWorkingDirs verifies #317: archived
+// worktrees (`*_archive_*`) must not be reported in WorkingDirs so the
+// delta_*_working signal stays aligned with what an operator means by
+// "currently active worktree". Archives left from `/retry force` would
+// otherwise pollute every snapshot until the user manually deletes them.
+func TestSnapshotter_ExcludesArchivedWorkingDirs(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "workspace")
+	logFile := filepath.Join(tmp, "logs", "worktree-snapshots.jsonl")
+
+	setupRepo(t, workspaceDir, "myrepo",
+		[]string{"myrepo--feat-issue-1-aaa"},
+		[]string{
+			"myrepo--feat-issue-1-aaa",
+			"myrepo--feat-issue-1-aaa_archive_dirty_qa_1700000000",
+			"myrepo--feat-issue-2-bbb_archive_qa_1700000001",
+		},
+	)
+
+	snap := NewWorktreeSnapshotter(workspaceDir, logFile, 50)
+	snap.tick(context.Background())
+
+	lines := readJSONL(t, logFile)
+	require.Len(t, lines, 1)
+	assert.Equal(t, []string{"myrepo--feat-issue-1-aaa"}, lines[0].WorkingDirs,
+		"archived dirs must be excluded from WorkingDirs")
+}
+
 // TestDiffStrings exercises the inner merge against a few representative
 // cases so a regression in the merge does not silently corrupt deltas.
 func TestDiffStrings(t *testing.T) {

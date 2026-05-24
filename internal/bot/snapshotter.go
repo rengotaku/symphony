@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"symphony/internal/worktree"
 )
 
 // WorktreeSnapshotter walks <workspaceDir>/<repo>/main/.git/worktrees/
@@ -162,6 +164,13 @@ func (s *WorktreeSnapshotter) scanRepo(repo string) repoSnapshot {
 	wdPattern := filepath.Join(s.workspaceDir, repo, repo+"--feat-issue-*")
 	if matches, err := filepath.Glob(wdPattern); err == nil {
 		for _, p := range matches {
+			// #317: archived worktrees are intentional rename targets,
+			// not live working dirs, so excluding them keeps the
+			// snapshot's delta_*_working signal aligned with what an
+			// operator means by "currently active worktree".
+			if worktree.IsArchivedWorktreePath(p) {
+				continue
+			}
 			if fi, err := os.Stat(p); err == nil && fi.IsDir() {
 				out.WorkingDirs = append(out.WorkingDirs, filepath.Base(p))
 			}
