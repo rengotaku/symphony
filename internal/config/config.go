@@ -83,6 +83,13 @@ type Config struct {
 	// Backlog/In Review items. Independent from the main PollInterval
 	// because the bot's scope is wider but its work is lighter.
 	BotPollInterval time.Duration `env:"SYMPHONY_BOT_POLL_INTERVAL,default=60s"`
+	// BotReactionInterval controls how often the DB item pollers (backlog_rocket,
+	// ready_rocket, ready_flip, first_thing, comment_polling) read from
+	// bot_project_items. These goroutines only do SQLite SELECTs — no GitHub API
+	// calls — so a shorter interval (e.g. 30s) does not affect the GraphQL rate
+	// limit. When unset (zero), falls back to BotPollInterval for backward compat.
+	// Override via SYMPHONY_BOT_REACTION_INTERVAL or [bot] reaction_interval in config.toml.
+	BotReactionInterval time.Duration `env:"SYMPHONY_BOT_REACTION_INTERVAL"`
 	// BotMaxConcurrentRuns caps the number of concurrent mention Handle calls
 	// the worker pool may execute in parallel per tick. Default 3 is safe for
 	// small-scale deployments; raise when Claude API rate limits and SQLite
@@ -400,9 +407,10 @@ type tomlFile struct {
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
 	Bot struct {
-		Enabled           *bool  `toml:"enabled"`
-		Interval          string `toml:"interval"`
-		Cooldown          string `toml:"cooldown"`
+		Enabled          *bool  `toml:"enabled"`
+		Interval         string `toml:"interval"`
+		ReactionInterval string `toml:"reaction_interval"`
+		Cooldown         string `toml:"cooldown"`
 		MaxTurnsPerWindow int    `toml:"max_turns_per_window"`
 		TurnWindow        string `toml:"turn_window"`
 		TokenCapInput     int64  `toml:"token_cap_input"`
@@ -542,6 +550,7 @@ func Load(ctx context.Context) (*Config, error) {
 		cfg.BotEnabled = *tf.Bot.Enabled
 	}
 	applyTomlDuration("SYMPHONY_BOT_POLL_INTERVAL", tf.Bot.Interval, &cfg.BotPollInterval)
+	applyTomlDuration("SYMPHONY_BOT_REACTION_INTERVAL", tf.Bot.ReactionInterval, &cfg.BotReactionInterval)
 	applyTomlDuration("SYMPHONY_BOT_COOLDOWN", tf.Bot.Cooldown, &cfg.BotCooldown)
 	applyTomlInt("SYMPHONY_BOT_MAX_TURNS_PER_WINDOW", tf.Bot.MaxTurnsPerWindow, &cfg.BotMaxTurnsPerWindow)
 	applyTomlDuration("SYMPHONY_BOT_TURN_WINDOW", tf.Bot.TurnWindow, &cfg.BotTurnWindow)
