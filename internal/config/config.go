@@ -407,10 +407,10 @@ type tomlFile struct {
 		PrivateKeyPath string `toml:"private_key_path"`
 	} `toml:"github_app"`
 	Bot struct {
-		Enabled          *bool  `toml:"enabled"`
-		Interval         string `toml:"interval"`
-		ReactionInterval string `toml:"reaction_interval"`
-		Cooldown         string `toml:"cooldown"`
+		Enabled           *bool  `toml:"enabled"`
+		Interval          string `toml:"interval"`
+		ReactionInterval  string `toml:"reaction_interval"`
+		Cooldown          string `toml:"cooldown"`
 		MaxTurnsPerWindow int    `toml:"max_turns_per_window"`
 		TurnWindow        string `toml:"turn_window"`
 		TokenCapInput     int64  `toml:"token_cap_input"`
