@@ -10,6 +10,7 @@ import {
   type PeriodValue,
 } from "@/components/PeriodPicker.helpers";
 import { TokenChart } from "@/components/TokenChart";
+import { TokenChartSplit } from "@/components/TokenChartSplit";
 import { useMetricsAggregate } from "@/hooks";
 import { aggregateGroupBySchema, type AggregateGroupBy } from "@/schemas";
 
@@ -141,8 +142,10 @@ export function ChartsPage() {
         <p className="text-sm text-muted-foreground" role="status">
           Loading…
         </p>
-      ) : (
+      ) : groupBy === "day" ? (
         <TokenChart rows={aggregateQuery.data.data} groupBy={groupBy} />
+      ) : (
+        <TokenChartSplit rows={aggregateQuery.data.data} groupBy={groupBy} />
       )}
     </div>
   );

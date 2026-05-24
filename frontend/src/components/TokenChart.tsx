@@ -13,7 +13,7 @@ import {
 
 import { formatTokens } from "@/lib/format";
 import type { AggRow, AggregateGroupBy } from "@/schemas";
-import { buildChartData } from "./TokenChart.helpers";
+import { buildChartData, type ChartDatum } from "./TokenChart.helpers";
 
 const BAR_SERIES = [{ key: "cache", label: "Cache", color: "#a855f7" }] as const;
 
@@ -22,8 +22,7 @@ const LINE_SERIES = [
   { key: "output", label: "Output", color: "#16a34a" },
 ] as const;
 
-const ALL_SERIES = [...BAR_SERIES, ...LINE_SERIES] as const;
-type SeriesKey = (typeof ALL_SERIES)[number]["key"];
+type SeriesKey = "cache" | "input" | "output";
 
 interface TokenChartProps {
   rows: AggRow[];
@@ -75,20 +74,35 @@ export function TokenChart({ rows, groupBy }: TokenChartProps) {
   );
 }
 
-function tooltipFormatter(value: unknown, name: unknown): [string, string] {
+function tooltipFormatter(
+  value: unknown,
+  name: unknown,
+  item: unknown
+): [string, string] {
   const num = typeof value === "number" ? value : Number(value ?? 0);
-  return [formatTokens(num), seriesLabel(String(name) as SeriesKey)];
+  const dataKey = (item as { dataKey?: string })?.dataKey as SeriesKey | undefined;
+  const datum = (item as { payload?: ChartDatum })?.payload;
+
+  let display = formatTokens(num);
+  if (datum && dataKey) {
+    const pct =
+      dataKey === "cache"
+        ? datum.cachePct
+        : dataKey === "input"
+          ? datum.inputPct
+          : dataKey === "output"
+            ? datum.outputPct
+            : undefined;
+    if (pct !== undefined) display = `${display} (${pct}%)`;
+  }
+
+  return [display, String(name)];
 }
 
 function compactNumber(value: number): string {
   if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (Math.abs(value) >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
   return String(value);
-}
-
-function seriesLabel(key: SeriesKey): string {
-  const s = ALL_SERIES.find((x) => x.key === key);
-  return s?.label ?? key;
 }
 
 function EmptyState() {
