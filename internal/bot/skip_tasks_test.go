@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
+	"symphony/internal/metrics"
 )
 
 func TestHasSkipTasksMarker(t *testing.T) {
@@ -236,11 +237,20 @@ func TestBacklogRocketRunner_Dispatch_Idempotent(t *testing.T) {
 	updater := &fakeProjectUpdater{}
 	r := newTestRocketRunner(t, env, poster, updater)
 
-	err := r.Dispatch(context.Background(), rocketTestItem())
+	// Simulate a previously-processed issue: bot_events record proves the
+	// marker was bot-added (not manually inserted), so the Marker Eraser
+	// (#334) must skip and the idempotent guard fires normally.
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+	events.Record(ctx, rocketTestItem().Thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
+
+	err := r.Dispatch(ctx, rocketTestItem())
 	require.NoError(t, err)
 
-	assert.Equal(t, 0, env.patchCalls, "no PATCH when marker already present")
-	assert.Empty(t, updater.flips, "no flip when marker already present")
+	assert.Equal(t, 0, env.patchCalls, "no PATCH when marker bot-added (events exist)")
+	assert.Empty(t, updater.flips, "no flip when marker bot-added")
+	assert.Empty(t, poster.posts, "no notification when marker bot-added")
 }
 
 func TestBacklogRocketRunner_Dispatch_EmptyBodyPostsWarning(t *testing.T) {
@@ -297,4 +307,143 @@ func TestBacklogRocketRunner_Dispatch_AckFailureDoesNotBlockFlip(t *testing.T) {
 
 	require.Equal(t, 1, env.patchCalls, "body must still be PATCHed after ack failure")
 	require.Len(t, updater.flips, 1, "status must still be flipped after ack failure")
+}
+
+// newInMemoryEvents opens an in-memory SQLite store and returns an EventRecorder
+// backed by it. The store is closed automatically via t.Cleanup.
+func newInMemoryEvents(t *testing.T) *EventRecorder {
+	t.Helper()
+	ms, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ms.Close() })
+	return NewEventRecorder(ms)
+}
+
+// TestRemoveSkipTasksMarker covers the pure string manipulation helper (#334).
+func TestRemoveSkipTasksMarker(t *testing.T) {
+	t.Run("removes marker when present", func(t *testing.T) {
+		body := "# Title\n\nContent.\n\n" + SkipTasksMarker
+		result := RemoveSkipTasksMarker(body)
+		assert.NotContains(t, result, SkipTasksMarker)
+		assert.Contains(t, result, "Content.")
+	})
+	t.Run("no-op when absent", func(t *testing.T) {
+		body := "# Title\n\nContent."
+		assert.Equal(t, body, RemoveSkipTasksMarker(body))
+	})
+	t.Run("empty body", func(t *testing.T) {
+		assert.Equal(t, "", RemoveSkipTasksMarker(""))
+	})
+	t.Run("only marker becomes empty", func(t *testing.T) {
+		result := RemoveSkipTasksMarker(SkipTasksMarker)
+		assert.Equal(t, "", result)
+	})
+}
+
+// TestBacklogRocketRunner_Dispatch_MarkerEraser_ErasesManualMarker verifies that
+// a manually-inserted skip-tasks marker (no prior bot_events) is removed and the
+// user is notified (#334). No 🚀 reaction is present so the 🚀 fast-path is not
+// triggered.
+func TestBacklogRocketRunner_Dispatch_MarkerEraser_ErasesManualMarker(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "heart", User: &commentUser{Login: "alice"}},
+	}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+	// No events wired → HasAnyEvent returns false → eraser fires.
+
+	err := r.Dispatch(context.Background(), rocketTestItem())
+	require.NoError(t, err)
+
+	require.Equal(t, 1, env.patchCalls, "marker eraser must PATCH the body to remove the marker")
+	assert.NotContains(t, env.patchedBodies[0], SkipTasksMarker, "patched body must not contain the marker")
+	require.Len(t, poster.posts, 1, "user must be notified about the removed marker")
+	assert.Contains(t, poster.posts[0], "手動で挿入されていたため自動除去", "notification must explain the erasure")
+	assert.Empty(t, updater.flips, "no status flip without 🚀 reaction")
+}
+
+// TestBacklogRocketRunner_Dispatch_MarkerEraser_SkipsWhenEventsExist verifies
+// that the Marker Eraser does NOT remove a marker when bot_events exist for the
+// thread — the marker was bot-added as part of a prior 🚀 flow (#334).
+func TestBacklogRocketRunner_Dispatch_MarkerEraser_SkipsWhenEventsExist(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "heart", User: &commentUser{Login: "alice"}},
+	}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+	// Pre-record an event to simulate a previously-processed issue.
+	events.Record(ctx, rocketTestItem().Thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
+
+	err := r.Dispatch(ctx, rocketTestItem())
+	require.NoError(t, err)
+
+	assert.Equal(t, 0, env.patchCalls, "eraser must not PATCH when events exist (bot-added marker)")
+	assert.Empty(t, poster.posts, "eraser must not notify when events exist")
+	assert.Empty(t, updater.flips, "no flip without 🚀 reaction")
+}
+
+// TestBacklogRocketRunner_Dispatch_MarkerEraser_ThenRocket verifies the combined
+// scenario: marker was manually inserted AND the user adds a 🚀 reaction in the
+// same tick. The eraser removes the marker, then 🚀 processing runs normally and
+// adds the marker back (#334).
+func TestBacklogRocketRunner_Dispatch_MarkerEraser_ThenRocket(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "rocket", User: &commentUser{Login: "alice"}},
+	}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+	// No events wired → eraser fires first, then 🚀 processing continues.
+
+	err := r.Dispatch(context.Background(), rocketTestItem())
+	require.NoError(t, err)
+
+	// PATCH 1: eraser removes marker. PATCH 2: 🚀 runner adds marker back.
+	require.Equal(t, 2, env.patchCalls, "two PATCHes: eraser removal + 🚀 marker addition")
+	assert.NotContains(t, env.patchedBodies[0], SkipTasksMarker, "first PATCH removes the marker")
+	assert.Contains(t, env.patchedBodies[1], SkipTasksMarker, "second PATCH adds the marker back")
+	require.Len(t, updater.flips, 1, "status must flip to Ready after 🚀")
+	// Two posts: eraser notification + 🚀 ack comment.
+	require.Len(t, poster.posts, 2, "eraser notification + 🚀 ack comment")
+	assert.Contains(t, poster.posts[0], "手動で挿入されていたため自動除去", "first post is eraser notification")
+	assert.Contains(t, poster.posts[1], "受理", "second post is 🚀 ack comment")
+}
+
+// TestBacklogRocketRunner_Dispatch_MarkerEraser_RecordsEvent verifies that the
+// Marker Eraser records a bot.marker_eraser.applied event for idempotency (#334):
+// a bot restart re-detects the issue but HasAnyEvent returns true, preventing
+// a duplicate notification.
+func TestBacklogRocketRunner_Dispatch_MarkerEraser_RecordsEvent(t *testing.T) {
+	body := "# Spec\n\n" + SkipTasksMarker
+	env := newRocketTestEnv(t, []ghReaction{}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+
+	err := r.Dispatch(ctx, rocketTestItem())
+	require.NoError(t, err)
+	require.Equal(t, 1, env.patchCalls, "eraser must patch")
+	require.Len(t, poster.posts, 1, "eraser must notify")
+
+	// Simulate bot restart: call Dispatch again for the same issue.
+	// The erased body is now in env; body no longer contains the marker,
+	// so the eraser won't fire again even without the event check.
+	// But the event is recorded to guard against race / re-insertion.
+	evts, err := events.store.ListBotEvents(ctx, rocketTestItem().Thread.String(), 10)
+	require.NoError(t, err)
+	require.Len(t, evts, 1)
+	assert.Equal(t, "bot.marker_eraser.applied", evts[0].Event)
 }

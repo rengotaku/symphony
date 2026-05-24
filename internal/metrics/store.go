@@ -585,6 +585,23 @@ func (s *Store) InsertBotEvent(ctx context.Context, ev BotEventInsert) error {
 	return nil
 }
 
+// HasBotEventForThread reports whether at least one bot_events row exists for
+// threadKey. Used by the Marker Eraser (#334) to determine whether an issue
+// has been previously processed by the bot (bot-added marker) or is brand-new
+// (manually-inserted marker).
+func (s *Store) HasBotEventForThread(ctx context.Context, threadKey string) (bool, error) {
+	if threadKey == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM bot_events WHERE thread_key = ? LIMIT 1`, threadKey).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("query bot_events for thread: %w", err)
+	}
+	return n > 0, nil
+}
+
 // ListBotEvents returns the latest events for the given thread_key,
 // ordered by at DESC then id DESC (stable for events that share a
 // millisecond timestamp). limit <= 0 means "no cap". Callers that need

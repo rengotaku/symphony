@@ -28,6 +28,14 @@ func HasSkipTasksMarker(body string) bool {
 	return skipTasksRe.MatchString(body)
 }
 
+// RemoveSkipTasksMarker removes the skip-tasks marker from body. Returns body
+// unchanged when the marker is absent. Used by the Marker Eraser (#334) to
+// undo a manually-inserted marker before the 🚀 reaction check runs.
+func RemoveSkipTasksMarker(body string) string {
+	removed := skipTasksRe.ReplaceAllString(body, "")
+	return strings.TrimRight(removed, "\n")
+}
+
 // UpsertSkipTasksMarker appends the skip-tasks marker to body when absent.
 // Idempotent: returns body unchanged when the marker is already present.
 func UpsertSkipTasksMarker(body string) string {
@@ -176,18 +184,17 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 
 	allowed := resolveAllowedAuthors(r.cfg.BotAllowedAuthors, owner)
 
-	// #300: fetch body speculatively in parallel with reactions to save ~1 RTT
-	// on the happy path. bodyCtx is cancelled early when no rocket is found so
-	// the speculative fetch is abandoned without side effects.
-	bodyCtx, cancelBody := context.WithCancel(ctx)
-	defer cancelBody()
+	// #300 / #334: fetch body and reactions in parallel. Body is always waited
+	// on — the #334 Marker Eraser needs it regardless of 🚀 presence, so the
+	// earlier cancel-on-no-rocket optimisation is removed in favour of always
+	// completing the fetch.
 	type bodyResult struct {
 		body string
 		err  error
 	}
 	bodyCh := make(chan bodyResult, 1)
 	go func() {
-		body, err := FetchIssueBody(bodyCtx, r.hc, owner, repo, item.Thread.Number)
+		body, err := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
 		bodyCh <- bodyResult{body, err}
 	}()
 
@@ -196,16 +203,51 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		return fmt.Errorf("backlog rocket: fetch reactions: %w", err)
 	}
 	r.recordReactions(ctx, reactions, item.Thread.NameWithOwner, item.Thread.Number)
-	if !HasAllowedRocketReaction(reactions, allowed) {
-		return nil // bodyCtx cancelled via defer; speculative fetch abandoned
-	}
 
-	// Rocket detected: wait for speculative body fetch (likely already done).
+	// Wait for body (needed for Marker Eraser even when no 🚀 is present).
 	res := <-bodyCh
 	if res.err != nil {
 		return fmt.Errorf("backlog rocket: fetch body: %w", res.err)
 	}
 	body := res.body
+
+	// #334: Marker Eraser — remove a manually-inserted skip-tasks marker.
+	// The marker is considered manual when no bot_events exist for this thread
+	// (i.e., the bot has never touched this issue before). A bot-added marker
+	// is always accompanied by a recorded event, so HasAnyEvent distinguishes
+	// the two cases. If HasAnyEvent itself errors we skip erasure to avoid
+	// incorrectly removing a legitimately-added marker.
+	hasEvents, evErr := r.events.HasAnyEvent(ctx, item.Thread)
+	if evErr != nil {
+		slog.WarnContext(ctx, "backlog rocket: marker eraser HasAnyEvent failed — skipping erasure",
+			"thread", item.Thread.String(), "error", evErr)
+	}
+	if evErr == nil && !hasEvents && HasSkipTasksMarker(body) {
+		newBody := RemoveSkipTasksMarker(body)
+		if patchErr := PatchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number, newBody); patchErr != nil {
+			slog.WarnContext(ctx, "backlog rocket: marker eraser PATCH failed",
+				"thread", item.Thread.String(), "error", patchErr)
+		} else {
+			body = newBody
+			msg := "⚠️ issue body に `<!-- symphony:skip-tasks -->` が手動で挿入されていたため自動除去しました。\n\n" +
+				"このマーカーは bot が 🚀 reaction を受理した際に自動付与するものです。" +
+				"🚀 reaction を付けると bot が skip-tasks marker を付与して Backlog→Ready に進みます。"
+			if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
+				slog.WarnContext(ctx, "backlog rocket: marker eraser notification post failed",
+					"thread", item.Thread.String(), "error", postErr)
+			}
+			r.events.Record(ctx, item.Thread, "bot.marker_eraser.applied", WithEventActor("bot"))
+			slog.InfoContext(ctx, "backlog rocket: marker eraser applied",
+				"item", item.ProjectItemID,
+				"thread", item.Thread.String(),
+				"event", "bot.marker_eraser.applied",
+			)
+		}
+	}
+
+	if !HasAllowedRocketReaction(reactions, allowed) {
+		return nil
+	}
 
 	// Idempotent guard: if marker already present, do not re-flip (spec:
 	// "body に skip marker 既存なら Phase 1 を skip").
