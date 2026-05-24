@@ -79,6 +79,16 @@ func (r *EventRecorder) Record(ctx context.Context, key ThreadKey, event string,
 	}
 }
 
+// HasAnyEvent reports whether at least one bot_events row exists for the given
+// thread. A nil recorder returns false, nil so the Marker Eraser (#334) safely
+// treats unrecorded issues as candidates for erasure.
+func (r *EventRecorder) HasAnyEvent(ctx context.Context, key ThreadKey) (bool, error) {
+	if r == nil || r.store == nil {
+		return false, nil
+	}
+	return r.store.HasBotEventForThread(ctx, key.String())
+}
+
 // RecordStatusTransition is the adapter that satisfies symphony.EventLogger
 // from the symphony pipeline (Ready → In progress → In review / Failed,
 // plus Failed → Ready on retry re-queue). The body is formatted with the
