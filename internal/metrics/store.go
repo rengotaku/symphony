@@ -39,12 +39,18 @@ const walJournalSizeLimitBytes = 64 * 1024 * 1024
 const walCheckpointTimeout = 30 * time.Second
 
 // BinarySchemaVersion is the schema version this binary was compiled against.
-// It is written to PRAGMA user_version on Open so a stale daemon (older binary
-// opening a newer-migrated DB) can detect the mismatch at startup.
+// It is written to PRAGMA user_version on Open (to BOTH state.db and metrics.db
+// — #378 split them physically) so a stale daemon (older binary opening a
+// newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 11
+const BinarySchemaVersion = 12
 
-const schema = `
+// metricsSchema is the CREATE statements for the tables that live in
+// `metrics.db` — i.e. the rolled-up run / API-call history that the web
+// dashboard reads. Per #378 this DB has only three tables; everything
+// else moved to state.db so writer locks on bot_threads / bot_quota do
+// not block metrics inserts.
+const metricsSchema = `
 CREATE TABLE IF NOT EXISTS metrics (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item_id TEXT NOT NULL,
@@ -70,6 +76,31 @@ CREATE TABLE IF NOT EXISTS metrics (
 CREATE INDEX IF NOT EXISTS idx_metrics_repo ON metrics(repo);
 CREATE INDEX IF NOT EXISTS idx_metrics_started_at ON metrics(started_at);
 
+CREATE TABLE IF NOT EXISTS github_rate_limits (
+    resource    TEXT PRIMARY KEY,
+    limit_val   INTEGER NOT NULL DEFAULT 0,
+    remaining   INTEGER NOT NULL DEFAULT 0,
+    reset_at    TEXT NOT NULL DEFAULT '',
+    observed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS github_api_calls (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    called_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    subcommand  TEXT NOT NULL DEFAULT '',
+    endpoint    TEXT NOT NULL DEFAULT '',
+    repo        TEXT NOT NULL DEFAULT '',
+    exit_code   INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_github_api_calls_called_at ON github_api_calls(called_at DESC);
+`
+
+// stateSchema is the CREATE statements for the tables that live in
+// `state.db` — bot/thread/quota/event state plus the detection_events
+// timeline. Per #378, splitting these from metrics keeps a busy writer
+// on bot_threads from blocking metrics inserts (and vice versa).
+const stateSchema = `
 CREATE TABLE IF NOT EXISTS bot_threads (
     thread_key TEXT PRIMARY KEY,
     last_polled_at TEXT NOT NULL DEFAULT '',
@@ -195,14 +226,6 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_sessions_thread ON bot_sessions(thread_key);
 
-CREATE TABLE IF NOT EXISTS github_rate_limits (
-    resource    TEXT PRIMARY KEY,
-    limit_val   INTEGER NOT NULL DEFAULT 0,
-    remaining   INTEGER NOT NULL DEFAULT 0,
-    reset_at    TEXT NOT NULL DEFAULT '',
-    observed_at TEXT NOT NULL DEFAULT ''
-);
-
 CREATE TABLE IF NOT EXISTS bot_project_items (
     project_item_id  TEXT PRIMARY KEY,
     name_with_owner  TEXT NOT NULL,
@@ -233,17 +256,6 @@ CREATE TABLE IF NOT EXISTS detection_events (
 CREATE INDEX IF NOT EXISTS idx_detection_events_detected ON detection_events(detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_detection_events_thread ON detection_events(thread_key, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_detection_events_kind ON detection_events(kind, detected_at DESC);
-
-CREATE TABLE IF NOT EXISTS github_api_calls (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    called_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    subcommand  TEXT NOT NULL DEFAULT '',
-    endpoint    TEXT NOT NULL DEFAULT '',
-    repo        TEXT NOT NULL DEFAULT '',
-    exit_code   INTEGER NOT NULL DEFAULT 0,
-    duration_ms INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_github_api_calls_called_at ON github_api_calls(called_at DESC);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column
@@ -445,33 +457,57 @@ type ThreadSummary struct {
 	ItemID            string // most recent item_id from metrics table; "" when no impl run yet
 }
 
-// Store は SQLite ラッパー。
+// Store wraps the two SQLite handles introduced by #378:
+//   - stateDB   : bot_threads / bot_quota / bot_events / detection_events …
+//   - metricsDB : metrics / github_api_calls / github_rate_limits
+//
+// Each handle owns its own writer lock so a long write transaction on
+// bot_threads (Project v2 tickFetchItems) does not block metrics inserts
+// from the runner, and vice versa. Per-DB schemas live in stateSchema
+// and metricsSchema above; transactions never span the two handles.
 type Store struct {
-	db             *sql.DB
-	checkpointStop chan struct{}  // signals the housekeeping goroutine to exit
-	checkpointWG   sync.WaitGroup // waits for the housekeeping goroutine on Close
+	stateDB   *sql.DB
+	metricsDB *sql.DB
+
+	// One housekeeping goroutine per DB so a busy state writer never
+	// starves the metrics WAL checkpoint and vice versa. The channel
+	// pair is nil for `:memory:` (#372 skips housekeeping on tests so
+	// there is nothing to wait for at Close).
+	stateCheckpointStop   chan struct{}
+	metricsCheckpointStop chan struct{}
+	checkpointWG          sync.WaitGroup
 }
 
-// Open は SQLite DB を WAL モードで開き、migration を実行する。
-//
-// #372 で writer 側は以下を強制する:
-//   - `busy_timeout=10s` を DSN に固定し、全コネクションで適用
-//   - `journal_size_limit=64MiB` で WAL ファイルの恒常膨張を抑制
-//   - `SetMaxOpenConns(1)` で writer を物理的に直列化
-//     (read-only は OpenReadOnly() の別 `*sql.DB` なので影響なし)
-//   - 1 分ごとに `wal_checkpoint(TRUNCATE)` を実行する
-//     housekeeping goroutine を起動 (`:memory:` 時はスキップ)
-func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("mkdir metrics db dir: %w", err)
+// StatePathFor returns the on-disk path of state.db that pairs with the
+// given metrics.db path. The two DBs always sit side-by-side in the same
+// directory so callers do not need a second config knob.
+func StatePathFor(metricsPath string) string {
+	if metricsPath == ":memory:" {
+		return ":memory:"
+	}
+	return filepath.Join(filepath.Dir(metricsPath), "state.db")
+}
+
+// openRW opens one read/write handle with the standard PRAGMA set and
+// the #372 single-writer pool. Extracted so Open() can mint state and
+// metrics handles with identical busy_timeout / WAL / synchronous /
+// journal_size_limit semantics — diverging here would be a silent
+// footgun (see #360 for the per-connection PRAGMA bug we already hit
+// on a single DB).
+func openRW(path string) (*sql.DB, error) {
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, fmt.Errorf("mkdir db dir: %w", err)
+		}
 	}
 	// Use a file: URI for on-disk DBs so that WAL, busy_timeout,
-	// synchronous=NORMAL, and journal_size_limit are encoded in the DSN and
-	// applied to every new connection the pool creates — not just the first
-	// one. Without this, goroutines that get a fresh connection from the pool
-	// have busy_timeout=0 and return SQLITE_BUSY immediately when another
-	// goroutine holds a write lock (issue #360).
-	// :memory: keeps its plain name for per-connection isolation in tests.
+	// synchronous=NORMAL, and journal_size_limit are encoded in the DSN
+	// and applied to every new connection the pool creates — not just
+	// the first one. Without this, goroutines that get a fresh
+	// connection from the pool have busy_timeout=0 and return
+	// SQLITE_BUSY immediately when another goroutine holds a write lock
+	// (issue #360). :memory: keeps its plain name for per-connection
+	// isolation in tests.
 	dsn := path
 	if path != ":memory:" {
 		dsn = fmt.Sprintf(
@@ -498,43 +534,35 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("enable WAL: %w", err)
 		}
 	}
-	if _, err := db.Exec(schema); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate schema: %w", err)
+	return db, nil
+}
+
+// applyMigrations runs the CREATE TABLE batch + ALTERs for one handle.
+// alters may be nil for a DB that has no historical columns to add.
+func applyMigrations(db *sql.DB, schemaSQL string, alters []string) error {
+	if _, err := db.Exec(schemaSQL); err != nil {
+		return fmt.Errorf("migrate schema: %w", err)
 	}
-	for _, stmt := range metricsAlters {
+	for _, stmt := range alters {
 		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
-			_ = db.Close()
-			return nil, fmt.Errorf("alter metrics: %w", err)
+			return fmt.Errorf("alter: %w", err)
 		}
 	}
-	for _, stmt := range botThreadsAlters {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
-			_ = db.Close()
-			return nil, fmt.Errorf("alter bot_threads: %w", err)
-		}
-	}
-	// Track schema version: only ever advance user_version forward so a stale
-	// binary (older BinarySchemaVersion) can detect that the DB was written by
-	// a newer binary (dbVer > BinarySchemaVersion) and emit a warning.
+	// Only ever advance user_version forward so a stale binary can detect
+	// it is older than the DB it just opened.
 	var dbVer int
 	if verErr := db.QueryRow("PRAGMA user_version").Scan(&dbVer); verErr == nil && dbVer < BinarySchemaVersion {
 		_, _ = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", BinarySchemaVersion))
 	}
-	s := &Store{db: db}
-	// :memory: has no WAL file on disk, so skip housekeeping to keep tests
-	// goroutine-free.
-	if path != ":memory:" {
-		s.startCheckpointLoop()
-	}
-	return s, nil
+	return nil
 }
 
 // startCheckpointLoop spins up the housekeeping goroutine that periodically
-// truncates the WAL file. Errors are logged but never fatal — a missed
-// checkpoint just means the WAL stays larger until the next tick.
-func (s *Store) startCheckpointLoop() {
-	s.checkpointStop = make(chan struct{})
+// truncates the WAL file for one handle. Errors are logged but never fatal —
+// a missed checkpoint just means the WAL stays larger until the next tick.
+// `label` is included in log lines so failures on state.db vs metrics.db are
+// distinguishable in production telemetry.
+func (s *Store) startCheckpointLoop(db *sql.DB, stop <-chan struct{}, label string) {
 	s.checkpointWG.Add(1)
 	go func() {
 		defer s.checkpointWG.Done()
@@ -542,12 +570,12 @@ func (s *Store) startCheckpointLoop() {
 		defer t.Stop()
 		for {
 			select {
-			case <-s.checkpointStop:
+			case <-stop:
 				return
 			case <-t.C:
 				ctx, cancel := context.WithTimeout(context.Background(), walCheckpointTimeout)
-				if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-					slog.WarnContext(ctx, "metrics: wal_checkpoint(TRUNCATE) failed", "err", err)
+				if _, err := db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+					slog.WarnContext(ctx, "metrics: wal_checkpoint(TRUNCATE) failed", "db", label, "err", err)
 				}
 				cancel()
 			}
@@ -555,13 +583,61 @@ func (s *Store) startCheckpointLoop() {
 	}()
 }
 
-// SchemaVersion returns the schema version stored in the SQLite DB.
-// Compare against BinarySchemaVersion: if the returned value exceeds it,
-// this binary is older than the DB and should be rebuilt.
+// Open opens the metrics.db + state.db pair in WAL mode and runs
+// migrations on each. metricsPath points at metrics.db; state.db is
+// derived via StatePathFor so callers don't need a second flag.
+// path == ":memory:" yields two independent in-memory DBs for tests.
+func Open(metricsPath string) (*Store, error) {
+	metricsDB, err := openRW(metricsPath)
+	if err != nil {
+		return nil, fmt.Errorf("open metrics db: %w", err)
+	}
+	if err := applyMigrations(metricsDB, metricsSchema, metricsAlters); err != nil {
+		_ = metricsDB.Close()
+		return nil, fmt.Errorf("migrate metrics db: %w", err)
+	}
+
+	statePath := StatePathFor(metricsPath)
+	stateDB, err := openRW(statePath)
+	if err != nil {
+		_ = metricsDB.Close()
+		return nil, fmt.Errorf("open state db: %w", err)
+	}
+	if err := applyMigrations(stateDB, stateSchema, botThreadsAlters); err != nil {
+		_ = metricsDB.Close()
+		_ = stateDB.Close()
+		return nil, fmt.Errorf("migrate state db: %w", err)
+	}
+
+	s := &Store{stateDB: stateDB, metricsDB: metricsDB}
+	// :memory: has no WAL file on disk, so skip housekeeping (#372)
+	// to keep tests goroutine-free.
+	if metricsPath != ":memory:" {
+		s.metricsCheckpointStop = make(chan struct{})
+		s.startCheckpointLoop(metricsDB, s.metricsCheckpointStop, "metrics")
+		s.stateCheckpointStop = make(chan struct{})
+		s.startCheckpointLoop(stateDB, s.stateCheckpointStop, "state")
+	}
+	return s, nil
+}
+
+// SchemaVersion returns the max of state.db and metrics.db user_version.
+// The split (#378) leaves each DB with its own PRAGMA user_version, but
+// the binary stamps the same BinarySchemaVersion onto both at Open, so
+// taking MAX preserves the original "newer-than-binary" warning in
+// cmd/daemon.go without making callers reason about two numbers.
 func (s *Store) SchemaVersion() (int, error) {
-	var v int
-	err := s.db.QueryRow("PRAGMA user_version").Scan(&v)
-	return v, err
+	var stateVer, metricsVer int
+	if err := s.stateDB.QueryRow("PRAGMA user_version").Scan(&stateVer); err != nil {
+		return 0, err
+	}
+	if err := s.metricsDB.QueryRow("PRAGMA user_version").Scan(&metricsVer); err != nil {
+		return 0, err
+	}
+	if stateVer > metricsVer {
+		return stateVer, nil
+	}
+	return metricsVer, nil
 }
 
 // issueURLToThreadKey converts a canonical GitHub issue URL to the
@@ -616,21 +692,41 @@ func isDuplicateColumnErr(err error) bool {
 	return strings.Contains(msg, "duplicate column name") || strings.Contains(msg, "already exists")
 }
 
-// Close は DB 接続を閉じる。
+// Close closes both DB handles after draining the per-DB checkpoint
+// goroutines (#372). The first close error is returned; the other
+// handle is still closed so a partial-shutdown does not leak fds.
 func (s *Store) Close() error {
-	if s.checkpointStop != nil {
-		close(s.checkpointStop)
-		s.checkpointWG.Wait()
-		s.checkpointStop = nil
+	if s.metricsCheckpointStop != nil {
+		close(s.metricsCheckpointStop)
+		s.metricsCheckpointStop = nil
 	}
-	return s.db.Close()
+	if s.stateCheckpointStop != nil {
+		close(s.stateCheckpointStop)
+		s.stateCheckpointStop = nil
+	}
+	s.checkpointWG.Wait()
+
+	stateErr := s.stateDB.Close()
+	metricsErr := s.metricsDB.Close()
+	if stateErr != nil {
+		return stateErr
+	}
+	return metricsErr
 }
 
-// DB returns the underlying *sql.DB so other packages (e.g. internal/bot)
-// can attach their own tables to the same SQLite file. The metrics package
-// owns lifecycle (Open / Close); callers must not Close the returned handle.
-func (s *Store) DB() *sql.DB {
-	return s.db
+// StateDB returns the *sql.DB backing state.db. internal/bot stores
+// (ThreadStore / RepoStore / MentionStore / ProjectItemStore / SyncProposalStore)
+// run their statements against this handle. The metrics package owns
+// the lifecycle — callers must not Close it.
+func (s *Store) StateDB() *sql.DB {
+	return s.stateDB
+}
+
+// MetricsDB returns the *sql.DB backing metrics.db (metrics /
+// github_api_calls / github_rate_limits). Used by tests that need raw
+// SQL access; the metrics package owns the lifecycle.
+func (s *Store) MetricsDB() *sql.DB {
+	return s.metricsDB
 }
 
 // Insert は1行を metrics テーブルに追加する。
@@ -646,7 +742,7 @@ INSERT INTO metrics
      duration_sec, exit_code, status, started_at, finished_at, worktree_path,
      cause, attempt, is_retry, rate_limit_reset_at, decision_count)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, q,
+	_, err := s.metricsDB.ExecContext(ctx, q,
 		row.ItemID, row.IssueURL, row.Repo, row.IssueKind, row.Model,
 		row.InputTokens, row.OutputTokens, row.CacheRead, row.CacheWrite,
 		row.DurationSec, row.ExitCode, row.Status, row.StartedAt, row.FinishedAt,
@@ -677,14 +773,14 @@ func (s *Store) InsertBotEvent(ctx context.Context, ev BotEventInsert) error {
 	}
 	if ev.At == "" {
 		const q = `INSERT INTO bot_events (thread_key, event, body, actor, comment_id) VALUES (?, ?, ?, ?, ?)`
-		_, err := s.db.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID)
+		_, err := s.stateDB.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID)
 		if err != nil {
 			return fmt.Errorf("insert bot_events: %w", err)
 		}
 		return nil
 	}
 	const q = `INSERT INTO bot_events (thread_key, event, body, actor, comment_id, at) VALUES (?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID, ev.At)
+	_, err := s.stateDB.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID, ev.At)
 	if err != nil {
 		return fmt.Errorf("insert bot_events: %w", err)
 	}
@@ -700,7 +796,7 @@ func (s *Store) HasBotEventForThread(ctx context.Context, threadKey string) (boo
 		return false, nil
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.stateDB.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM bot_events WHERE thread_key = ? LIMIT 1`, threadKey).Scan(&n)
 	if err != nil {
 		return false, fmt.Errorf("query bot_events for thread: %w", err)
@@ -716,7 +812,7 @@ func (s *Store) HasBotEventOfType(ctx context.Context, threadKey, eventType stri
 		return false, nil
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.stateDB.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM bot_events WHERE thread_key = ? AND event = ? LIMIT 1`,
 		threadKey, eventType).Scan(&n)
 	if err != nil {
@@ -741,7 +837,7 @@ func (s *Store) ListBotEvents(ctx context.Context, threadKey string, limit int) 
 		q += ` LIMIT ?`
 		args = append(args, limit)
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.stateDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query bot_events: %w", err)
 	}
@@ -791,7 +887,7 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit, offset int) ([]T
 			args = append(args, offset)
 		}
 	}
-	rows1, err := s.db.QueryContext(ctx, q1, args...)
+	rows1, err := s.stateDB.QueryContext(ctx, q1, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query bot_threads: %w", err)
 	}
@@ -819,7 +915,7 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit, offset int) ([]T
 	                     ORDER BY m2.started_at DESC LIMIT 1) AS latest_item_id
 	             FROM metrics
 	             GROUP BY issue_url`
-	rows2, err := s.db.QueryContext(ctx, q2)
+	rows2, err := s.metricsDB.QueryContext(ctx, q2)
 	if err != nil {
 		return nil, fmt.Errorf("query metrics for impl tokens: %w", err)
 	}
@@ -865,7 +961,7 @@ func (s *Store) ListThreadSummaries(ctx context.Context, limit, offset int) ([]T
 // Used for pagination meta in GET /api/issues.
 func (s *Store) CountThreadSummaries(ctx context.Context) (int64, error) {
 	var n int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bot_threads`).Scan(&n); err != nil {
+	if err := s.stateDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM bot_threads`).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count bot_threads: %w", err)
 	}
 	return n, nil
@@ -891,7 +987,7 @@ func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadS
 	            WHERE t.thread_key = ?
 	            GROUP BY t.thread_key`
 	var ts ThreadSummary
-	err := s.db.QueryRowContext(ctx, q1, threadKey).Scan(
+	err := s.stateDB.QueryRowContext(ctx, q1, threadKey).Scan(
 		&ts.ThreadKey, &ts.LastSeenStatus, &ts.WorktreePath, &ts.LastResponseAt,
 		&ts.UpdatedAt, &ts.SessionID, &ts.QAInputTokens, &ts.QAOutputTokens, &ts.LastActionAt,
 		&ts.PRNumber,
@@ -908,7 +1004,7 @@ func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadS
 		const q2 = `SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
 		            FROM metrics WHERE issue_url = ?`
 		var implIn, implOut int64
-		if scanErr := s.db.QueryRowContext(ctx, q2, issueURL).Scan(&implIn, &implOut); scanErr == nil {
+		if scanErr := s.metricsDB.QueryRowContext(ctx, q2, issueURL).Scan(&implIn, &implOut); scanErr == nil {
 			ts.ImplInputTokens = implIn
 			ts.ImplOutputTokens = implOut
 		}
@@ -922,7 +1018,7 @@ func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadS
 // finished_at を返す。レコードがなければゼロ値と nil error を返す。
 func (s *Store) LastRunForItem(ctx context.Context, itemID string) (cause string, attempt int, rateLimitResetAt int64, finishedAt time.Time, err error) {
 	const q = `SELECT cause, attempt, rate_limit_reset_at, finished_at FROM metrics WHERE item_id = ? ORDER BY started_at DESC LIMIT 1`
-	row := s.db.QueryRowContext(ctx, q, itemID)
+	row := s.metricsDB.QueryRowContext(ctx, q, itemID)
 	var finishedAtStr string
 	err = row.Scan(&cause, &attempt, &rateLimitResetAt, &finishedAtStr)
 	if err == sql.ErrNoRows {
@@ -939,7 +1035,7 @@ func (s *Store) LastRunForItem(ctx context.Context, itemID string) (cause string
 func (s *Store) CountRunsInWindow(ctx context.Context, itemID string, since time.Time) (int, error) {
 	const q = `SELECT COUNT(*) FROM metrics WHERE item_id = ? AND started_at >= ?`
 	var n int
-	if err := s.db.QueryRowContext(ctx, q, itemID, since.Format(time.RFC3339)).Scan(&n); err != nil {
+	if err := s.metricsDB.QueryRowContext(ctx, q, itemID, since.Format(time.RFC3339)).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count runs in window: %w", err)
 	}
 	return n, nil
@@ -987,7 +1083,7 @@ FROM metrics
 GROUP BY month
 ORDER BY month DESC`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("monthly stats query: %w", err)
 	}
@@ -1017,7 +1113,7 @@ FROM metrics
 GROUP BY issue_kind
 ORDER BY issue_kind`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("kind stats query: %w", err)
 	}
@@ -1048,7 +1144,7 @@ FROM metrics
 GROUP BY repo
 ORDER BY repo`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("repo stats query: %w", err)
 	}
@@ -1072,7 +1168,7 @@ ORDER BY repo`
 func (s *Store) ItemIDForIssueURL(ctx context.Context, issueURL string) (string, error) {
 	const q = `SELECT item_id FROM metrics WHERE issue_url = ? ORDER BY started_at DESC LIMIT 1`
 	var itemID string
-	if err := s.db.QueryRowContext(ctx, q, issueURL).Scan(&itemID); err != nil {
+	if err := s.metricsDB.QueryRowContext(ctx, q, issueURL).Scan(&itemID); err != nil {
 		return "", err
 	}
 	return itemID, nil
@@ -1082,7 +1178,7 @@ func (s *Store) ItemIDForIssueURL(ctx context.Context, issueURL string) (string,
 func (s *Store) ItemIDForIssueNumber(ctx context.Context, issueNumber string) (string, error) {
 	const q = `SELECT item_id FROM metrics WHERE issue_url LIKE ? ORDER BY started_at DESC LIMIT 1`
 	var itemID string
-	if err := s.db.QueryRowContext(ctx, q, "%/issues/"+issueNumber).Scan(&itemID); err != nil {
+	if err := s.metricsDB.QueryRowContext(ctx, q, "%/issues/"+issueNumber).Scan(&itemID); err != nil {
 		return "", err
 	}
 	return itemID, nil
@@ -1098,7 +1194,7 @@ func (s *Store) InsertSysEvent(ctx context.Context, ev SysEventInsert) error {
 	const q = `INSERT INTO sys_events
 	    (op, phase, op_id, scope, target_repo, target_number, duration_ms, level, error, attrs)
 	    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, q,
+	_, err := s.stateDB.ExecContext(ctx, q,
 		ev.Op, ev.Phase, ev.OpID, ev.Scope, ev.TargetRepo, ev.TargetNumber,
 		ev.DurationMs, ev.Level, ev.Error, attrs,
 	)
@@ -1113,7 +1209,7 @@ func (s *Store) InsertSysEvent(ctx context.Context, ev SysEventInsert) error {
 // their end() callback fired. Called once at daemon startup.
 func (s *Store) MarkAbandonedSysEvents(ctx context.Context) (int64, error) {
 	const q = `UPDATE sys_events SET phase = 'abandoned' WHERE phase = 'start'`
-	res, err := s.db.ExecContext(ctx, q)
+	res, err := s.stateDB.ExecContext(ctx, q)
 	if err != nil {
 		return 0, fmt.Errorf("mark abandoned sys_events: %w", err)
 	}
@@ -1135,7 +1231,7 @@ func (s *Store) ListSysEvents(ctx context.Context, f SysEventsFilter) ([]SysEven
 			args = append(args, f.Offset)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.stateDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list sys_events: %w", err)
 	}
@@ -1162,7 +1258,7 @@ func (s *Store) CountSysEvents(ctx context.Context, f SysEventsFilter) (int64, e
 	where, args := sysEventsWhere(cf)
 	q := `SELECT COUNT(*) FROM sys_events` + where
 	var n int64
-	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+	if err := s.stateDB.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count sys_events: %w", err)
 	}
 	return n, nil
@@ -1210,7 +1306,7 @@ func sysEventsWhere(f SysEventsFilter) (where string, args []any) {
 func (s *Store) HasFirstThingRun(ctx context.Context, itemID string) (bool, error) {
 	const q = `SELECT 1 FROM metrics WHERE item_id = ? AND issue_kind = 'first_thing' AND status = 'success' LIMIT 1`
 	var x int
-	err := s.db.QueryRowContext(ctx, q, itemID).Scan(&x)
+	err := s.metricsDB.QueryRowContext(ctx, q, itemID).Scan(&x)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -1238,7 +1334,7 @@ FROM metrics
 ORDER BY started_at DESC
 LIMIT ?`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("recent runs query: %w", err)
 	}
@@ -1292,7 +1388,7 @@ func (s *Store) UpsertGitHubRateLimit(ctx context.Context, resource string, limi
 	        reset_at    = excluded.reset_at,
 	        observed_at = excluded.observed_at`
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.db.ExecContext(ctx, q, resource, limit, remaining,
+	_, err := s.metricsDB.ExecContext(ctx, q, resource, limit, remaining,
 		resetAt.UTC().Format(time.RFC3339), now,
 	)
 	if err != nil {
@@ -1305,7 +1401,7 @@ func (s *Store) UpsertGitHubRateLimit(ctx context.Context, resource string, limi
 func (s *Store) ListGitHubRateLimits(ctx context.Context) ([]GitHubRateLimit, error) {
 	const q = `SELECT resource, limit_val, remaining, reset_at, observed_at
 	           FROM github_rate_limits ORDER BY resource`
-	rows, err := s.db.QueryContext(ctx, q)
+	rows, err := s.metricsDB.QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("list github_rate_limits: %w", err)
 	}
@@ -1339,7 +1435,7 @@ func (s *Store) SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([
 	        AND phase IN ('ok', 'error', 'heartbeat')
 	      GROUP BY op
 	      ORDER BY op`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.stateDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("summarize github api calls: %w", err)
 	}
@@ -1374,7 +1470,7 @@ func (s *Store) RecordGitHubAPICall(ctx context.Context, call GitHubAPICall) err
 	}
 	const q = `INSERT INTO github_api_calls (called_at, subcommand, endpoint, repo, exit_code, duration_ms)
 	    VALUES (?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, q,
+	_, err := s.metricsDB.ExecContext(ctx, q,
 		calledAt.UTC().Format(time.RFC3339),
 		call.Subcommand, call.Endpoint, call.Repo, call.ExitCode, call.DurationMs,
 	)
@@ -1434,7 +1530,7 @@ func (s *Store) InsertDetectionEvent(ctx context.Context, ev DetectionEventInser
 	const q = `INSERT OR IGNORE INTO detection_events
 	    (kind, thread_key, external_id, github_created_at, lag_ms, op, attrs)
 	    VALUES (?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.ExecContext(ctx, q,
+	_, err := s.stateDB.ExecContext(ctx, q,
 		ev.Kind, ev.ThreadKey, ev.ExternalID, githubCreatedAt, lagMs, ev.Op, attrs,
 	)
 	if err != nil {
@@ -1456,7 +1552,7 @@ func (s *Store) ListDetectionEvents(ctx context.Context, f DetectionEventsFilter
 			args = append(args, f.Offset)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.stateDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list detection_events: %w", err)
 	}
@@ -1483,7 +1579,7 @@ func (s *Store) CountDetectionEvents(ctx context.Context, f DetectionEventsFilte
 	where, args := detectionEventsWhere(cf)
 	q := `SELECT COUNT(*) FROM detection_events` + where
 	var n int64
-	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+	if err := s.stateDB.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count detection_events: %w", err)
 	}
 	return n, nil

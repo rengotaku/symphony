@@ -39,7 +39,7 @@ func (s *Store) RecordIssuePR(ctx context.Context, threadKey string, prNumber in
 		return fmt.Errorf("bot_issue_prs: thread_key and pr_number are required")
 	}
 	const q = `INSERT OR IGNORE INTO bot_issue_prs (thread_key, pr_number, pr_url) VALUES (?, ?, ?)`
-	if _, err := s.db.ExecContext(ctx, q, threadKey, prNumber, prURL); err != nil {
+	if _, err := s.stateDB.ExecContext(ctx, q, threadKey, prNumber, prURL); err != nil {
 		return fmt.Errorf("insert bot_issue_prs: %w", err)
 	}
 	return nil
@@ -56,7 +56,7 @@ func (s *Store) ListIssuePRs(ctx context.Context, threadKey string) ([]IssuePR, 
 	           FROM bot_issue_prs
 	           WHERE thread_key = ?
 	           ORDER BY pr_number DESC`
-	rows, err := s.db.QueryContext(ctx, q, threadKey)
+	rows, err := s.stateDB.QueryContext(ctx, q, threadKey)
 	if err != nil {
 		return nil, fmt.Errorf("query bot_issue_prs: %w", err)
 	}
@@ -81,7 +81,7 @@ func (s *Store) RecordIssueWorktree(ctx context.Context, threadKey, path, branch
 	}
 	const q = `INSERT OR IGNORE INTO bot_issue_worktrees (thread_key, path, branch, head)
 	           VALUES (?, ?, ?, ?)`
-	if _, err := s.db.ExecContext(ctx, q, threadKey, path, branch, head); err != nil {
+	if _, err := s.stateDB.ExecContext(ctx, q, threadKey, path, branch, head); err != nil {
 		return fmt.Errorf("insert bot_issue_worktrees: %w", err)
 	}
 	return nil
@@ -97,7 +97,7 @@ func (s *Store) MarkIssueWorktreeRemoved(ctx context.Context, threadKey, path st
 	const q = `UPDATE bot_issue_worktrees
 	           SET removed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 	           WHERE thread_key = ? AND path = ? AND removed_at = ''`
-	if _, err := s.db.ExecContext(ctx, q, threadKey, path); err != nil {
+	if _, err := s.stateDB.ExecContext(ctx, q, threadKey, path); err != nil {
 		return fmt.Errorf("update bot_issue_worktrees: %w", err)
 	}
 	return nil
@@ -118,7 +118,7 @@ func (s *Store) ListIssueWorktrees(ctx context.Context, threadKey string, active
 		q += ` AND removed_at = ''`
 	}
 	q += ` ORDER BY created_at DESC, path ASC`
-	rows, err := s.db.QueryContext(ctx, q, threadKey)
+	rows, err := s.stateDB.QueryContext(ctx, q, threadKey)
 	if err != nil {
 		return nil, fmt.Errorf("query bot_issue_worktrees: %w", err)
 	}
@@ -140,7 +140,7 @@ func (s *Store) ListIssueWorktrees(ctx context.Context, threadKey string, active
 func (s *Store) CountIssueWorktrees(ctx context.Context) (int, error) {
 	const q = `SELECT COUNT(*) FROM bot_issue_worktrees`
 	var n int
-	if err := s.db.QueryRowContext(ctx, q).Scan(&n); err != nil {
+	if err := s.stateDB.QueryRowContext(ctx, q).Scan(&n); err != nil {
 		if err == sql.ErrNoRows {
 			return 0, nil
 		}
@@ -163,7 +163,7 @@ VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M
 ON CONFLICT(thread_key, worktree_path) DO UPDATE SET
     session_id = excluded.session_id,
     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
-	if _, err := s.db.ExecContext(ctx, q, threadKey, worktreePath, sessionID); err != nil {
+	if _, err := s.stateDB.ExecContext(ctx, q, threadKey, worktreePath, sessionID); err != nil {
 		return fmt.Errorf("upsert bot_sessions: %w", err)
 	}
 	return nil
@@ -179,7 +179,7 @@ func (s *Store) ListBotSessionsByThread(ctx context.Context, threadKey string) (
 		return out, nil
 	}
 	const q = `SELECT worktree_path, session_id FROM bot_sessions WHERE thread_key = ?`
-	rows, err := s.db.QueryContext(ctx, q, threadKey)
+	rows, err := s.stateDB.QueryContext(ctx, q, threadKey)
 	if err != nil {
 		return nil, fmt.Errorf("query bot_sessions: %w", err)
 	}

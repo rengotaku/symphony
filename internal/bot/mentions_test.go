@@ -17,7 +17,7 @@ func openTestMentionStore(t *testing.T) (store *MentionStore, cleanup func()) {
 	t.Helper()
 	ms, err := metrics.Open(":memory:")
 	require.NoError(t, err)
-	return NewMentionStore(ms.DB()), func() { _ = ms.Close() }
+	return NewMentionStore(ms.StateDB()), func() { _ = ms.Close() }
 }
 
 func mentionKey() ThreadKey {

@@ -10,31 +10,69 @@ import (
 	"strings"
 )
 
-// OpenReadOnly opens the SQLite metrics DB in read-only mode.
+// OpenReadOnly opens metrics.db AND state.db in read-only mode.
 //
 // Distinct from Open: no MkdirAll, no schema migration, no ALTER. Used by
 // `symphony web` API handlers (#7) which must coexist with the writer daemon
 // and must never mutate the file.
 //
-// If path does not exist, returns fs.ErrNotExist wrapped — callers should
-// treat that as "no data yet" (DoD #7: 200 + empty array), not a hard error.
-func OpenReadOnly(path string) (*Store, error) {
-	if _, err := os.Stat(path); err != nil {
+// If metricsPath does not exist, returns fs.ErrNotExist wrapped — callers
+// should treat that as "no data yet" (DoD #7: 200 + empty array), not a hard
+// error. state.db (sitting next to metrics.db, see StatePathFor) is opened
+// only when present so a fresh install pre-daemon-write still serves the
+// metrics-only endpoints; state-table handlers will see the same "no data
+// yet" behaviour because the corresponding tables are absent.
+func OpenReadOnly(metricsPath string) (*Store, error) {
+	if _, err := os.Stat(metricsPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("metrics db not found at %s: %w", path, fs.ErrNotExist)
+			return nil, fmt.Errorf("metrics db not found at %s: %w", metricsPath, fs.ErrNotExist)
 		}
 		return nil, fmt.Errorf("stat metrics db: %w", err)
+	}
+	metricsDB, err := openRO(metricsPath)
+	if err != nil {
+		return nil, fmt.Errorf("open metrics db read-only: %w", err)
+	}
+
+	statePath := StatePathFor(metricsPath)
+	stateDB, err := openRO(statePath)
+	if err != nil {
+		_ = metricsDB.Close()
+		return nil, fmt.Errorf("open state db read-only: %w", err)
+	}
+	return &Store{stateDB: stateDB, metricsDB: metricsDB}, nil
+}
+
+// openRO opens one SQLite file in read-only mode. When the path does not
+// exist (e.g. state.db has not been created yet on a fresh install) it
+// returns a handle backed by an empty in-memory DB so callers can still
+// query state-table endpoints — every such query returns the empty result
+// because the tables do not exist.
+func openRO(path string) (*sql.DB, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			db, openErr := sql.Open("sqlite", "file::memory:?cache=shared&_pragma=query_only(1)")
+			if openErr != nil {
+				return nil, fmt.Errorf("open empty in-memory fallback: %w", openErr)
+			}
+			if pingErr := db.Ping(); pingErr != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("ping empty in-memory fallback: %w", pingErr)
+			}
+			return db, nil
+		}
+		return nil, fmt.Errorf("stat db file %s: %w", path, err)
 	}
 	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite read-only: %w", err)
+		return nil, fmt.Errorf("open sqlite read-only %s: %w", path, err)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("ping metrics db: %w", err)
+		return nil, fmt.Errorf("ping sqlite %s: %w", path, err)
 	}
-	return &Store{db: db}, nil
+	return db, nil
 }
 
 // ListFilter holds query parameters for the web `/api/metrics` list endpoint.
@@ -155,7 +193,7 @@ func (s *Store) ListMetrics(ctx context.Context, f ListFilter) ([]ListRow, error
 			args = append(args, f.Offset)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list metrics query: %w", err)
 	}
@@ -186,7 +224,7 @@ func (s *Store) CountMetrics(ctx context.Context, f ListFilter) (int64, error) {
 	where, args := listWhere(cf)
 	q := `SELECT COUNT(*) FROM metrics ` + where
 	var n int64
-	if err := s.db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+	if err := s.metricsDB.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
 		return 0, fmt.Errorf("count metrics: %w", err)
 	}
 	return n, nil
@@ -196,7 +234,7 @@ func (s *Store) CountMetrics(ctx context.Context, f ListFilter) (int64, error) {
 // Returns sql.ErrNoRows when there is no match — callers translate to 404.
 func (s *Store) GetMetric(ctx context.Context, itemID string) (ListRow, error) {
 	q := `SELECT ` + listSelectCols + ` FROM metrics WHERE item_id = ? ORDER BY started_at DESC LIMIT 1`
-	row := s.db.QueryRowContext(ctx, q, itemID)
+	row := s.metricsDB.QueryRowContext(ctx, q, itemID)
 	var r ListRow
 	if err := row.Scan(
 		&r.ItemID, &r.IssueURL, &r.Repo, &r.IssueKind, &r.Model,
@@ -237,7 +275,7 @@ func (s *Store) ListMetricsByItem(ctx context.Context, itemID string, limit int)
 		q += " LIMIT ?"
 		args = append(args, limit)
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list metrics by item: %w", err)
 	}
@@ -270,7 +308,7 @@ func (s *Store) BulkLookupWorktreePaths(ctx context.Context, itemIDs []string) (
 	}
 	q := `SELECT item_id, worktree_path FROM metrics WHERE item_id IN (` + placeholders +
 		`) AND worktree_path != '' ORDER BY started_at DESC`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("bulk lookup worktree paths: %w", err)
 	}
@@ -304,7 +342,7 @@ FROM metrics
 GROUP BY key
 ORDER BY key`, keyExpr, where)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate query: %w", err)
 	}
@@ -352,7 +390,7 @@ type GitHubAPICallAgg struct {
 func (s *Store) AggregateGitHubAPICallsByDay(ctx context.Context, from, to string) ([]GitHubAPICallAgg, error) {
 	// Table may be absent in DB files created before schema version 11.
 	var tableExists int
-	if err := s.db.QueryRowContext(ctx,
+	if err := s.metricsDB.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='github_api_calls'`).Scan(&tableExists); err != nil || tableExists == 0 {
 		return []GitHubAPICallAgg{}, nil
 	}
@@ -370,7 +408,7 @@ func (s *Store) AggregateGitHubAPICallsByDay(ctx context.Context, from, to strin
 	}
 	q += " GROUP BY day ORDER BY day"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate github api calls by day: %w", err)
 	}

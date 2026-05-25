@@ -114,7 +114,7 @@ func doBenchWrite(ctx context.Context, store *Store, worker int, seq int64) (tim
 	var err error
 	switch seq % 3 {
 	case 0:
-		_, err = store.DB().ExecContext(ctx, `
+		_, err = store.StateDB().ExecContext(ctx, `
 INSERT INTO bot_threads (thread_key, last_seen_status, created_at, updated_at)
 VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ON CONFLICT(thread_key) DO UPDATE SET
