@@ -117,7 +117,7 @@ func daemonCmd() *cobra.Command {
 			// before any poller can hand them to `claude --resume`. The
 			// pass is best-effort: failures log WARN and the daemon still
 			// boots (a stale row at worst costs one fallback mention).
-			threadStoreForHeal := bot.NewThreadStore(store.DB())
+			threadStoreForHeal := bot.NewThreadStore(store.StateDB())
 			healReport, healErr := bot.SelfHealSessions(ctx, threadStoreForHeal, home)
 			if healErr != nil {
 				slog.WarnContext(ctx, "bot session self-heal failed; continuing without it",
@@ -147,8 +147,8 @@ func daemonCmd() *cobra.Command {
 			// SYMPHONY_BOT_ENABLED=false, an operator may have toggled
 			// the bot temporarily and previous rows still describe
 			// real sessions on disk.
-			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.DB())))
-			r = r.WithImplSessionStore(newFlowImplSessionStore(bot.NewThreadStore(store.DB())))
+			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.StateDB())))
+			r = r.WithImplSessionStore(newFlowImplSessionStore(bot.NewThreadStore(store.StateDB())))
 
 			// #178: shared rate-limit state lets the runner notify the poller of
 			// warning/exceeded events so new dispatch is suppressed before
@@ -767,9 +767,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// `read:project` scope). The App credential still drives comments/
 	// issues so replies are attributed to the bot identity.
 	botProjects := projects.NewClient(cfg.GHClassicToken)
-	threads := bot.NewThreadStore(store.DB())
-	repoCursors := bot.NewRepoStore(store.DB())
-	projectItems := bot.NewProjectItemStore(store.DB())
+	threads := bot.NewThreadStore(store.StateDB())
+	repoCursors := bot.NewRepoStore(store.StateDB())
+	projectItems := bot.NewProjectItemStore(store.StateDB())
 	comments := bot.NewCommentClient(hc)
 
 	home, err := os.UserHomeDir()
@@ -821,7 +821,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// guards against re-runs; once a row is present we trust the live
 	// WorktreeManager wiring to keep the table accurate.
 	bot.BackfillIssueWorktrees(ctx, store, workspaceDir, daemonRepoOwnerLookup(ctx, store))
-	syncStore := bot.NewSyncProposalStore(store.DB())
+	syncStore := bot.NewSyncProposalStore(store.StateDB())
 	syncRunner := bot.NewSyncRunner(cfg, home, syncStore, poster, tokenSource).
 		WithEventRecorder(eventRec)
 	tasksCommandRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
@@ -880,7 +880,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// #236: per-mention dedup state shared with #221's on-demand
 		// fallback. The same *sql.DB underlies bot_threads / bot_quota /
 		// bot_mentions so all three live inside one process.
-		MentionStore: bot.NewMentionStore(store.DB()),
+		MentionStore: bot.NewMentionStore(store.StateDB()),
 		// #222: opt-in pool restart on sub-mode switch. The dispatcher
 		// reads this flag once at construction; production wires it
 		// from SYMPHONY_POOL_RESTART_ON_MODE_SWITCH / config.toml.

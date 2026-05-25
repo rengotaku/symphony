@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -22,7 +23,7 @@ func TestStore_BotQuota_MigrationIdempotent(t *testing.T) {
 		t.Fatalf("Open #1: %v", err)
 	}
 	// Seed a row so we can confirm reopen does not blow it away.
-	_, err = s1.DB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
+	_, err = s1.StateDB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
 		"o/r#1", "issue_ops", 3)
 	if err != nil {
 		t.Fatalf("seed bot_quota: %v", err)
@@ -37,7 +38,7 @@ func TestStore_BotQuota_MigrationIdempotent(t *testing.T) {
 	defer func() { _ = s2.Close() }()
 
 	var turns int
-	row := s2.DB().QueryRow(`SELECT turns_in_window FROM bot_quota WHERE thread_key = ? AND mode = ?`,
+	row := s2.StateDB().QueryRow(`SELECT turns_in_window FROM bot_quota WHERE thread_key = ? AND mode = ?`,
 		"o/r#1", "issue_ops")
 	if err := row.Scan(&turns); err != nil {
 		t.Fatalf("read seeded row: %v", err)
@@ -47,14 +48,14 @@ func TestStore_BotQuota_MigrationIdempotent(t *testing.T) {
 	}
 
 	// The composite primary key must reject a duplicate (thread_key, mode).
-	_, err = s2.DB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
+	_, err = s2.StateDB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
 		"o/r#1", "issue_ops", 99)
 	if err == nil {
 		t.Fatal("expected primary key conflict on duplicate (thread_key, mode); got nil")
 	}
 
 	// A different mode for the same thread must coexist (independent buckets).
-	if _, err := s2.DB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
+	if _, err := s2.StateDB().Exec(`INSERT INTO bot_quota (thread_key, mode, turns_in_window) VALUES (?, ?, ?)`,
 		"o/r#1", "pr_ops", 5); err != nil {
 		t.Fatalf("insert pr_ops bucket for same thread: %v", err)
 	}
@@ -88,24 +89,33 @@ func TestStore_Open_AppliesWriterPragmas(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
-	var busyTimeout int
-	if err := s.DB().QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
-		t.Fatalf("read busy_timeout: %v", err)
+	dbs := []struct {
+		name string
+		db   *sql.DB
+	}{
+		{"state", s.StateDB()},
+		{"metrics", s.MetricsDB()},
 	}
-	if busyTimeout != 10000 {
-		t.Errorf("busy_timeout = %d, want 10000 (10s)", busyTimeout)
-	}
+	for _, d := range dbs {
+		var busyTimeout int
+		if err := d.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+			t.Fatalf("[%s] read busy_timeout: %v", d.name, err)
+		}
+		if busyTimeout != 10000 {
+			t.Errorf("[%s] busy_timeout = %d, want 10000 (10s)", d.name, busyTimeout)
+		}
 
-	var journalSizeLimit int64
-	if err := s.DB().QueryRow("PRAGMA journal_size_limit").Scan(&journalSizeLimit); err != nil {
-		t.Fatalf("read journal_size_limit: %v", err)
-	}
-	if journalSizeLimit != walJournalSizeLimitBytes {
-		t.Errorf("journal_size_limit = %d, want %d", journalSizeLimit, walJournalSizeLimitBytes)
-	}
+		var journalSizeLimit int64
+		if err := d.db.QueryRow("PRAGMA journal_size_limit").Scan(&journalSizeLimit); err != nil {
+			t.Fatalf("[%s] read journal_size_limit: %v", d.name, err)
+		}
+		if journalSizeLimit != walJournalSizeLimitBytes {
+			t.Errorf("[%s] journal_size_limit = %d, want %d", d.name, journalSizeLimit, walJournalSizeLimitBytes)
+		}
 
-	if got := s.DB().Stats().MaxOpenConnections; got != 1 {
-		t.Errorf("MaxOpenConnections = %d, want 1 (#372 writer serialization)", got)
+		if got := d.db.Stats().MaxOpenConnections; got != 1 {
+			t.Errorf("[%s] MaxOpenConnections = %d, want 1 (#372 writer serialization)", d.name, got)
+		}
 	}
 }
 
@@ -773,7 +783,7 @@ func TestStore_GetThreadSummary_NotFound(t *testing.T) {
 func TestStore_ListThreadSummaries_OrdersByLastActionAt(t *testing.T) {
 	s := openMemoryStore(t)
 	ctx := context.Background()
-	db := s.DB()
+	db := s.StateDB()
 
 	// thread A: old last_response_at, but will get a very recent bot_event
 	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, last_response_at, updated_at)
@@ -824,7 +834,7 @@ func TestStore_ListThreadSummaries_OrdersByLastActionAt(t *testing.T) {
 func TestStore_GetThreadSummary_LastActionAt(t *testing.T) {
 	s := openMemoryStore(t)
 	ctx := context.Background()
-	db := s.DB()
+	db := s.StateDB()
 
 	_, err := db.ExecContext(ctx, `INSERT INTO bot_threads (thread_key, updated_at)
 		VALUES (?, ?)`, "o/r#10", "2026-05-01T08:00:00Z")
@@ -871,7 +881,7 @@ func TestStore_GetThreadSummary_LastActionAt(t *testing.T) {
 // seedBotThread inserts a minimal bot_threads row for testing.
 func seedBotThread(t *testing.T, s *Store, threadKey string) {
 	t.Helper()
-	_, err := s.DB().Exec(
+	_, err := s.StateDB().Exec(
 		`INSERT INTO bot_threads (thread_key, updated_at) VALUES (?, ?)`,
 		threadKey, "2026-05-01T00:00:00Z",
 	)
@@ -883,7 +893,7 @@ func seedBotThread(t *testing.T, s *Store, threadKey string) {
 // seedBotQuota inserts a bot_quota row for testing.
 func seedBotQuota(t *testing.T, s *Store, threadKey, mode string, inputTokens, outputTokens int64) {
 	t.Helper()
-	_, err := s.DB().Exec(
+	_, err := s.StateDB().Exec(
 		`INSERT INTO bot_quota (thread_key, mode, total_input_tokens, total_output_tokens) VALUES (?, ?, ?, ?)`,
 		threadKey, mode, inputTokens, outputTokens,
 	)
@@ -895,7 +905,7 @@ func seedBotQuota(t *testing.T, s *Store, threadKey, mode string, inputTokens, o
 // seedMetricsRow inserts a metrics row for testing.
 func seedMetricsRow(t *testing.T, s *Store, issueURL string, inputTokens, outputTokens int64) {
 	t.Helper()
-	_, err := s.DB().Exec(
+	_, err := s.MetricsDB().Exec(
 		`INSERT INTO metrics (item_id, issue_url, repo, issue_kind, model,
 		  input_tokens, output_tokens, cache_read, cache_write,
 		  duration_sec, exit_code, status, started_at, finished_at)
@@ -1059,7 +1069,7 @@ func TestStore_ListThreadSummaries_UnknownIssueURL(t *testing.T) {
 	seedBotThread(t, s, "owner/repo#5")
 	seedBotQuota(t, s, "owner/repo#5", "issue_ops", 10, 20)
 	// Insert a metrics row with a malformed issue_url that cannot be converted
-	_, err := s.DB().Exec(
+	_, err := s.MetricsDB().Exec(
 		`INSERT INTO metrics (item_id, issue_url, repo, issue_kind, model,
 		  input_tokens, output_tokens, cache_read, cache_write,
 		  duration_sec, exit_code, status, started_at, finished_at)
@@ -1142,7 +1152,7 @@ func TestStore_StaleSchemaVersion_Detection(t *testing.T) {
 		t.Fatalf("Open #1: %v", err)
 	}
 	newerVer := BinarySchemaVersion + 1
-	if _, execErr := s1.DB().Exec(fmt.Sprintf("PRAGMA user_version = %d", newerVer)); execErr != nil {
+	if _, execErr := s1.MetricsDB().Exec(fmt.Sprintf("PRAGMA user_version = %d", newerVer)); execErr != nil {
 		t.Fatalf("set user_version: %v", execErr)
 	}
 	_ = s1.Close()
@@ -1224,20 +1234,32 @@ func TestStore_Open_PRAGMASettings(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
-	var mode string
-	if err := s.DB().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
-		t.Fatalf("query journal_mode: %v", err)
-	}
-	if mode != "wal" {
-		t.Errorf("journal_mode = %q, want %q", mode, "wal")
-	}
+	// Both DBs (state.db, metrics.db) must have WAL and busy_timeout because
+	// the writer/reader contention happens on both files independently after
+	// the #378 split — checking only one would let a regression on the other
+	// reproduce #360 silently.
+	for _, c := range []struct {
+		name string
+		db   *sql.DB
+	}{
+		{"metrics", s.MetricsDB()},
+		{"state", s.StateDB()},
+	} {
+		var mode string
+		if err := c.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+			t.Fatalf("%s: query journal_mode: %v", c.name, err)
+		}
+		if mode != "wal" {
+			t.Errorf("%s: journal_mode = %q, want %q", c.name, mode, "wal")
+		}
 
-	var timeout int
-	if err := s.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
-		t.Fatalf("query busy_timeout: %v", err)
-	}
-	if timeout <= 0 {
-		t.Errorf("busy_timeout = %d, want > 0 (needed to survive concurrent writes)", timeout)
+		var timeout int
+		if err := c.db.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+			t.Fatalf("%s: query busy_timeout: %v", c.name, err)
+		}
+		if timeout <= 0 {
+			t.Errorf("%s: busy_timeout = %d, want > 0 (needed to survive concurrent writes)", c.name, timeout)
+		}
 	}
 }
 
@@ -1253,7 +1275,7 @@ func TestStore_ConcurrentWrites_NoBusyError(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
-	db := s.DB()
+	db := s.StateDB()
 	ctx := context.Background()
 
 	// Goroutine A: holds an open write transaction for 100 ms (simulates a
@@ -1313,7 +1335,7 @@ func TestStore_SummarizeGitHubAPICalls(t *testing.T) {
 
 	insertEvent := func(op, phase, level, ts string) {
 		t.Helper()
-		_, execErr := s.db.ExecContext(ctx,
+		_, execErr := s.stateDB.ExecContext(ctx,
 			`INSERT INTO sys_events (op, phase, op_id, scope, level, ts) VALUES (?, ?, ?, ?, ?, ?)`,
 			op, phase, "test-id", "daemon", level, ts,
 		)

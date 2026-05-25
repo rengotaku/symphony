@@ -19,7 +19,7 @@ func openTestThreadStore(t *testing.T) (store *ThreadStore, cleanup func()) {
 	t.Helper()
 	ms, err := metrics.Open(":memory:")
 	require.NoError(t, err)
-	return NewThreadStore(ms.DB()), func() { _ = ms.Close() }
+	return NewThreadStore(ms.StateDB()), func() { _ = ms.Close() }
 }
 
 func TestThreadStore_GetMissingReturnsZero(t *testing.T) {

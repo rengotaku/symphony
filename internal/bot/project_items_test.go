@@ -23,7 +23,7 @@ func openTestProjectItemStore(t *testing.T) *ProjectItemStore {
 	ms, err := metrics.Open(":memory:")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ms.Close() })
-	return NewProjectItemStore(ms.DB())
+	return NewProjectItemStore(ms.StateDB())
 }
 
 func TestProjectItemStore_UpsertAndSelectByStatus(t *testing.T) {

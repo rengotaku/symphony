@@ -253,7 +253,7 @@ func TestRecordRun_FieldsWrittenToStore(t *testing.T) {
 	var cause string
 	var attempt, isRetry int
 	var rateLimitResetAt int64
-	row := store.DB().QueryRow(`SELECT cause, attempt, is_retry, rate_limit_reset_at FROM metrics WHERE item_id = ?`, item.ID)
+	row := store.MetricsDB().QueryRow(`SELECT cause, attempt, is_retry, rate_limit_reset_at FROM metrics WHERE item_id = ?`, item.ID)
 	require.NoError(t, row.Scan(&cause, &attempt, &isRetry, &rateLimitResetAt))
 
 	assert.Equal(t, string(killCauseRateLimitExceeded), cause)
@@ -280,7 +280,7 @@ func TestRecordRun_FirstRunIsRetryFalse(t *testing.T) {
 	r.recordRun(context.Background(), item, workflow.TaskTypeFix, res, 1, now, now.Add(time.Minute), "", "", nil)
 
 	var isRetry int
-	row := store.DB().QueryRow(`SELECT is_retry FROM metrics WHERE item_id = ?`, item.ID)
+	row := store.MetricsDB().QueryRow(`SELECT is_retry FROM metrics WHERE item_id = ?`, item.ID)
 	require.NoError(t, row.Scan(&isRetry))
 	assert.Equal(t, 0, isRetry)
 }
