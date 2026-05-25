@@ -11,6 +11,7 @@ export { useActiveRuns, useRunHeartbeat } from "./useActiveRuns";
 export { useRunLogStream } from "./useRunLogStream";
 export { useHistoryRuns, useHistoryLog, useHistoryEvents } from "./useHistoryRuns";
 export { useItemRunsHistory } from "./useItemRunsHistory";
+export { useGitHubApiCallsAggregate } from "./useGitHubAPICalls";
 export type {
   StreamStatus,
   RunLogStreamState,

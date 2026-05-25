@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func seedRows(t *testing.T, s *Store, rows []Row) {
@@ -431,6 +432,95 @@ func TestListMetricsByItem_NotFound_ReturnsEmpty(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("expected empty slice for unknown item, got %d rows", len(got))
 	}
+}
+
+func TestRecordGitHubAPICall_RoundTrip(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	call := GitHubAPICall{
+		CalledAt:   mustParseTime(t, "2026-05-10T12:00:00Z"),
+		Subcommand: "pr view",
+		Endpoint:   "https://github.com/owner/repo/pull/1",
+		Repo:       "owner/repo",
+		ExitCode:   0,
+		DurationMs: 123,
+	}
+	if err := s.RecordGitHubAPICall(ctx, call); err != nil {
+		t.Fatalf("RecordGitHubAPICall: %v", err)
+	}
+
+	agg, err := s.AggregateGitHubAPICallsByDay(ctx, "", "")
+	if err != nil {
+		t.Fatalf("AggregateGitHubAPICallsByDay: %v", err)
+	}
+	if len(agg) != 1 {
+		t.Fatalf("len=%d, want 1", len(agg))
+	}
+	if agg[0].Date != "2026-05-10" || agg[0].Count != 1 {
+		t.Errorf("agg[0] = %+v", agg[0])
+	}
+}
+
+func TestAggregateGitHubAPICallsByDay_MultipleRows(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	calls := []GitHubAPICall{
+		{CalledAt: mustParseTime(t, "2026-05-10T08:00:00Z"), Subcommand: "pr view"},
+		{CalledAt: mustParseTime(t, "2026-05-10T09:00:00Z"), Subcommand: "pr list"},
+		{CalledAt: mustParseTime(t, "2026-05-11T10:00:00Z"), Subcommand: "pr close"},
+		{CalledAt: mustParseTime(t, "2026-05-12T10:00:00Z"), Subcommand: "pr edit"},
+	}
+	for _, c := range calls {
+		if err := s.RecordGitHubAPICall(ctx, c); err != nil {
+			t.Fatalf("RecordGitHubAPICall: %v", err)
+		}
+	}
+
+	// All days.
+	got, err := s.AggregateGitHubAPICallsByDay(ctx, "", "")
+	if err != nil {
+		t.Fatalf("AggregateGitHubAPICallsByDay: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len=%d, want 3", len(got))
+	}
+	if got[0].Date != "2026-05-10" || got[0].Count != 2 {
+		t.Errorf("day1=%+v", got[0])
+	}
+	if got[1].Date != "2026-05-11" || got[1].Count != 1 {
+		t.Errorf("day2=%+v", got[1])
+	}
+
+	// Filter by from/to.
+	ranged, err := s.AggregateGitHubAPICallsByDay(ctx, "2026-05-11T00:00:00Z", "2026-05-12T00:00:00Z")
+	if err != nil {
+		t.Fatalf("AggregateGitHubAPICallsByDay range: %v", err)
+	}
+	if len(ranged) != 1 || ranged[0].Date != "2026-05-11" {
+		t.Errorf("ranged=%+v", ranged)
+	}
+}
+
+func TestAggregateGitHubAPICallsByDay_Empty(t *testing.T) {
+	s := openMemoryStore(t)
+	got, err := s.AggregateGitHubAPICallsByDay(context.Background(), "", "")
+	if err != nil {
+		t.Fatalf("AggregateGitHubAPICallsByDay: %v", err)
+	}
+	if got == nil || len(got) != 0 {
+		t.Errorf("want non-nil empty slice, got %v", got)
+	}
+}
+
+func mustParseTime(t *testing.T, s string) time.Time {
+	t.Helper()
+	v, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t.Fatalf("mustParseTime(%q): %v", s, err)
+	}
+	return v
 }
 
 func TestListMetricsByItem_IssueURLIncluded(t *testing.T) {

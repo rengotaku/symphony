@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { GroupByTabs } from "@/components/GroupByTabs";
+import { GitHubApiChart } from "@/components/GitHubApiChart";
 import { PeriodPicker } from "@/components/PeriodPicker";
 import {
   presetRange,
@@ -11,7 +12,7 @@ import {
 } from "@/components/PeriodPicker.helpers";
 import { TokenChart } from "@/components/TokenChart";
 import { TokenChartSplit } from "@/components/TokenChartSplit";
-import { useMetricsAggregate } from "@/hooks";
+import { useMetricsAggregate, useGitHubApiCallsAggregate } from "@/hooks";
 import { aggregateGroupBySchema, type AggregateGroupBy } from "@/schemas";
 
 const DEFAULT_PRESET: PeriodPreset = "7d";
@@ -67,6 +68,11 @@ export function ChartsPage() {
 
   const aggregateQuery = useMetricsAggregate({
     groupBy,
+    from: effectiveRange.from || undefined,
+    to: effectiveRange.to || undefined,
+  });
+
+  const githubApiCallsQuery = useGitHubApiCallsAggregate({
     from: effectiveRange.from || undefined,
     to: effectiveRange.to || undefined,
   });
@@ -147,6 +153,40 @@ export function ChartsPage() {
       ) : (
         <TokenChartSplit rows={aggregateQuery.data.data} groupBy={groupBy} />
       )}
+
+      <section className="space-y-3">
+        <header className="space-y-1">
+          <h2 className="text-lg font-semibold tracking-tight">GitHub API calls</h2>
+          <p className="text-sm text-muted-foreground">
+            Number of <code>gh</code> CLI invocations per day in the selected period.
+          </p>
+        </header>
+        {githubApiCallsQuery.isError ? (
+          <Alert variant="destructive">
+            <AlertTitle>Failed to load GitHub API calls</AlertTitle>
+            <AlertDescription className="flex items-center justify-between gap-3">
+              <span className="break-all">
+                {githubApiCallsQuery.error instanceof Error
+                  ? githubApiCallsQuery.error.message
+                  : "Unknown error"}
+              </span>
+              <button
+                type="button"
+                onClick={() => githubApiCallsQuery.refetch()}
+                className="rounded-md border border-current px-3 py-1 text-xs font-medium hover:bg-destructive/10"
+              >
+                Retry
+              </button>
+            </AlertDescription>
+          </Alert>
+        ) : githubApiCallsQuery.isPending ? (
+          <p className="text-sm text-muted-foreground" role="status">
+            Loading…
+          </p>
+        ) : (
+          <GitHubApiChart rows={githubApiCallsQuery.data.data} />
+        )}
+      </section>
     </div>
   );
 }

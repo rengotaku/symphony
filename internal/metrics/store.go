@@ -18,7 +18,7 @@ import (
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
 // opening a newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 10
+const BinarySchemaVersion = 11
 
 const schema = `
 CREATE TABLE IF NOT EXISTS metrics (
@@ -209,6 +209,17 @@ CREATE TABLE IF NOT EXISTS detection_events (
 CREATE INDEX IF NOT EXISTS idx_detection_events_detected ON detection_events(detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_detection_events_thread ON detection_events(thread_key, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_detection_events_kind ON detection_events(kind, detected_at DESC);
+
+CREATE TABLE IF NOT EXISTS github_api_calls (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    called_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    subcommand  TEXT NOT NULL DEFAULT '',
+    endpoint    TEXT NOT NULL DEFAULT '',
+    repo        TEXT NOT NULL DEFAULT '',
+    exit_code   INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_github_api_calls_called_at ON github_api_calls(called_at DESC);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column
@@ -1230,6 +1241,35 @@ func (s *Store) SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([
 		out = append(out, st)
 	}
 	return out, rows.Err()
+}
+
+// GitHubAPICall is one row of the github_api_calls table.
+type GitHubAPICall struct {
+	CalledAt   time.Time
+	Subcommand string
+	Endpoint   string
+	Repo       string
+	ExitCode   int
+	DurationMs int64
+}
+
+// RecordGitHubAPICall inserts one row into github_api_calls.
+// CalledAt defaults to time.Now() when zero.
+func (s *Store) RecordGitHubAPICall(ctx context.Context, call GitHubAPICall) error {
+	calledAt := call.CalledAt
+	if calledAt.IsZero() {
+		calledAt = time.Now().UTC()
+	}
+	const q = `INSERT INTO github_api_calls (called_at, subcommand, endpoint, repo, exit_code, duration_ms)
+	    VALUES (?, ?, ?, ?, ?, ?)`
+	_, err := s.db.ExecContext(ctx, q,
+		calledAt.UTC().Format(time.RFC3339),
+		call.Subcommand, call.Endpoint, call.Repo, call.ExitCode, call.DurationMs,
+	)
+	if err != nil {
+		return fmt.Errorf("insert github_api_calls: %w", err)
+	}
+	return nil
 }
 
 // DetectionEventInsert is the input shape for a single detection_events row.
