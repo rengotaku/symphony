@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -217,6 +218,9 @@ type Dispatcher struct {
 	// observe the call without touching real worktrees. Production wires
 	// worktree.ArchiveQAWorktreesForce via DispatcherDeps.
 	forceArchiveQAWorktrees func(ctx context.Context, workspaceDir, repo string, issueNumber int) error
+	// #355: issue numbers designated as command-board issues. Prompts
+	// from these threads receive a no-direct-PR footer.
+	commandBoardIssueNumbers []int
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -307,6 +311,10 @@ type DispatcherDeps struct {
 	// next impl tick starts clean). Empty disables the force recovery
 	// path — `/retry force` then degrades to a 😕 reaction.
 	WorkspaceDir string
+	// #355: issue numbers designated as command-board issues (cf.
+	// RunnerConfig.BotCommandBoardIssueNumbers). Prompts from these
+	// threads receive a no-direct-PR footer automatically.
+	CommandBoardIssueNumbers []int
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -318,33 +326,34 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 	throttles := buildThrottleMap(deps.Throttle, deps.Throttles)
 	costCaps := buildCostCapMap(deps.CostCap, deps.CostCaps)
 	return &Dispatcher{
-		sessions:                deps.Sessions,
-		worktrees:               deps.Worktrees,
-		runner:                  deps.Runner,
-		poster:                  deps.Poster,
-		reactor:                 deps.Reactor,
-		guard:                   deps.Guard,
-		tokenSource:             deps.TokenSource,
-		throttles:               throttles,
-		costCaps:                costCaps,
-		botName:                 deps.BotName,
-		now:                     time.Now,
-		retryStore:              deps.RetryStore,
-		retryScheduler:          deps.RetryScheduler,
-		statusFlipper:           deps.StatusFlipper,
-		tasksStateReader:        deps.TasksStateReader,
-		events:                  deps.Events,
-		syncRunner:              deps.SyncRunner,
-		tasksCommandRunner:      deps.TasksCommandRunner,
-		sysev:                   deps.SysEventRecorder,
-		sessionClearer:          deps.SessionClearer,
-		mentions:                deps.MentionStore,
-		pool:                    deps.Pool,
-		breaker:                 deps.Breaker,
-		restartOnModeSwitch:     deps.PoolRestartOnModeSwitch,
-		poolMetrics:             coalescePoolMetrics(deps.PoolMetrics),
-		workspaceDir:            deps.WorkspaceDir,
-		forceArchiveQAWorktrees: worktree.ArchiveQAWorktreesForce,
+		sessions:                 deps.Sessions,
+		worktrees:                deps.Worktrees,
+		runner:                   deps.Runner,
+		poster:                   deps.Poster,
+		reactor:                  deps.Reactor,
+		guard:                    deps.Guard,
+		tokenSource:              deps.TokenSource,
+		throttles:                throttles,
+		costCaps:                 costCaps,
+		botName:                  deps.BotName,
+		now:                      time.Now,
+		retryStore:               deps.RetryStore,
+		retryScheduler:           deps.RetryScheduler,
+		statusFlipper:            deps.StatusFlipper,
+		tasksStateReader:         deps.TasksStateReader,
+		events:                   deps.Events,
+		syncRunner:               deps.SyncRunner,
+		tasksCommandRunner:       deps.TasksCommandRunner,
+		sysev:                    deps.SysEventRecorder,
+		sessionClearer:           deps.SessionClearer,
+		mentions:                 deps.MentionStore,
+		pool:                     deps.Pool,
+		breaker:                  deps.Breaker,
+		restartOnModeSwitch:      deps.PoolRestartOnModeSwitch,
+		poolMetrics:              coalescePoolMetrics(deps.PoolMetrics),
+		workspaceDir:             deps.WorkspaceDir,
+		forceArchiveQAWorktrees:  worktree.ArchiveQAWorktreesForce,
+		commandBoardIssueNumbers: deps.CommandBoardIssueNumbers,
 	}
 }
 
@@ -364,6 +373,11 @@ func coalescePoolMetrics(r pool.MetricsRecorder) pool.MetricsRecorder {
 // comfortably exceed several minutes, and 10m gives the token room to
 // outlive the worst case without forcing a mint on every call.
 const botWorktreeTokenMinTTL = 10 * time.Minute
+
+// noDirectPRFooter is appended to prompts from command-board issues (#355)
+// so Claude does not create PRs directly from those threads.
+const noDirectPRFooter = "\n\n※このリクエストで直接 PR を作成しないこと。" +
+	"実装が必要な場合は issue を起票して委任すること。"
 
 // buildThrottleMap broadcasts the mode-agnostic Throttle across every
 // QuotaMode, then layers any explicit per-mode overrides on top. An
@@ -851,6 +865,12 @@ func (d *Dispatcher) dispatchViaPool(
 		Thread:  ev.Thread,
 		Trigger: ev,
 	}))
+	// #355: command-board issues must not produce direct PRs. Appending
+	// the footer here covers both the pool turn and the fallback closure
+	// (which captures `prompt` by reference).
+	if slices.Contains(d.commandBoardIssueNumbers, ev.Thread.Number) {
+		prompt += noDirectPRFooter
+	}
 
 	source := ev.ResolvedSource()
 
