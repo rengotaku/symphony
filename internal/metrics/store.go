@@ -9,10 +9,34 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // SQLite ドライバ登録
 )
+
+// walCheckpointInterval is how often the housekeeping goroutine runs
+// `PRAGMA wal_checkpoint(TRUNCATE)` to keep the WAL file from growing
+// unboundedly under bursty bot_poller load. Picked low enough that the
+// WAL stays in single-digit MB at steady state (#372) and high enough
+// that the checkpoint never fights with every transaction.
+const walCheckpointInterval = 1 * time.Minute
+
+// walJournalSizeLimitBytes caps the on-disk WAL file size that SQLite
+// retains after a checkpoint. Bursts past this can still happen
+// mid-transaction; the cap kicks in only when the next
+// `wal_checkpoint(TRUNCATE)` truncates the file. 64 MiB is generous
+// enough to absorb the hot-path bot_poller burst without thrashing
+// and small enough that a runaway writer is obvious in disk-usage
+// alerts (#372).
+const walJournalSizeLimitBytes = 64 * 1024 * 1024
+
+// walCheckpointTimeout bounds how long the housekeeping checkpoint
+// statement may queue behind active writers. Larger than the writer
+// busy_timeout so a long-running write does not silently drop the
+// checkpoint, small enough that a wedged daemon recovers within a
+// minute.
+const walCheckpointTimeout = 30 * time.Second
 
 // BinarySchemaVersion is the schema version this binary was compiled against.
 // It is written to PRAGMA user_version on Open so a stale daemon (older binary
@@ -423,32 +447,51 @@ type ThreadSummary struct {
 
 // Store は SQLite ラッパー。
 type Store struct {
-	db *sql.DB
+	db             *sql.DB
+	checkpointStop chan struct{}  // signals the housekeeping goroutine to exit
+	checkpointWG   sync.WaitGroup // waits for the housekeeping goroutine on Close
 }
 
 // Open は SQLite DB を WAL モードで開き、migration を実行する。
+//
+// #372 で writer 側は以下を強制する:
+//   - `busy_timeout=10s` を DSN に固定し、全コネクションで適用
+//   - `journal_size_limit=64MiB` で WAL ファイルの恒常膨張を抑制
+//   - `SetMaxOpenConns(1)` で writer を物理的に直列化
+//     (read-only は OpenReadOnly() の別 `*sql.DB` なので影響なし)
+//   - 1 分ごとに `wal_checkpoint(TRUNCATE)` を実行する
+//     housekeeping goroutine を起動 (`:memory:` 時はスキップ)
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir metrics db dir: %w", err)
 	}
-	// Use a file: URI for on-disk DBs so that WAL, busy_timeout, and
-	// synchronous=NORMAL are encoded in the DSN and applied to every new
-	// connection the pool creates — not just the first one. Without this,
-	// goroutines that get a fresh connection from the pool have busy_timeout=0
-	// and return SQLITE_BUSY immediately when another goroutine holds a write
-	// lock (issue #360).
+	// Use a file: URI for on-disk DBs so that WAL, busy_timeout,
+	// synchronous=NORMAL, and journal_size_limit are encoded in the DSN and
+	// applied to every new connection the pool creates — not just the first
+	// one. Without this, goroutines that get a fresh connection from the pool
+	// have busy_timeout=0 and return SQLITE_BUSY immediately when another
+	// goroutine holds a write lock (issue #360).
 	// :memory: keeps its plain name for per-connection isolation in tests.
 	dsn := path
 	if path != ":memory:" {
 		dsn = fmt.Sprintf(
-			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)",
-			path,
+			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(%d)",
+			path, walJournalSizeLimitBytes,
 		)
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
+	// #372: physically serialize writers. SQLite already allows only one
+	// writer at a time, but Go's `database/sql` pool can hand out multiple
+	// connections that then queue on the SQLite file lock and surface
+	// SQLITE_BUSY under bursty load. Pinning to 1 connection collapses that
+	// queue into the in-process pool wait, which respects ctx cancellation
+	// and Go's scheduler. Read-only consumers (`symphony web`) open a
+	// separate *sql.DB via OpenReadOnly() so dashboard reads keep their
+	// concurrency.
+	db.SetMaxOpenConns(1)
 	if path == ":memory:" {
 		if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 			_ = db.Close()
@@ -478,7 +521,38 @@ func Open(path string) (*Store, error) {
 	if verErr := db.QueryRow("PRAGMA user_version").Scan(&dbVer); verErr == nil && dbVer < BinarySchemaVersion {
 		_, _ = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", BinarySchemaVersion))
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	// :memory: has no WAL file on disk, so skip housekeeping to keep tests
+	// goroutine-free.
+	if path != ":memory:" {
+		s.startCheckpointLoop()
+	}
+	return s, nil
+}
+
+// startCheckpointLoop spins up the housekeeping goroutine that periodically
+// truncates the WAL file. Errors are logged but never fatal — a missed
+// checkpoint just means the WAL stays larger until the next tick.
+func (s *Store) startCheckpointLoop() {
+	s.checkpointStop = make(chan struct{})
+	s.checkpointWG.Add(1)
+	go func() {
+		defer s.checkpointWG.Done()
+		t := time.NewTicker(walCheckpointInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.checkpointStop:
+				return
+			case <-t.C:
+				ctx, cancel := context.WithTimeout(context.Background(), walCheckpointTimeout)
+				if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+					slog.WarnContext(ctx, "metrics: wal_checkpoint(TRUNCATE) failed", "err", err)
+				}
+				cancel()
+			}
+		}
+	}()
 }
 
 // SchemaVersion returns the schema version stored in the SQLite DB.
@@ -544,6 +618,11 @@ func isDuplicateColumnErr(err error) bool {
 
 // Close は DB 接続を閉じる。
 func (s *Store) Close() error {
+	if s.checkpointStop != nil {
+		close(s.checkpointStop)
+		s.checkpointWG.Wait()
+		s.checkpointStop = nil
+	}
 	return s.db.Close()
 }
 
