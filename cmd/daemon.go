@@ -892,6 +892,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// resolution as the WorktreeManager above so the dispatcher and
 		// the runner agree on where impl worktrees live.
 		WorkspaceDir: workspaceDir,
+		// #355: command-board issue numbers whose prompts receive the
+		// no-direct-PR footer. Loaded from SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS.
+		CommandBoardIssueNumbers: cfg.Runner.BotCommandBoardIssueNumbers,
 		// #271: `/retry` slash command dependencies. The same scheduler
 		// instance the poller uses for auto-retry; the metrics store for
 		// last-run lookup; the projects updater (shared with the First

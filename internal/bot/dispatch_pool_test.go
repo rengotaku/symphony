@@ -292,6 +292,93 @@ func TestDispatcher_PoolPath_RawAPIErrorGuard_BlocksPost(t *testing.T) {
 		"fallback comment must not expose raw authentication error text to GitHub")
 }
 
+// TestDispatcher_PoolPath_CommandBoardFooter_AppendedForListedIssue verifies that
+// when the dispatcher is configured with a command-board issue number that matches
+// the mention's thread, the no-direct-PR footer is appended to the pool prompt.
+func TestDispatcher_PoolPath_CommandBoardFooter_AppendedForListedIssue(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-cb"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "ok"},
+		src: pool.DispatchSourcePool,
+	}
+
+	ev := sampleEvent() // thread.Number == 7 (see sampleEvent in dispatch_test.go)
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:                 sess,
+		Worktrees:                wt,
+		Runner:                   run,
+		Poster:                   poster,
+		Pool:                     fpd,
+		CommandBoardIssueNumbers: []int{7, 100},
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, fpd.calls, 1)
+	assert.Contains(t, fpd.calls[0].Prompt, noDirectPRFooter,
+		"prompt must contain the no-direct-PR footer for a command-board issue")
+}
+
+// TestDispatcher_PoolPath_CommandBoardFooter_NotAppendedForOtherIssue verifies
+// that the no-direct-PR footer is NOT appended when the thread is not in the
+// command-board list.
+func TestDispatcher_PoolPath_CommandBoardFooter_NotAppendedForOtherIssue(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-other"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "ok"},
+		src: pool.DispatchSourcePool,
+	}
+
+	ev := sampleEvent() // thread.Number == 7
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:                 sess,
+		Worktrees:                wt,
+		Runner:                   run,
+		Poster:                   poster,
+		Pool:                     fpd,
+		CommandBoardIssueNumbers: []int{326, 100}, // 7 not in list
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, fpd.calls, 1)
+	assert.NotContains(t, fpd.calls[0].Prompt, noDirectPRFooter,
+		"prompt must NOT contain the no-direct-PR footer for a non-command-board issue")
+}
+
+// TestDispatcher_PoolPath_CommandBoardFooter_NotAppendedWhenListEmpty verifies
+// that the no-direct-PR footer is NOT appended when CommandBoardIssueNumbers is empty.
+func TestDispatcher_PoolPath_CommandBoardFooter_NotAppendedWhenListEmpty(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-empty"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "ok"},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+		// CommandBoardIssueNumbers intentionally omitted (nil/empty)
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	require.Len(t, fpd.calls, 1)
+	assert.NotContains(t, fpd.calls[0].Prompt, noDirectPRFooter,
+		"prompt must NOT contain the no-direct-PR footer when no command-board issues configured")
+}
+
 // TestDispatcher_PoolPath_RawAPIErrorGuard_DoesNotBlockNormalReply ensures that
 // normal assistant replies that happen to contain the word "authenticate" are
 // not accidentally blocked by the output guard.

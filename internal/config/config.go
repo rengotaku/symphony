@@ -379,6 +379,12 @@ type RunnerConfig struct {
 	// start (~$0.13) per detected switch.
 	PoolRestartOnModeSwitch bool `env:"SYMPHONY_POOL_RESTART_ON_MODE_SWITCH,default=false"`
 
+	// BotCommandBoardIssueNumbers はコマンドボード issue 番号一覧。
+	// カンマ区切りで複数指定可。該当 issue からのメンションには「直接PR禁止」
+	// フッターを自動付与する。
+	// Env: SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS="326,327"
+	BotCommandBoardIssueNumbers []int `env:"SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS"`
+
 	Retry RunnerRetry
 }
 
