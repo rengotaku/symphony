@@ -404,3 +404,95 @@ func TestDispatcher_PoolPath_RawAPIErrorGuard_DoesNotBlockNormalReply(t *testing
 	require.Len(t, poster.posts, 1)
 	assert.Equal(t, "You need to authenticate via OAuth.", poster.posts[0])
 }
+
+// TestDispatcher_PoolPath_WorktreeResolveErrorStageLabel verifies that when
+// the pool returns a Result with ErrorStage=ErrorStageWorktreeResolve the
+// dispatcher uses that specific stage label in the fallback comment instead
+// of the generic "pool dispatch" label. See #363.
+func TestDispatcher_PoolPath_WorktreeResolveErrorStageLabel(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	resolveErr := errors.New("worktree broken")
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{
+			Err:        resolveErr,
+			ErrorStage: pool.ErrorStageWorktreeResolve,
+		},
+		src: pool.DispatchSourceFallback,
+		err: resolveErr,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], pool.ErrorStageWorktreeResolve,
+		"fallback comment must name the specific stage, not the generic 'pool dispatch' label")
+}
+
+// TestDispatcher_PoolPath_RunnerErrorStageLabel verifies that ErrorStage set
+// to ErrorStageRunner is surfaced in the fallback comment. See #363.
+func TestDispatcher_PoolPath_RunnerErrorStageLabel(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	runErr := errors.New("runner boom")
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{
+			Err:        runErr,
+			ErrorStage: pool.ErrorStageRunner,
+		},
+		src: pool.DispatchSourceFallback,
+		err: runErr,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], pool.ErrorStageRunner,
+		"fallback comment must name the runner stage")
+}
+
+// TestDispatcher_PoolPath_EmptyErrorStage_FallsBackToPoolDispatchLabel
+// verifies backward-compat: when ErrorStage is empty (e.g. old code or
+// pool-path errors), the dispatcher still uses "pool dispatch" as the label.
+func TestDispatcher_PoolPath_EmptyErrorStage_FallsBackToPoolDispatchLabel(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{},
+		src: pool.DispatchSourceFallback,
+		err: errors.New("unknown"),
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err)
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], "pool dispatch",
+		"empty ErrorStage must fall back to 'pool dispatch' label")
+}
