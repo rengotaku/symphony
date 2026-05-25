@@ -171,149 +171,149 @@ export function SystemLogPage() {
 
   return (
     <TooltipProvider>
-    <div className="space-y-6">
-      <header className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold tracking-tight">System Log</h1>
-        <span className="text-xs text-muted-foreground">
-          {query.isFetching ? "取得中…" : ""}
-        </span>
-      </header>
-
-      <p className="text-sm text-muted-foreground">
-        デーモンが記録した API 呼び出し・worktree 操作のライフサイクルログ（直近{" "}
-        {PAGE_LIMIT} 件）。
-      </p>
-
-      {summaryQuery.data && (
-        <GitHubAPISummaryCard summary={summaryQuery.data} onOpClick={handleOpClick} />
-      )}
-
-      {opFilter && (
-        <div className="flex items-center gap-2">
+      <div className="space-y-6">
+        <header className="flex items-center justify-between">
+          <h1 className="text-2xl font-semibold tracking-tight">System Log</h1>
           <span className="text-xs text-muted-foreground">
-            フィルタ中: <code className="font-mono">{opFilter}</code>
+            {query.isFetching ? "取得中…" : ""}
           </span>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-6 px-2 text-xs"
-            onClick={() => {
-              setOpFilter("");
-              setOffset(0);
-            }}
-          >
-            クリア
-          </Button>
-        </div>
-      )}
+        </header>
 
-      {query.isError ? (
-        <Alert variant="destructive">
-          <AlertTitle>System Log の取得に失敗しました</AlertTitle>
-          <AlertDescription className="flex items-center justify-between gap-3">
-            <span className="break-all">
-              {query.error instanceof Error ? query.error.message : "Unknown error"}
+        <p className="text-sm text-muted-foreground">
+          デーモンが記録した API 呼び出し・worktree 操作のライフサイクルログ（直近{" "}
+          {PAGE_LIMIT} 件）。
+        </p>
+
+        {summaryQuery.data && (
+          <GitHubAPISummaryCard summary={summaryQuery.data} onOpClick={handleOpClick} />
+        )}
+
+        {opFilter && (
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">
+              フィルタ中: <code className="font-mono">{opFilter}</code>
             </span>
-            <Button size="sm" variant="outline" onClick={() => query.refetch()}>
-              Retry
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-xs"
+              onClick={() => {
+                setOpFilter("");
+                setOffset(0);
+              }}
+            >
+              クリア
             </Button>
-          </AlertDescription>
-        </Alert>
-      ) : query.isPending ? (
-        <p className="text-sm text-muted-foreground" role="status">
-          Loading…
-        </p>
-      ) : query.data.data.length === 0 ? (
-        <p
-          className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
-          role="status"
-        >
-          {opFilter
-            ? `"${opFilter}" に一致するログがありません。`
-            : "まだシステムログがありません。"}
-        </p>
-      ) : (
-        <>
-          <div className="flex items-center justify-between">
-            <p className="text-xs text-muted-foreground">
-              全 {query.data.total} 件中 {offset + 1}〜{offset + query.data.data.length}{" "}
-              件を表示
-            </p>
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={offset === 0}
-                onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_LIMIT))}
-              >
-                Prev
+          </div>
+        )}
+
+        {query.isError ? (
+          <Alert variant="destructive">
+            <AlertTitle>System Log の取得に失敗しました</AlertTitle>
+            <AlertDescription className="flex items-center justify-between gap-3">
+              <span className="break-all">
+                {query.error instanceof Error ? query.error.message : "Unknown error"}
+              </span>
+              <Button size="sm" variant="outline" onClick={() => query.refetch()}>
+                Retry
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={offset + query.data.data.length >= query.data.total}
-                onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
-              >
-                Next
-              </Button>
+            </AlertDescription>
+          </Alert>
+        ) : query.isPending ? (
+          <p className="text-sm text-muted-foreground" role="status">
+            Loading…
+          </p>
+        ) : query.data.data.length === 0 ? (
+          <p
+            className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
+            role="status"
+          >
+            {opFilter
+              ? `"${opFilter}" に一致するログがありません。`
+              : "まだシステムログがありません。"}
+          </p>
+        ) : (
+          <>
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-muted-foreground">
+                全 {query.data.total} 件中 {offset + 1}〜{offset + query.data.data.length}{" "}
+                件を表示
+              </p>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={offset === 0}
+                  onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_LIMIT))}
+                >
+                  Prev
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={offset + query.data.data.length >= query.data.total}
+                  onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
+                >
+                  Next
+                </Button>
+              </div>
             </div>
-          </div>
-          <div className="overflow-x-auto rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-56">時刻</TableHead>
-                  <TableHead>Op</TableHead>
-                  <TableHead className="w-24">Phase</TableHead>
-                  <TableHead className="w-20">Scope</TableHead>
-                  <TableHead>対象</TableHead>
-                  <TableHead className="w-20 text-right">ms</TableHead>
-                  <TableHead className="w-16">Level</TableHead>
-                  <TableHead>Error</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {query.data.data.map((row) => (
-                  <TableRow
-                    key={row.id}
-                    className={row.level === "ERROR" ? "bg-destructive/5" : ""}
-                  >
-                    <TableCell className="font-mono text-xs">
-                      {`${formatAbsoluteTime(row.ts)} (${formatRelativeTime(row.ts)})`}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">{row.op}</TableCell>
-                    <TableCell className="font-mono text-xs">{row.phase}</TableCell>
-                    <TableCell className="text-xs">{row.scope}</TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {row.target_repo
-                        ? row.target_number != null
-                          ? `${row.target_repo}#${row.target_number}`
-                          : row.target_repo
-                        : "—"}
-                    </TableCell>
-                    <TableCell className="text-right text-xs">
-                      {row.duration_ms > 0 ? row.duration_ms : "—"}
-                    </TableCell>
-                    <TableCell>
-                      <span
-                        className={`text-xs font-medium ${
-                          row.level === "ERROR"
-                            ? "text-destructive"
-                            : "text-muted-foreground"
-                        }`}
-                      >
-                        {row.level}
-                      </span>
-                    </TableCell>
-                    <ErrorCell error={row.error || ""} />
+            <div className="overflow-x-auto rounded-md border">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-56">時刻</TableHead>
+                    <TableHead>Op</TableHead>
+                    <TableHead className="w-24">Phase</TableHead>
+                    <TableHead className="w-20">Scope</TableHead>
+                    <TableHead>対象</TableHead>
+                    <TableHead className="w-20 text-right">ms</TableHead>
+                    <TableHead className="w-16">Level</TableHead>
+                    <TableHead>Error</TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </>
-      )}
-    </div>
+                </TableHeader>
+                <TableBody>
+                  {query.data.data.map((row) => (
+                    <TableRow
+                      key={row.id}
+                      className={row.level === "ERROR" ? "bg-destructive/5" : ""}
+                    >
+                      <TableCell className="font-mono text-xs">
+                        {`${formatAbsoluteTime(row.ts)} (${formatRelativeTime(row.ts)})`}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{row.op}</TableCell>
+                      <TableCell className="font-mono text-xs">{row.phase}</TableCell>
+                      <TableCell className="text-xs">{row.scope}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {row.target_repo
+                          ? row.target_number != null
+                            ? `${row.target_repo}#${row.target_number}`
+                            : row.target_repo
+                          : "—"}
+                      </TableCell>
+                      <TableCell className="text-right text-xs">
+                        {row.duration_ms > 0 ? row.duration_ms : "—"}
+                      </TableCell>
+                      <TableCell>
+                        <span
+                          className={`text-xs font-medium ${
+                            row.level === "ERROR"
+                              ? "text-destructive"
+                              : "text-muted-foreground"
+                          }`}
+                        >
+                          {row.level}
+                        </span>
+                      </TableCell>
+                      <ErrorCell error={row.error || ""} />
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </>
+        )}
+      </div>
     </TooltipProvider>
   );
 }
