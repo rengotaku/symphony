@@ -20,6 +20,7 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/contextdoc"
 	"symphony/internal/daemonsock"
+	"symphony/internal/detectionevent"
 	"symphony/internal/metrics"
 	"symphony/internal/observability"
 	"symphony/internal/projects"
@@ -944,15 +945,22 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// #159: Ready flip daemon runner. Dispatched when an item enters Ready status.
 	readyFlipRunner := bot.NewReadyFlipRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
+	// #361: detection_events recorder. Records comment/reaction detection lag
+	// for the /detection-log UI. Shared across all components that observe
+	// GitHub events (Poller, BacklogRocketRunner, ReadyRocketRunner).
+	detectionRec := detectionevent.NewRecorder(store)
+
 	// #206: Backlog 🚀 reaction runner. Adds skip-tasks marker + flips to Ready
 	// when an allowed user reacts with 🚀 on a Backlog issue body. Reuses the
 	// same project status updater as the First thing runner.
 	backlogRocketRunner := bot.NewBacklogRocketRunner(cfg, poster, ftProjectUpdater).
-		WithEventRecorder(eventRec)
+		WithEventRecorder(eventRec).
+		WithDetectionRecorder(detectionRec)
 	// #255: Ready 🚀 guide-comment runner. When an allowed user reacts with 🚀
 	// on a Ready issue, posts a one-time comment guiding them to move back to
 	// Backlog first (idempotent via RocketReadyWarnedMarker).
-	readyRocketRunner := bot.NewReadyRocketRunner(cfg, poster)
+	readyRocketRunner := bot.NewReadyRocketRunner(cfg, poster).
+		WithDetectionRecorder(detectionRec)
 	// #137: enable PR review submission body polling. The same CommentClient
 	// that drives /issues/comments and /pulls/comments also implements
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
@@ -974,7 +982,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// bypassed the first_thing flow (e.g. Backlog-only parent issues).
 	contextDocSweeper := bot.NewContextDocSweeper(cfg, home)
 
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec)
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec, detectionRec)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.
