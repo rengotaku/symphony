@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1096,6 +1097,91 @@ func TestStore_GitHubRateLimits_UpsertAndList(t *testing.T) {
 			t.Errorf("after overwrite: remaining = %d, want 1", r.Remaining)
 		}
 	}
+}
+
+// TestStore_Open_PRAGMASettings verifies that a file-backed DB opened with Open()
+// has WAL journal mode and a positive busy_timeout on every connection so that
+// concurrent goroutines cannot immediately receive SQLITE_BUSY (issue #360).
+func TestStore_Open_PRAGMASettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	var mode string
+	if err := s.DB().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Errorf("journal_mode = %q, want %q", mode, "wal")
+	}
+
+	var timeout int
+	if err := s.DB().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		t.Fatalf("query busy_timeout: %v", err)
+	}
+	if timeout <= 0 {
+		t.Errorf("busy_timeout = %d, want > 0 (needed to survive concurrent writes)", timeout)
+	}
+}
+
+// TestStore_ConcurrentWrites_NoBusyError reproduces the SQLITE_BUSY race from
+// issue #360: a long write transaction (tickFetchItems Upsert) and a concurrent
+// single-row write (recordNonTasksStatus SetLastSeenStatus) must not fail.
+// Without busy_timeout the second writer gets SQLITE_BUSY immediately.
+func TestStore_ConcurrentWrites_NoBusyError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	db := s.DB()
+	ctx := context.Background()
+
+	// Goroutine A: holds an open write transaction for 100 ms (simulates a
+	// large Upsert from tickFetchItems keeping the write lock for a while).
+	txReady := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tx, txErr := db.BeginTx(ctx, nil)
+		if txErr != nil {
+			txReady <- txErr
+			return
+		}
+		// Execute a write to promote the deferred tx to a write transaction.
+		_, txErr = tx.ExecContext(ctx, `INSERT OR IGNORE INTO bot_threads
+			(thread_key, created_at, updated_at)
+			VALUES ('holder', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+		if txErr != nil {
+			_ = tx.Rollback()
+			txReady <- txErr
+			return
+		}
+		txReady <- nil        // signal: write lock is now held
+		time.Sleep(100 * time.Millisecond)
+		_ = tx.Rollback()
+	}()
+
+	if err := <-txReady; err != nil {
+		t.Fatalf("goroutine A write setup: %v", err)
+	}
+
+	// Goroutine B (main): write while A holds the write lock. Without
+	// busy_timeout this returns SQLITE_BUSY immediately (error code 5).
+	_, err = db.ExecContext(ctx, `INSERT OR IGNORE INTO bot_threads
+		(thread_key, created_at, updated_at)
+		VALUES ('contender', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`)
+	if err != nil {
+		t.Errorf("concurrent write failed (SQLITE_BUSY?): %v", err)
+	}
+
+	wg.Wait()
 }
 
 func TestStore_SummarizeGitHubAPICalls(t *testing.T) {
