@@ -355,6 +355,9 @@ func (p *Poller) WithDetectionRecorder(r *detectionevent.Recorder) *Poller {
 	return p
 }
 
+// DetectionRecorderEnabled reports whether the detection lag recorder is wired (#361).
+func (p *Poller) DetectionRecorderEnabled() bool { return p.detection != nil }
+
 // WithProjectItemStore wires the bot_project_items persistence layer (#316).
 // When non-nil the poller upserts fetched items to the DB on every
 // successful Poll and the downstream goroutines (Run-spawned) read from
@@ -1726,7 +1729,7 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil)
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1743,13 +1746,19 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // sweeper (#328): when non-nil the poller also runs a context-doc generation
 // goroutine on each fetchInterval tick, generating docs for items that do not
 // have them yet. Pass nil to disable the sweep.
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper) (started bool, done <-chan struct{}) {
+//
+// detectionRec (#361): when non-nil the poller records comment/reaction
+// detection events into detection_events. Pass nil to disable recording.
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, detectionRec *detectionevent.Recorder) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
 	p := NewPoller(client, cfg)
 	if sysevRec != nil {
 		p.WithSysEventRecorder(sysevRec)
+	}
+	if detectionRec != nil {
+		p.WithDetectionRecorder(detectionRec)
 	}
 	if repos != nil && comments != nil {
 		p.WithCommentPolling(repos, comments, sink)

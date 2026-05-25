@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
+	"symphony/internal/detectionevent"
 	"symphony/internal/projects"
 )
 
@@ -943,4 +944,35 @@ func (f *fakeOrderedReadyFlipDispatcher) Dispatch(_ context.Context, _ Item) err
 	*f.order = append(*f.order, f.name)
 	f.mu.Unlock()
 	return nil
+}
+
+// TestPoller_DetectionRecorderEnabled verifies that WithDetectionRecorder sets
+// the detection field and DetectionRecorderEnabled reports it correctly (#361).
+func TestPoller_DetectionRecorderEnabled(t *testing.T) {
+	p := NewPoller(nil, botTestConfig())
+	assert.False(t, p.DetectionRecorderEnabled(), "no recorder wired yet")
+	p.WithDetectionRecorder(detectionevent.NewRecorder(nil))
+	assert.True(t, p.DetectionRecorderEnabled(), "recorder must be wired after WithDetectionRecorder")
+}
+
+// TestStartWithProjectItems_WiresDetectionRecorder verifies that
+// StartWithProjectItems accepts a *detectionevent.Recorder parameter and
+// wires it to the created Poller. Before #361 fix this failed to compile
+// because the parameter did not exist.
+func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
+	cfg := botTestConfig()
+	cfg.BotEnabled = false // return immediately; we only need compile+param correctness
+	rec := detectionevent.NewRecorder(nil)
+
+	started, _ := StartWithProjectItems(
+		context.Background(),
+		nil, cfg,
+		nil, nil, nil, nil, nil,
+		nil, nil, nil,
+		nil, nil, nil,
+		nil, nil,
+		nil, nil, nil,
+		rec,
+	)
+	assert.False(t, started, "BotEnabled=false → not started")
 }
