@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -51,6 +52,14 @@ func (r *PRReview) IsPending() bool {
 // /repos/{owner}/{repo}/pulls/{prNumber}/reviews.
 type PRReviewsFetchResult struct {
 	Reviews []PRReview
+}
+
+// IssuePRLister resolves an Issue thread key to the PR numbers linked to it
+// via bot_issue_prs. When nil, collectPRNumbersFromScope falls back to
+// scope-URL-only discovery (pre-#311 behaviour). Satisfied by *metrics.Store
+// via a thin adapter in cmd/daemon.go.
+type IssuePRLister interface {
+	ListIssuePRsByThread(ctx context.Context, threadKey string) ([]int, error)
 }
 
 // PRReviewBodyFetcher fetches review submission bodies for a specific PR.
@@ -108,18 +117,45 @@ func (c *CommentClient) FetchPRReviews(ctx context.Context, repo string, prNumbe
 	}
 }
 
-// collectPRNumbersFromScope returns the sorted list of PR numbers from scope
-// items that belong to repo and whose URL contains "/pull/" (indicating a PR
-// rather than an Issue). The sort gives deterministic iteration order for
-// tests and log output.
-func collectPRNumbersFromScope(repo string, scope map[ThreadKey]Item) []int {
+// collectPRNumbersFromScope returns sorted, deduplicated PR numbers for repo by
+// examining scope items two ways:
+//  1. Items whose URL contains "/pull/" are PR items directly registered in the
+//     Project (rare but valid) — key.Number is the PR number.
+//  2. For Issue items, lister.ListIssuePRsByThread resolves the Issue thread key
+//     to its linked PRs in bot_issue_prs (#311 fix). When lister is nil, only
+//     path 1 applies (pre-#311 fallback).
+//
+// The sort gives deterministic iteration order for tests and log output.
+func collectPRNumbersFromScope(ctx context.Context, lister IssuePRLister, repo string, scope map[ThreadKey]Item) []int {
+	seen := make(map[int]bool)
 	var prs []int
+	add := func(n int) {
+		if !seen[n] {
+			seen[n] = true
+			prs = append(prs, n)
+		}
+	}
 	for key, item := range scope {
 		if key.NameWithOwner != repo {
 			continue
 		}
 		if strings.Contains(item.URL, "/pull/") {
-			prs = append(prs, key.Number)
+			// PR directly registered in the Project (key.Number == PR number).
+			add(key.Number)
+			continue
+		}
+		// Issue item: resolve linked PRs from bot_issue_prs.
+		if lister == nil {
+			continue
+		}
+		nums, err := lister.ListIssuePRsByThread(ctx, key.String())
+		if err != nil {
+			slog.WarnContext(ctx, "bot reviews-stream: issue PR lookup failed",
+				"thread", key.String(), "error", err)
+			continue
+		}
+		for _, n := range nums {
+			add(n)
 		}
 	}
 	// insertion-sort: N is always tiny (scope is a handful of in-flight PRs)

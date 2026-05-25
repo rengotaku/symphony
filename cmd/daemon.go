@@ -463,6 +463,23 @@ func (a *poolTokenAdapter) Token(ctx context.Context) (string, error) {
 	return a.source.InstallationTokenWithMinTTL(ctx, a.minTTL)
 }
 
+// issuePRListerAdapter adapts *metrics.Store onto bot.IssuePRLister (#311).
+// ListIssuePRsByThread returns only the PR numbers so the bot package does
+// not need to import metrics directly.
+type issuePRListerAdapter struct{ store *metrics.Store }
+
+func (a *issuePRListerAdapter) ListIssuePRsByThread(ctx context.Context, threadKey string) ([]int, error) {
+	rows, err := a.store.ListIssuePRs(ctx, threadKey)
+	if err != nil {
+		return nil, err
+	}
+	nums := make([]int, len(rows))
+	for i, r := range rows {
+		nums[i] = r.PRNumber
+	}
+	return nums, nil
+}
+
 // runnerPoolDestroyer adapts *pool.Manager onto runner.PoolDestroyer for
 // the #232 Discussion→Ready hook. The qa pool is the only one we destroy
 // at this phase boundary (review pool lives on until issue close).
@@ -932,7 +949,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// bypassed the first_thing flow (e.g. Backlog-only parent issues).
 	contextDocSweeper := bot.NewContextDocSweeper(cfg, home)
 
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, projectItems, contextDocSweeper)
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.
