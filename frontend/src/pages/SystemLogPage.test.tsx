@@ -7,6 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { render, screen, waitFor } from "@testing-library/react";
 import { createTestQueryClient } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { SystemLogPage } from "./SystemLogPage";
 
 const API_BASE = "http://localhost:8080";
@@ -14,13 +15,15 @@ const API_BASE = "http://localhost:8080";
 function renderPage() {
   const queryClient = createTestQueryClient();
   return render(
-    <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={["/system-log"]}>
-        <Routes>
-          <Route path="/system-log" element={<SystemLogPage />} />
-        </Routes>
-      </MemoryRouter>
-    </QueryClientProvider>
+    <TooltipProvider>
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/system-log"]}>
+          <Routes>
+            <Route path="/system-log" element={<SystemLogPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>
+    </TooltipProvider>
   );
 }
 
@@ -153,6 +156,54 @@ describe("SystemLogPage", () => {
 
     await screen.findByText("page2.Operation");
     expect(capturedOffsets).toContain(200);
+  });
+
+  it("truncates long error messages and shows full text in tooltip on hover", async () => {
+    const longError =
+      "connection refused: dial tcp 127.0.0.1:5432: connect: connection refused — retried 5 times without success";
+    server.use(
+      http.get(`${API_BASE}/api/sys-events`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              id: 1,
+              ts: "2026-05-19T10:00:00Z",
+              op: "db.Query",
+              phase: "error",
+              op_id: "uuid-err-1",
+              scope: "daemon",
+              target_repo: "",
+              duration_ms: 100,
+              level: "ERROR",
+              error: longError,
+              attrs: "{}",
+            },
+          ],
+          total: 1,
+        })
+      )
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("db.Query");
+
+    const trigger = screen.getByText(longError);
+    expect(trigger).toHaveClass("truncate");
+
+    await user.hover(trigger);
+
+    await waitFor(() => {
+      expect(screen.getByRole("tooltip")).toBeInTheDocument();
+      expect(screen.getByRole("tooltip")).toHaveTextContent(longError);
+    });
+  });
+
+  it("does not show tooltip when error cell is empty", async () => {
+    renderPage();
+    await screen.findByText("projects.UpdateStatus");
+
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
   it("clicking Next then Prev returns to the first page", async () => {

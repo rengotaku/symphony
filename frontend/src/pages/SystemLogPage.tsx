@@ -11,6 +11,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { getSysEventsSummary, listSysEvents } from "@/api";
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/format";
 import type {
@@ -20,6 +26,22 @@ import type {
 } from "@/schemas";
 
 const PAGE_LIMIT = 200;
+
+function ErrorCell({ error }: { error: string }) {
+  if (!error) {
+    return <TableCell className="text-xs" />;
+  }
+  return (
+    <TableCell className="max-w-xs text-xs text-destructive">
+      <Tooltip delayDuration={0}>
+        <TooltipTrigger asChild>
+          <span className="block truncate cursor-default">{error}</span>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-sm break-words">{error}</TooltipContent>
+      </Tooltip>
+    </TableCell>
+  );
+}
 
 function formatResetIn(resetAt: string): string {
   if (!resetAt) return "—";
@@ -148,6 +170,7 @@ export function SystemLogPage() {
   }
 
   return (
+    <TooltipProvider>
     <div className="space-y-6">
       <header className="flex items-center justify-between">
         <h1 className="text-2xl font-semibold tracking-tight">System Log</h1>
@@ -282,9 +305,7 @@ export function SystemLogPage() {
                         {row.level}
                       </span>
                     </TableCell>
-                    <TableCell className="max-w-xs truncate text-xs text-destructive">
-                      {row.error || ""}
-                    </TableCell>
+                    <ErrorCell error={row.error || ""} />
                   </TableRow>
                 ))}
               </TableBody>
@@ -293,5 +314,6 @@ export function SystemLogPage() {
         </>
       )}
     </div>
+    </TooltipProvider>
   );
 }
