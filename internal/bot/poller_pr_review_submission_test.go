@@ -563,7 +563,7 @@ func TestPoller_PRReviewBody_BotReviewIsSkipped(t *testing.T) {
 // fakeIssuePRLister is a test double for IssuePRLister that returns canned
 // PR numbers keyed by thread key string ("owner/repo#N").
 type fakeIssuePRLister struct {
-	mu      sync.Mutex
+	mu       sync.Mutex
 	byThread map[string][]int
 }
 
