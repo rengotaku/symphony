@@ -38,9 +38,14 @@ const (
 // events / pre-#30 callers); any other unmapped status is a hard error so
 // the caller can early-abort the run instead of defaulting to a more
 // permissive bucket.
+//
+// Commands (#354) map to QuotaModeQA: command-board issues are read-only
+// utility threads that only do mention-driven Q&A — they never spawn the
+// IssueOps implementation flow, so the cheaper Q&A bucket is the right fit
+// (and matches the "" → QA fallback semantics).
 func quotaModeFromStatus(statusOptionID string) (QuotaMode, error) {
 	switch statusOptionID {
-	case "":
+	case "", config.StatusCommands:
 		return QuotaModeQA, nil
 	case config.StatusBacklog, config.StatusFirstThing, config.StatusDiscussion:
 		return QuotaModeIssueOps, nil
