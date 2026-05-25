@@ -25,6 +25,13 @@ const (
 	StatusInReview   = "5f7caced"
 	StatusDone       = "efec2bce"
 	StatusFailed     = "4d0d86c3"
+	// StatusCommands is the Project v2 Status option ID for "Commands" —
+	// the dedicated bucket for command-board issues (#354). Items in this
+	// status reply to mentions but are excluded from the implementation
+	// flow (BacklogRocket / FirstThing / Tasks / Ready flip) so a
+	// permanent command-board issue does not get a skip-tasks marker
+	// inserted or its status flipped to Ready.
+	StatusCommands = "e205d492"
 )
 
 // statusNames maps each Project v2 Status option ID to its human-readable
@@ -43,6 +50,7 @@ var statusNames = map[string]string{
 	StatusInReview:   "In review",
 	StatusDone:       "Done",
 	StatusFailed:     "Failed",
+	StatusCommands:   "Commands",
 }
 
 // StatusName returns the human-readable label for a Project v2 Status
@@ -75,6 +83,16 @@ type Config struct {
 	// StatusReadyID is the Project v2 Status option ID for "Ready".
 	// Override via SYMPHONY_STATUS_READY_ID when the board uses a different ID.
 	StatusReadyID string `env:"SYMPHONY_STATUS_READY_ID,default=61e5a76f"`
+	// StatusCommandBoardID is the Project v2 Status option ID for
+	// "Commands" — the dedicated bucket for command-board issues (#354).
+	// Items in this status participate in mention dispatch (comment
+	// polling) but are excluded from the implementation flow
+	// (BacklogRocket / FirstThing / Tasks / Ready flip), so a permanent
+	// command-board issue stays in scope without acquiring a skip-tasks
+	// marker or being flipped to Ready. Override via
+	// SYMPHONY_STATUS_COMMAND_BOARD_ID when the board uses a different ID;
+	// unset / empty falls back to the canonical e205d492.
+	StatusCommandBoardID string `env:"SYMPHONY_STATUS_COMMAND_BOARD_ID,default=e205d492"`
 	// BotEnabled gates the GitHub bot feature (issue/PR mention reply).
 	// Default is off so existing users see no behavior change; flip on once
 	// GithubApp credentials are configured.

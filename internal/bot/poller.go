@@ -373,8 +373,8 @@ func (p *Poller) WithContextDocSweeper(s *ContextDocSweeper) *Poller {
 	return p
 }
 
-// Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, Ready, and
-// Discussion items.
+// Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, Ready,
+// Discussion, and Commands items.
 //
 // Per parent #12 Decision Log #2 the bot scope is limited to those statuses,
 // so Poll passes all option IDs to the GraphQL layer rather than fetching
@@ -382,13 +382,17 @@ func (p *Poller) WithContextDocSweeper(s *ContextDocSweeper) *Poller {
 // verification. Ready items (#159) are dispatched for the Ready flip daemon.
 // Discussion items are fetched so their observed status can be recorded;
 // they also participate in the comment-polling scope so clarification mentions
-// are dispatched. Items whose content has no repo/number coordinates (DraftIssue
-// or unexpected schema rows) are dropped defensively.
+// are dispatched. Commands items (#354) participate in comment polling only —
+// mentions are processed but the implementation flow (BacklogRocket /
+// FirstThing / Tasks / Ready flip) intentionally skips them so permanent
+// command-board issues stay quiet outside of explicit mentions. Items whose
+// content has no repo/number coordinates (DraftIssue or unexpected schema rows)
+// are dropped defensively.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	filter := nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
 		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
-		p.cfg.StatusReadyID,
+		p.cfg.StatusReadyID, p.cfg.StatusCommandBoardID,
 	)
 	sysevEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
 	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, filter...)
@@ -875,7 +879,7 @@ func (p *Poller) allConfiguredStatusIDs() []string {
 	return nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
 		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
-		p.cfg.StatusReadyID,
+		p.cfg.StatusReadyID, p.cfg.StatusCommandBoardID,
 	)
 }
 
