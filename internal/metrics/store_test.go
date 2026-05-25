@@ -637,6 +637,60 @@ func TestStore_ListBotEvents_FiltersByThreadKey(t *testing.T) {
 	}
 }
 
+// TestStore_HasBotEventOfType verifies that HasBotEventOfType returns true only
+// when a row exists with the exact event type for the given thread (#359).
+func TestStore_HasBotEventOfType(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	for _, ev := range []BotEventInsert{
+		{ThreadKey: "o/r#1", Event: "bot.backlog_rocket.marker_added"},
+		{ThreadKey: "o/r#1", Event: "bot.backlog_rocket.flip"},
+		{ThreadKey: "o/r#2", Event: "bot.backlog_rocket.marker_added"},
+	} {
+		if err := s.InsertBotEvent(ctx, ev); err != nil {
+			t.Fatalf("InsertBotEvent: %v", err)
+		}
+	}
+
+	t.Run("match thread and event", func(t *testing.T) {
+		ok, err := s.HasBotEventOfType(ctx, "o/r#1", "bot.backlog_rocket.flip")
+		if err != nil {
+			t.Fatalf("HasBotEventOfType: %v", err)
+		}
+		if !ok {
+			t.Error("got false, want true for existing event type")
+		}
+	})
+	t.Run("event type missing for thread", func(t *testing.T) {
+		ok, err := s.HasBotEventOfType(ctx, "o/r#2", "bot.backlog_rocket.flip")
+		if err != nil {
+			t.Fatalf("HasBotEventOfType: %v", err)
+		}
+		if ok {
+			t.Error("got true, want false: flip not recorded for o/r#2")
+		}
+	})
+	t.Run("thread not found", func(t *testing.T) {
+		ok, err := s.HasBotEventOfType(ctx, "o/r#99", "bot.backlog_rocket.flip")
+		if err != nil {
+			t.Fatalf("HasBotEventOfType: %v", err)
+		}
+		if ok {
+			t.Error("got true, want false for unknown thread")
+		}
+	})
+	t.Run("empty threadKey returns false", func(t *testing.T) {
+		ok, err := s.HasBotEventOfType(ctx, "", "bot.backlog_rocket.flip")
+		if err != nil {
+			t.Fatalf("HasBotEventOfType: %v", err)
+		}
+		if ok {
+			t.Error("got true, want false for empty threadKey")
+		}
+	})
+}
+
 // TestStore_GetThreadSummary_NotFound returns ok=false (not an error)
 // when the row does not exist so the API layer can map it to 404.
 func TestStore_GetThreadSummary_NotFound(t *testing.T) {
