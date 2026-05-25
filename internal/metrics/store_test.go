@@ -1163,7 +1163,7 @@ func TestStore_ConcurrentWrites_NoBusyError(t *testing.T) {
 			txReady <- txErr
 			return
 		}
-		txReady <- nil        // signal: write lock is now held
+		txReady <- nil // signal: write lock is now held
 		time.Sleep(100 * time.Millisecond)
 		_ = tx.Rollback()
 	}()
