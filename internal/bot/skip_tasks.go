@@ -249,12 +249,30 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		return nil
 	}
 
-	// Idempotent guard: if marker already present, do not re-flip (spec:
-	// "body に skip marker 既存なら Phase 1 を skip").
+	// #359: Idempotent guard — if the skip-tasks marker is already in the body,
+	// check whether the Backlog→Ready flip was also recorded in DB.
+	//
+	// Three cases:
+	//   (a) marker + flip event → fully done, return nil.
+	//   (b) marker but no flip event → prior tick patched the body but FlipStatus
+	//       failed before events.Record ran; retry the flip without re-patching.
+	//   (c) no marker → first dispatch; fall through to full path below.
 	if HasSkipTasksMarker(body) {
-		slog.DebugContext(ctx, "backlog rocket: skip-tasks marker already present, skipping",
+		hasFlip, err := r.events.HasEventOfType(ctx, item.Thread, "bot.backlog_rocket.flip")
+		if err != nil {
+			slog.WarnContext(ctx, "backlog rocket: flip event check failed — skipping to avoid re-patch",
+				"item", item.ProjectItemID, "error", err)
+			return nil
+		}
+		if hasFlip {
+			slog.DebugContext(ctx, "backlog rocket: marker and flip already recorded, skipping",
+				"item", item.ProjectItemID, "thread", item.Thread.String())
+			return nil
+		}
+		// Case (b): marker present but flip not yet recorded — retry flip only.
+		slog.InfoContext(ctx, "backlog rocket: marker present but flip not recorded — retrying flip",
 			"item", item.ProjectItemID, "thread", item.Thread.String())
-		return nil
+		return r.doFlipAndRecord(ctx, item, false)
 	}
 
 	// #257: post ack comment immediately after 🚀 is confirmed so the user
@@ -273,6 +291,18 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		return fmt.Errorf("backlog rocket: patch body: %w", err)
 	}
 
+	// #359: Record marker_added event immediately after body PATCH so the
+	// Marker Eraser (which checks HasAnyEvent) does not remove this bot-added
+	// marker on subsequent ticks even when the FlipStatus call below fails.
+	r.events.Record(ctx, item.Thread, "bot.backlog_rocket.marker_added", WithEventActor("bot"))
+
+	return r.doFlipAndRecord(ctx, item, emptyBody)
+}
+
+// doFlipAndRecord flips the project item status to Ready and records the
+// bot.backlog_rocket.flip event. emptyBody controls the empty-body warning post.
+// When updater is nil the flip is skipped with a warning (no error).
+func (r *BacklogRocketRunner) doFlipAndRecord(ctx context.Context, item Item, emptyBody bool) error {
 	if r.updater == nil {
 		slog.WarnContext(ctx, "backlog rocket: no project updater wired — marker added but status not flipped",
 			"item", item.ProjectItemID, "thread", item.Thread.String())

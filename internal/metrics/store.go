@@ -629,6 +629,23 @@ func (s *Store) HasBotEventForThread(ctx context.Context, threadKey string) (boo
 	return n > 0, nil
 }
 
+// HasBotEventOfType reports whether at least one bot_events row with the given
+// event type exists for threadKey. Used by BacklogRocketRunner (#359) to
+// distinguish "marker added but flip not done" from "fully dispatched".
+func (s *Store) HasBotEventOfType(ctx context.Context, threadKey, eventType string) (bool, error) {
+	if threadKey == "" || eventType == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM bot_events WHERE thread_key = ? AND event = ? LIMIT 1`,
+		threadKey, eventType).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("query bot_events for thread/event: %w", err)
+	}
+	return n > 0, nil
+}
+
 // ListBotEvents returns the latest events for the given thread_key,
 // ordered by at DESC then id DESC (stable for events that share a
 // millisecond timestamp). limit <= 0 means "no cap". Callers that need

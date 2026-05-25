@@ -402,6 +402,76 @@ func TestTick_FetchItemsSuccessUpsertsAndMarksRemoved(t *testing.T) {
 	assert.Equal(t, "PVTI_second", got[0].ProjectItemID)
 }
 
+// TestProcessBacklogRocketItems_SkipsWhenFlipEventInDB verifies the #359 fix:
+// when a bot.backlog_rocket.flip event exists in bot_events for a Backlog item,
+// processBacklogRocketItems must NOT launch a goroutine for it on the next tick.
+// This simulates the "daemon restart" scenario: the in-flight map is empty, but
+// the DB records confirm the item was already fully dispatched.
+func TestProcessBacklogRocketItems_SkipsWhenFlipEventInDB(t *testing.T) {
+	backlogItem := projects.Item{
+		ID:             "PVTI_359_test",
+		URL:            "https://github.com/owner/repo/issues/42",
+		NameWithOwner:  "owner/repo",
+		Number:         42,
+		StatusOptionID: config.StatusBacklog,
+	}
+	client := &fakeProjectClient{all: []projects.Item{backlogItem}}
+	projectItemsStore := newInMemoryProjectItemStore()
+	dispatcher := &recordingBacklogRocketDispatcher{}
+
+	// Build an in-memory event store and pre-record the flip event.
+	ms, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ms.Close() })
+	eventRec := NewEventRecorder(ms)
+	ctx := context.Background()
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	eventRec.Record(ctx, thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
+
+	p := NewPoller(client, botTestConfig()).
+		WithProjectItemStore(projectItemsStore).
+		WithBacklogRocketDispatcher(dispatcher).
+		WithBacklogRocketEvents(eventRec)
+
+	// First tick: DB flip event exists — dispatcher must NOT be called.
+	require.NoError(t, p.tick(ctx))
+	// Give any goroutine time to run (none should be launched).
+	time.Sleep(50 * time.Millisecond)
+	assert.Empty(t, dispatcher.calls(),
+		"dispatcher must not be called when flip event already exists in DB")
+}
+
+// TestProcessBacklogRocketItems_DispatchesWhenNoFlipEvent verifies that without
+// a flip event in the DB the poller still dispatches normally (#359 regression guard).
+func TestProcessBacklogRocketItems_DispatchesWhenNoFlipEvent(t *testing.T) {
+	backlogItem := projects.Item{
+		ID:             "PVTI_359_no_flip",
+		URL:            "https://github.com/owner/repo/issues/43",
+		NameWithOwner:  "owner/repo",
+		Number:         43,
+		StatusOptionID: config.StatusBacklog,
+	}
+	client := &fakeProjectClient{all: []projects.Item{backlogItem}}
+	projectItemsStore := newInMemoryProjectItemStore()
+	dispatcher := &recordingBacklogRocketDispatcher{}
+
+	ms, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ms.Close() })
+	eventRec := NewEventRecorder(ms)
+
+	p := NewPoller(client, botTestConfig()).
+		WithProjectItemStore(projectItemsStore).
+		WithBacklogRocketDispatcher(dispatcher).
+		WithBacklogRocketEvents(eventRec)
+
+	// No flip event in DB — dispatcher must still be called.
+	require.NoError(t, p.tick(context.Background()))
+	require.Eventually(t, func() bool { return len(dispatcher.calls()) == 1 },
+		eventuallyDelay, eventuallyTick,
+		"dispatcher must be called when no flip event exists in DB")
+}
+
 // eventuallyDelay / eventuallyTick are the time bounds passed to require.Eventually
 // for #316 tests. The dispatchers are synchronous in our fakes but Backlog rocket
 // dispatch spawns a goroutine; Eventually shields the assertion from that lag.
