@@ -836,8 +836,10 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		fieldID:   cfg.StatusFieldID,
 	}
 
+	sessionMgr := bot.NewSessionManager(threads)
 	deps := bot.DispatcherDeps{
-		Sessions:           bot.NewSessionResolver(bot.NewSessionManager(threads), threads),
+		Sessions:           bot.NewSessionResolver(sessionMgr, threads),
+		SessionClearer:     sessionMgr,
 		Worktrees:          worktreeResolver,
 		Runner:             newBotRunner(cfg, home, tokenSource),
 		Poster:             poster,

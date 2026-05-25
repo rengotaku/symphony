@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"symphony/internal/runner/pool"
 	"symphony/internal/worktree"
 )
 
@@ -186,6 +187,88 @@ func (d *Dispatcher) postCoderesetFailure(ctx context.Context, ev MentionEvent, 
 		slog.WarnContext(ctx, "bot codereset: failure notice post failed",
 			"thread", ev.Thread.String(), "error", err)
 	}
+}
+
+// handleClear resets the thread's Claude session (#326) so the next mention
+// starts a blank conversation rather than resuming the old one. When a pool
+// process is running for this thread it is also destroyed so the pool
+// cold-starts on the next turn — otherwise the long-running process would
+// continue the old conversation regardless of the DB reset.
+//
+// Host-side only: no sandbox, no claude invocation, no guard/cost-cap
+// accounting (same policy as /codereset).
+func (d *Dispatcher) handleClear(ctx context.Context, ev MentionEvent) error {
+	if d.poster == nil {
+		return errors.New("dispatcher: missing poster for clear")
+	}
+
+	if d.sessionClearer != nil {
+		if err := d.sessionClearer.ClearSession(ctx, ev.Thread); err != nil {
+			slog.WarnContext(ctx, "bot clear: session clear failed",
+				"thread", ev.Thread.String(), "error", err)
+			body := formatClearFailure(ev.AuthorLogin, err)
+			if postErr := d.poster.Post(ctx, ev.ResolvedSource(), body); postErr != nil {
+				slog.WarnContext(ctx, "bot clear: failure notice post failed",
+					"thread", ev.Thread.String(), "error", postErr)
+			}
+			return fmt.Errorf("clear session %s: %w", ev.Thread.String(), err)
+		}
+	}
+
+	// Best-effort pool teardown: destroy both phases so the long-running
+	// process picks up the new session on its next turn rather than carrying
+	// the stale conversation history.
+	if d.pool != nil {
+		owner, repo, ok := splitNameWithOwner(ev.Thread.NameWithOwner)
+		if ok {
+			for _, phase := range []pool.Phase{pool.PhaseQA, pool.PhaseReview} {
+				d.pool.Destroy(ctx, pool.Key{
+					Owner:       owner,
+					Repo:        repo,
+					IssueNumber: ev.Thread.Number,
+					Phase:       phase,
+				}, "clear")
+			}
+		}
+	}
+
+	body := formatClearSuccess(ev.AuthorLogin)
+	if err := d.poster.Post(ctx, ev.ResolvedSource(), body); err != nil {
+		slog.WarnContext(ctx, "bot clear: success notice post failed",
+			"thread", ev.Thread.String(), "error", err)
+		return fmt.Errorf("clear success post %s: %w", ev.Thread.String(), err)
+	}
+	slog.InfoContext(ctx, "bot clear: completed",
+		"thread", ev.Thread.String(),
+		"comment_id", ev.CommentID,
+		"author", ev.AuthorLogin,
+	)
+	return nil
+}
+
+// formatClearSuccess builds the success comment for /clear.
+func formatClearSuccess(author string) string {
+	var b strings.Builder
+	if author != "" {
+		b.WriteString("@")
+		b.WriteString(author)
+		b.WriteString(" ")
+	}
+	b.WriteString("`/clear` 完了: セッション履歴をリセットしました。次のメッセージから新しい会話が始まります。")
+	return b.String()
+}
+
+// formatClearFailure builds the failure comment for /clear.
+func formatClearFailure(author string, cause error) string {
+	var b strings.Builder
+	if author != "" {
+		b.WriteString("@")
+		b.WriteString(author)
+		b.WriteString(" ")
+	}
+	b.WriteString("`/clear` 失敗: ")
+	b.WriteString(cause.Error())
+	return b.String()
 }
 
 // formatCoderesetFailure renders the user-facing failure comment. The git

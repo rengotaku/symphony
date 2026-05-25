@@ -15,6 +15,13 @@ type SessionStore interface {
 	UpsertSession(ctx context.Context, st ThreadState) error
 }
 
+// SessionClearer resets the per-thread Claude session so the next mention
+// starts a fresh conversation rather than resuming the old one. This is
+// the backend for the `/clear` slash command (#326).
+type SessionClearer interface {
+	ClearSession(ctx context.Context, key ThreadKey) error
+}
+
 // SessionManager assigns a stable Claude session UUID to each thread so the
 // `claude -p --session-id <uuid>` / `--resume <uuid>` dispatch can continue
 // the same conversation across mention events.
@@ -35,6 +42,23 @@ type SessionManager struct {
 // store typically points at the same SQLite handle the comment poller uses.
 func NewSessionManager(store SessionStore) *SessionManager {
 	return &SessionManager{store: store, newID: uuid.NewString}
+}
+
+// ClearSession resets the session by setting session_id to "" in the store.
+// The next GetOrCreate call sees the empty ID and mints a fresh UUID, causing
+// the dispatcher to pass --session-id (not --resume) to claude — effectively
+// starting a blank conversation for the thread.
+func (m *SessionManager) ClearSession(ctx context.Context, key ThreadKey) error {
+	st, _, err := m.store.Get(ctx, key)
+	if err != nil {
+		return fmt.Errorf("session get: %w", err)
+	}
+	st.ThreadKey = key
+	st.SessionID = ""
+	if err := m.store.UpsertSession(ctx, st); err != nil {
+		return fmt.Errorf("session clear: %w", err)
+	}
+	return nil
 }
 
 // GetOrCreate returns the persisted session_id for a thread, generating and
