@@ -431,13 +431,29 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir metrics db dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", path)
+	// Use a file: URI for on-disk DBs so that WAL, busy_timeout, and
+	// synchronous=NORMAL are encoded in the DSN and applied to every new
+	// connection the pool creates — not just the first one. Without this,
+	// goroutines that get a fresh connection from the pool have busy_timeout=0
+	// and return SQLITE_BUSY immediately when another goroutine holds a write
+	// lock (issue #360).
+	// :memory: keeps its plain name for per-connection isolation in tests.
+	dsn := path
+	if path != ":memory:" {
+		dsn = fmt.Sprintf(
+			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)",
+			path,
+		)
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("enable WAL: %w", err)
+	if path == ":memory:" {
+		if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("enable WAL: %w", err)
+		}
 	}
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -609,6 +625,23 @@ func (s *Store) HasBotEventForThread(ctx context.Context, threadKey string) (boo
 		`SELECT COUNT(1) FROM bot_events WHERE thread_key = ? LIMIT 1`, threadKey).Scan(&n)
 	if err != nil {
 		return false, fmt.Errorf("query bot_events for thread: %w", err)
+	}
+	return n > 0, nil
+}
+
+// HasBotEventOfType reports whether at least one bot_events row with the given
+// event type exists for threadKey. Used by BacklogRocketRunner (#359) to
+// distinguish "marker added but flip not done" from "fully dispatched".
+func (s *Store) HasBotEventOfType(ctx context.Context, threadKey, eventType string) (bool, error) {
+	if threadKey == "" || eventType == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM bot_events WHERE thread_key = ? AND event = ? LIMIT 1`,
+		threadKey, eventType).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("query bot_events for thread/event: %w", err)
 	}
 	return n > 0, nil
 }

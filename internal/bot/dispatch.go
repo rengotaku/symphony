@@ -882,17 +882,17 @@ func (d *Dispatcher) dispatchViaPool(
 		if d.tokenSource != nil {
 			tok, mintErr := d.tokenSource.InstallationTokenWithMinTTL(fbCtx, botWorktreeTokenMinTTL)
 			if mintErr != nil {
-				return pool.Result{Err: mintErr}, fmt.Errorf("installation token mint: %w", mintErr)
+				return pool.Result{Err: mintErr, ErrorStage: pool.ErrorStageTokenMint}, fmt.Errorf("installation token mint: %w", mintErr)
 			}
 			installToken = tok
 		}
 		worktreePath, err := d.worktrees.Resolve(fbCtx, ev.Thread, ev.ItemStatusOptionID, installToken)
 		if err != nil {
-			return pool.Result{Err: err}, fmt.Errorf("worktree resolve: %w", err)
+			return pool.Result{Err: err, ErrorStage: pool.ErrorStageWorktreeResolve}, fmt.Errorf("worktree resolve: %w", err)
 		}
 		sessionID, isResume, err := d.sessions.Acquire(fbCtx, ev.Thread, worktreePath)
 		if err != nil {
-			return pool.Result{Err: err}, fmt.Errorf("session acquire: %w", err)
+			return pool.Result{Err: err, ErrorStage: pool.ErrorStageSessionAcquire}, fmt.Errorf("session acquire: %w", err)
 		}
 		out, runErr := d.runner.Run(fbCtx, BotRunInput{
 			Thread:         ev.Thread,
@@ -905,7 +905,7 @@ func (d *Dispatcher) dispatchViaPool(
 			ResumeFallback: true,
 		})
 		if runErr != nil {
-			return pool.Result{Err: runErr}, runErr
+			return pool.Result{Err: runErr, ErrorStage: pool.ErrorStageRunner}, runErr
 		}
 		return pool.Result{AssistantText: out.Reply}, nil
 	}
@@ -925,8 +925,12 @@ func (d *Dispatcher) dispatchViaPool(
 			d.postFallback(ctx, ev, "pool breaker open", dispErr)
 			return fmt.Errorf("pool breaker open %s: %w", ev.Thread.String(), dispErr)
 		}
-		d.postFallback(ctx, ev, "pool dispatch", dispErr)
-		return fmt.Errorf("pool dispatch %s (source=%s): %w", ev.Thread.String(), src, dispErr)
+		stage := "pool dispatch"
+		if res.ErrorStage != "" {
+			stage = res.ErrorStage
+		}
+		d.postFallback(ctx, ev, stage, dispErr)
+		return fmt.Errorf("pool dispatch %s (source=%s, stage=%s): %w", ev.Thread.String(), src, stage, dispErr)
 	}
 
 	if res.AssistantText == "" {

@@ -23,6 +23,16 @@ type Turn struct {
 	ResultCh chan Result
 }
 
+// ErrorStage constants identify which phase of the fallback pipeline failed.
+// They are set on Result.ErrorStage by the FallbackFunc and used by callers
+// to distinguish failure origins without parsing error messages. See #363.
+const (
+	ErrorStageTokenMint       = "token_mint"
+	ErrorStageWorktreeResolve = "worktree_resolve"
+	ErrorStageSessionAcquire  = "session_acquire"
+	ErrorStageRunner          = "runner"
+)
+
 // Result is the outcome of a single turn. Either Err is non-nil (the turn
 // failed: spawn error, stdin write error, timeout, pool destroyed mid-turn)
 // or the response fields are populated.
@@ -50,6 +60,12 @@ type Result struct {
 	// dispatcher uses this to route to the fallback path rather than posting
 	// the raw authentication error text to GitHub. See #280.
 	IsAuth401 bool
+
+	// ErrorStage, when non-empty, identifies which phase of the fallback
+	// pipeline produced Err. Set by FallbackFunc implementations so callers
+	// can distinguish e.g. "worktree_resolve" from "runner" failures without
+	// inspecting error messages. Empty on pool-path results. See #363.
+	ErrorStage string
 }
 
 // Process is the long-running bwrap+claude handle owned by a Pool. The

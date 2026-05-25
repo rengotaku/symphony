@@ -503,6 +503,63 @@ func TestDispatch_Auth401DoesNotPostRawText(t *testing.T) {
 	}
 }
 
+// TestDispatch_FallbackErrorStagePreserved verifies that the ErrorStage set
+// by the FallbackFunc is propagated intact through runFallback so callers
+// can distinguish which pipeline step failed without parsing error messages.
+// See #363.
+func TestDispatch_FallbackErrorStagePreserved(t *testing.T) {
+	m, sp := newTestManager(t)
+	key := qaKey(20)
+
+	if err := m.GetOrWarm(context.Background(), key); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	sp.current().alive.Store(false)
+
+	fallback := func(_ context.Context, _ Key, _ string) (Result, error) {
+		return Result{
+			Err:        errors.New("worktree broken"),
+			ErrorStage: ErrorStageWorktreeResolve,
+		}, errors.New("worktree resolve: broken")
+	}
+
+	res, src, err := m.DispatchWithFallback(context.Background(), key, "p", fallback, DispatchHooks{})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if src != DispatchSourceFallback {
+		t.Errorf("source = %v, want fallback", src)
+	}
+	if res.ErrorStage != ErrorStageWorktreeResolve {
+		t.Errorf("ErrorStage = %q, want %q", res.ErrorStage, ErrorStageWorktreeResolve)
+	}
+}
+
+// TestDispatch_FallbackErrorStageEmptyOnSuccess verifies that a successful
+// fallback result carries an empty ErrorStage (zero value, not polluted by
+// a previous error path).
+func TestDispatch_FallbackErrorStageEmptyOnSuccess(t *testing.T) {
+	m, sp := newTestManager(t)
+	key := qaKey(21)
+
+	if err := m.GetOrWarm(context.Background(), key); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	sp.current().alive.Store(false)
+
+	fallback := func(_ context.Context, _ Key, _ string) (Result, error) {
+		return Result{AssistantText: "ok"}, nil
+	}
+
+	res, _, err := m.DispatchWithFallback(context.Background(), key, "p", fallback, DispatchHooks{})
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if res.ErrorStage != "" {
+		t.Errorf("ErrorStage = %q on success, want empty", res.ErrorStage)
+	}
+}
+
 // waitFor polls fn every 5ms up to d, returning true if fn ever returns
 // true. Used to absorb async-warm scheduling jitter without sleeping
 // blindly.

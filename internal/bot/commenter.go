@@ -355,7 +355,7 @@ func (c *IssueResponseClient) postReaction(ctx context.Context, endpoint string,
 // a straightforward manual recovery path.
 func FormatFallback(stage string) string {
 	base := "⚠️ 応答生成に失敗しました (stage: " + stage + ")。再度メンションするか、しばらく待ってからお試しください。"
-	if stage == "worktree resolve" {
+	if stage == "worktree resolve" || stage == "worktree_resolve" {
 		base += "\nworktree が見つからない場合は手動で `git worktree add` してください。"
 	}
 	return base

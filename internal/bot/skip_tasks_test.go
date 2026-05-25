@@ -319,6 +319,139 @@ func newInMemoryEvents(t *testing.T) *EventRecorder {
 	return NewEventRecorder(ms)
 }
 
+// TestBacklogRocketRunner_Dispatch_MarkerPresentNoFlipEvent_RetriesFlip verifies
+// the #359 fix: when the skip-tasks marker is already in the body (body PATCH
+// from a prior tick) but no bot.backlog_rocket.flip event was recorded (prior
+// FlipStatus call failed), the runner retries the flip without re-patching the
+// body. The Marker Eraser must NOT fire because marker_added was recorded.
+func TestBacklogRocketRunner_Dispatch_MarkerPresentNoFlipEvent_RetriesFlip(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "rocket", User: &commentUser{Login: "alice"}},
+	}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+	// Simulate: marker_added recorded (body was patched) but flip not recorded
+	// (FlipStatus failed in the prior tick).
+	events.Record(ctx, rocketTestItem().Thread, "bot.backlog_rocket.marker_added", WithEventActor("bot"))
+
+	err := r.Dispatch(ctx, rocketTestItem())
+	require.NoError(t, err)
+
+	assert.Equal(t, 0, env.patchCalls, "body must NOT be re-PATCHed when marker already present")
+	require.Len(t, updater.flips, 1, "flip must be retried when marker present but no flip event")
+	assert.Equal(t, "item-1", updater.flips[0].itemID)
+	assert.Equal(t, "ready-id", updater.flips[0].optionID)
+	assert.Empty(t, poster.posts, "no ack comment on flip retry (marker already in body)")
+
+	// After retry succeeds, the flip event must be recorded.
+	evts, evErr := events.store.ListBotEvents(ctx, rocketTestItem().Thread.String(), 10)
+	require.NoError(t, evErr)
+	var eventTypes []string
+	for _, e := range evts {
+		eventTypes = append(eventTypes, e.Event)
+	}
+	assert.Contains(t, eventTypes, "bot.backlog_rocket.flip", "flip event must be recorded after successful retry")
+}
+
+// TestBacklogRocketRunner_Dispatch_MarkerAndFlipPresent_FullySkips verifies that
+// when both the skip-tasks marker and the flip event are present, Dispatch is a
+// complete no-op (no body PATCH, no FlipStatus call, no comments) — satisfying
+// the "2nd tick skip" requirement of #359.
+func TestBacklogRocketRunner_Dispatch_MarkerAndFlipPresent_FullySkips(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "rocket", User: &commentUser{Login: "alice"}},
+	}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+	// Simulate: tick 1 succeeded — both events are recorded.
+	events.Record(ctx, rocketTestItem().Thread, "bot.backlog_rocket.marker_added", WithEventActor("bot"))
+	events.Record(ctx, rocketTestItem().Thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
+
+	// Tick 2: dispatch must be a complete no-op.
+	err := r.Dispatch(ctx, rocketTestItem())
+	require.NoError(t, err)
+
+	assert.Equal(t, 0, env.patchCalls, "no PATCH on 2nd tick when already fully dispatched")
+	assert.Empty(t, updater.flips, "no flip on 2nd tick when already fully dispatched")
+	assert.Empty(t, poster.posts, "no comment on 2nd tick when already fully dispatched")
+}
+
+// TestBacklogRocketRunner_Dispatch_MarkerAddedEventPreventsMarkerEraser verifies
+// the core #359 fix: when bot.backlog_rocket.marker_added is recorded (body
+// was PATCHed in a prior tick but flip failed), the Marker Eraser must NOT
+// remove the bot-added marker. This is the primary guard against the infinite
+// loop: without this fix the eraser would erase → re-patch → flip fail → repeat.
+func TestBacklogRocketRunner_Dispatch_MarkerAddedEventPreventsMarkerEraser(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	// No rocket reaction on first sub-test so the flip path is not triggered.
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "heart", User: &commentUser{Login: "alice"}},
+	}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+	// Only marker_added is recorded — flip was never done.
+	events.Record(ctx, rocketTestItem().Thread, "bot.backlog_rocket.marker_added", WithEventActor("bot"))
+
+	err := r.Dispatch(ctx, rocketTestItem())
+	require.NoError(t, err)
+
+	// The Marker Eraser must NOT fire: HasAnyEvent = true (marker_added recorded).
+	assert.Equal(t, 0, env.patchCalls, "Marker Eraser must NOT remove the bot-added marker")
+	assert.Empty(t, poster.posts, "Marker Eraser must NOT post notification when events exist")
+	assert.Empty(t, updater.flips, "no flip: no rocket reaction in this sub-test")
+}
+
+// TestBacklogRocketRunner_Dispatch_FlipFailRecordsMarkerAddedEvent verifies that
+// when the full dispatch path runs (no marker in body), the marker_added event
+// IS recorded after PatchIssueBody so the Marker Eraser is blocked on the next
+// tick — even when the subsequent FlipStatus call fails (#359).
+func TestBacklogRocketRunner_Dispatch_FlipFailRecordsMarkerAddedEvent(t *testing.T) {
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "rocket", User: &commentUser{Login: "alice"}},
+	}, "# Spec\n\nDo the thing.")
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{err: errors.New("flip failed")}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+
+	err := r.Dispatch(ctx, rocketTestItem())
+	require.Error(t, err, "Dispatch must return error when FlipStatus fails")
+
+	// Body was PATCHed.
+	require.Equal(t, 1, env.patchCalls, "body must be PATCHed before flip is attempted")
+	// marker_added must be recorded so the Marker Eraser is blocked on the next tick.
+	evts, evErr := events.store.ListBotEvents(ctx, rocketTestItem().Thread.String(), 10)
+	require.NoError(t, evErr)
+	var eventTypes []string
+	for _, e := range evts {
+		eventTypes = append(eventTypes, e.Event)
+	}
+	assert.Contains(t, eventTypes, "bot.backlog_rocket.marker_added",
+		"marker_added event must be recorded even when FlipStatus fails")
+	assert.NotContains(t, eventTypes, "bot.backlog_rocket.flip",
+		"flip event must NOT be recorded when FlipStatus fails")
+}
+
 // TestRemoveSkipTasksMarker covers the pure string manipulation helper (#334).
 func TestRemoveSkipTasksMarker(t *testing.T) {
 	t.Run("removes marker when present", func(t *testing.T) {

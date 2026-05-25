@@ -89,6 +89,16 @@ func (r *EventRecorder) HasAnyEvent(ctx context.Context, key ThreadKey) (bool, e
 	return r.store.HasBotEventForThread(ctx, key.String())
 }
 
+// HasEventOfType reports whether at least one bot_events row with the given
+// event type exists for the thread. A nil recorder returns false, nil so
+// callers can safely treat the absence of persistence as "event not found".
+func (r *EventRecorder) HasEventOfType(ctx context.Context, key ThreadKey, eventType string) (bool, error) {
+	if r == nil || r.store == nil {
+		return false, nil
+	}
+	return r.store.HasBotEventOfType(ctx, key.String(), eventType)
+}
+
 // RecordStatusTransition is the adapter that satisfies symphony.EventLogger
 // from the symphony pipeline (Ready → In progress → In review / Failed,
 // plus Failed → Ready on retry re-queue). The body is formatted with the

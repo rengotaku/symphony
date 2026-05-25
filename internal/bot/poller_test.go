@@ -972,7 +972,7 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 		nil, nil, nil,
 		nil, nil,
 		nil, nil, nil,
-		rec,
+		nil, rec,
 	)
 	assert.False(t, started, "BotEnabled=false → not started")
 }
