@@ -209,6 +209,20 @@ type Config struct {
 	// top-level `workspace.dir` key in `~/.config/symphony/config.toml`.
 	// Empty means "fall back to $HOME/Workspace at runtime".
 	WorkspaceDir string `env:"SYMPHONY_WORKSPACE_DIR"`
+	// PersistLogGzipAfterDays is the age (in days, by file-name date) at
+	// which a persistlog jsonl file (#373 / parent #366) is gzip-compressed
+	// by the housekeeping goroutine. Files newer than this stay uncompressed
+	// so `tail -f` / `jq` work without `zcat`. Default 7 — current day plus
+	// the previous week stay hot; older files are gzip'd on the next
+	// housekeeping tick. Must be < PersistLogRetentionDays.
+	PersistLogGzipAfterDays int `env:"SYMPHONY_LOG_GZIP_AFTER_DAYS,default=7"`
+	// PersistLogRetentionDays is the age (in days, by file-name date) at
+	// which a persistlog file is deleted by housekeeping (#373 / parent
+	// #366). Default 90 — three months of structured event history is
+	// enough for incident retros without unbounded disk growth. Set to 0
+	// to disable deletion entirely (files are still gzip'd after
+	// PersistLogGzipAfterDays).
+	PersistLogRetentionDays int `env:"SYMPHONY_LOG_RETENTION_DAYS,default=90"`
 	// MetricsAddr is the bind address (host:port) for the daemon-local
 	// Prometheus scrape endpoint (#223). The daemon owns this listener
 	// because the pool's MetricsRecorder registers against the
