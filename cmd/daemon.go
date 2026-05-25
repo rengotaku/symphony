@@ -575,6 +575,26 @@ func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber 
 	}
 	top := tree.TopLevel
 
+	// Incremental state update: always update _state: header and Sub-issues table
+	// regardless of Claude session availability. Best-effort — errors are logged only.
+	if top.Number != issueNumber {
+		if err := contextdoc.MarkSubIssueClosed(h.home, top.Owner, top.Repo, top.Number, issueNumber); err != nil {
+			slog.Warn("issue close: mark sub-issue closed in context docs failed",
+				"event", "daemon.issue_close.mark_sub_closed_failed",
+				"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+				"err", err,
+			)
+		}
+	} else {
+		if err := contextdoc.MarkTopLevelClosed(h.home, top.Owner, top.Repo, top.Number); err != nil {
+			slog.Warn("issue close: mark top-level closed in context docs failed",
+				"event", "daemon.issue_close.mark_top_closed_failed",
+				"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+				"err", err,
+			)
+		}
+	}
+
 	if sessionID != "" {
 		summary, serr := contextdoc.SummarizeWithClaude(ctx, sessionID)
 		if serr != nil {
