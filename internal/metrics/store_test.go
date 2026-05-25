@@ -71,6 +71,66 @@ func openMemoryStore(t *testing.T) *Store {
 	return s
 }
 
+// TestStore_Open_AppliesWriterPragmas verifies that the writer-side knobs from
+// #372 are actually in effect on a freshly opened on-disk DB:
+//
+//   - busy_timeout = 10s (was 5s before #372)
+//   - journal_size_limit = walJournalSizeLimitBytes
+//   - SetMaxOpenConns(1) so writes physically serialize through one connection
+//
+// Read-only consumers go through OpenReadOnly() with their own *sql.DB so this
+// has no effect on dashboard reads.
+func TestStore_Open_AppliesWriterPragmas(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	var busyTimeout int
+	if err := s.DB().QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("read busy_timeout: %v", err)
+	}
+	if busyTimeout != 10000 {
+		t.Errorf("busy_timeout = %d, want 10000 (10s)", busyTimeout)
+	}
+
+	var journalSizeLimit int64
+	if err := s.DB().QueryRow("PRAGMA journal_size_limit").Scan(&journalSizeLimit); err != nil {
+		t.Fatalf("read journal_size_limit: %v", err)
+	}
+	if journalSizeLimit != walJournalSizeLimitBytes {
+		t.Errorf("journal_size_limit = %d, want %d", journalSizeLimit, walJournalSizeLimitBytes)
+	}
+
+	if got := s.DB().Stats().MaxOpenConnections; got != 1 {
+		t.Errorf("MaxOpenConnections = %d, want 1 (#372 writer serialization)", got)
+	}
+}
+
+// TestStore_Close_StopsCheckpointGoroutine verifies that Close() shuts down
+// the housekeeping goroutine started by Open() without deadlocking. A leaked
+// goroutine would keep the *sql.DB referenced and surface as a CI flake under
+// `go test -race` over time.
+func TestStore_Close_StopsCheckpointGoroutine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return within 5s; checkpoint goroutine likely leaked")
+	}
+}
+
 func sampleRow(itemID, repo, kind, status string, exitCode int, inputTokens, outputTokens int64) Row {
 	return Row{
 		ItemID:       itemID,
