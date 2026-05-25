@@ -1,4 +1,4 @@
-.PHONY: install build build-frontend run genqlient lint lint-frontend format-check test test-frontend test-cov test-cov-check check ci clean help install-sandbox sandbox-check
+.PHONY: install build build-frontend run genqlient lint lint-frontend format-check test test-frontend test-cov test-cov-check check ci clean help install-sandbox sandbox-check bench-persistence
 
 SANDBOX_SRC := sandbox
 SANDBOX_DST := $(HOME)/.config/symphony/sandbox
@@ -99,6 +99,14 @@ sandbox-check:
 	done; \
 	if [ $$missing -ne 0 ]; then echo "run 'make install-sandbox' to fix"; exit 1; fi; \
 	echo "sandbox OK"
+
+## bench-persistence: Run parallel-write stress benchmarks on metrics store (#371)
+##   N=4/8/16/32 goroutines mix SetLastSeenStatus / InsertSysEvent / InsertBotEvent.
+##   Reports busy / p50_ms / p95_ms / p99_ms / writes-per-sec. CI excluded — heavy.
+##   Override window with BENCHTIME (default 5s), e.g. `BENCHTIME=10s make bench-persistence`.
+BENCHTIME ?= 5s
+bench-persistence:
+	go test -run=^$$ -bench=BenchmarkParallelWrites -benchtime=$(BENCHTIME) -benchmem ./internal/metrics/...
 
 ## clean: Remove build artifacts
 clean:
