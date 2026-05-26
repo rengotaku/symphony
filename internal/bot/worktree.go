@@ -323,7 +323,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 
 	var path string
 	switch status {
-	case config.StatusBacklog, config.StatusFirstThing, config.StatusDiscussion:
+	case config.StatusBacklog, config.StatusFirstThing, config.StatusDiscussion, config.StatusCommands:
 		// First thing and Discussion use the same create-on-demand path as
 		// Backlog: reuse an existing worktree when present, otherwise
 		// EnsureMain + AddWorktree. All three statuses share one worktree so
