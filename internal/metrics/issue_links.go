@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // IssuePR is one row of `bot_issue_prs` — a single PR attached to an
@@ -67,6 +68,45 @@ func (s *Store) ListIssuePRs(ctx context.Context, threadKey string) ([]IssuePR, 
 			return nil, fmt.Errorf("scan bot_issue_prs: %w", scanErr)
 		}
 		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ListLatestPRURLsByThreadKeys returns the most-recently-created (highest
+// pr_number) non-empty PR URL for each supplied thread_key. Thread keys
+// with no PR rows are absent from the result map. An empty input slice
+// returns an empty map without hitting the database.
+func (s *Store) ListLatestPRURLsByThreadKeys(ctx context.Context, threadKeys []string) (map[string]string, error) {
+	if len(threadKeys) == 0 {
+		return map[string]string{}, nil
+	}
+	placeholders := make([]string, len(threadKeys))
+	args := make([]interface{}, len(threadKeys))
+	for i, k := range threadKeys {
+		placeholders[i] = "?"
+		args[i] = k
+	}
+	q := fmt.Sprintf(`
+		SELECT thread_key, pr_url
+		FROM bot_issue_prs
+		WHERE thread_key IN (%s)
+		  AND pr_url != ''
+		ORDER BY pr_number DESC`,
+		strings.Join(placeholders, ","))
+	rows, err := s.stateDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query bot_issue_prs: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]string, len(threadKeys))
+	for rows.Next() {
+		var threadKey, prURL string
+		if scanErr := rows.Scan(&threadKey, &prURL); scanErr != nil {
+			return nil, fmt.Errorf("scan bot_issue_prs: %w", scanErr)
+		}
+		if _, seen := out[threadKey]; !seen {
+			out[threadKey] = prURL
+		}
 	}
 	return out, rows.Err()
 }

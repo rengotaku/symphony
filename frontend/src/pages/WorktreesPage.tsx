@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -35,6 +35,13 @@ function parseIssueNumber(branch: string): number | null {
   return n > 0 ? n : null;
 }
 
+// prNumberFromURL extracts the PR number from a GitHub pull URL.
+// Returns the raw URL when the pattern does not match.
+function prNumberFromURL(url: string): string {
+  const m = url.match(/\/pull\/(\d+)(?:[/?#]|$)/);
+  return m ? m[1] : url;
+}
+
 export function WorktreesPage() {
   const queryClient = useQueryClient();
   const query = useQuery<WorktreeRow[]>({
@@ -44,6 +51,7 @@ export function WorktreesPage() {
 
   const [toast, setToast] = useState<Toast | null>(null);
   const [pendingDelete, setPendingDelete] = useState<WorktreeRow | null>(null);
+  const [highlightedPath, setHighlightedPath] = useState<string | null>(null);
 
   function announce(t: Toast) {
     setToast(t);
@@ -94,6 +102,7 @@ export function WorktreesPage() {
           void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
         }}
         onError={(msg) => announce({ kind: "error", message: msg })}
+        onAdded={(path) => setHighlightedPath(path)}
       />
 
       <section className="space-y-2">
@@ -127,6 +136,8 @@ export function WorktreesPage() {
             removeMutation={removeMutation}
             pendingDelete={pendingDelete}
             onRequestRemove={setPendingDelete}
+            highlightedPath={highlightedPath}
+            onHighlightConsumed={() => setHighlightedPath(null)}
           />
         )}
       </section>
@@ -148,6 +159,8 @@ interface WorktreeTableProps {
   removeMutation: ReturnType<typeof useMutation<void, Error, string>>;
   pendingDelete: WorktreeRow | null;
   onRequestRemove: (row: WorktreeRow) => void;
+  highlightedPath: string | null;
+  onHighlightConsumed: () => void;
 }
 
 function WorktreeTable({
@@ -155,8 +168,33 @@ function WorktreeTable({
   removeMutation,
   pendingDelete,
   onRequestRemove,
+  highlightedPath,
+  onHighlightConsumed,
 }: WorktreeTableProps) {
   const [currentPage, setCurrentPage] = useState(1);
+
+  // Jump to the page that contains the highlighted row when it changes.
+  useEffect(() => {
+    if (!highlightedPath) return;
+    const idx = rows.findIndex((r) => r.path === highlightedPath);
+    if (idx < 0) return;
+    setCurrentPage(Math.floor(idx / PAGE_SIZE) + 1);
+  }, [highlightedPath, rows]);
+
+  // After the page has been set (and React re-rendered), scroll to the row.
+  useEffect(() => {
+    if (!highlightedPath) return;
+    const id = window.setTimeout(() => {
+      const el = document.querySelector<HTMLElement>(
+        `[data-worktree-path="${CSS.escape(highlightedPath)}"]`
+      );
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        onHighlightConsumed();
+      }
+    }, 80);
+    return () => window.clearTimeout(id);
+  }, [highlightedPath, currentPage, onHighlightConsumed]);
 
   // Compute issueCount from ALL rows so dup detection is not broken by paging.
   const issueCount = new Map<string, number>();
@@ -181,6 +219,7 @@ function WorktreeTable({
               <TableHead>Branch</TableHead>
               <TableHead className="w-20">重複</TableHead>
               <TableHead>Path</TableHead>
+              <TableHead className="w-20">PR</TableHead>
               <TableHead className="w-28">Head</TableHead>
               <TableHead className="w-28">vs main</TableHead>
               <TableHead className="w-40">作成日</TableHead>
@@ -195,7 +234,15 @@ function WorktreeTable({
               const dupCount = issueKey !== null ? (issueCount.get(issueKey) ?? 0) : 0;
 
               return (
-                <TableRow key={wt.path}>
+                <TableRow
+                  key={wt.path}
+                  data-worktree-path={wt.path}
+                  className={
+                    wt.path === highlightedPath
+                      ? "bg-blue-50 dark:bg-blue-950/30 transition-colors duration-700"
+                      : undefined
+                  }
+                >
                   <TableCell>{wt.repo}</TableCell>
                   <TableCell className="font-mono text-xs">
                     <div className="flex flex-wrap items-center gap-1">
@@ -232,6 +279,18 @@ function WorktreeTable({
                     ) : null}
                   </TableCell>
                   <TableCell className="break-all font-mono text-xs">{wt.path}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {wt.pr_url ? (
+                      <a
+                        href={wt.pr_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-600 hover:underline dark:text-blue-400"
+                      >
+                        #{prNumberFromURL(wt.pr_url)}
+                      </a>
+                    ) : null}
+                  </TableCell>
                   <TableCell className="font-mono text-xs">
                     {wt.head.slice(0, 7)}
                   </TableCell>
@@ -401,7 +460,11 @@ function CloneForm({ onResult, onError }: FormCallbacks) {
   );
 }
 
-function AddForm({ onResult, onError }: FormCallbacks) {
+function AddForm({
+  onResult,
+  onError,
+  onAdded,
+}: FormCallbacks & { onAdded?: (path: string) => void }) {
   const [issueURL, setIssueURL] = useState("");
   const [controller, setController] = useState<AbortController | null>(null);
 
@@ -413,6 +476,7 @@ function AddForm({ onResult, onError }: FormCallbacks) {
     setController(ctl);
     try {
       const out = await addWorktree(value, { signal: ctl.signal });
+      onAdded?.(out.path);
       onResult(`Added ${out.branch} at ${out.path}`);
       setIssueURL("");
     } catch (err) {

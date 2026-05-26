@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,31 @@ import (
 
 	"symphony/internal/worktree"
 )
+
+// PRURLQuerier looks up the most recent PR URL for a batch of thread keys.
+// The concrete type is *metrics.Store; the interface keeps the web package
+// decoupled from the metrics package in tests.
+type PRURLQuerier interface {
+	ListLatestPRURLsByThreadKeys(ctx context.Context, threadKeys []string) (map[string]string, error)
+}
+
+// issueBranchRE matches the branch convention `feat/issue-<N>-<hash>` and
+// the no-hash variant `feat/issue-<N>` (mirrors bot.ParseParentIssueFromBranch).
+var issueBranchRE = regexp.MustCompile(`^feat/issue-(\d+)(?:-[A-Za-z0-9]+)?$`)
+
+// issueNumFromBranch returns the parent issue number encoded in a symphony
+// convention branch name, or 0 when the branch does not match.
+func issueNumFromBranch(branch string) int {
+	m := issueBranchRE.FindStringSubmatch(branch)
+	if len(m) < 2 {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
 
 // TokenSource mints a GitHub App installation token for the worktree
 // handlers. The convention mirrors resolveCLIToken: an empty
@@ -45,6 +71,7 @@ type TokenSource func(ctx context.Context) (string, error)
 type WorktreesAPI struct {
 	WorkspaceDir string
 	TokenSrc     TokenSource
+	Store        PRURLQuerier // optional; nil disables PR-URL enrichment
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
@@ -97,6 +124,7 @@ type WorktreeRow struct {
 	CreatedAt  string `json:"created_at"`
 	Origin     string `json:"origin"`
 	BehindMain *int   `json:"behind_main"`
+	PRURL      string `json:"pr_url"`
 }
 
 // list walks WorkspaceDir for `<repo>/main/.git` markers, then asks
@@ -160,7 +188,39 @@ func (a *WorktreesAPI) scanWorktrees(ctx context.Context, repoFilter string) ([]
 		}
 	}
 	sortWorktreeRows(out)
+	a.enrichPRURLs(ctx, out)
 	return out, nil
+}
+
+// enrichPRURLs populates PRURL on each row by batch-querying bot_issue_prs.
+// Rows without a recognised issue branch or with no recorded PR are left with
+// an empty PRURL. Errors are silently swallowed — PR URL is informational and
+// must not degrade the list response.
+func (a *WorktreesAPI) enrichPRURLs(ctx context.Context, rows []WorktreeRow) {
+	if a.Store == nil {
+		return
+	}
+	threadKeys := make([]string, 0, len(rows))
+	for _, row := range rows {
+		n := issueNumFromBranch(row.Branch)
+		if n > 0 && row.Owner != "" {
+			threadKeys = append(threadKeys, fmt.Sprintf("%s/%s#%d", row.Owner, row.Repo, n))
+		}
+	}
+	if len(threadKeys) == 0 {
+		return
+	}
+	prURLs, err := a.Store.ListLatestPRURLsByThreadKeys(ctx, threadKeys)
+	if err != nil {
+		return
+	}
+	for i, row := range rows {
+		n := issueNumFromBranch(row.Branch)
+		if n > 0 && row.Owner != "" {
+			key := fmt.Sprintf("%s/%s#%d", row.Owner, row.Repo, n)
+			rows[i].PRURL = prURLs[key]
+		}
+	}
 }
 
 // behindMain counts commits on HEAD since it diverged from origin/main using
