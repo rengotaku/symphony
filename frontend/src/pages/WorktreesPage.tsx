@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -171,19 +171,20 @@ function WorktreeTable({
   highlightedPath,
   onHighlightConsumed,
 }: WorktreeTableProps) {
-  const [currentPage, setCurrentPage] = useState(1);
+  const [userPage, setUserPage] = useState(1);
 
-  // Jump to the page that contains the highlighted row when it changes.
-  useEffect(() => {
-    if (!highlightedPath) return;
+  // Derive the page containing the highlighted row without calling setState inside an effect.
+  const highlightedPage = useMemo(() => {
+    if (!highlightedPath) return null;
     const idx = rows.findIndex((r) => r.path === highlightedPath);
-    if (idx < 0) return;
-    setCurrentPage(Math.floor(idx / PAGE_SIZE) + 1);
+    return idx < 0 ? null : Math.floor(idx / PAGE_SIZE) + 1;
   }, [highlightedPath, rows]);
+
+  const currentPage = highlightedPage ?? userPage;
 
   // After the page has been set (and React re-rendered), scroll to the row.
   useEffect(() => {
-    if (!highlightedPath) return;
+    if (!highlightedPath || highlightedPage === null) return;
     const id = window.setTimeout(() => {
       const el = document.querySelector<HTMLElement>(
         `[data-worktree-path="${CSS.escape(highlightedPath)}"]`
@@ -194,7 +195,7 @@ function WorktreeTable({
       }
     }, 80);
     return () => window.clearTimeout(id);
-  }, [highlightedPath, currentPage, onHighlightConsumed]);
+  }, [highlightedPath, highlightedPage, onHighlightConsumed]);
 
   // Compute issueCount from ALL rows so dup detection is not broken by paging.
   const issueCount = new Map<string, number>();
@@ -323,7 +324,7 @@ function WorktreeTable({
         page={currentPage}
         totalPages={totalPages}
         total={rows.length}
-        onPageChange={setCurrentPage}
+        onPageChange={setUserPage}
       />
     </div>
   );

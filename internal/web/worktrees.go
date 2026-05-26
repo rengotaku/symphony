@@ -201,10 +201,10 @@ func (a *WorktreesAPI) enrichPRURLs(ctx context.Context, rows []WorktreeRow) {
 		return
 	}
 	threadKeys := make([]string, 0, len(rows))
-	for _, row := range rows {
-		n := issueNumFromBranch(row.Branch)
-		if n > 0 && row.Owner != "" {
-			threadKeys = append(threadKeys, fmt.Sprintf("%s/%s#%d", row.Owner, row.Repo, n))
+	for i := range rows {
+		n := issueNumFromBranch(rows[i].Branch)
+		if n > 0 && rows[i].Owner != "" {
+			threadKeys = append(threadKeys, fmt.Sprintf("%s/%s#%d", rows[i].Owner, rows[i].Repo, n))
 		}
 	}
 	if len(threadKeys) == 0 {
@@ -214,10 +214,10 @@ func (a *WorktreesAPI) enrichPRURLs(ctx context.Context, rows []WorktreeRow) {
 	if err != nil {
 		return
 	}
-	for i, row := range rows {
-		n := issueNumFromBranch(row.Branch)
-		if n > 0 && row.Owner != "" {
-			key := fmt.Sprintf("%s/%s#%d", row.Owner, row.Repo, n)
+	for i := range rows {
+		n := issueNumFromBranch(rows[i].Branch)
+		if n > 0 && rows[i].Owner != "" {
+			key := fmt.Sprintf("%s/%s#%d", rows[i].Owner, rows[i].Repo, n)
 			rows[i].PRURL = prURLs[key]
 		}
 	}
