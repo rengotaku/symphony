@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"symphony/internal/eventlog"
 	"symphony/internal/metrics"
 )
 
@@ -36,6 +37,11 @@ type issuesStore interface {
 // create / recreate / invalidate write points and a startup backfill.
 type IssuesAPI struct {
 	Store issuesStore
+	// Log is the jsonl event log (#382). When non-nil, the detail
+	// handler reads per-thread events from `bot-events/<sanitized>/*.jsonl`
+	// instead of bot_events. When nil (legacy / tests), Store's
+	// ListBotEvents is used so the old behavior is preserved.
+	Log *eventlog.Log
 }
 
 func (a *IssuesAPI) register(r *gin.Engine) {
@@ -254,8 +260,29 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 
 	events := []IssueEvent{}
 	eventsTruncated := false
-	if a.Store != nil {
-		// Fetch one extra row to detect truncation without a COUNT query.
+	// #382: prefer the jsonl event log when wired. Falls back to SQLite
+	// only when Log is nil (tests / legacy deployments).
+	if a.Log != nil {
+		raw, err := a.Log.ListBotEvents(c.Request.Context(), threadKey, eventsLimit+1)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
+			return
+		}
+		eventsTruncated = len(raw) > eventsLimit
+		if eventsTruncated {
+			raw = raw[:eventsLimit]
+		}
+		for _, e := range raw {
+			events = append(events, IssueEvent{
+				ID:        e.LegacyID,
+				Event:     e.Event,
+				Actor:     e.Actor,
+				CommentID: e.CommentID,
+				Body:      e.Body,
+				At:        e.At,
+			})
+		}
+	} else if a.Store != nil {
 		raw, err := a.Store.ListBotEvents(c.Request.Context(), threadKey, eventsLimit+1)
 		if err != nil {
 			writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())

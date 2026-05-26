@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"symphony/internal/eventlog"
 	"symphony/internal/metrics"
 )
 
@@ -22,8 +23,15 @@ type sysEventsStore interface {
 // SysEventsAPI wires the GET /api/sys-events endpoint.
 // Store may be nil before the daemon writes the first sys_events row; the
 // handler returns an empty array rather than 500.
+//
+// #382: Log is the jsonl event log. When non-nil, /api/sys-events reads
+// rows from `sys-events/*.jsonl` instead of the SQLite table. The summary
+// endpoint still touches SQLite for `github_rate_limits` /
+// `SummarizeGitHubAPICalls` because those tables stay in SQLite for this
+// PR (the migration only covers the event-sourcing streams).
 type SysEventsAPI struct {
 	Store sysEventsStore
+	Log   *eventlog.Log
 }
 
 func (a *SysEventsAPI) register(r *gin.Engine) {
@@ -57,20 +65,20 @@ type SysEventRow struct {
 //
 //	since, until (RFC3339), op, scope, target_repo, level, limit, offset
 func (a *SysEventsAPI) list(c *gin.Context) {
-	if a.Store == nil {
+	if a.Store == nil && a.Log == nil {
 		c.JSON(http.StatusOK, gin.H{"data": []SysEventRow{}, "total": int64(0)})
 		return
 	}
 
-	f := metrics.SysEventsFilter{
-		Since:      c.Query("since"),
-		Until:      c.Query("until"),
-		Op:         c.Query("op"),
-		Scope:      c.Query("scope"),
-		TargetRepo: c.Query("target_repo"),
-		Level:      c.Query("level"),
-		Limit:      defaultSysEventsLimit,
-	}
+	since := c.Query("since")
+	until := c.Query("until")
+	op := c.Query("op")
+	scope := c.Query("scope")
+	targetRepo := c.Query("target_repo")
+	level := c.Query("level")
+	limit := defaultSysEventsLimit
+	offset := 0
+	var targetNumber *int64
 
 	if v := c.Query("limit"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -81,7 +89,7 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 		if n > maxSysEventsLimit {
 			n = maxSysEventsLimit
 		}
-		f.Limit = n
+		limit = n
 	}
 	if v := c.Query("offset"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -89,7 +97,7 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "offset must be a non-negative integer")
 			return
 		}
-		f.Offset = n
+		offset = n
 	}
 	if v := c.Query("target_number"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -97,11 +105,64 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "target_number must be a positive integer")
 			return
 		}
-		f.TargetNumber = &n
+		targetNumber = &n
 	}
 
 	ctx := c.Request.Context()
 
+	if a.Log != nil {
+		f := eventlog.SysEventsFilter{
+			Since:        since,
+			Until:        until,
+			Op:           op,
+			Scope:        scope,
+			TargetRepo:   targetRepo,
+			TargetNumber: targetNumber,
+			Level:        level,
+			Limit:        limit,
+			Offset:       offset,
+		}
+		total, err := a.Log.CountSysEvents(ctx, f)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+			return
+		}
+		rows, err := a.Log.ListSysEvents(ctx, f)
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+			return
+		}
+		out := make([]SysEventRow, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, SysEventRow{
+				Ts:           r.Ts,
+				Op:           r.Op,
+				Phase:        r.Phase,
+				OpID:         r.OpID,
+				Scope:        r.Scope,
+				TargetRepo:   r.TargetRepo,
+				TargetNumber: r.TargetNumber,
+				DurationMs:   r.DurationMs,
+				Level:        r.Level,
+				Error:        r.Error,
+				Attrs:        r.Attrs,
+			})
+		}
+		c.JSON(http.StatusOK, gin.H{"data": out, "total": total})
+		return
+	}
+
+	f := metrics.SysEventsFilter{
+		Since:        since,
+		Until:        until,
+		Op:           op,
+		Scope:        scope,
+		TargetRepo:   targetRepo,
+		Level:        level,
+		Limit:        limit,
+		Offset:       offset,
+		TargetNumber: targetNumber,
+	}
 	total, err := a.Store.CountSysEvents(ctx, f)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())

@@ -290,6 +290,11 @@ var botThreadsAlters = []string{
 	`ALTER TABLE bot_threads ADD COLUMN tasks_comment_id INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE bot_threads ADD COLUMN impl_session_id TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE bot_threads ADD COLUMN last_hint_at TEXT NOT NULL DEFAULT ''`,
+	// #382: last_event_at lets ListThreadSummaries / GetThreadSummary
+	// avoid the LEFT JOIN to bot_events. The column is written from
+	// EventRecorder.Record (one UPDATE per event) and backfilled once at
+	// daemon startup from the jsonl LastBotEventAt scan.
+	`ALTER TABLE bot_threads ADD COLUMN last_event_at TEXT NOT NULL DEFAULT ''`,
 }
 
 // Row は metrics テーブルへの挿入データ。
@@ -452,7 +457,7 @@ type ThreadSummary struct {
 	QAOutputTokens    int64
 	ImplInputTokens   int64
 	ImplOutputTokens  int64
-	LastActionAt      string // MAX(bot_events.at) or updated_at when no events
+	LastActionAt      string // bot_threads.last_event_at, or updated_at when empty (#382)
 	PRNumber          int
 	ItemID            string // most recent item_id from metrics table; "" when no impl run yet
 }
@@ -769,6 +774,12 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 // non-empty At (RFC3339 / RFC3339Nano) wins so tests can pin time.
 // Bodies longer than BotEventBodyMaxBytes are truncated with a "…" tail
 // so a noisy comment cannot blow up DB size.
+//
+// #382: bot_threads.last_event_at is updated in the same call so the
+// Issues list query can avoid the LEFT JOIN to bot_events. When At is
+// empty (i.e. SQL fills `strftime('now')`), the column is bumped to
+// `now()` from Go-side so both sides converge within the same logical
+// instant.
 func (s *Store) InsertBotEvent(ctx context.Context, ev BotEventInsert) error {
 	if ev.ThreadKey == "" || ev.Event == "" {
 		return fmt.Errorf("bot_events: thread_key and event are required")
@@ -780,20 +791,71 @@ func (s *Store) InsertBotEvent(ctx context.Context, ev BotEventInsert) error {
 		const ellipsis = "…"
 		body = body[:BotEventBodyMaxBytes-len(ellipsis)] + ellipsis
 	}
+	atForCol := ev.At
 	if ev.At == "" {
 		const q = `INSERT INTO bot_events (thread_key, event, body, actor, comment_id) VALUES (?, ?, ?, ?, ?)`
-		_, err := s.stateDB.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID)
-		if err != nil {
+		if _, err := s.stateDB.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID); err != nil {
 			return fmt.Errorf("insert bot_events: %w", err)
 		}
-		return nil
+		atForCol = time.Now().UTC().Format(time.RFC3339Nano)
+	} else {
+		const q = `INSERT INTO bot_events (thread_key, event, body, actor, comment_id, at) VALUES (?, ?, ?, ?, ?, ?)`
+		if _, err := s.stateDB.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID, ev.At); err != nil {
+			return fmt.Errorf("insert bot_events: %w", err)
+		}
 	}
-	const q = `INSERT INTO bot_events (thread_key, event, body, actor, comment_id, at) VALUES (?, ?, ?, ?, ?, ?)`
-	_, err := s.stateDB.ExecContext(ctx, q, ev.ThreadKey, ev.Event, body, ev.Actor, ev.CommentID, ev.At)
-	if err != nil {
-		return fmt.Errorf("insert bot_events: %w", err)
+	if err := s.UpdateThreadLastEventAt(ctx, ev.ThreadKey, atForCol); err != nil {
+		return err
 	}
 	return nil
+}
+
+// UpdateThreadLastEventAt sets bot_threads.last_event_at for threadKey
+// when `at` is strictly greater than the existing value. The compare-
+// and-swap guards against out-of-order writes (e.g. a backfill job
+// running concurrently with a live event) clobbering a newer timestamp.
+//
+// `at` must be RFC3339 / RFC3339Nano so lexicographic compare matches
+// chronological order. An empty `at` is a no-op so callers can pass the
+// raw record without normalizing first.
+//
+// The row is NOT created here — bot_threads is upserted by ThreadStore
+// on the first poll, and pre-creation last_event_at writes would race
+// with that path. A WHERE-clause miss is silently tolerated for the
+// same reason the cursor self-heal tolerates a missing row (#382).
+func (s *Store) UpdateThreadLastEventAt(ctx context.Context, threadKey, at string) error {
+	if threadKey == "" || at == "" {
+		return nil
+	}
+	const q = `UPDATE bot_threads
+	              SET last_event_at = ?
+	              WHERE thread_key = ? AND last_event_at < ?`
+	if _, err := s.stateDB.ExecContext(ctx, q, at, threadKey, at); err != nil {
+		return fmt.Errorf("update bot_threads.last_event_at: %w", err)
+	}
+	return nil
+}
+
+// ListThreadKeysForBackfill returns every bot_threads.thread_key whose
+// last_event_at column is still empty. Used once at daemon startup
+// (#382) to seed the new column from the jsonl event log without
+// rescanning rows that already have a non-empty value.
+func (s *Store) ListThreadKeysForBackfill(ctx context.Context) ([]string, error) {
+	rows, err := s.stateDB.QueryContext(ctx,
+		`SELECT thread_key FROM bot_threads WHERE last_event_at = ''`)
+	if err != nil {
+		return nil, fmt.Errorf("list bot_threads for last_event_at backfill: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, fmt.Errorf("scan bot_threads thread_key: %w", err)
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
 }
 
 // HasBotEventForThread reports whether at least one bot_events row exists for
@@ -874,17 +936,19 @@ func (s *Store) ListBotEvents(ctx context.Context, threadKey string, limit int) 
 //
 // The legacy bot_threads.total_*_tokens columns are never read — see #167.
 func (s *Store) ListThreadSummaries(ctx context.Context, limit, offset int) ([]ThreadSummary, error) {
-	// Query 1: bot_threads + bot_quota Q&A tokens (issue_ops | pr_ops only).
+	// #382: read last_event_at from the bot_threads column instead of
+	// joining bot_events. The column is maintained by EventRecorder so
+	// the value is identical to MAX(bot_events.at) without scanning the
+	// (now jsonl-backed) event log on every list request.
 	q1 := `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
 	              t.updated_at, t.session_id,
 	              COALESCE(SUM(q.total_input_tokens), 0)  AS qa_input_tokens,
 	              COALESCE(SUM(q.total_output_tokens), 0) AS qa_output_tokens,
-	              MAX(COALESCE(e.at, t.updated_at))       AS last_action_at,
+	              CASE WHEN t.last_event_at = '' THEN t.updated_at ELSE t.last_event_at END AS last_action_at,
 	              t.pr_number
 	       FROM bot_threads t
 	       LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
 	           AND q.mode IN ('issue_ops', 'pr_ops')
-	       LEFT JOIN bot_events e ON e.thread_key = t.thread_key
 	       GROUP BY t.thread_key
 	       ORDER BY last_action_at DESC`
 	args := []any{}
@@ -983,16 +1047,16 @@ func (s *Store) CountThreadSummaries(ctx context.Context) (int64, error) {
 // Token totals are aggregated from bot_quota (QA) and metrics (impl),
 // then summed in Go — same rationale as ListThreadSummaries.
 func (s *Store) GetThreadSummary(ctx context.Context, threadKey string) (ThreadSummary, bool, error) {
+	// #382: read last_event_at from the column (see ListThreadSummaries).
 	const q1 = `SELECT t.thread_key, t.last_seen_status, t.worktree_path, t.last_response_at,
 	                   t.updated_at, t.session_id,
 	                   COALESCE(SUM(q.total_input_tokens), 0)  AS qa_input_tokens,
 	                   COALESCE(SUM(q.total_output_tokens), 0) AS qa_output_tokens,
-	                   MAX(COALESCE(e.at, t.updated_at))       AS last_action_at,
+	                   CASE WHEN t.last_event_at = '' THEN t.updated_at ELSE t.last_event_at END AS last_action_at,
 	                   t.pr_number
 	            FROM bot_threads t
 	            LEFT JOIN bot_quota  q ON q.thread_key = t.thread_key
 	                AND q.mode IN ('issue_ops', 'pr_ops')
-	            LEFT JOIN bot_events e ON e.thread_key = t.thread_key
 	            WHERE t.thread_key = ?
 	            GROUP BY t.thread_key`
 	var ts ThreadSummary

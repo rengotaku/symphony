@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -10,21 +9,28 @@ import (
 	"sort"
 	"time"
 
+	"symphony/internal/eventlog"
 	"symphony/internal/worktree"
 )
+
 
 // WorktreeSnapshotter walks <workspaceDir>/<repo>/main/.git/worktrees/
 // (metadata) and <workspaceDir>/<repo>/<repo>--feat-issue-*/ (working
 // dirs) on a fixed interval and appends one JSONL line per repo per tick
-// to logFile. It also emits a `worktree.snapshot` slog event so the
-// journalctl-based timeline includes snapshot diffs.
+// to the eventlog's worktree-snapshots category. It also emits a
+// `worktree.snapshot` slog event so the journalctl-based timeline
+// includes snapshot diffs.
 //
 // This is Layer 0 of issue #154's orphan diagnostic plan: it lets a
 // future "when did this worktree disappear?" question be answered with
 // a 5-minute resolution without standing up inotify/fanotify/auditd.
+//
+// #382: the writer used to be a single, ever-growing
+// `worktree-snapshots.jsonl`. It now delegates to eventlog so files
+// roll daily and old days are gzip'd / pruned by the housekeeper.
 type WorktreeSnapshotter struct {
 	workspaceDir string
-	logFile      string
+	logger       *eventlog.Log
 	interval     time.Duration
 
 	prev map[string]repoSnapshot // keyed by repo name
@@ -54,14 +60,16 @@ type snapshotLine struct {
 }
 
 // NewWorktreeSnapshotter wires a snapshotter against the given workspace
-// root and JSONL output file. Pass `~/.config/symphony/logs/worktree-snapshots.jsonl`
-// in production and a t.TempDir() path in tests. interval is exact across
-// ticks; the first snapshot fires immediately so a long interval does not
-// leave a daemon running for minutes without a baseline.
-func NewWorktreeSnapshotter(workspaceDir, logFile string, interval time.Duration) *WorktreeSnapshotter {
+// root and eventlog handle. logger may be nil — the snapshotter then runs
+// silently (every tick is a no-op write) which is what unit tests in
+// dependent packages need so they don't require a live writer.
+// interval is exact across ticks; the first snapshot fires immediately
+// so a long interval does not leave a daemon running for minutes without
+// a baseline.
+func NewWorktreeSnapshotter(workspaceDir string, logger *eventlog.Log, interval time.Duration) *WorktreeSnapshotter {
 	return &WorktreeSnapshotter{
 		workspaceDir: workspaceDir,
-		logFile:      logFile,
+		logger:       logger,
 		interval:     interval,
 		prev:         make(map[string]repoSnapshot),
 	}
@@ -74,9 +82,6 @@ func NewWorktreeSnapshotter(workspaceDir, logFile string, interval time.Duration
 func (s *WorktreeSnapshotter) Run(ctx context.Context) error {
 	if s.interval <= 0 {
 		return fmt.Errorf("worktree snapshotter: invalid interval %s", s.interval)
-	}
-	if err := os.MkdirAll(filepath.Dir(s.logFile), 0o700); err != nil {
-		return fmt.Errorf("worktree snapshotter: mkdir log dir: %w", err)
 	}
 	s.tick(ctx)
 	t := time.NewTicker(s.interval)
@@ -182,31 +187,23 @@ func (s *WorktreeSnapshotter) scanRepo(repo string) repoSnapshot {
 }
 
 func (s *WorktreeSnapshotter) writeLine(ctx context.Context, line snapshotLine) {
-	// MkdirAll defends against external log rotation that removes the
-	// parent directory between ticks, and lets unit tests call tick()
-	// directly without going through Run() for setup.
-	if err := os.MkdirAll(filepath.Dir(s.logFile), 0o700); err != nil {
-		slog.WarnContext(ctx, "worktree snapshotter: mkdir log dir failed",
-			"event", "worktree.snapshot.error",
-			"dir", filepath.Dir(s.logFile),
-			"err", err,
-		)
+	if s.logger == nil {
 		return
 	}
-	f, err := os.OpenFile(s.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		slog.WarnContext(ctx, "worktree snapshotter: open log failed",
-			"event", "worktree.snapshot.error",
-			"file", s.logFile,
-			"err", err,
-		)
-		return
+	rec := eventlog.WorktreeSnapshotRecord{
+		TS:                  line.TS,
+		Event:               line.Event,
+		Repo:                line.Repo,
+		Metadata:            line.Metadata,
+		WorkingDirs:         line.WorkingDirs,
+		DeltaAddedMeta:      line.DeltaAddedMeta,
+		DeltaRemovedMeta:    line.DeltaRemovedMeta,
+		DeltaAddedWorking:   line.DeltaAddedWorking,
+		DeltaRemovedWorking: line.DeltaRemovedWorking,
 	}
-	defer func() { _ = f.Close() }()
-	if err := json.NewEncoder(f).Encode(line); err != nil {
-		slog.WarnContext(ctx, "worktree snapshotter: encode failed",
+	if err := s.logger.AppendWorktreeSnapshot(ctx, rec); err != nil {
+		slog.WarnContext(ctx, "worktree snapshotter: append failed",
 			"event", "worktree.snapshot.error",
-			"file", s.logFile,
 			"err", err,
 		)
 	}

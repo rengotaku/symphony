@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"symphony/internal/eventlog"
 	"symphony/internal/metrics"
 )
 
@@ -60,8 +61,15 @@ type heartbeatWindow struct {
 // Recorder records sys_events lifecycle entries. A nil *Recorder is safe
 // and is treated as a no-op everywhere — tests and disabled-metrics builds
 // work without further plumbing.
+//
+// #382: a Recorder dual-writes every event to the jsonl eventlog (primary)
+// AND the SQLite table (read-compat fallback). Both writes are best-effort:
+// a jsonl failure does not block SQLite, and vice versa. The eventlog
+// handle is set via WithEventLog; until it is, only SQLite is written
+// (legacy behavior, used by unit tests that don't wire eventlog).
 type Recorder struct {
 	store    *metrics.Store
+	log      *eventlog.Log
 	failures int64 // atomic; incremented on each DB write failure
 
 	hbMu     sync.Mutex
@@ -77,6 +85,18 @@ func NewRecorder(store *metrics.Store) *Recorder {
 		hbWindow: time.Minute,
 		windows:  make(map[string]*heartbeatWindow),
 	}
+}
+
+// WithEventLog wires the jsonl event log so every sys_events row also lands
+// in `<home>/.config/symphony/logs/sys-events/YYYY-MM-DD.jsonl`. Returns
+// the receiver so callers can chain. nil log is permitted — the recorder
+// then writes only SQLite as before #382.
+func (r *Recorder) WithEventLog(log *eventlog.Log) *Recorder {
+	if r == nil {
+		return nil
+	}
+	r.log = log
+	return r
 }
 
 // WriteFailures returns the cumulative count of DB write failures since
@@ -239,34 +259,68 @@ func (r *Recorder) flushHeartbeat(ctx context.Context, w *heartbeatWindow) {
 }
 
 func (r *Recorder) fanOutBotEvent(ctx context.Context, op, phase, targetRepo string, targetNumber int64, errStr string) {
-	if r.store == nil {
-		return
-	}
 	threadKey := fmt.Sprintf("%s#%d", targetRepo, targetNumber)
 	event := op + "." + phase
 	body := ""
 	if errStr != "" {
 		body = errStr
 	}
-	if err := r.store.InsertBotEvent(ctx, metrics.BotEventInsert{
-		ThreadKey: threadKey,
-		Event:     event,
-		Body:      body,
-		Actor:     "system",
-	}); err != nil {
-		slog.WarnContext(ctx, "sysevent: bot_events fan-out failed",
-			"thread", threadKey, "event", event, "err", err)
+	if r.store != nil {
+		if err := r.store.InsertBotEvent(ctx, metrics.BotEventInsert{
+			ThreadKey: threadKey,
+			Event:     event,
+			Body:      body,
+			Actor:     "system",
+		}); err != nil {
+			slog.WarnContext(ctx, "sysevent: bot_events fan-out failed",
+				"thread", threadKey, "event", event, "err", err)
+		}
+	}
+	if r.log != nil {
+		if err := r.log.AppendBotEvent(ctx, eventlog.BotEventRecord{
+			ThreadKey: threadKey,
+			Event:     event,
+			Body:      body,
+			Actor:     "system",
+		}); err != nil {
+			slog.WarnContext(ctx, "sysevent: bot_events jsonl fan-out failed",
+				"thread", threadKey, "event", event, "err", err)
+		}
 	}
 }
 
 func (r *Recorder) write(ctx context.Context, ev metrics.SysEventInsert) {
-	if r.store == nil {
-		return
+	if r.store != nil {
+		if err := r.store.InsertSysEvent(ctx, ev); err != nil {
+			atomic.AddInt64(&r.failures, 1)
+			slog.WarnContext(ctx, "sysevent: DB write failed (non-fatal)",
+				"op", ev.Op, "phase", ev.Phase, "err", err)
+		}
 	}
-	if err := r.store.InsertSysEvent(ctx, ev); err != nil {
-		atomic.AddInt64(&r.failures, 1)
-		slog.WarnContext(ctx, "sysevent: DB write failed (non-fatal)",
-			"op", ev.Op, "phase", ev.Phase, "err", err)
+	if r.log != nil {
+		if err := r.log.AppendSysEvent(ctx, sysEventInsertToRecord(ev)); err != nil {
+			atomic.AddInt64(&r.failures, 1)
+			slog.WarnContext(ctx, "sysevent: jsonl write failed (non-fatal)",
+				"op", ev.Op, "phase", ev.Phase, "err", err)
+		}
+	}
+}
+
+// sysEventInsertToRecord adapts the SQLite insert struct onto the jsonl
+// record shape. Ts is left empty so AppendSysEvent stamps it at write
+// time — keeping clock canonicalization on one side of the API.
+func sysEventInsertToRecord(ev metrics.SysEventInsert) eventlog.SysEventRecord {
+	return eventlog.SysEventRecord{
+		Op:           ev.Op,
+		Phase:        ev.Phase,
+		OpID:         ev.OpID,
+		Scope:        ev.Scope,
+		TargetRepo:   ev.TargetRepo,
+		TargetNumber: ev.TargetNumber,
+		DurationMs:   ev.DurationMs,
+		Level:        ev.Level,
+		Error:        ev.Error,
+		Attrs:        ev.Attrs,
 	}
 }
 
