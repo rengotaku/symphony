@@ -549,3 +549,34 @@ func TestDispatcher_NoModelAlias_UsesPool(t *testing.T) {
 	require.Len(t, fpd.calls, 1, "pool must be used when ModelAlias is empty")
 	assert.Empty(t, run.inputs, "legacy runner must not be called when pool is used")
 }
+
+// TestDispatcher_PoolPath_FallbackPropagatesPhase verifies #364 G1 for the
+// fallback path: when the pool's FallbackFunc closure routes a `@s` mention
+// (ModelAlias="") through the legacy on-demand runner, the dispatcher must
+// surface poolKey.Phase.String() as BotRunInput.PoolPhase so RunBot can
+// resolve the same Opus default the pool would have used (instead of the
+// legacy Sonnet fallback from ResolveModel(cfg, "")).
+func TestDispatcher_PoolPath_FallbackPropagatesPhase(t *testing.T) {
+	sess := &fakeSessionResolver{id: "fallback-uuid"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt-fb"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "fb"}}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		invokeFallback: true,
+		src:            pool.DispatchSourceFallback,
+	}
+
+	ev := sampleEvent() // ModelAlias is "" by default → pool path → fallback closure
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions: sess, Worktrees: wt, Runner: run, Poster: poster, Pool: fpd,
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Equal(t, int32(1), fpd.fallbackCount.Load(), "fallback must fire")
+	require.Len(t, run.inputs, 1)
+	// sampleEvent() is not a PR-review thread → streaming=false → PhaseQA.
+	assert.Equal(t, pool.PhaseQA.String(), run.inputs[0].PoolPhase,
+		"fallback closure must surface poolKey.Phase so RunBot can apply cfg.ModelQA default")
+	assert.Empty(t, run.inputs[0].ModelAlias, "ModelAlias stays empty for plain @s mentions")
+}

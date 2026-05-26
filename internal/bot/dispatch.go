@@ -901,13 +901,18 @@ func (d *Dispatcher) dispatchViaPool(
 			return pool.Result{Err: err, ErrorStage: pool.ErrorStageSessionAcquire}, fmt.Errorf("session acquire: %w", err)
 		}
 		out, runErr := d.runner.Run(fbCtx, BotRunInput{
-			Thread:         ev.Thread,
-			WorktreePath:   worktreePath,
-			SessionID:      sessionID,
-			IsResume:       isResume,
-			Prompt:         prompt,
-			Streaming:      streaming,
-			ModelAlias:     ev.ModelAlias,
+			Thread:       ev.Thread,
+			WorktreePath: worktreePath,
+			SessionID:    sessionID,
+			IsResume:     isResume,
+			Prompt:       prompt,
+			Streaming:    streaming,
+			ModelAlias:   ev.ModelAlias,
+			// #364 G1: surface the pool phase so RunBot can resolve the
+			// same opus default the pool would have used. Without this,
+			// a `@s` mention (ModelAlias="") falling back here would
+			// silently run as Sonnet instead of QA-pool's Opus default.
+			PoolPhase:      poolKey.Phase.String(),
 			ResumeFallback: true,
 		})
 		if runErr != nil {

@@ -94,6 +94,16 @@ type BotRunOptions struct {
 	// Sonnet entry, preserving the pre-#55 default.
 	ModelAlias string
 
+	// PoolPhase carries pool.Phase.String() ("qa" / "review") for turns
+	// that the pool dispatcher (#221) routes through this legacy runner via
+	// its FallbackFunc closure. When ModelAlias is empty and PoolPhase is
+	// non-empty, RunBot resolves the model via ResolvePoolPhaseModel(Cfg,
+	// PoolPhase) instead of ResolveModel(Cfg, "") — so a `@s` QA mention
+	// served by the fallback path honours cfg.ModelQA (#364 G1). Empty
+	// preserves the legacy ResolveModel(Cfg, "") behavior for any caller
+	// that does not know about pool phases.
+	PoolPhase string
+
 	// InstallationToken is the GitHub App installation token minted by the
 	// dispatcher just before the run starts via
 	// InstallationTokenWithMinTTL(10m) (#76). It becomes the sandbox's
@@ -253,8 +263,8 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		ContextDocsDir:    opts.ContextDocsDir,
 	})
 
-	resolvedModel := ResolveModel(opts.Cfg, opts.ModelAlias)
-	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q resolved_model=%s streaming=%t\n", opts.ModelAlias, resolvedModel, opts.Streaming); err != nil {
+	resolvedModel := resolveBotModel(opts.Cfg, opts.ModelAlias, opts.PoolPhase)
+	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q pool_phase=%q resolved_model=%s streaming=%t\n", opts.ModelAlias, opts.PoolPhase, resolvedModel, opts.Streaming); err != nil {
 		// Logging is best-effort; a write failure here must not abort the
 		// run. The log file was just created above so this should never
 		// realistically happen, but we guard anyway.
@@ -268,6 +278,25 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		return runBotStreaming(ctx, opts, logFile, sbCfg, resolvedModel)
 	}
 	return runBotSimple(ctx, opts, logFile, sbCfg, resolvedModel)
+}
+
+// resolveBotModel picks the Claude model id RunBot will pass to `claude -p
+// --model`. Precedence:
+//
+//  1. An explicit ModelAlias (the `:<suffix>` parsed from `@s:opus`) wins —
+//     ResolveModel maps it through cfg.BotModels.
+//  2. Otherwise, when poolPhase is set (the #221 pool fallback closure passes
+//     pool.Phase.String()), apply the #364 phase default (Opus for both QA
+//     and Review). This keeps a `@s` mention served via the fallback path
+//     on the same model the pool itself would have used.
+//  3. Otherwise fall through to ResolveModel(cfg, "") — the legacy Sonnet
+//     default for non-pool callers (e.g. unit tests, future on-demand-only
+//     deployments).
+func resolveBotModel(cfg *config.Config, modelAlias, poolPhase string) string {
+	if modelAlias == "" && poolPhase != "" {
+		return ResolvePoolPhaseModel(cfg, poolPhase)
+	}
+	return ResolveModel(cfg, modelAlias)
 }
 
 // runBotSimple is the original Q&A / Issue Ops path: `claude -p
