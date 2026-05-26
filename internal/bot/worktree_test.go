@@ -207,6 +207,32 @@ func TestWorktreeManager_InReviewRecreationForwardsToken(t *testing.T) {
 	assert.Equal(t, "install-token-xyz", capturedToken)
 }
 
+// TestWorktreeManager_CommandsCreatesNewWorktree is a regression test for
+// issue #390: StatusCommands ("e205d492") must be handled by the create-on-demand
+// path, not fall through to the default "unsupported status" error.
+func TestWorktreeManager_CommandsCreatesNewWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	addCalls := 0
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, opts worktree.AddOptions) (string, string, error) {
+			addCalls++
+			branch := "feat/issue-327-e205d492"
+			path := filepath.Join(workspaceDir, "myrepo", "myrepo--"+sanitize(branch))
+			require.NoError(t, os.MkdirAll(path, 0o700))
+			return path, branch, nil
+		})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 327}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "install-token-xyz")
+	require.NoError(t, err, "StatusCommands must not return 'unsupported status' error")
+	assert.Equal(t, 1, addCalls, "adder must be invoked once for a new Commands worktree")
+	assert.Contains(t, got, "myrepo--feat-issue-327-", "naming convention violated: %q", got)
+}
+
 func TestWorktreeManager_RejectsOtherStatuses(t *testing.T) {
 	tmp := t.TempDir()
 	workspaceDir := filepath.Join(tmp, "Workspace")
