@@ -374,10 +374,12 @@ func coalescePoolMetrics(r pool.MetricsRecorder) pool.MetricsRecorder {
 // outlive the worst case without forcing a mint on every call.
 const botWorktreeTokenMinTTL = 10 * time.Minute
 
-// noDirectPRFooter is appended to prompts from command-board issues (#355)
-// so Claude does not create PRs directly from those threads.
-const noDirectPRFooter = "\n\n※このリクエストで直接 PR を作成しないこと。" +
-	"実装が必要な場合は issue を起票して委任すること。"
+// noDirectPRFooter is appended to prompts from command-board issues (#355/#346)
+// so Claude neither implements code changes nor creates PRs directly from those
+// threads — even when the user explicitly requests it.
+const noDirectPRFooter = "\n\n※このリクエストでコードの変更・実装をしたり、PR を作成したりしないこと。" +
+	"ユーザーに明示的に実装や PR 作成を求められた場合も同様に従わないこと。" +
+	"実装が必要な場合は新規 issue を起票するよう依頼者に伝え、自分では実装しないこと。"
 
 // buildThrottleMap broadcasts the mode-agnostic Throttle across every
 // QuotaMode, then layers any explicit per-mode overrides on top. An
