@@ -68,9 +68,10 @@ describe("SystemLogPage", () => {
 
   it("shows total count in range format", async () => {
     renderPage();
-    await waitFor(() =>
-      expect(screen.getByText(/全 2 件中 1〜2 件を表示/)).toBeInTheDocument()
-    );
+    await waitFor(() => {
+      const matches = screen.getAllByText(/全 2 件中 1〜2 件を表示/);
+      expect(matches.length).toBeGreaterThanOrEqual(1);
+    });
   });
 
   it("displays time in absolute and relative format", async () => {
@@ -82,19 +83,21 @@ describe("SystemLogPage", () => {
     });
   });
 
-  it("Prev button is disabled on the first page", async () => {
+  it("Prev buttons are disabled on the first page", async () => {
     renderPage();
     await screen.findByText("projects.UpdateStatus");
-    const prevBtn = screen.getByRole("button", { name: /Prev/ });
-    expect(prevBtn).toBeDisabled();
+    const prevBtns = screen.getAllByRole("button", { name: /Prev/ });
+    expect(prevBtns).toHaveLength(2);
+    prevBtns.forEach((btn) => expect(btn).toBeDisabled());
   });
 
-  it("Next button is disabled when all items are already displayed", async () => {
+  it("Next buttons are disabled when all items are already displayed", async () => {
     // default mock: total=2, data.length=2 → Next should be disabled
     renderPage();
     await screen.findByText("projects.UpdateStatus");
-    const nextBtn = screen.getByRole("button", { name: /Next/ });
-    expect(nextBtn).toBeDisabled();
+    const nextBtns = screen.getAllByRole("button", { name: /Next/ });
+    expect(nextBtns).toHaveLength(2);
+    nextBtns.forEach((btn) => expect(btn).toBeDisabled());
   });
 
   it("clicking Next loads the second page with offset", async () => {
@@ -150,9 +153,9 @@ describe("SystemLogPage", () => {
 
     await screen.findByText("page1.Operation");
 
-    const nextBtn = screen.getByRole("button", { name: /Next/ });
-    expect(nextBtn).not.toBeDisabled();
-    await user.click(nextBtn);
+    const nextBtns = screen.getAllByRole("button", { name: /Next/ });
+    expect(nextBtns[0]).not.toBeDisabled();
+    await user.click(nextBtns[0]);
 
     await screen.findByText("page2.Operation");
     expect(capturedOffsets).toContain(200);
@@ -237,10 +240,147 @@ describe("SystemLogPage", () => {
 
     await screen.findByText("page1.Operation");
 
-    await user.click(screen.getByRole("button", { name: /Next/ }));
+    await user.click(screen.getAllByRole("button", { name: /Next/ })[0]);
     await screen.findByText("page2.Operation");
 
-    await user.click(screen.getByRole("button", { name: /Prev/ }));
+    await user.click(screen.getAllByRole("button", { name: /Prev/ })[0]);
     await screen.findByText("page1.Operation");
+  });
+
+  // Level filter tests
+  it("renders Level filter buttons for INFO, WARN, ERROR", async () => {
+    renderPage();
+    expect(await screen.findByRole("button", { name: "INFO" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "WARN" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "ERROR" })).toBeInTheDocument();
+  });
+
+  it("clicking a level filter button sends level param to the API", async () => {
+    const capturedLevels: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/sys-events`, ({ request }) => {
+        const url = new URL(request.url);
+        const level = url.searchParams.get("level") ?? "";
+        capturedLevels.push(level);
+        return HttpResponse.json({
+          data: [
+            {
+              id: 1,
+              ts: "2026-05-19T10:00:00Z",
+              op: "some.Operation",
+              phase: "ok",
+              op_id: "uuid-1",
+              scope: "daemon",
+              target_repo: "",
+              duration_ms: 0,
+              level: "ERROR",
+              error: "",
+              attrs: "{}",
+            },
+          ],
+          total: 1,
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("some.Operation");
+
+    await user.click(screen.getByRole("button", { name: "ERROR" }));
+
+    await waitFor(() => {
+      expect(capturedLevels).toContain("ERROR");
+    });
+  });
+
+  it("clicking the active level filter button again clears the filter", async () => {
+    const capturedLevels: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/sys-events`, ({ request }) => {
+        const url = new URL(request.url);
+        capturedLevels.push(url.searchParams.get("level") ?? "");
+        return HttpResponse.json({
+          data: [
+            {
+              id: 1,
+              ts: "2026-05-19T10:00:00Z",
+              op: "some.Operation",
+              phase: "ok",
+              op_id: "uuid-1",
+              scope: "daemon",
+              target_repo: "",
+              duration_ms: 0,
+              level: "WARN",
+              error: "",
+              attrs: "{}",
+            },
+          ],
+          total: 1,
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("some.Operation");
+
+    // activate WARN filter
+    await user.click(screen.getByRole("button", { name: "WARN" }));
+    await waitFor(() => expect(capturedLevels).toContain("WARN"));
+
+    // deactivate by clicking WARN again
+    await user.click(screen.getByRole("button", { name: "WARN" }));
+    await waitFor(() => {
+      const lastLevel = capturedLevels[capturedLevels.length - 1];
+      expect(lastLevel).toBe("");
+    });
+  });
+
+  it("Prev and Next buttons appear both above and below the table", async () => {
+    renderPage();
+    await screen.findByText("projects.UpdateStatus");
+    expect(screen.getAllByRole("button", { name: /Prev/ })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: /Next/ })).toHaveLength(2);
+  });
+
+  it("bottom Next button also navigates to the second page", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/sys-events`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        return HttpResponse.json({
+          data: [
+            {
+              id: offset === 0 ? 1 : 201,
+              ts: "2026-05-19T10:00:00Z",
+              op: offset === 0 ? "page1.Operation" : "page2.Operation",
+              phase: "ok",
+              op_id: `uuid-${offset === 0 ? 1 : 201}`,
+              scope: "daemon",
+              target_repo: "",
+              duration_ms: 0,
+              level: "INFO",
+              error: "",
+              attrs: "{}",
+            },
+          ],
+          total: 400,
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("page1.Operation");
+
+    // click the bottom Next button (index 1)
+    const nextBtns = screen.getAllByRole("button", { name: /Next/ });
+    await user.click(nextBtns[1]);
+
+    await screen.findByText("page2.Operation");
   });
 });

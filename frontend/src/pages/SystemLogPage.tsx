@@ -26,6 +26,7 @@ import type {
 } from "@/schemas";
 
 const PAGE_LIMIT = 200;
+const LEVELS = ["INFO", "WARN", "ERROR"] as const;
 
 function ErrorCell({ error }: { error: string }) {
   if (!error) {
@@ -145,6 +146,7 @@ function GitHubAPISummaryCard({
 export function SystemLogPage() {
   const [offset, setOffset] = useState(0);
   const [opFilter, setOpFilter] = useState("");
+  const [levelFilter, setLevelFilter] = useState("");
 
   const summaryQuery = useQuery<SysEventsSummaryResponse>({
     queryKey: ["sys-events-summary"],
@@ -153,12 +155,13 @@ export function SystemLogPage() {
   });
 
   const query = useQuery<SysEventsListResponse>({
-    queryKey: ["sys-events", { limit: PAGE_LIMIT, offset, op: opFilter }],
+    queryKey: ["sys-events", { limit: PAGE_LIMIT, offset, op: opFilter, level: levelFilter }],
     queryFn: () =>
       listSysEvents({
         limit: PAGE_LIMIT,
         offset,
         op: opFilter || undefined,
+        level: levelFilter || undefined,
       }),
     placeholderData: (previous) => previous,
     refetchInterval: offset === 0 ? 15_000 : false,
@@ -168,6 +171,38 @@ export function SystemLogPage() {
     setOpFilter((prev) => (prev === op ? "" : op));
     setOffset(0);
   }
+
+  function handleLevelClick(level: string) {
+    setLevelFilter((prev) => (prev === level ? "" : level));
+    setOffset(0);
+  }
+
+  const paginationControls = query.data && query.data.data.length > 0 && (
+    <div className="flex items-center justify-between">
+      <p className="text-xs text-muted-foreground">
+        全 {query.data.total} 件中 {offset + 1}〜{offset + query.data.data.length}{" "}
+        件を表示
+      </p>
+      <div className="flex items-center gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={offset === 0}
+          onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_LIMIT))}
+        >
+          Prev
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={offset + query.data.data.length >= query.data.total}
+          onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
+        >
+          Next
+        </Button>
+      </div>
+    </div>
+  );
 
   return (
     <TooltipProvider>
@@ -188,24 +223,41 @@ export function SystemLogPage() {
           <GitHubAPISummaryCard summary={summaryQuery.data} onOpClick={handleOpClick} />
         )}
 
-        {opFilter && (
+        <div className="flex flex-wrap items-center gap-4">
+          {opFilter && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                フィルタ中: <code className="font-mono">{opFilter}</code>
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-xs"
+                onClick={() => {
+                  setOpFilter("");
+                  setOffset(0);
+                }}
+              >
+                クリア
+              </Button>
+            </div>
+          )}
+
           <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground">
-              フィルタ中: <code className="font-mono">{opFilter}</code>
-            </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-6 px-2 text-xs"
-              onClick={() => {
-                setOpFilter("");
-                setOffset(0);
-              }}
-            >
-              クリア
-            </Button>
+            <span className="text-xs text-muted-foreground">Level:</span>
+            {LEVELS.map((lvl) => (
+              <Button
+                key={lvl}
+                size="sm"
+                variant={levelFilter === lvl ? "default" : "outline"}
+                className="h-6 px-2 text-xs"
+                onClick={() => handleLevelClick(lvl)}
+              >
+                {lvl}
+              </Button>
+            ))}
           </div>
-        )}
+        </div>
 
         {query.isError ? (
           <Alert variant="destructive">
@@ -228,36 +280,13 @@ export function SystemLogPage() {
             className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
             role="status"
           >
-            {opFilter
-              ? `"${opFilter}" に一致するログがありません。`
+            {opFilter || levelFilter
+              ? "フィルタ条件に一致するログがありません。"
               : "まだシステムログがありません。"}
           </p>
         ) : (
           <>
-            <div className="flex items-center justify-between">
-              <p className="text-xs text-muted-foreground">
-                全 {query.data.total} 件中 {offset + 1}〜{offset + query.data.data.length}{" "}
-                件を表示
-              </p>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={offset === 0}
-                  onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_LIMIT))}
-                >
-                  Prev
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={offset + query.data.data.length >= query.data.total}
-                  onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
-                >
-                  Next
-                </Button>
-              </div>
-            </div>
+            {paginationControls}
             <div className="overflow-x-auto rounded-md border">
               <Table>
                 <TableHeader>
@@ -311,6 +340,7 @@ export function SystemLogPage() {
                 </TableBody>
               </Table>
             </div>
+            {paginationControls}
           </>
         )}
       </div>
