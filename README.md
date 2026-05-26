@@ -14,3 +14,8 @@ Symphony は長時間起動する bwrap+claude プロセスをプールして me
 - メトリクスは daemon 側の専用リスナー `127.0.0.1:7118/metrics`（`SYMPHONY_METRICS_ADDR` で変更可）で確認できます。Grafana dashboard は `observability/dashboards/pool.json` を参照してください。
 
 詳細は [`observability/README.md`](observability/README.md) を参照してください。
+
+## 永続化レイヤ
+
+Symphony は SQLite 2 ファイル（`state.db` / `metrics.db`）と jsonl イベントログのハイブリッド構成を採用しています。
+backup / restore / rotation / migration 手順については [`docs/persistence.md`](docs/persistence.md) を参照してください。
