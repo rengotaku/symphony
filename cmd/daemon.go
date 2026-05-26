@@ -28,6 +28,7 @@ import (
 	"symphony/internal/projects"
 	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
+	"symphony/internal/runner/ghclient"
 	"symphony/internal/runner/pool"
 	"symphony/internal/runner/retry"
 	"symphony/internal/runner/skillcache"
@@ -224,6 +225,9 @@ func daemonCmd() *cobra.Command {
 			// #298: wire the same store so REST calls (PostComment, FetchComments)
 			// also capture X-RateLimit-* headers.
 			r = r.WithRateLimitSink(store)
+			// #343: wire the gh CLI recorder so every `gh` invocation is stored
+			// in github_api_calls for the Charts page.
+			r = r.WithGhClient(ghclient.New(rec))
 
 			// #167: surface Ready / In progress / In review / Failed
 			// transitions on the Issues page timeline. The same recorder
