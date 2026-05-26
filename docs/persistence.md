@@ -12,8 +12,8 @@ Symphony はハイブリッド永続化構成（SQLite 2 ファイル + jsonl �
 └── logs/
     ├── sys-events/
     │   ├── 2026-05-26.jsonl            # 当日（write 中）
-    │   ├── 2026-05-20.jsonl            # 直近 30 日: 平文保持
-    │   └── 2026-04-01.jsonl.gz         # 31 日〜365 日: gzip 圧縮
+    │   ├── 2026-05-20.jsonl            # 0〜30 日: 平文保持
+    │   └── 2026-04-01.jsonl.gz         # 31 日〜365 日: gzip 圧縮（366 日〜は削除）
     ├── bot-events/
     │   ├── rengotaku-symphony-366/
     │   │   ├── 2026-05-26.jsonl
@@ -94,22 +94,27 @@ daemon が 5 分ごとに `~/<workspace>` を走査して書き込む worktree �
 | フェーズ | 日数 | 状態 |
 |---|---|---|
 | 当日 | 0 日目 | `.jsonl`（append 中） |
-| 平文保持 | 1〜30 日 | `.jsonl` |
+| 平文保持 | 0〜30 日 | `.jsonl` |
 | gzip 圧縮 | 31〜365 日 | `.jsonl.gz` |
 | 削除 | 366 日〜 | 削除 |
 
-housekeeping goroutine が daemon 起動時に 1 回 + その後 24 時間ごとに実行される。
+housekeeping goroutine が daemon 起動時に 1 回 + その後 24 時間ごとに実行される（`internal/persistlog/persistlog.go` の `HousekeeperConfig.Interval` デフォルト）。
 
 ### 設定変更
 
-環境変数で日数を変更できる（`~/.config/symphony/config.toml` の `[daemon]` セクションも可）:
+ローテーション日数は現状 **ビルド時に const で固定** されており、環境変数や `config.toml` での動的変更はサポートしていない。値の変更にはコード修正＋リビルドが必要。
 
-```bash
-SYMPHONY_LOG_GZIP_AFTER_DAYS=7   # この日数を超えたら gzip（デフォルト: 7）
-SYMPHONY_LOG_RETENTION_DAYS=90   # この日数を超えたら削除（デフォルト: 90、0 で削除無効）
+定数の場所:
+
+```go
+// cmd/daemon.go
+const (
+    eventlogGzipAfterDays = 30   // この日数を超えたら gzip
+    eventlogRetentionDays = 365  // この日数を超えたら削除
+)
 ```
 
-変更後は daemon を再起動すると次回 housekeeping 時に新しい設定が適用される。
+運用上ディスク使用量が問題になるケースが出てきたら env / config による override を後追いで足す（現状は未対応）。
 
 ## jsonl × SQLite を結合したい場合の方針
 
