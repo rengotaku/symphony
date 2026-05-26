@@ -165,3 +165,63 @@ type errWorktreeResolver struct {
 func (e *errWorktreeResolver) Resolve(_ context.Context, _ Key) (string, error) {
 	return "", e.err
 }
+
+// TestBwrapSpawner_modelForKey verifies the #364 phase → cfg-field wiring
+// that Spawn() applies when launching a pool process. Each case asserts the
+// model Spawn() will pass to `claude -p --model`, exercising the routing
+// without going through bwrap or the worktree resolver.
+func TestBwrapSpawner_modelForKey(t *testing.T) {
+	cases := []struct {
+		name  string
+		cfg   *config.Config
+		phase Phase
+		want  string
+	}{
+		{
+			name:  "PhaseQA picks ModelQA (opus default)",
+			cfg:   &config.Config{ModelQA: "claude-opus-4-7"},
+			phase: PhaseQA,
+			want:  "claude-opus-4-7",
+		},
+		{
+			name:  "PhaseReview picks ModelReview (opus default)",
+			cfg:   &config.Config{ModelReview: "claude-opus-4-7"},
+			phase: PhaseReview,
+			want:  "claude-opus-4-7",
+		},
+		{
+			name:  "PhaseQA honours sonnet override",
+			cfg:   &config.Config{ModelQA: "claude-sonnet-4-6"},
+			phase: PhaseQA,
+			want:  "claude-sonnet-4-6",
+		},
+		{
+			name:  "PhaseReview honours sonnet override",
+			cfg:   &config.Config{ModelReview: "claude-sonnet-4-6"},
+			phase: PhaseReview,
+			want:  "claude-sonnet-4-6",
+		},
+		{
+			// Defensive: PhaseQA's cfg field is empty but PhaseReview's is
+			// set — must not bleed across phases.
+			name:  "PhaseQA does not fall back to ModelReview",
+			cfg:   &config.Config{ModelReview: "claude-sonnet-4-6"},
+			phase: PhaseQA,
+			want:  "claude-opus-4-7", // ResolvePoolPhaseModel's hard-coded opus fallback
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := BwrapSpawnerConfig{
+				Cfg:         tc.cfg,
+				Home:        "/home/u",
+				Worktrees:   stubWorktreeResolver{},
+				TokenSource: stubTokenSource{},
+			}
+			s, err := NewBwrapSpawner(c)
+			require.NoError(t, err)
+			got := s.modelForKey(Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: tc.phase})
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

@@ -42,6 +42,17 @@ type BotRunInput struct {
 	// unidirectional: nothing on the bot/runner side rewrites the field.
 	ModelAlias string
 
+	// PoolPhase carries pool.Phase.String() ("qa" / "review") when the
+	// dispatcher routes a pool-path turn through the legacy on-demand
+	// runner (e.g. the #221 fallback closure). When ModelAlias is empty
+	// and PoolPhase is non-empty, the runner resolves the model via
+	// runner.ResolvePoolPhaseModel(cfg, PoolPhase) instead of falling back
+	// to the legacy Sonnet default — so a plain `@s` QA mention served by
+	// the fallback path honours cfg.ModelQA (#364 G1) the same as a
+	// happy-path pool turn would. Empty preserves the legacy
+	// ResolveModel(cfg, "") behavior.
+	PoolPhase string
+
 	// AppendSystemPrompt is passed as `--append-system-prompt` to claude when
 	// non-empty. The dispatcher populates this with the Tasks comment URL (#145)
 	// so In Progress runs have the task breakdown in their system context.
@@ -231,6 +242,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		Timeout:            timeout,
 		Streaming:          in.Streaming,
 		ModelAlias:         in.ModelAlias,
+		PoolPhase:          in.PoolPhase,
 		ActionLogPath:      actionLogPath,
 		NoActionFlagPath:   noActionFlagPath,
 		EventsLogPath:      eventsLogPath,

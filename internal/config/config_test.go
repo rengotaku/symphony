@@ -897,3 +897,36 @@ func TestStatusName(t *testing.T) {
 		})
 	}
 }
+
+// TestLoad_PhaseModelDefaults verifies #364: QA and Review pool phases default
+// to opus, Impl autonomous spawn defaults to sonnet, when no env override is set.
+func TestLoad_PhaseModelDefaults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "test-token")
+	require.NoError(t, os.Unsetenv("SYMPHONY_MODEL_QA"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_MODEL_REVIEW"))
+	require.NoError(t, os.Unsetenv("SYMPHONY_MODEL_IMPL"))
+
+	cfg, err := Load(context.Background())
+	require.NoError(t, err)
+
+	assert.Equal(t, "claude-opus-4-7", cfg.ModelQA, "QA pool must default to opus")
+	assert.Equal(t, "claude-opus-4-7", cfg.ModelReview, "Review pool must default to opus")
+	assert.Equal(t, "claude-sonnet-4-6", cfg.ModelImpl, "Impl spawn must default to sonnet")
+}
+
+// TestLoad_PhaseModelEnvOverride verifies that SYMPHONY_MODEL_* env vars
+// override the defaults, e.g. to downgrade QA pool from opus to sonnet.
+func TestLoad_PhaseModelEnvOverride(t *testing.T) {
+	t.Setenv("GH_CLASSIC_TOKEN", "test-token")
+	t.Setenv("SYMPHONY_MODEL_QA", "claude-sonnet-4-6")
+	t.Setenv("SYMPHONY_MODEL_REVIEW", "claude-sonnet-4-6")
+	t.Setenv("SYMPHONY_MODEL_IMPL", "claude-opus-4-7")
+
+	cfg, err := Load(context.Background())
+	require.NoError(t, err)
+
+	assert.Equal(t, "claude-sonnet-4-6", cfg.ModelQA)
+	assert.Equal(t, "claude-sonnet-4-6", cfg.ModelReview)
+	assert.Equal(t, "claude-opus-4-7", cfg.ModelImpl)
+}

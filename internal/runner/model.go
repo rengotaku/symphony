@@ -49,3 +49,24 @@ func ResolveModel(cfg *config.Config, alias string) string {
 	}
 	return claudeModelSonnet
 }
+
+// ResolvePoolPhaseModel returns the Claude model ID for the given pool phase.
+// phaseAlias must be pool.Phase.String() — "qa" or "review". It reads the
+// per-phase default from cfg (set via SYMPHONY_MODEL_QA / SYMPHONY_MODEL_REVIEW
+// or the equivalent TOML keys), falling back to claudeModelOpus when cfg is nil
+// or the field is empty. Both pool phases default to opus (#364 Decision Log).
+func ResolvePoolPhaseModel(cfg *config.Config, phaseAlias string) string {
+	if cfg != nil {
+		switch phaseAlias {
+		case "qa":
+			if cfg.ModelQA != "" {
+				return cfg.ModelQA
+			}
+		case "review":
+			if cfg.ModelReview != "" {
+				return cfg.ModelReview
+			}
+		}
+	}
+	return claudeModelOpus
+}
