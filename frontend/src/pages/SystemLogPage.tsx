@@ -155,7 +155,10 @@ export function SystemLogPage() {
   });
 
   const query = useQuery<SysEventsListResponse>({
-    queryKey: ["sys-events", { limit: PAGE_LIMIT, offset, op: opFilter, level: levelFilter }],
+    queryKey: [
+      "sys-events",
+      { limit: PAGE_LIMIT, offset, op: opFilter, level: levelFilter },
+    ],
     queryFn: () =>
       listSysEvents({
         limit: PAGE_LIMIT,
