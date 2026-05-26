@@ -168,6 +168,11 @@ type Poller struct {
 	// while its goroutine is still running.
 	backlogRocketMu       sync.Mutex
 	backlogRocketInFlight map[string]bool
+	// #350: in-flight set for async in-review-ci goroutines. inReviewCIDispatcher
+	// injects ci.pass when an In Review PR's CI is failing.
+	inReviewCIDispatcher    InReviewCIDispatcher
+	inReviewCIMu            sync.Mutex
+	inReviewCIInFlight      map[string]bool
 	// #316: persistence-backed item store. When wired the GitHub item poller
 	// goroutine writes fetched items to bot_project_items on every successful
 	// Poll, and each downstream goroutine (FirstThing / BacklogRocket /
@@ -305,6 +310,14 @@ func (p *Poller) WithBacklogRocketEvents(events *EventRecorder) *Poller {
 // the 🚀 reaction.
 func (p *Poller) WithReadyRocketDispatcher(d ReadyRocketDispatcher) *Poller {
 	p.readyRocketDispatcher = d
+	return p
+}
+
+// WithInReviewCIDispatcher wires the In Review CI check handler (#350).
+// When non-nil the poller checks CI status for each In Review PR and injects
+// ci.pass when CI is failing.
+func (p *Poller) WithInReviewCIDispatcher(d InReviewCIDispatcher) *Poller {
+	p.inReviewCIDispatcher = d
 	return p
 }
 
@@ -565,6 +578,7 @@ func (p *Poller) runSplit(ctx context.Context, fetchInterval, reactionInterval t
 	spawnReaction("backlog_rocket", p.tickBacklogRocket)
 	spawnReaction("ready_rocket", p.tickReadyRocket)
 	spawnReaction("ready_flip", p.tickReadyFlip)
+	spawnReaction("in_review_ci", p.tickInReviewCI)
 	spawnReaction("comment_polling", p.tickCommentPolling)
 
 	wg.Wait()
@@ -1092,6 +1106,65 @@ func (p *Poller) processReadyRocketItems(ctx context.Context, items []Item) {
 			slog.WarnContext(ctx, "bot poller: ready rocket dispatch failed",
 				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
 		}
+	}
+}
+
+// tickInReviewCI is the In Review CI check goroutine (#350). It reads In Review
+// items from the DB and dispatches CI checks asynchronously.
+func (p *Poller) tickInReviewCI(ctx context.Context) {
+	if p.inReviewCIDispatcher == nil {
+		return
+	}
+	items, err := p.projectItems.SelectByStatus(ctx, config.StatusInReview)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: in_review_ci DB select failed", "error", err)
+		return
+	}
+	p.processInReviewCIItems(ctx, items)
+}
+
+// processInReviewCIItems dispatches the In Review CI check handler for each
+// In Review item asynchronously. An in-flight set (inReviewCIInFlight) prevents
+// the same item from being dispatched again while its goroutine is still running.
+// All goroutines are tracked via inFlightWg so Run() can wait for them on
+// graceful shutdown.
+func (p *Poller) processInReviewCIItems(ctx context.Context, items []Item) {
+	if p.inReviewCIDispatcher == nil {
+		return
+	}
+	for _, it := range items {
+		if it.StatusOptionID != config.StatusInReview {
+			continue
+		}
+		p.inReviewCIMu.Lock()
+		if p.inReviewCIInFlight == nil {
+			p.inReviewCIInFlight = make(map[string]bool)
+		}
+		if p.inReviewCIInFlight[it.ProjectItemID] {
+			p.inReviewCIMu.Unlock()
+			slog.DebugContext(ctx, "bot poller: in_review_ci already in-flight, skipping",
+				"thread", it.Thread.String(), "item", it.ProjectItemID)
+			continue
+		}
+		p.inReviewCIInFlight[it.ProjectItemID] = true
+		p.inReviewCIMu.Unlock()
+
+		slog.DebugContext(ctx, "bot poller: dispatching in_review_ci check (async)",
+			"thread", it.Thread.String(), "item", it.ProjectItemID)
+		item := it
+		p.inFlightWg.Add(1)
+		go func() {
+			defer p.inFlightWg.Done()
+			defer func() {
+				p.inReviewCIMu.Lock()
+				delete(p.inReviewCIInFlight, item.ProjectItemID)
+				p.inReviewCIMu.Unlock()
+			}()
+			if err := p.inReviewCIDispatcher.Dispatch(context.Background(), item); err != nil {
+				slog.WarnContext(context.Background(), "bot poller: in_review_ci dispatch failed",
+					"thread", item.Thread.String(), "item", item.ProjectItemID, "error", err)
+			}
+		}()
 	}
 }
 
@@ -1757,7 +1830,7 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil)
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1781,7 +1854,10 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 //
 // detectionRec (#361): when non-nil the poller records comment/reaction
 // detection events into detection_events. Pass nil to disable recording.
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder) (started bool, done <-chan struct{}) {
+//
+// inReviewCIDispatcher (#350): when non-nil the poller checks CI status for
+// each In Review PR and injects ci.pass when CI is failing.
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1830,6 +1906,9 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if backlogRocketEvents != nil {
 		p.WithBacklogRocketEvents(backlogRocketEvents)
+	}
+	if inReviewCIDispatcher != nil {
+		p.WithInReviewCIDispatcher(inReviewCIDispatcher)
 	}
 	exited := make(chan struct{})
 	go func() {
