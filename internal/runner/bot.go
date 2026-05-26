@@ -131,6 +131,40 @@ type BotRunOptions struct {
 	// reliant on the inline-injected issue bodies in the prompt.
 	// Plumbed through to WorkSandboxConfig.ContextDocsDir (#261).
 	ContextDocsDir string
+
+	// DisableEditing routes a command-board mention (#346) into a discussion-
+	// only mode by passing --disallowed-tools to claude. Editing tools
+	// (Edit/Write/NotebookEdit) and write-side Bash patterns (git commit /
+	// push, gh pr create/edit/merge/close) are blocked deterministically so
+	// the model cannot make code changes or PRs even when the user
+	// explicitly asks for it. Read-only tools (Read/Grep/Glob, gh issue
+	// create/comment for issue triage) remain available.
+	DisableEditing bool
+}
+
+// commandBoardDisallowedTools is the --disallowed-tools list applied when
+// BotRunOptions.DisableEditing is true (#346). The list blocks file edits and
+// the Bash patterns that turn a worktree into a commit / PR, while leaving
+// read-only Bash and issue-triage gh subcommands available.
+var commandBoardDisallowedTools = []string{
+	"Edit",
+	"Write",
+	"NotebookEdit",
+	"Bash(git commit:*)",
+	"Bash(git push:*)",
+	"Bash(gh pr create:*)",
+	"Bash(gh pr edit:*)",
+	"Bash(gh pr merge:*)",
+	"Bash(gh pr close:*)",
+}
+
+// appendDisallowedToolsArg returns args with --disallowed-tools appended when
+// disable is true. The list is joined with commas as the claude CLI expects.
+func appendDisallowedToolsArg(args []string, disable bool) []string {
+	if !disable {
+		return args
+	}
+	return append(args, "--disallowed-tools", strings.Join(commandBoardDisallowedTools, ","))
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -325,6 +359,7 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 	if opts.AppendSystemPrompt != "" {
 		bwrapArgs = append(bwrapArgs, "--append-system-prompt", opts.AppendSystemPrompt)
 	}
+	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -431,6 +466,7 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 	if opts.AppendSystemPrompt != "" {
 		bwrapArgs = append(bwrapArgs, "--append-system-prompt", opts.AppendSystemPrompt)
 	}
+	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

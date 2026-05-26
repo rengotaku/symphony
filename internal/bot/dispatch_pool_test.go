@@ -580,3 +580,67 @@ func TestDispatcher_PoolPath_FallbackPropagatesPhase(t *testing.T) {
 		"fallback closure must surface poolKey.Phase so RunBot can apply cfg.ModelQA default")
 	assert.Empty(t, run.inputs[0].ModelAlias, "ModelAlias stays empty for plain @s mentions")
 }
+
+// TestDispatcher_FallbackPath_CommandBoardSetsDisableEditing verifies #346:
+// when the mention's thread is in CommandBoardIssueNumbers and the dispatcher
+// takes the fallback path, BotRunInput.DisableEditing must be true so RunBot
+// passes --disallowed-tools to claude. This is the deterministic tool-level
+// guard that backs up the prompt-level no-direct-PR footer (#355).
+func TestDispatcher_FallbackPath_CommandBoardSetsDisableEditing(t *testing.T) {
+	sess := &fakeSessionResolver{id: "fb-cb"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt-cb"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "fb"}}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		invokeFallback: true,
+		src:            pool.DispatchSourceFallback,
+	}
+
+	ev := sampleEvent() // thread.Number == 7
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:                 sess,
+		Worktrees:                wt,
+		Runner:                   run,
+		Poster:                   poster,
+		Pool:                     fpd,
+		CommandBoardIssueNumbers: []int{7, 100},
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Equal(t, int32(1), fpd.fallbackCount.Load(), "fallback must fire")
+	require.Len(t, run.inputs, 1)
+	assert.True(t, run.inputs[0].DisableEditing,
+		"command-board issue must route fallback into discussion-only mode")
+}
+
+// TestDispatcher_FallbackPath_NonCommandBoardLeavesDisableEditingFalse verifies
+// the negative case: a non-command-board issue must NOT have DisableEditing
+// set, so the fallback path keeps full editing capability for normal work.
+func TestDispatcher_FallbackPath_NonCommandBoardLeavesDisableEditingFalse(t *testing.T) {
+	sess := &fakeSessionResolver{id: "fb-non-cb"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt-non-cb"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "fb"}}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		invokeFallback: true,
+		src:            pool.DispatchSourceFallback,
+	}
+
+	ev := sampleEvent() // thread.Number == 7
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:                 sess,
+		Worktrees:                wt,
+		Runner:                   run,
+		Poster:                   poster,
+		Pool:                     fpd,
+		CommandBoardIssueNumbers: []int{326, 100}, // 7 not in list
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Equal(t, int32(1), fpd.fallbackCount.Load(), "fallback must fire")
+	require.Len(t, run.inputs, 1)
+	assert.False(t, run.inputs[0].DisableEditing,
+		"non-command-board issue must keep editing enabled")
+}

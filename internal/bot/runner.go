@@ -65,6 +65,13 @@ type BotRunInput struct {
 	// transcript. Default false preserves the classic Q&A / streaming
 	// behavior.
 	ResumeFallback bool
+
+	// DisableEditing routes the turn into a discussion-only mode by
+	// disallowing file edits and PR-write Bash patterns (#346). The
+	// dispatcher sets this to true for command-board issues
+	// (cfg.BotCommandBoardIssueNumbers) so the bot cannot make code
+	// changes or create PRs even when the user explicitly asks for it.
+	DisableEditing bool
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
@@ -251,6 +258,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		GitAuthorEmail:     gitAuthorEmail,
 		AppendSystemPrompt: in.AppendSystemPrompt,
 		ResumeFallback:     in.ResumeFallback,
+		DisableEditing:     in.DisableEditing,
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,

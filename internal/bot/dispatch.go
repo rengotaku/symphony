@@ -873,10 +873,18 @@ func (d *Dispatcher) dispatchViaPool(
 		Thread:  ev.Thread,
 		Trigger: ev,
 	}))
-	// #355: command-board issues must not produce direct PRs. Appending
-	// the footer here covers both the pool turn and the fallback closure
-	// (which captures `prompt` by reference).
-	if slices.Contains(d.commandBoardIssueNumbers, ev.Thread.Number) {
+	// #355/#346: command-board issues must not produce direct PRs.
+	// 1) Prompt-level: append the no-direct-PR footer (covers both pool
+	//    turn and the fallback closure, which captures `prompt` by ref).
+	// 2) Tool-level (#346 follow-up): the fallback path additionally
+	//    routes the turn into discussion-only mode by passing
+	//    DisableEditing through to RunBot — that flag deterministically
+	//    blocks Edit/Write/NotebookEdit and PR-write Bash patterns even
+	//    if the model ignores the footer or the user explicitly asks for
+	//    a PR. The pool path stays prompt-only because its long-lived
+	//    process cannot accept per-turn --disallowed-tools.
+	isCommandBoard := slices.Contains(d.commandBoardIssueNumbers, ev.Thread.Number)
+	if isCommandBoard {
 		prompt += noDirectPRFooter
 	}
 
@@ -916,6 +924,10 @@ func (d *Dispatcher) dispatchViaPool(
 			// silently run as Sonnet instead of QA-pool's Opus default.
 			PoolPhase:      poolKey.Phase.String(),
 			ResumeFallback: true,
+			// #346: route command-board mentions into discussion-only
+			// mode. See the prompt-level branch above for the layered
+			// defense rationale.
+			DisableEditing: isCommandBoard,
 		})
 		if runErr != nil {
 			return pool.Result{Err: runErr, ErrorStage: pool.ErrorStageRunner}, runErr

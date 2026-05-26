@@ -169,3 +169,46 @@ func TestWriteBotContextFile_RoundTrip(t *testing.T) {
 	// Calling cleanup twice must be safe (the dispatcher always defers it).
 	cleanup()
 }
+
+// TestAppendDisallowedToolsArg_DisabledByDefault verifies that without the
+// DisableEditing flag, claude args are not modified — preserving the legacy
+// full-tool behaviour for every non-command-board mention.
+func TestAppendDisallowedToolsArg_DisabledByDefault(t *testing.T) {
+	args := []string{"claude", "-p"}
+	got := appendDisallowedToolsArg(args, false)
+	assert.Equal(t, args, got, "disable=false must be a no-op")
+}
+
+// TestAppendDisallowedToolsArg_EnabledBlocksEditAndPRWrites verifies #346: when
+// DisableEditing is true, --disallowed-tools is appended with the full
+// command-board denial list (file edits + PR-write Bash patterns). The list is
+// joined with commas as the claude CLI expects.
+func TestAppendDisallowedToolsArg_EnabledBlocksEditAndPRWrites(t *testing.T) {
+	args := []string{"claude", "-p"}
+	got := appendDisallowedToolsArg(args, true)
+
+	require.Len(t, got, len(args)+2, "must add exactly --disallowed-tools <value>")
+	assert.Equal(t, "--disallowed-tools", got[len(args)])
+
+	value := got[len(args)+1]
+	// File edit tools must be blocked.
+	for _, tool := range []string{"Edit", "Write", "NotebookEdit"} {
+		assert.Contains(t, value, tool, "%s must be denied for command-board mentions", tool)
+	}
+	// PR-write Bash patterns must be blocked. These are what would let the
+	// bot turn a worktree into a commit/PR despite the prompt-level footer.
+	for _, pattern := range []string{
+		"Bash(git commit:*)",
+		"Bash(git push:*)",
+		"Bash(gh pr create:*)",
+		"Bash(gh pr edit:*)",
+		"Bash(gh pr merge:*)",
+		"Bash(gh pr close:*)",
+	} {
+		assert.Contains(t, value, pattern, "%s must be denied for command-board mentions", pattern)
+	}
+	// Read-only patterns must NOT appear in the denial list — verifying by
+	// absence keeps a future refactor from over-blocking issue triage.
+	assert.NotContains(t, value, "Bash(gh issue", "gh issue subcommands must stay allowed")
+	assert.NotContains(t, value, "Read", "read-only file access must stay allowed")
+}
