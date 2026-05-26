@@ -6,10 +6,11 @@ import (
 )
 
 func TestLogsRoot(t *testing.T) {
-	got := LogsRoot("/home/u")
-	want := filepath.Join("/home/u", ".config", "symphony", "logs")
+	home := filepath.Join(string(filepath.Separator), "home", "u")
+	got := LogsRoot(home)
+	want := filepath.Join(home, ".config", "symphony", "logs")
 	if got != want {
-		t.Errorf("LogsRoot(/home/u) = %q, want %q", got, want)
+		t.Errorf("LogsRoot(%q) = %q, want %q", home, got, want)
 	}
 }
 

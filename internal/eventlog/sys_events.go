@@ -267,8 +267,8 @@ func (l *Log) MarkAbandonedSysEvents(ctx context.Context) (int64, error) {
 		}
 	}
 	var n int64
-	for _, start := range starts {
-		abandoned := start
+	for opID := range starts {
+		abandoned := starts[opID]
 		abandoned.Phase = "abandoned"
 		abandoned.Level = "WARN"
 		abandoned.Ts = time.Now().UTC().Format(time.RFC3339Nano)

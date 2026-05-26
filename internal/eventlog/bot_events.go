@@ -168,7 +168,7 @@ func (l *Log) LastBotEventAt(ctx context.Context, threadKey string) (string, err
 	if err != nil {
 		return "", err
 	}
-	var max string
+	var newest string
 	for _, p := range files {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -177,11 +177,11 @@ func (l *Log) LastBotEventAt(ctx context.Context, threadKey string) (string, err
 		if err != nil {
 			return "", err
 		}
-		if ts > max {
-			max = ts
+		if ts > newest {
+			newest = ts
 		}
 	}
-	return max, nil
+	return newest, nil
 }
 
 // readBotEventsFile reads one jsonl file and returns records whose
@@ -264,7 +264,7 @@ func maxBotEventAtInFile(path, threadKey string) (string, error) {
 
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	var max string
+	var newest string
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
@@ -277,12 +277,12 @@ func maxBotEventAtInFile(path, threadKey string) (string, error) {
 		if rec.ThreadKey != threadKey {
 			continue
 		}
-		if rec.At > max {
-			max = rec.At
+		if rec.At > newest {
+			newest = rec.At
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return "", fmt.Errorf("eventlog: scan %s: %w", path, err)
 	}
-	return max, nil
+	return newest, nil
 }

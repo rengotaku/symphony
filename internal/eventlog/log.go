@@ -150,4 +150,3 @@ func (l *Log) appendWorktree(record any) error {
 	}
 	return nil
 }
-

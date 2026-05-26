@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,7 +64,7 @@ func MigrateSysEvents(ctx context.Context, root string, db *sql.DB) (int64, erro
 	if err != nil {
 		return 0, err
 	}
-	defer bucket.Close()
+	defer func() { _ = bucket.Close() }()
 
 	var total int64
 	for rows.Next() {
@@ -246,7 +245,7 @@ func MigrateWorktreeSnapshots(ctx context.Context, root, srcPath string) (int64,
 	if err != nil {
 		return 0, err
 	}
-	defer bucket.Close()
+	defer func() { _ = bucket.Close() }()
 
 	scanner := bufio.NewScanner(src)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -373,7 +372,7 @@ func writeMarker(path string) error {
 	if err != nil {
 		return fmt.Errorf("eventlog: write marker %s: %w", path, err)
 	}
-	if _, err := io.WriteString(f, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err := f.WriteString(time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("eventlog: write marker body %s: %w", path, err)
 	}

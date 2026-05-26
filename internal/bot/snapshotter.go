@@ -13,7 +13,6 @@ import (
 	"symphony/internal/worktree"
 )
 
-
 // WorktreeSnapshotter walks <workspaceDir>/<repo>/main/.git/worktrees/
 // (metadata) and <workspaceDir>/<repo>/<repo>--feat-issue-*/ (working
 // dirs) on a fixed interval and appends one JSONL line per repo per tick
