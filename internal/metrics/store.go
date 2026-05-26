@@ -597,6 +597,15 @@ func Open(metricsPath string) (*Store, error) {
 		return nil, fmt.Errorf("migrate metrics db: %w", err)
 	}
 
+	// #379: upgrading from a pre-#378 binary leaves the state tables
+	// (bot_threads, bot_quota, ...) inside metrics.db. Migrate them
+	// into the sibling state.db once, before openRW(statePath) below
+	// would create an empty file and short-circuit the detection.
+	if err := migrateMetricsToState(context.Background(), metricsPath); err != nil {
+		_ = metricsDB.Close()
+		return nil, fmt.Errorf("migrate metrics->state: %w", err)
+	}
+
 	statePath := StatePathFor(metricsPath)
 	stateDB, err := openRW(statePath)
 	if err != nil {
