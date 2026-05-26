@@ -258,7 +258,7 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 	// fallback path uses its own --resume semantics on the dispatcher side
 	// of the FallbackFunc closure.
 	sessionID := uuid.NewString()
-	resolvedModel := runner.ResolveModel(s.cfg.Cfg, "")
+	resolvedModel := runner.ResolvePoolPhaseModel(s.cfg.Cfg, key.Phase.String())
 
 	bwrapArgs = append(bwrapArgs, "--",
 		"claude", "-p",

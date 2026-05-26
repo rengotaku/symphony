@@ -117,6 +117,9 @@ type claudeRunOptions struct {
 	// false = --session-id. Callers determine which based on whether the
 	// JSONL transcript at sessionID already exists.
 	Resume bool
+	// Model overrides the default claudeModel constant when non-empty. Used
+	// by PhaseImpl to honour cfg.ModelImpl (#364).
+	Model string
 }
 
 // runClaude executes claude -p inside a bwrap sandbox with stream-json output,
@@ -140,6 +143,10 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 	if err != nil {
 		return claudeOutput{}, fmt.Errorf("build bwrap args: %w", err)
 	}
+	model := claudeModel
+	if opts.Model != "" {
+		model = opts.Model
+	}
 	bwrapArgs = append(bwrapArgs, "--",
 		"timeout", fmt.Sprintf("%.0f", runnerCfg.ClaudeTimeout.Seconds()),
 		"claude", "-p",
@@ -147,7 +154,7 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 		"--verbose",                  // required by claude CLI when --print is combined with stream-json
 		"--include-partial-messages", // emit SSE chunks as stream_event; keeps lastActivity fresh during long assistant message generation
 		"--dangerously-skip-permissions",
-		"--model", claudeModel,
+		"--model", model,
 	)
 	if opts.SessionID != "" {
 		if opts.Resume {

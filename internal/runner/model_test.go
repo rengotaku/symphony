@@ -57,3 +57,30 @@ func TestResolveModel_EmptyConfigValueFallsBack(t *testing.T) {
 	cfg := &config.Config{BotModels: map[string]string{"opus": ""}}
 	assert.Equal(t, claudeModelOpus, ResolveModel(cfg, "opus"))
 }
+
+// TestResolvePoolPhaseModel covers #364 phase-default model resolution for
+// pool spawner. Both QA and Review default to opus; cfg.ModelQA /
+// ModelReview override; nil cfg falls back to opus.
+func TestResolvePoolPhaseModel(t *testing.T) {
+	cases := []struct {
+		name       string
+		cfg        *config.Config
+		phaseAlias string
+		want       string
+	}{
+		{"qa default → opus", &config.Config{ModelQA: "claude-opus-4-7"}, "qa", claudeModelOpus},
+		{"review default → opus", &config.Config{ModelReview: "claude-opus-4-7"}, "review", claudeModelOpus},
+		{"nil cfg qa → opus fallback", nil, "qa", claudeModelOpus},
+		{"nil cfg review → opus fallback", nil, "review", claudeModelOpus},
+		{"unknown phase → opus fallback", &config.Config{ModelQA: "claude-opus-4-7"}, "unknown", claudeModelOpus},
+		{"cfg override qa", &config.Config{ModelQA: "claude-sonnet-4-6"}, "qa", claudeModelSonnet},
+		{"cfg override review", &config.Config{ModelReview: "claude-sonnet-4-6"}, "review", claudeModelSonnet},
+		{"empty ModelQA falls back to opus", &config.Config{ModelQA: ""}, "qa", claudeModelOpus},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolvePoolPhaseModel(tc.cfg, tc.phaseAlias)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

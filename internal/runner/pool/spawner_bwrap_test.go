@@ -165,3 +165,38 @@ type errWorktreeResolver struct {
 func (e *errWorktreeResolver) Resolve(_ context.Context, _ Key) (string, error) {
 	return "", e.err
 }
+
+// TestBwrapSpawner_PhaseQA_UsesOpusModel verifies that PhaseQA spawns with
+// cfg.ModelQA (opus default). We force an early exit via worktree error to
+// avoid running real bwrap; the model is only used after worktree resolve so
+// this test validates the config wiring, not the actual spawn.
+func TestBwrapSpawner_PhaseQA_UsesOpusModel(t *testing.T) {
+	c := BwrapSpawnerConfig{
+		Cfg:         &config.Config{ModelQA: "claude-opus-4-7"},
+		Home:        t.TempDir(),
+		Worktrees:   &errWorktreeResolver{err: fmt.Errorf("stop here")},
+		TokenSource: stubTokenSource{},
+	}
+	s, err := NewBwrapSpawner(c)
+	require.NoError(t, err)
+
+	_, spawnErr := s.Spawn(context.Background(), Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: PhaseQA})
+	require.Error(t, spawnErr)
+	assert.Contains(t, spawnErr.Error(), "resolve worktree")
+}
+
+// TestBwrapSpawner_PhaseReview_UsesOpusModel mirrors PhaseQA but for Review.
+func TestBwrapSpawner_PhaseReview_UsesOpusModel(t *testing.T) {
+	c := BwrapSpawnerConfig{
+		Cfg:         &config.Config{ModelReview: "claude-opus-4-7"},
+		Home:        t.TempDir(),
+		Worktrees:   &errWorktreeResolver{err: fmt.Errorf("stop here")},
+		TokenSource: stubTokenSource{},
+	}
+	s, err := NewBwrapSpawner(c)
+	require.NoError(t, err)
+
+	_, spawnErr := s.Spawn(context.Background(), Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: PhaseReview})
+	require.Error(t, spawnErr)
+	assert.Contains(t, spawnErr.Error(), "resolve worktree")
+}

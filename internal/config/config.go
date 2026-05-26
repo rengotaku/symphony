@@ -180,6 +180,19 @@ type Config struct {
 	// ("opus" → claude-opus-4-7, "sonnet" → claude-sonnet-4-6) so adding a
 	// third alias does not force the operator to re-list the originals.
 	BotModels map[string]string
+	// ModelQA is the default Claude model for the QA pool phase (Discussion
+	// flow). Override via SYMPHONY_MODEL_QA or [bot] model_qa in config.toml.
+	// Default is claude-opus-4-7 (#364 Decision Log #1).
+	ModelQA string `env:"SYMPHONY_MODEL_QA,default=claude-opus-4-7"`
+	// ModelReview is the default Claude model for the Review pool phase (In
+	// Review flow). Override via SYMPHONY_MODEL_REVIEW or [bot] model_review in
+	// config.toml. Default is claude-opus-4-7 (#364 Decision Log #2).
+	ModelReview string `env:"SYMPHONY_MODEL_REVIEW,default=claude-opus-4-7"`
+	// ModelImpl is the default Claude model for the Impl autonomous spawn
+	// (Ready → In progress). Override via SYMPHONY_MODEL_IMPL or [bot]
+	// model_impl in config.toml. Default is claude-sonnet-4-6 (#364 Decision
+	// Log #1).
+	ModelImpl string `env:"SYMPHONY_MODEL_IMPL,default=claude-sonnet-4-6"`
 	// BotName is the GitHub App's bot login (e.g. "symphony-bot-rengotaku")
 	// without the "[bot]" suffix. Used as the bot's identity in the system
 	// prompt so the model addresses itself by the right name. Required when
@@ -475,6 +488,9 @@ type tomlFile struct {
 		MentionAliases            []string          `toml:"mention_aliases"`
 		AllowedAuthors            []string          `toml:"allowed_authors"`
 		Models                    map[string]string `toml:"models"`
+		ModelQA                   string            `toml:"model_qa"`
+		ModelReview               string            `toml:"model_review"`
+		ModelImpl                 string            `toml:"model_impl"`
 		Name                      string            `toml:"bot_name"`
 		Timeout                   string            `toml:"timeout"`
 		SandboxPAT                string            `toml:"sandbox_pat"`
@@ -625,6 +641,9 @@ func Load(ctx context.Context) (*Config, error) {
 		}
 		cfg.BotModels[k] = v
 	}
+	applyTomlString("SYMPHONY_MODEL_QA", tf.Bot.ModelQA, &cfg.ModelQA)
+	applyTomlString("SYMPHONY_MODEL_REVIEW", tf.Bot.ModelReview, &cfg.ModelReview)
+	applyTomlString("SYMPHONY_MODEL_IMPL", tf.Bot.ModelImpl, &cfg.ModelImpl)
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
 	applyTomlDuration("SYMPHONY_BOT_TIMEOUT", tf.Bot.Timeout, &cfg.BotTimeout)
 	applyTomlString("SYMPHONY_SANDBOX_BOT_PAT", tf.Bot.SandboxPAT, &cfg.SandboxBotPAT)

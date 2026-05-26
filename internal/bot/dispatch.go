@@ -563,7 +563,13 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// worktree / session resolve below avoids paying for them on the
 	// happy path; the closure mints + resolves lazily when the pool
 	// path declines the turn.
-	if d.pool != nil {
+	//
+	// #364 G4: an explicit model override (e.g. `@s:opus`) bypasses the pool
+	// so the per-turn model selection takes effect immediately. Pool processes
+	// have their --model flag fixed at spawn time and cannot be changed
+	// mid-turn; routing the override turn through the legacy on-demand path
+	// is the smallest correct change (option (c) from the Decision Log).
+	if d.pool != nil && ev.ModelAlias == "" {
 		return d.dispatchViaPool(ctx, ev, quotaMode, state, throttleDecision, streaming)
 	}
 
