@@ -172,6 +172,7 @@ function WorktreeTable({
   onHighlightConsumed,
 }: WorktreeTableProps) {
   const [userPage, setUserPage] = useState(1);
+  const [filterIssueKey, setFilterIssueKey] = useState<string | null>(null);
 
   // Derive the page containing the highlighted row without calling setState inside an effect.
   const highlightedPage = useMemo(() => {
@@ -207,11 +208,49 @@ function WorktreeTable({
     }
   }
 
-  const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
-  const visibleRows = rows.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  const filteredRows = filterIssueKey
+    ? rows.filter((wt) => {
+        const n = parseIssueNumber(wt.branch);
+        if (n === null) return false;
+        return `${wt.owner ?? ""}/${wt.repo}#${n}` === filterIssueKey;
+      })
+    : rows;
+
+  function handleBadgeClick(key: string) {
+    setFilterIssueKey((prev) => (prev === key ? null : key));
+    setUserPage(1);
+  }
+
+  const filterIssueNum = filterIssueKey ? filterIssueKey.split("#").pop() : null;
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const visibleRows = filteredRows.slice(
+    (currentPage - 1) * PAGE_SIZE,
+    currentPage * PAGE_SIZE
+  );
 
   return (
     <div className="space-y-2">
+      {filterIssueKey ? (
+        <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-1.5 text-sm">
+          <span className="text-muted-foreground">
+            フィルタ中:{" "}
+            <span className="font-semibold text-amber-700 dark:text-amber-300">
+              #{filterIssueNum}
+            </span>
+          </span>
+          <button
+            type="button"
+            className="ml-auto text-xs text-muted-foreground underline hover:text-foreground"
+            onClick={() => {
+              setFilterIssueKey(null);
+              setUserPage(1);
+            }}
+          >
+            クリア
+          </button>
+        </div>
+      ) : null}
       <div className="overflow-x-auto rounded-md border">
         <Table>
           <TableHeader>
@@ -270,13 +309,20 @@ function WorktreeTable({
                     </div>
                   </TableCell>
                   <TableCell>
-                    {dupCount > 1 && issueNum !== null ? (
-                      <span
-                        className="inline-flex rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                    {dupCount > 1 && issueNum !== null && issueKey !== null ? (
+                      <button
+                        type="button"
+                        className={`inline-flex cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                          filterIssueKey === issueKey
+                            ? "border-amber-500 bg-amber-500/30 text-amber-800 ring-1 ring-amber-500 dark:text-amber-200"
+                            : "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                        }`}
                         title={`${dupCount} worktrees for #${issueNum}`}
+                        aria-pressed={filterIssueKey === issueKey}
+                        onClick={() => handleBadgeClick(issueKey)}
                       >
                         {dupCount}× #{issueNum}
-                      </span>
+                      </button>
                     ) : null}
                   </TableCell>
                   <TableCell className="break-all font-mono text-xs">{wt.path}</TableCell>
@@ -323,7 +369,7 @@ function WorktreeTable({
       <WorktreePagination
         page={currentPage}
         totalPages={totalPages}
-        total={rows.length}
+        total={filteredRows.length}
         onPageChange={setUserPage}
       />
     </div>

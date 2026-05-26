@@ -350,6 +350,147 @@ describe("WorktreesPage", () => {
     expect(await screen.findByText("-5 commits")).toBeInTheDocument();
   });
 
+  // Duplicate badge filter tests
+  const dupWorktrees = [
+    {
+      repo: "symphony",
+      owner: "rengotaku",
+      path: "/ws/symphony/main",
+      branch: "main",
+      head: "aaa",
+      created_at: "2026-05-01T08:00:00Z",
+      origin: "",
+    },
+    {
+      repo: "symphony",
+      owner: "rengotaku",
+      path: "/ws/symphony/symphony--feat-issue-9-abc123",
+      branch: "feat/issue-9-abc123",
+      head: "bbb",
+      created_at: "2026-05-10T12:00:00Z",
+      origin: "daemon",
+    },
+    {
+      repo: "symphony",
+      owner: "rengotaku",
+      path: "/ws/symphony/symphony--feat-issue-9-def456",
+      branch: "feat/issue-9-def456",
+      head: "ccc",
+      created_at: "2026-05-11T09:00:00Z",
+      origin: "manual",
+    },
+  ];
+
+  it("filters worktrees by issue when a duplicate badge is clicked", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({ data: dupWorktrees })
+      )
+    );
+    renderPage();
+    const badge = (await screen.findAllByText(/2× #9/i))[0];
+    await user.click(badge);
+    // main branch row should be hidden
+    expect(screen.queryByText("main")).toBeNull();
+    // issue-9 rows should remain visible
+    expect(screen.getByText("feat/issue-9-abc123")).toBeInTheDocument();
+    expect(screen.getByText("feat/issue-9-def456")).toBeInTheDocument();
+  });
+
+  it("clears filter when the same duplicate badge is clicked again", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({ data: dupWorktrees })
+      )
+    );
+    renderPage();
+    const badge = (await screen.findAllByText(/2× #9/i))[0];
+    await user.click(badge);
+    expect(screen.queryByText("main")).toBeNull();
+    // Click same badge again to toggle off
+    await user.click(screen.getAllByText(/2× #9/i)[0]);
+    expect(await screen.findByText("main")).toBeInTheDocument();
+    expect(screen.getByText("feat/issue-9-abc123")).toBeInTheDocument();
+    expect(screen.getByText("feat/issue-9-def456")).toBeInTheDocument();
+  });
+
+  it("shows a filter indicator and clear button when duplicate badge filter is active", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({ data: dupWorktrees })
+      )
+    );
+    renderPage();
+    const badge = (await screen.findAllByText(/2× #9/i))[0];
+    await user.click(badge);
+    expect(screen.getByRole("button", { name: /クリア/i })).toBeInTheDocument();
+  });
+
+  it("clears filter when the clear button is clicked", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () =>
+        HttpResponse.json({ data: dupWorktrees })
+      )
+    );
+    renderPage();
+    const badge = (await screen.findAllByText(/2× #9/i))[0];
+    await user.click(badge);
+    expect(screen.queryByText("main")).toBeNull();
+    await user.click(screen.getByRole("button", { name: /クリア/i }));
+    expect(await screen.findByText("main")).toBeInTheDocument();
+  });
+
+  it("resets to page 1 when duplicate badge filter is activated", async () => {
+    const user = userEvent.setup();
+    const manyRows = [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        repo: "symphony",
+        owner: "rengotaku",
+        path: `/ws/symphony/symphony--feat-issue-${i + 100}-abc`,
+        branch: `feat/issue-${i + 100}-abc`,
+        head: `sha${i}`,
+        created_at: "2026-05-01T08:00:00Z",
+        origin: "daemon",
+      })),
+      {
+        repo: "symphony",
+        owner: "rengotaku",
+        path: "/ws/symphony/symphony--feat-issue-200-abc",
+        branch: "feat/issue-200-abc",
+        head: "shaA",
+        created_at: "2026-05-02T08:00:00Z",
+        origin: "daemon",
+      },
+      {
+        repo: "symphony",
+        owner: "rengotaku",
+        path: "/ws/symphony/symphony--feat-issue-200-def",
+        branch: "feat/issue-200-def",
+        head: "shaB",
+        created_at: "2026-05-03T08:00:00Z",
+        origin: "daemon",
+      },
+    ];
+    server.use(
+      http.get(`${API_BASE}/api/worktrees`, () => HttpResponse.json({ data: manyRows }))
+    );
+    renderPage();
+    // Navigate to page 2 to see the issue-200 rows
+    await user.click(await screen.findByRole("button", { name: /Next/i }));
+    expect(await screen.findByText("feat/issue-200-abc")).toBeInTheDocument();
+    // Click the dup badge for #200
+    await user.click(screen.getAllByText(/2× #200/i)[0]);
+    // Filter applied: only 2 rows for #200, pagination hidden (≤20 rows)
+    expect(screen.getByText("feat/issue-200-abc")).toBeInTheDocument();
+    expect(screen.getByText("feat/issue-200-def")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Prev/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Next/i })).toBeNull();
+  });
+
   it("shows the API error message on clone failure", async () => {
     const user = userEvent.setup();
     server.use(
