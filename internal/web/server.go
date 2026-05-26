@@ -14,6 +14,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/daemonsock"
+	"symphony/internal/eventlog"
 	"symphony/internal/metrics"
 	"symphony/internal/static"
 )
@@ -44,12 +45,22 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
-	issuesAPI, err := openIssuesAPI(api.store)
+	// #382: open the jsonl event log for read. A missing root is not an
+	// error — the daemon may not have written any events yet, and the
+	// reader falls back to SQLite for legacy queries.
+	eventLog, err := openWebEventLog()
+	if err != nil {
+		slog.WarnContext(ctx, "eventlog read disabled (continuing with sqlite-only)", "err", err)
+		eventLog = nil
+	}
+	defer func() { _ = eventLog.Close() }()
+
+	issuesAPI, err := openIssuesAPI(api.store, eventLog)
 	if err != nil {
 		return err
 	}
 
-	sysEventsAPI := &SysEventsAPI{Store: api.store}
+	sysEventsAPI := &SysEventsAPI{Store: api.store, Log: eventLog}
 	detectionEventsAPI := &DetectionEventsAPI{Store: api.store}
 	githubAPICallsAPI := &GitHubAPICallsAPI{Store: api.store}
 
@@ -170,11 +181,30 @@ func openContextDocsAPI() (*ContextDocsAPI, error) {
 // handlers return empty arrays in that case so a fresh install renders
 // cleanly. Worktree enumeration is now table-backed (#274), so no
 // workspace dir is required here.
-func openIssuesAPI(store *metrics.Store) (*IssuesAPI, error) {
+//
+// #382: log is the jsonl event log handle, used for the per-issue timeline
+// reads. nil log means "fall back to SQLite" — the migration window keeps
+// both stores live so neither side breaks while the other catches up.
+func openIssuesAPI(store *metrics.Store, log *eventlog.Log) (*IssuesAPI, error) {
 	if store == nil {
-		return &IssuesAPI{Store: nil}, nil
+		return &IssuesAPI{Store: nil, Log: log}, nil
 	}
-	return &IssuesAPI{Store: store}, nil
+	return &IssuesAPI{Store: store, Log: log}, nil
+}
+
+// openWebEventLog opens the read-side jsonl event log for the web
+// server. Returns nil log when the directory does not exist yet (fresh
+// install).
+func openWebEventLog() (*eventlog.Log, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home dir: %w", err)
+	}
+	root := eventlog.LogsRoot(home)
+	// Allow the dir to not exist yet — the daemon creates it on first
+	// event. NewLog itself only fails on a missing root parameter; the
+	// per-category dirs are lazy.
+	return eventlog.NewLog(root)
 }
 
 // openWorktreesAPI wires the worktree HTTP surface (#100). The token

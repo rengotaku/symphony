@@ -21,8 +21,10 @@ import (
 	"symphony/internal/contextdoc"
 	"symphony/internal/daemonsock"
 	"symphony/internal/detectionevent"
+	"symphony/internal/eventlog"
 	"symphony/internal/metrics"
 	"symphony/internal/observability"
+	"symphony/internal/persistlog"
 	"symphony/internal/projects"
 	"symphony/internal/ratelimit"
 	"symphony/internal/runner"
@@ -40,6 +42,17 @@ import (
 // committed to as a baseline; tighter than that is more noise than
 // signal because the snapshotter only catches state, not events.
 const worktreeSnapshotInterval = 5 * time.Minute
+
+// #382: housekeeper schedule for the jsonl event log. Files older than
+// `eventlogGzipAfterDays` get gzip'd in place; files older than
+// `eventlogRetentionDays` (counted from the file-name date) get deleted.
+// The 30 / 365 split matches the existing legacy worktree-snapshots
+// retention posture from #154 — a year of compressed history is small
+// enough to keep on disk and rich enough to back a post-mortem.
+const (
+	eventlogGzipAfterDays = 30
+	eventlogRetentionDays = 365
+)
 
 func daemonCmd() *cobra.Command {
 	return &cobra.Command{
@@ -75,13 +88,61 @@ func daemonCmd() *cobra.Command {
 
 			rec := metrics.NewRecorder(metricsDir, store)
 
+			// #382: jsonl event log lives next to metrics.db. Created up
+			// front so sysevent.Recorder, bot.EventRecorder, and the
+			// worktree snapshotter all share one handle.
+			logsRoot := eventlog.LogsRoot(home)
+			eventLog, err := eventlog.NewLog(logsRoot)
+			if err != nil {
+				return fmt.Errorf("open eventlog: %w", err)
+			}
+			defer func() { _ = eventLog.Close() }()
+
+			// #382: one-shot SQLite → jsonl exports gated by sentinel files.
+			// Best-effort: a failure logs WARN and the daemon keeps booting
+			// — the legacy DB rows still satisfy reads via the (still-live)
+			// SQLite tables until the next start.
+			if n, mErr := eventlog.MigrateSysEvents(ctx, logsRoot, store.StateDB()); mErr != nil {
+				slog.WarnContext(ctx, "daemon: sys_events jsonl export failed (non-fatal)", "err", mErr)
+			} else if n > 0 {
+				slog.InfoContext(ctx, "daemon: sys_events exported to jsonl", "rows", n)
+			}
+			if n, mErr := eventlog.MigrateBotEvents(ctx, logsRoot, store.StateDB()); mErr != nil {
+				slog.WarnContext(ctx, "daemon: bot_events jsonl export failed (non-fatal)", "err", mErr)
+			} else if n > 0 {
+				slog.InfoContext(ctx, "daemon: bot_events exported to jsonl", "rows", n)
+			}
+			legacyWS := filepath.Join(home, ".config", "symphony", "logs", "worktree-snapshots.jsonl")
+			if n, mErr := eventlog.MigrateWorktreeSnapshots(ctx, logsRoot, legacyWS); mErr != nil {
+				slog.WarnContext(ctx, "daemon: worktree-snapshots split failed (non-fatal)", "err", mErr)
+			} else if n > 0 {
+				slog.InfoContext(ctx, "daemon: worktree-snapshots split into daily files", "rows", n)
+			}
+
+			// #382: backfill bot_threads.last_event_at for existing rows.
+			// New rows get the column populated on every Record() call; old
+			// rows (created before this build) need the latest jsonl event
+			// scanned in once so the Issues list ordering survives the
+			// migration. Empty result is normal — first run on a fresh
+			// install hits zero rows.
+			if n, bErr := backfillThreadLastEventAt(ctx, store, eventLog); bErr != nil {
+				slog.WarnContext(ctx, "daemon: last_event_at backfill failed (non-fatal)", "err", bErr)
+			} else if n > 0 {
+				slog.InfoContext(ctx, "daemon: bot_threads.last_event_at backfilled", "rows", n)
+			}
+
 			// #169: sys_events lifecycle recorder. Mark any orphaned start rows
 			// from the previous daemon run as abandoned (crash / OOM / SIGKILL).
-			sysRec := sysevent.NewRecorder(store)
-			if n, aErr := store.MarkAbandonedSysEvents(ctx); aErr != nil {
-				slog.WarnContext(ctx, "daemon: MarkAbandonedSysEvents failed (non-fatal)", "err", aErr)
+			sysRec := sysevent.NewRecorder(store).WithEventLog(eventLog)
+			if n, aErr := eventLog.MarkAbandonedSysEvents(ctx); aErr != nil {
+				slog.WarnContext(ctx, "daemon: MarkAbandonedSysEvents (jsonl) failed (non-fatal)", "err", aErr)
 			} else if n > 0 {
 				slog.InfoContext(ctx, "daemon: marked abandoned sys_events from previous run", "count", n)
+			}
+			if n, aErr := store.MarkAbandonedSysEvents(ctx); aErr != nil {
+				slog.WarnContext(ctx, "daemon: MarkAbandonedSysEvents (sqlite) failed (non-fatal)", "err", aErr)
+			} else if n > 0 {
+				slog.InfoContext(ctx, "daemon: marked abandoned sys_events (sqlite) from previous run", "count", n)
 			}
 
 			// #76: the GitHub App installation token now powers the
@@ -168,7 +229,7 @@ func daemonCmd() *cobra.Command {
 			// transitions on the Issues page timeline. The same recorder
 			// is shared with the bot subsystem below; nil store yields a
 			// nil recorder so the call sites stay no-op.
-			eventRec := bot.NewEventRecorder(store)
+			eventRec := bot.NewEventRecorder(store).WithEventLog(eventLog)
 			// #271: share one retry.Scheduler between the poller (auto-retry
 			// of Failed items) and the bot dispatcher (`/retry` slash
 			// command). Without this the bot path could not see the same
@@ -212,7 +273,15 @@ func daemonCmd() *cobra.Command {
 			// query can be answered without inotify/fanotify/auditd. The
 			// goroutine is best-effort — a failure to mkdir the log dir
 			// logs WARN and the daemon keeps running without snapshots.
-			snapshotDone := startWorktreeSnapshotter(ctx, cmd, home, cfg.ResolveWorkspaceDir(home))
+			snapshotDone := startWorktreeSnapshotter(ctx, cmd, eventLog, cfg.ResolveWorkspaceDir(home))
+
+			// #382: housekeeping goroutine sweeps the eventlog tree —
+			// gzip files older than `eventlogGzipAfterDays`, delete files
+			// older than `eventlogRetentionDays`. Best-effort: a config
+			// validation failure logs WARN and the daemon keeps booting
+			// without rolling; the jsonl writers still date-roll on their
+			// own, so failure only means "old days don't shrink".
+			housekeeperDone := startEventlogHousekeeper(ctx, cmd, logsRoot)
 
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.ProjectID, cfg.PollInterval)
 			runErr := poller.Run(ctx)
@@ -224,6 +293,9 @@ func daemonCmd() *cobra.Command {
 			}
 			if snapshotDone != nil {
 				<-snapshotDone
+			}
+			if housekeeperDone != nil {
+				<-housekeeperDone
 			}
 			if metricsDone != nil {
 				<-metricsDone
@@ -241,9 +313,12 @@ func daemonCmd() *cobra.Command {
 // On configuration failure (zero interval is not possible here, but
 // future overrides could break) the helper returns nil so daemon
 // shutdown does not block on a channel that never closes.
-func startWorktreeSnapshotter(ctx context.Context, cmd *cobra.Command, home, workspaceDir string) <-chan struct{} {
-	logFile := filepath.Join(home, ".config", "symphony", "logs", "worktree-snapshots.jsonl")
-	snap := bot.NewWorktreeSnapshotter(workspaceDir, logFile, worktreeSnapshotInterval)
+//
+// #382: the snapshotter no longer owns its own log file; it writes
+// through the daemon-shared *eventlog.Log so files roll daily and the
+// housekeeper gzip/prunes old days alongside sys-events and bot-events.
+func startWorktreeSnapshotter(ctx context.Context, cmd *cobra.Command, logger *eventlog.Log, workspaceDir string) <-chan struct{} {
+	snap := bot.NewWorktreeSnapshotter(workspaceDir, logger, worktreeSnapshotInterval)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -251,7 +326,68 @@ func startWorktreeSnapshotter(ctx context.Context, cmd *cobra.Command, home, wor
 			slog.WarnContext(ctx, "worktree snapshotter ended with error", "err", err)
 		}
 	}()
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony worktree snapshotter started (interval=%s, log=%s)\n", worktreeSnapshotInterval, logFile)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony worktree snapshotter started (interval=%s, root=%s)\n", worktreeSnapshotInterval, logger.Root())
+	return done
+}
+
+// backfillThreadLastEventAt scans the jsonl event log once at daemon
+// startup and seeds bot_threads.last_event_at for rows that still carry
+// the default empty string. Steady-state writes go through
+// EventRecorder.Record so this only fires on the first boot after the
+// #382 upgrade. A row with no jsonl history is left empty — the queries
+// then fall through to t.updated_at via the COALESCE.
+func backfillThreadLastEventAt(ctx context.Context, store *metrics.Store, log *eventlog.Log) (int, error) {
+	if store == nil || log == nil {
+		return 0, nil
+	}
+	keys, err := store.ListThreadKeysForBackfill(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return n, err
+		}
+		at, err := log.LastBotEventAt(ctx, k)
+		if err != nil {
+			slog.WarnContext(ctx, "last_event_at scan failed for thread", "thread", k, "err", err)
+			continue
+		}
+		if at == "" {
+			continue
+		}
+		if err := store.UpdateThreadLastEventAt(ctx, k, at); err != nil {
+			slog.WarnContext(ctx, "last_event_at update failed", "thread", k, "err", err)
+			continue
+		}
+		n++
+	}
+	return n, nil
+}
+
+// startEventlogHousekeeper spins up the jsonl housekeeping goroutine.
+// Returns nil when the housekeeper cannot be configured so the daemon's
+// shutdown sequence does not block on a never-closing channel.
+func startEventlogHousekeeper(ctx context.Context, cmd *cobra.Command, root string) <-chan struct{} {
+	hk, err := persistlog.NewHousekeeper(persistlog.HousekeeperConfig{
+		RootDir:       root,
+		GzipAfterDays: eventlogGzipAfterDays,
+		RetentionDays: eventlogRetentionDays,
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "eventlog housekeeper disabled", "err", err)
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := hk.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			slog.WarnContext(ctx, "eventlog housekeeper ended with error", "err", err)
+		}
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony eventlog housekeeper started (gzip_after=%dd, retention=%dd, root=%s)\n",
+		eventlogGzipAfterDays, eventlogRetentionDays, root)
 	return done
 }
 
