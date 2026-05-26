@@ -40,7 +40,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
-	worktreesAPI, err := openWorktreesAPI()
+	worktreesAPI, err := openWorktreesAPI(api.store)
 	if err != nil {
 		return err
 	}
@@ -215,13 +215,15 @@ func openWebEventLog() (*eventlog.Log, error) {
 // keep working under ambient git auth (mirrors resolveCLIToken's
 // semantics). Credentials never come from HTTP request bodies (#100
 // "やってはいけないこと" 1).
-func openWorktreesAPI() (*WorktreesAPI, error) {
+func openWorktreesAPI(store *metrics.Store) (*WorktreesAPI, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve home dir: %w", err)
 	}
 	workspaceDir := config.LoadWorkspaceDir(home)
-	return NewWorktreesAPI(workspaceDir, daemonSocketTokenSource()), nil
+	api := NewWorktreesAPI(workspaceDir, daemonSocketTokenSource())
+	api.Store = store
+	return api, nil
 }
 
 // daemonSocketTokenSource returns a TokenSource that dials the daemon
