@@ -1,4 +1,5 @@
 bin/
+!sandbox/bin/
 coverage.out
 metrics.db
 metrics/*.json

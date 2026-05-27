@@ -11,6 +11,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/runner"
+	"symphony/internal/runner/ghtailer"
 )
 
 // ClaudeRunner abstracts the Q&A invocation of claude so the dispatcher can
@@ -112,6 +113,12 @@ type BotRunner struct {
 
 	// runFn is overridable for tests; production sets it to runner.RunBot.
 	runFn func(ctx context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error)
+
+	// ghSink receives every `gh` invocation recorded by the sandbox PATH
+	// shim (#416, sandbox/bin/gh) via the per-run action log. Nil disables
+	// gh-call ingestion — Tail is then a no-op, matching the daemon-level
+	// "metrics disabled" shape used elsewhere in this file.
+	ghSink ghtailer.Recorder
 }
 
 // DefaultBotTimeout is the per-turn budget for the simple wall-clock
@@ -157,6 +164,16 @@ func (r *BotRunner) WithTimeout(d time.Duration) *BotRunner {
 // GitHub credentials.
 func (r *BotRunner) WithTokenSource(ts InstallationTokenSource) *BotRunner {
 	r.tokenSource = ts
+	return r
+}
+
+// WithGhCallSink wires the recorder that receives gh_invoke entries the
+// sandbox PATH shim (#416) appends to the per-run action log. Production
+// passes the daemon's *metrics.Recorder so each row lands in
+// github_api_calls; tests can pass a fake. A nil sink is fine — Run() then
+// skips the post-run tail entirely.
+func (r *BotRunner) WithGhCallSink(rec ghtailer.Recorder) *BotRunner {
+	r.ghSink = rec
 	return r
 }
 
@@ -267,6 +284,11 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		OutputTokens: res.OutputTokens,
 		NoAction:     res.NoAction,
 	}
+	// #416: drain the per-run action log into github_api_calls before the
+	// deferred RemoveAll wipes the state dir. Tail is best-effort by design
+	// (missing file / nil sink / parse errors → no-op), so we ignore its
+	// return values and never fail the turn for a metrics-only failure.
+	_, _ = ghtailer.Tail(ctx, r.ghSink, actionLogPath)
 	if err != nil {
 		return out, err
 	}

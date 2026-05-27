@@ -247,7 +247,7 @@ func daemonCmd() *cobra.Command {
 			)
 			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 
-			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched)
+			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec)
 			if err != nil {
 				return err
 			}
@@ -887,7 +887,7 @@ func startPoolManagerIfEnabled(
 // hc and tokenSource are built once at the daemon level (#76: the same
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler) (<-chan struct{}, error) {
+func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler, rec *metrics.Recorder) (<-chan struct{}, error) {
 	if !cfg.BotEnabled {
 		return nil, nil
 	}
@@ -1003,7 +1003,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		Sessions:           bot.NewSessionResolver(sessionMgr, threads),
 		SessionClearer:     sessionMgr,
 		Worktrees:          worktreeResolver,
-		Runner:             newBotRunner(cfg, home, tokenSource),
+		Runner:             newBotRunner(cfg, home, tokenSource, rec),
 		Poster:             poster,
 		Reactor:            poster,
 		Guard:              threads,
@@ -1166,8 +1166,14 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 // When cfg.BotTimeout is positive it overrides the built-in DefaultBotTimeout,
 // letting operators tune the per-turn Q&A wall-clock cap via config.toml or
 // SYMPHONY_BOT_TIMEOUT without touching source code.
-func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSource) *bot.BotRunner {
-	r := bot.NewBotRunner(cfg, home).WithTokenSource(ts)
+//
+// rec is the daemon's shared *metrics.Recorder. It satisfies
+// ghtailer.Recorder so each gh invocation captured by the sandbox PATH
+// shim (#416) lands in github_api_calls alongside the host-helper rows
+// already wired via ghclient.New(rec) at the coding-runner level. A nil
+// rec disables ingestion; the post-run tail then no-ops.
+func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSource, rec *metrics.Recorder) *bot.BotRunner {
+	r := bot.NewBotRunner(cfg, home).WithTokenSource(ts).WithGhCallSink(rec)
 	if cfg.BotTimeout > 0 {
 		r = r.WithTimeout(cfg.BotTimeout)
 	}

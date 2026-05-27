@@ -1,13 +1,20 @@
 #!/bin/zsh
-# Symphony PostToolUse hook (matcher=Bash): record GitHub/git write actions
+# Symphony PostToolUse hook (matcher=Bash): record git write actions
 # claude executes during a bot run. The Stop hook + dispatcher use this log
 # to decide whether a salvage retry / fallback comment is needed (#50).
+#
+# Scope after #416: this hook ONLY records `git push`. Every `gh` invocation
+# (read + write) is captured by the PATH shim at sandbox/bin/gh — it writes
+# `kind:"gh_invoke"` lines to the same $SYMPHONY_ACTION_LOG with an
+# `is_write:true|false` tag the salvage hook reads. Recording gh writes
+# twice (here + via the shim) would double-count rows in github_api_calls,
+# so the gh_* matchers were removed in #416.
 #
 # Input (stdin): PostToolUse JSON envelope from Claude Code, e.g.
 #   {
 #     "hook_event_name": "PostToolUse",
 #     "tool_name": "Bash",
-#     "tool_input":   {"command": "gh issue comment 7 --body ..."},
+#     "tool_input":   {"command": "git push origin HEAD"},
 #     "tool_response":{"exit_code": 0, "stdout": "...", "stderr": "..."}
 #   }
 #
@@ -15,17 +22,7 @@
 #   - SYMPHONY_ACTION_LOG points at a writable file (set by bot dispatch)
 #   - tool_name == "Bash"
 #   - tool_response.exit_code == 0  (failed commands do not count as actions)
-#   - tool_input.command matches one of the write-action patterns below
-#
-# Patterns (regex, applied to the full command string so heredoc / pipelines
-# embedded inside `bash -c "..."` are still caught):
-#   - gh issue comment ...
-#   - gh pr (comment|create|edit) ... [--body | --body-file]
-#   - gh api ... /comments  ... (-X POST | --method POST)
-#   - gh api ... /pulls/... -X PATCH (PR body edits via REST)
-#   - git push ...
-#   - git commit (only counts as action when paired with a later push; we log
-#     the commit but the gatekeeper is push)
+#   - tool_input.command matches `git push`
 #
 # Failure isolation: every error is swallowed so an exception inside this
 # hook never aborts a claude run (#50 design rule: hook failures must not
@@ -61,26 +58,11 @@ fi
 
 MATCHED=""
 
-# Order: most specific → most general; first hit wins.
-if printf '%s' "$CMD" | grep -Eq '(^|[^[:alnum:]_])gh[[:space:]]+issue[[:space:]]+comment([[:space:]]|$)'; then
-    MATCHED="gh_issue_comment"
-elif printf '%s' "$CMD" | grep -Eq '(^|[^[:alnum:]_])gh[[:space:]]+pr[[:space:]]+comment([[:space:]]|$)'; then
-    MATCHED="gh_pr_comment"
-elif printf '%s' "$CMD" | grep -Eq '(^|[^[:alnum:]_])gh[[:space:]]+pr[[:space:]]+(create|edit)\b'; then
-    if printf '%s' "$CMD" | grep -Eq -- '--body(-file)?\b'; then
-        MATCHED="gh_pr_body"
-    fi
-elif printf '%s' "$CMD" | grep -Eq '(^|[^[:alnum:]_])gh[[:space:]]+api\b'; then
-    if printf '%s' "$CMD" | grep -Eq '/(issues|pulls)/[^[:space:]]+/comments'; then
-        if printf '%s' "$CMD" | grep -Eq -- '(-X[[:space:]]+POST|--method[[:space:]]+POST)'; then
-            MATCHED="gh_api_comments_post"
-        fi
-    elif printf '%s' "$CMD" | grep -Eq '/pulls/[0-9]+(\b|[^/])'; then
-        if printf '%s' "$CMD" | grep -Eq -- '(-X[[:space:]]+(PATCH|PUT)|--method[[:space:]]+(PATCH|PUT))'; then
-            MATCHED="gh_api_pull_edit"
-        fi
-    fi
-elif printf '%s' "$CMD" | grep -Eq '(^|[^[:alnum:]_])git[[:space:]]+push\b'; then
+# #416: gh writes are now captured by the PATH shim (sandbox/bin/gh) with
+# `kind:"gh_invoke"` + `is_write:true`. Only git_push remains here so the
+# #50 salvage gate still sees a write event when claude pushes commits via
+# raw `git`.
+if printf '%s' "$CMD" | grep -Eq '(^|[^[:alnum:]_])git[[:space:]]+push\b'; then
     MATCHED="git_push"
 fi
 
