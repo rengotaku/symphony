@@ -343,6 +343,21 @@ func (m *Manager) QASessionIDForIssue(owner, repo string, issueNumber int) strin
 	return ""
 }
 
+// QAInfoForIssue returns the session ID and worktree path of the QA pool
+// process for the given issue atomically, or ("", "") if no QA pool is alive.
+// Call this BEFORE DestroyAllForIssue so both values are captured before the
+// pool is torn down. The worktree path is needed so SummarizeWithClaude can
+// set cmd.Dir correctly for claude --resume.
+func (m *Manager) QAInfoForIssue(owner, repo string, issueNumber int) (sessionID, worktreePath string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := Key{Owner: owner, Repo: repo, IssueNumber: issueNumber, Phase: PhaseQA}
+	if p, ok := m.pools[key]; ok {
+		return p.proc.SessionID(), p.proc.WorktreePath()
+	}
+	return "", ""
+}
+
 // Size returns the current pool count. Test helper / observability.
 func (m *Manager) Size() int {
 	m.mu.Lock()

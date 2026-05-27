@@ -285,7 +285,7 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 
 	// newClaudeProcess installs stdin / stdout pipes and starts the
 	// process; on success it owns the stderr closer.
-	cp, err := newClaudeProcess(cmd, stderrFile)
+	cp, err := newClaudeProcess(cmd, stderrFile, worktreePath)
 	if err != nil {
 		_ = stderrFile.Close()
 		cleanupCtx()

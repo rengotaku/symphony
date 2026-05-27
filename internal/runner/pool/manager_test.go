@@ -30,6 +30,7 @@ func (s *fakeSpawner) Spawn(_ context.Context, key Key) (Process, error) {
 		return nil, s.spawnErr
 	}
 	fp := newFakeProcess()
+	fp.worktreePath = "/fake/worktrees/" + key.String()
 	s.procs[key] = fp
 	return fp, nil
 }
@@ -430,5 +431,52 @@ func TestManager_ConcurrentEnqueueSameKeySpawnsOnce(t *testing.T) {
 			t.Errorf("iter %d: Size = %d, want 1", iter, m.Size())
 		}
 		m.Close(context.Background())
+	}
+}
+
+func TestManager_QAInfoForIssue(t *testing.T) {
+	sp := newFakeSpawner()
+	m := NewManager(testConfig(), sp)
+	defer m.Close(context.Background())
+
+	key := Key{Owner: "acme", Repo: "widget", IssueNumber: 42, Phase: PhaseQA}
+
+	// Before any pool is warmed: both values should be empty.
+	sid, wt := m.QAInfoForIssue(key.Owner, key.Repo, key.IssueNumber)
+	if sid != "" || wt != "" {
+		t.Errorf("QAInfoForIssue before warm = (%q, %q), want (\"\", \"\")", sid, wt)
+	}
+
+	// Warm a QA pool.
+	ch, err := m.Enqueue(context.Background(), key, "hello")
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	<-ch
+
+	// After warm: worktree path must be the value fakeSpawner set.
+	_, wt = m.QAInfoForIssue(key.Owner, key.Repo, key.IssueNumber)
+	wantWT := "/fake/worktrees/" + key.String()
+	if wt != wantWT {
+		t.Errorf("QAInfoForIssue worktreePath = %q, want %q", wt, wantWT)
+	}
+
+	// A different phase (Review) must NOT be returned for the QA query.
+	reviewKey := Key{Owner: "acme", Repo: "widget", IssueNumber: 42, Phase: PhaseReview}
+	ch2, err := m.Enqueue(context.Background(), reviewKey, "review")
+	if err != nil {
+		t.Fatalf("Enqueue review: %v", err)
+	}
+	<-ch2
+	_, wt2 := m.QAInfoForIssue("acme", "widget", 42)
+	if wt2 != wantWT {
+		t.Errorf("QAInfoForIssue with review pool also present = %q, want %q", wt2, wantWT)
+	}
+
+	// After destroying the QA pool, both values should be empty again.
+	m.Destroy(context.Background(), key, "test")
+	sid, wt = m.QAInfoForIssue(key.Owner, key.Repo, key.IssueNumber)
+	if sid != "" || wt != "" {
+		t.Errorf("QAInfoForIssue after destroy = (%q, %q), want (\"\", \"\")", sid, wt)
 	}
 }

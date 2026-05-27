@@ -101,6 +101,12 @@ type Process interface {
 	// stream-json event. Empty before any event has arrived. Used by the
 	// issue-close handler to --resume the session for context doc summarization.
 	SessionID() string
+
+	// WorktreePath returns the host filesystem path of the worktree this
+	// process was started in. Set at spawn time and immutable. Used by the
+	// issue-close handler to set cmd.Dir for claude --resume so the session
+	// JSONL under ~/.claude/projects/<worktree-encoded>/ is found correctly.
+	WorktreePath() string
 }
 
 // CloseReport captures the outcome of Process.Close so the caller (Pool)
