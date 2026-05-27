@@ -625,7 +625,9 @@ func Open(metricsPath string) (*Store, error) {
 		_ = metricsDB.Close()
 		return nil, fmt.Errorf("open state db: %w", err)
 	}
-	stateAlters := append(botThreadsAlters, detectionEventsAlters...)
+	stateAlters := make([]string, 0, len(botThreadsAlters)+len(detectionEventsAlters))
+	stateAlters = append(stateAlters, botThreadsAlters...)
+	stateAlters = append(stateAlters, detectionEventsAlters...)
 	if err := applyMigrations(stateDB, stateSchema, stateAlters); err != nil {
 		_ = metricsDB.Close()
 		_ = stateDB.Close()
