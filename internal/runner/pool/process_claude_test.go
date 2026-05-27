@@ -55,7 +55,7 @@ func newTestClaudeProcess(t *testing.T, ignoreTerm bool) *claudeProcess {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stderr = os.Stderr // surface unexpected script errors in test logs
 
-	p, err := newClaudeProcess(cmd, nil)
+	p, err := newClaudeProcess(cmd, nil, "")
 	if err != nil {
 		t.Fatalf("newClaudeProcess: %v", err)
 	}

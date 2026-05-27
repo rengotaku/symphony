@@ -13,13 +13,14 @@ import (
 // records every SendTurn call and lets the test control the result returned
 // to the worker.
 type fakeProcess struct {
-	mu         sync.Mutex
-	turns      []Turn
-	respond    func(turn Turn) Result
-	closed     bool
-	closeDelay time.Duration
-	forcedKill bool
-	alive      atomic.Bool
+	mu           sync.Mutex
+	turns        []Turn
+	respond      func(turn Turn) Result
+	closed       bool
+	closeDelay   time.Duration
+	forcedKill   bool
+	alive        atomic.Bool
+	worktreePath string
 }
 
 func newFakeProcess() *fakeProcess {
@@ -51,8 +52,9 @@ func (f *fakeProcess) Close(_ context.Context, _ time.Duration) CloseReport {
 	return CloseReport{ForcedKill: fk}
 }
 
-func (f *fakeProcess) Alive() bool       { return f.alive.Load() }
-func (f *fakeProcess) SessionID() string { return "" }
+func (f *fakeProcess) Alive() bool          { return f.alive.Load() }
+func (f *fakeProcess) SessionID() string    { return "" }
+func (f *fakeProcess) WorktreePath() string { return f.worktreePath }
 
 func (f *fakeProcess) calls() int {
 	f.mu.Lock()

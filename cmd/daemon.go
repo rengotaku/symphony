@@ -659,8 +659,9 @@ func (h *botIssueCloseHandler) HandleIssueClose(ctx context.Context, owner, repo
 		"thread", thread,
 	)
 
-	// Capture QA session ID BEFORE destroying pools so the goroutine can resume.
-	sessionID := h.mgr.QASessionIDForIssue(owner, repo, issueNumber)
+	// Capture QA session ID and worktree path BEFORE destroying pools so the
+	// goroutine can resume the session and set cmd.Dir correctly.
+	sessionID, worktreePath := h.mgr.QAInfoForIssue(owner, repo, issueNumber)
 
 	reports := h.mgr.DestroyAllForIssue(ctx, owner, repo, issueNumber, "issue-close")
 	slog.InfoContext(ctx, "issue close: pools destroyed",
@@ -677,7 +678,7 @@ func (h *botIssueCloseHandler) HandleIssueClose(ctx context.Context, owner, repo
 	}
 
 	if h.home != "" && h.hc != nil && h.poster != nil {
-		go h.updateContextDoc(owner, repo, issueNumber, sessionID)
+		go h.updateContextDoc(owner, repo, issueNumber, sessionID, worktreePath)
 	}
 }
 
@@ -685,7 +686,7 @@ func (h *botIssueCloseHandler) HandleIssueClose(ctx context.Context, owner, repo
 // the closed sub-issue using the QA session (if available) or falls back to
 // a static GitHub-API-driven re-generation. The result is posted as a comment
 // on the closed sub-issue (best-effort; errors are logged only).
-func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber int, sessionID string) {
+func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber int, sessionID, worktreePath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -738,7 +739,7 @@ func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber 
 	}
 
 	if sessionID != "" {
-		summary, serr := contextdoc.SummarizeWithClaude(ctx, sessionID)
+		summary, serr := contextdoc.SummarizeWithClaude(ctx, sessionID, worktreePath)
 		if serr != nil {
 			slog.Warn("issue close: claude summarize failed, falling back to static sync",
 				"event", "daemon.issue_close.summarize_failed",

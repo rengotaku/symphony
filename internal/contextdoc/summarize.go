@@ -26,14 +26,22 @@ const summaryPrompt = `このissueでの作業を振り返り、以下をJSON形
 // SummarizeWithClaude runs claude --print --resume <sessionID> to produce a
 // structured summary of the closed issue. Uses a 3-minute timeout.
 //
+// worktreePath is the host filesystem path of the QA worktree for this issue.
+// It is set as cmd.Dir so claude resolves the session JSONL from
+// ~/.claude/projects/<worktree-encoded>/<sessionID>.jsonl rather than from
+// the daemon's own CWD. Pass "" to skip setting Dir (falls back to CWD).
+//
 // Returns an error if claude cannot be found, the session is missing, or
 // the output cannot be parsed as JSON. The caller should gracefully fall back
 // to static context-doc regeneration on error.
-func SummarizeWithClaude(ctx context.Context, sessionID string) (Summary, error) {
+func SummarizeWithClaude(ctx context.Context, sessionID, worktreePath string) (Summary, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "claude", "--print", "--resume", sessionID, "--dangerously-skip-permissions", summaryPrompt)
+	if worktreePath != "" {
+		cmd.Dir = worktreePath
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return Summary{}, fmt.Errorf("claude --resume %s: %w", sessionID, err)
