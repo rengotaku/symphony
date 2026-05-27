@@ -280,6 +280,31 @@ func TestRecorder_HeartbeatWindowBoundary(t *testing.T) {
 
 func ptr64(n int64) *int64 { return &n }
 
+// TestRecorder_RecordStartup verifies a single daemon.startup/startup event is
+// written with attrs containing pid and version (issue #423).
+func TestRecorder_RecordStartup(t *testing.T) {
+	store := openStore(t)
+	r := sysevent.NewRecorder(store)
+
+	r.RecordStartup(context.Background(), "v1.2.3")
+
+	rows := listSysEvents(t, store)
+	require.Len(t, rows, 1, "expected exactly one startup event")
+	row := rows[0]
+	assert.Equal(t, sysevent.OpDaemonStartup, row.Op)
+	assert.Equal(t, sysevent.PhaseStartup, row.Phase)
+	assert.Equal(t, sysevent.ScopeDaemon, row.Scope)
+	assert.Equal(t, "INFO", row.Level)
+	assert.Contains(t, row.Attrs, `"version":"v1.2.3"`)
+	assert.Contains(t, row.Attrs, `"pid":`)
+}
+
+// TestRecorder_RecordStartup_NilRecorder verifies nil *Recorder does not panic.
+func TestRecorder_RecordStartup_NilRecorder(t *testing.T) {
+	var r *sysevent.Recorder
+	assert.NotPanics(t, func() { r.RecordStartup(context.Background(), "dev") })
+}
+
 // TestRecorder_Start_TimingOrder verifies op_id linkage and relative ordering.
 func TestRecorder_Start_TimingOrder(t *testing.T) {
 	store := openStore(t)

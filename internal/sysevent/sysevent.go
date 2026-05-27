@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,9 @@ const (
 	PhaseError     = "error"
 	PhaseHeartbeat = "heartbeat"
 	PhaseAbandoned = "abandoned"
+	PhaseStartup   = "startup"
+
+	OpDaemonStartup = "daemon.startup"
 )
 
 // botEventOps is the whitelist of ops whose ok/error events fan-out to
@@ -333,6 +337,24 @@ func marshalAttrs(attrs map[string]any) string {
 		return "{}"
 	}
 	return string(b)
+}
+
+// RecordStartup records a one-shot daemon.startup event to sys_events.
+// Called once at daemon boot so System Log shows when the daemon (re)started.
+// attrs includes pid and version for operator identification (#423).
+func (r *Recorder) RecordStartup(ctx context.Context, version string) {
+	if r == nil {
+		return
+	}
+	attrs := fmt.Sprintf(`{"pid":%d,"version":%q}`, os.Getpid(), version)
+	r.write(ctx, metrics.SysEventInsert{
+		Op:    OpDaemonStartup,
+		Phase: PhaseStartup,
+		OpID:  uuid.New().String(),
+		Scope: ScopeDaemon,
+		Level: "INFO",
+		Attrs: attrs,
+	})
 }
 
 // ThreadKeyFromParts reconstructs the bot thread_key from owner/repo and
