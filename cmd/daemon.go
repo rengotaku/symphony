@@ -35,6 +35,7 @@ import (
 	"symphony/internal/symphony"
 	"symphony/internal/sysevent"
 	"symphony/internal/worktree"
+	"symphony/sandbox"
 )
 
 // worktreeSnapshotInterval is how often the daemon-side
@@ -937,6 +938,19 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		"missing", skillReport.Missing,
 		"pruned", skillReport.Pruned,
 	)
+
+	// #419: materialize the embedded gh PATH shim under
+	// <sandboxBaseDir>/bin/gh so the bwrap config in BuildWorkSandboxConfig
+	// can ro-bind it unconditionally. The shim is the sole capture point for
+	// github_api_calls accounting (#416); treating its absence as recoverable
+	// would silently break metrics, and bwrap itself aborts every spawn when
+	// the bind source is missing. Fail-fast so the operator sees the problem
+	// at startup rather than via cascading pool deaths in System Log.
+	sandboxBinDir := filepath.Join(sandboxBaseDir, "bin")
+	if err := sandbox.InstallGhShim(sandboxBinDir); err != nil {
+		return nil, fmt.Errorf("install gh PATH shim: %w", err)
+	}
+	slog.InfoContext(ctx, "sandbox gh PATH shim installed", "path", filepath.Join(sandboxBinDir, sandbox.GhShimName))
 
 	poster := bot.NewIssueResponseClient(hc)
 	// #102: WorktreeManager owns the in-process worktree lifecycle. The
