@@ -130,8 +130,8 @@ export function DetectionLogPage() {
 
       <p className="text-sm text-muted-foreground">
         GitHub イベント（reaction / comment）の (1)検知・(2)処理開始・(3)処理完了
-        タイムスタンプ履歴。既存の{" "}
-        <span className="font-mono">lag_ms</span> は GitHub 投稿〜検知の差分。ラグが{" "}
+        タイムスタンプ履歴。既存の <span className="font-mono">lag_ms</span> は GitHub
+        投稿〜検知の差分。ラグが{" "}
         <span className="font-semibold text-destructive">赤</span> = 60s 超、
         <span className="text-muted-foreground"> グレー</span> = 1h
         超（再起動直後の古い観測）。
@@ -255,14 +255,20 @@ export function DetectionLogPage() {
                         ({formatRelativeTime(row.detected_at)})
                       </span>
                     </TableCell>
-                    <TableCell className="font-mono text-xs" title={row.started_at || undefined}>
+                    <TableCell
+                      className="font-mono text-xs"
+                      title={row.started_at || undefined}
+                    >
                       {row.started_at ? (
                         formatAbsoluteTime(row.started_at)
                       ) : (
                         <span className="text-muted-foreground">—</span>
                       )}
                     </TableCell>
-                    <TableCell className="font-mono text-xs" title={row.completed_at || undefined}>
+                    <TableCell
+                      className="font-mono text-xs"
+                      title={row.completed_at || undefined}
+                    >
                       {row.completed_at ? (
                         formatAbsoluteTime(row.completed_at)
                       ) : (
