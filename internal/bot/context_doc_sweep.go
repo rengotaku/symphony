@@ -13,9 +13,9 @@ import (
 
 // ContextDocSweeper generates context docs for project items that do not have
 // them yet. It is triggered at bot startup (runSplit) so parent issues that
-// bypassed the first_thing flow — items stuck in Backlog when the bot was
-// stopped, issues added via the command-board, etc. — eventually get docs
-// without waiting for a first_thing flip (#328).
+// have not yet had context docs generated — items stuck in Backlog when the
+// bot was stopped, issues added via the command-board, etc. — eventually
+// get docs without waiting for an explicit `/clarify` invocation (#328).
 //
 // The sweeper is idempotent: it calls SyncFromGitHub with force=false, which
 // is a no-op when _index.md already exists for the resolved top-level parent.

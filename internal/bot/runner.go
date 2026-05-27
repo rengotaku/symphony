@@ -216,7 +216,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 	// $PWD/.symphony-events.jsonl にフォールバックし、worktree 直下を汚す
 	// (rengotaku/symphony#86 で確認)。bot log と隣接させる:
 	// logs/bot/<id>.log → logs/bot/<id>-events.jsonl。#201 で他の dispatcher
-	// (first_thing/tasks/sync/ready) も同じヘルパーで漏れなく設定する。
+	// (clarify/tasks/sync/ready) も同じヘルパーで漏れなく設定する。
 	eventsLogPath, err := ensureEventsLogPath(logPath)
 	if err != nil {
 		return BotRunOutput{}, err

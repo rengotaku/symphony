@@ -878,7 +878,6 @@ func TestStatusName(t *testing.T) {
 		want string
 	}{
 		{StatusBacklog, "Backlog"},
-		{StatusFirstThing, "First thing"},
 		{StatusDiscussion, "Discussion"},
 		{StatusTasks, "Tasks"},
 		{StatusReady, "Ready"},

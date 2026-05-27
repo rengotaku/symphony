@@ -14,17 +14,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"symphony/internal/config"
 	"symphony/internal/contextdoc"
 	"symphony/internal/runner"
 )
 
-// TestFirstThingRunner_SyncsContextDocsForStandalone verifies that a
+// TestClarifyRunner_SyncsContextDocsForStandalone verifies that a
 // standalone (top-level) issue causes a context directory to be created
 // under ~/.symphony/context/<owner>/<repo>/<number>/ on first dispatch,
 // the directory is passed to RunBot via ContextDocsDir, and the prompt
 // references the context dir path so Claude reads it.
-func TestFirstThingRunner_SyncsContextDocsForStandalone(t *testing.T) {
+func TestClarifyRunner_SyncsContextDocsForStandalone(t *testing.T) {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		path := req.URL.Path
@@ -43,28 +42,26 @@ func TestFirstThingRunner_SyncsContextDocsForStandalone(t *testing.T) {
 	defer ghServer.Close()
 
 	var capturedOpts runner.BotRunOptions
-	store := &fakeFirstThingStore{}
-	poster := &fakePosterFT{}
-	updater := &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing}
+	store := &fakeClarifyStore{}
+	poster := &fakePosterClarify{}
 	home := t.TempDir()
-	r := &FirstThingRunner{
-		cfg:            ftTestConfig(),
-		home:           home,
-		logDir:         t.TempDir(),
-		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:          store,
-		poster:         poster,
-		tokenSource:    stubTokenSource("install-token"),
-		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
-		newSessionID:   uuid.NewString,
-		projectUpdater: updater,
+	r := &ClarifyRunner{
+		cfg:          clarifyTestConfig(),
+		home:         home,
+		logDir:       t.TempDir(),
+		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:        store,
+		poster:       poster,
+		tokenSource:  stubTokenSource("install-token"),
+		worktrees:    &fakeWorktreeResolverClarify{path: t.TempDir()},
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, opts runner.BotRunOptions) (runner.BotRunResult, error) {
 			capturedOpts = opts
 			return runner.BotRunResult{Reply: ""}, nil
 		},
 	}
 
-	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+	require.NoError(t, r.Dispatch(context.Background(), clarifyTestMention()))
 
 	// The runner must have created the context dir on disk for top-level #10.
 	wantDir := contextdoc.Dir(home, "owner", "repo", 10)
@@ -79,15 +76,15 @@ func TestFirstThingRunner_SyncsContextDocsForStandalone(t *testing.T) {
 	// The prompt must reference the dir so claude reads `_index.md` rather
 	// than relying solely on inline injection.
 	assert.Contains(t, capturedOpts.Prompt, wantDir,
-		"first_thing prompt must reference the context dir path")
+		"clarify prompt must reference the context dir path")
 	assert.Contains(t, capturedOpts.Prompt, "_index.md",
-		"first_thing prompt must point Claude at _index.md")
+		"clarify prompt must point Claude at _index.md")
 }
 
-// TestFirstThingRunner_NoOpWhenIndexExists verifies that re-dispatching does
+// TestClarifyRunner_NoOpWhenIndexExists verifies that re-dispatching does
 // not overwrite an existing _index.md (the incremental update path is a
-// separate Claude run, not first_thing's responsibility).
-func TestFirstThingRunner_NoOpWhenIndexExists(t *testing.T) {
+// separate Claude run, not clarify's responsibility).
+func TestClarifyRunner_NoOpWhenIndexExists(t *testing.T) {
 	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		path := req.URL.Path
@@ -108,27 +105,26 @@ func TestFirstThingRunner_NoOpWhenIndexExists(t *testing.T) {
 	// Seed an existing index — the sentinel content lets us detect overwrites.
 	require.NoError(t, contextdoc.WriteIndex(home, "owner", "repo", 10, []byte("SEEDED")))
 
-	store := &fakeFirstThingStore{}
-	r := &FirstThingRunner{
-		cfg:            ftTestConfig(),
-		home:           home,
-		logDir:         t.TempDir(),
-		hc:             &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
-		store:          store,
-		poster:         &fakePosterFT{},
-		tokenSource:    stubTokenSource("install-token"),
-		worktrees:      &fakeWorktreeResolverFT{path: t.TempDir()},
-		newSessionID:   uuid.NewString,
-		projectUpdater: &fakeFirstThingProjectUpdater{currentStatus: config.StatusFirstThing},
+	store := &fakeClarifyStore{}
+	r := &ClarifyRunner{
+		cfg:          clarifyTestConfig(),
+		home:         home,
+		logDir:       t.TempDir(),
+		hc:           &http.Client{Transport: &testServerRedirectTransport{server: ghServer}},
+		store:        store,
+		poster:       &fakePosterClarify{},
+		tokenSource:  stubTokenSource("install-token"),
+		worktrees:    &fakeWorktreeResolverClarify{path: t.TempDir()},
+		newSessionID: uuid.NewString,
 		runFn: func(_ context.Context, _ runner.BotRunOptions) (runner.BotRunResult, error) {
 			return runner.BotRunResult{Reply: ""}, nil
 		},
 	}
 
-	require.NoError(t, r.Dispatch(context.Background(), ftTestItem()))
+	require.NoError(t, r.Dispatch(context.Background(), clarifyTestMention()))
 
 	got, err := os.ReadFile(filepath.Join(contextdoc.Dir(home, "owner", "repo", 10), "_index.md"))
 	require.NoError(t, err)
 	assert.Equal(t, "SEEDED", string(got),
-		"first_thing must not overwrite an existing _index.md on re-dispatch")
+		"clarify must not overwrite an existing _index.md on re-dispatch")
 }

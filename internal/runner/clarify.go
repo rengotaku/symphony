@@ -1,7 +1,7 @@
-// Package runner contains the data types and prompt builder for the First thing
-// verification run (GitHub Issue #124). The concrete runner lives in
-// internal/bot/first_thing.go so it can reuse bot infrastructure without
-// creating a circular import.
+// Package runner contains the data types and prompt builder for the Clarify
+// (specification review) run invoked via the `/clarify` slash command. The
+// concrete runner lives in internal/bot/clarify.go so it can reuse bot
+// infrastructure without creating a circular import.
 package runner
 
 import (
@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// IssueRef holds minimal data for a GitHub issue used during First thing verification.
+// IssueRef holds minimal data for a GitHub issue used during Clarify review.
 type IssueRef struct {
 	Owner  string
 	Repo   string
@@ -19,10 +19,10 @@ type IssueRef struct {
 	Body   string
 }
 
-// FirstThingInput carries all pre-fetched data for one First thing verification run.
-// The caller (internal/bot/first_thing.go) populates this from GitHub REST API calls
-// before invoking Claude.
-type FirstThingInput struct {
+// ClarifyInput carries all pre-fetched data for one Clarify review run.
+// The caller (internal/bot/clarify.go) populates this from GitHub REST API
+// calls before invoking Claude.
+type ClarifyInput struct {
 	ItemID      string
 	IssueOwner  string
 	IssueRepo   string
@@ -49,18 +49,18 @@ type FirstThingInput struct {
 	TopLevelParentIssueNumber int
 }
 
-// firstThingMaxBodyBytes is the maximum byte length of any single body section
+// clarifyMaxBodyBytes is the maximum byte length of any single body section
 // in the prompt. Longer bodies are truncated to keep total tokens under the
 // QA mode budget (~5-10k input).
-const firstThingMaxBodyBytes = 6000
+const clarifyMaxBodyBytes = 6000
 
-//go:embed first_thing_prompt.md
-var firstThingPromptTemplate string
+//go:embed clarify_prompt.md
+var clarifyPromptTemplate string
 
-// BuildFirstThingPrompt constructs the Claude prompt for a First thing
-// verification run. The prompt asks Claude to identify specification-level
-// decision points that a human must decide before implementation can proceed.
-func BuildFirstThingPrompt(in FirstThingInput) string {
+// BuildClarifyPrompt constructs the Claude prompt for a Clarify review run.
+// The prompt asks Claude to identify specification-level decision points that
+// a human must decide before implementation can proceed.
+func BuildClarifyPrompt(in ClarifyInput) string {
 	var b strings.Builder
 
 	b.WriteString("**多くの well-defined な issue では 0 件が正しい出力です。無理に絞り出さないでください。**\n")
@@ -78,18 +78,18 @@ func BuildFirstThingPrompt(in FirstThingInput) string {
 		)
 	}
 	b.WriteString("\n")
-	b.WriteString(firstThingPromptTemplate)
+	b.WriteString(clarifyPromptTemplate)
 	b.WriteString("\n")
 
 	fmt.Fprintf(&b, "## 対象 issue: %s/%s#%d %s\n\n", in.IssueOwner, in.IssueRepo, in.IssueNumber, in.IssueTitle)
 	b.WriteString("### 本文\n\n")
-	b.WriteString(truncateFirstThingBody(in.IssueBody))
+	b.WriteString(truncateClarifyBody(in.IssueBody))
 	b.WriteString("\n\n")
 
 	if in.ParentIssue != nil {
 		fmt.Fprintf(&b, "## 親 issue: %s/%s#%d %s\n\n", in.ParentIssue.Owner, in.ParentIssue.Repo, in.ParentIssue.Number, in.ParentIssue.Title)
 		b.WriteString("### 本文\n\n")
-		b.WriteString(truncateFirstThingBody(in.ParentIssue.Body))
+		b.WriteString(truncateClarifyBody(in.ParentIssue.Body))
 		b.WriteString("\n\n")
 	}
 
@@ -97,22 +97,22 @@ func BuildFirstThingPrompt(in FirstThingInput) string {
 		fmt.Fprintf(&b, "## 完了済み兄弟 sub-issue (%d/%d): %s/%s#%d %s\n\n",
 			i+1, len(in.DoneSiblings), sib.Owner, sib.Repo, sib.Number, sib.Title)
 		b.WriteString("### 本文\n\n")
-		b.WriteString(truncateFirstThingBody(sib.Body))
+		b.WriteString(truncateClarifyBody(sib.Body))
 		b.WriteString("\n\n")
 	}
 
 	return b.String()
 }
 
-// truncateFirstThingBody limits body content so that the returned string
+// truncateClarifyBody limits body content so that the returned string
 // (including the truncation notice) is always shorter than the input when
-// the input exceeds firstThingMaxBodyBytes.
-func truncateFirstThingBody(body string) string {
+// the input exceeds clarifyMaxBodyBytes.
+func truncateClarifyBody(body string) string {
 	const suffix = "\n\n...(以下省略)"
-	if len(body) <= firstThingMaxBodyBytes {
+	if len(body) <= clarifyMaxBodyBytes {
 		return body
 	}
-	cutAt := firstThingMaxBodyBytes - len(suffix)
+	cutAt := clarifyMaxBodyBytes - len(suffix)
 	if cutAt < 0 {
 		cutAt = 0
 	}

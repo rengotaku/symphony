@@ -468,7 +468,7 @@ func (r *TasksRunner) postError(ctx context.Context, item Item, cause error) err
 }
 
 // fetchIssue retrieves title/body for one GitHub issue. Reuses the same HTTP
-// client and response type as FirstThingRunner.
+// client and response type as ClarifyRunner.
 func (r *TasksRunner) fetchIssue(ctx context.Context, owner, repo string, number int) (*ghIssuePayload, error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)

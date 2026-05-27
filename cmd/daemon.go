@@ -506,20 +506,21 @@ func validateLoopbackAddr(addr string) error {
 	return nil
 }
 
-// firstThingProjectUpdater adapts *projects.Client to implement
-// bot.FirstThingProjectUpdater. It bakes in the project ID and status field ID
-// so the FirstThingRunner does not need to carry those constants.
-type firstThingProjectUpdater struct {
+// projectStatusFlipper adapts *projects.Client to expose status mutation
+// for the bot subsystems that need it (e.g. `/retry`, BacklogRocket). It
+// bakes in the project ID and status field ID so callers do not need to
+// carry those constants.
+type projectStatusFlipper struct {
 	client    *projects.Client
 	projectID string
 	fieldID   string
 }
 
-func (u *firstThingProjectUpdater) CurrentStatus(ctx context.Context, itemID string) (string, error) {
+func (u *projectStatusFlipper) CurrentStatus(ctx context.Context, itemID string) (string, error) {
 	return u.client.FetchItemStatus(ctx, u.projectID, itemID)
 }
 
-func (u *firstThingProjectUpdater) FlipStatus(ctx context.Context, itemID, optionID string) error {
+func (u *projectStatusFlipper) FlipStatus(ctx context.Context, itemID, optionID string) error {
 	return u.client.UpdateStatus(ctx, u.projectID, itemID, u.fieldID, optionID)
 }
 
@@ -945,8 +946,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// SYMPHONY_WORKSPACE_DIR / [workspace] dir flows through cfg here so
 	// non-default workspace roots are honored everywhere.
 	// The same WorktreeManager is shared between the mention dispatcher and
-	// the First thing runner so both paths resolve to the same on-disk
-	// worktree and Claude session (#136).
+	// the clarify runner so both paths resolve to the same on-disk
+	// worktree and Claude session (#136, #410).
 	workspaceDir := cfg.ResolveWorkspaceDir(home)
 	worktreeMgr := bot.NewWorktreeManager(threads, workspaceDir).
 		WithOrphanCommentPoster(poster).
@@ -986,17 +987,26 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		return nil, err
 	}
 
-	// #271: project status flipper shared between the First thing runner
-	// (success/failure → Discussion/Backlog rollback) and the bot
-	// dispatcher's `/retry` slash command (Failed → Ready). Constructed
-	// here so DispatcherDeps.StatusFlipper has a wired implementation;
-	// previously this was nil and `/retry` short-circuited to a 😕
-	// reaction on every mention.
-	ftProjectUpdater := &firstThingProjectUpdater{
+	// #271: project status flipper shared between the BacklogRocket runner
+	// and the bot dispatcher's `/retry` slash command (Failed → Ready).
+	// Constructed here so DispatcherDeps.StatusFlipper has a wired
+	// implementation; previously this was nil and `/retry` short-circuited
+	// to a 😕 reaction on every mention.
+	statusFlipper := &projectStatusFlipper{
 		client:    botProjects,
 		projectID: cfg.ProjectID,
 		fieldID:   cfg.StatusFieldID,
 	}
+
+	// #410: Clarify runner is constructed before the dispatcher deps so
+	// `/clarify` mentions can be routed to it. Uses the classic token for
+	// GitHub REST reads (parent/sibling fetch) and the App installation
+	// token for the Claude sandbox. The shared worktreeResolver ensures
+	// clarify and subsequent @-mention Q&A use the same worktree. Unlike
+	// the previous Status-triggered flow, no project status updater is
+	// wired — `/clarify` never flips status.
+	clarifyRunner := bot.NewClarifyRunner(cfg, home, store, poster, tokenSource, worktreeResolver).
+		WithEventRecorder(eventRec)
 
 	sessionMgr := bot.NewSessionManager(threads)
 	deps := bot.DispatcherDeps{
@@ -1017,6 +1027,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		Events:             eventRec,
 		SyncRunner:         syncRunner,
 		TasksCommandRunner: tasksCommandRunner,
+		ClarifyDispatcher:  clarifyRunner,
 		SysEventRecorder:   sysRec,
 		// #236: per-mention dedup state shared with #221's on-demand
 		// fallback. The same *sql.DB underlies bot_threads / bot_quota /
@@ -1048,12 +1059,12 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		CommandBoardChecker: bot.NewCommandBoardLabelChecker(cfg.Runner.BotCommandBoardLabel, hc),
 		// #271: `/retry` slash command dependencies. The same scheduler
 		// instance the poller uses for auto-retry; the metrics store for
-		// last-run lookup; the projects updater (shared with the First
-		// thing runner) for the Failed → Ready status flip. All three
-		// must be non-nil for the handler to accept retry mentions.
+		// last-run lookup; the projects updater for the Failed → Ready
+		// status flip. All three must be non-nil for the handler to
+		// accept retry mentions.
 		RetryStore:     store,
 		RetryScheduler: retrySched,
-		StatusFlipper:  ftProjectUpdater,
+		StatusFlipper:  statusFlipper,
 	}
 	slog.InfoContext(ctx, "bot retry path enabled",
 		"event", "bot.retry.wired",
@@ -1076,18 +1087,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// opt-in via WithPRDirectMentions so legacy tests stay on the #31 path.
 	prResolver := bot.NewPRParentResolver(botProjects)
 
-	// #124/#136: First thing verification runner. Uses the classic token for
-	// GitHub REST reads (parent/sibling fetch) and the App installation token
-	// for the Claude sandbox. The metrics store records one row per item so
-	// re-flips are capped at one verification run. The shared worktreeResolver
-	// ensures verification and subsequent @-mention Q&A use the same worktree.
-	// #146: Project updater enables automatic status transitions (success →
-	// Discussion, failure → Backlog rollback). The updater is constructed
-	// above (#271) so the bot dispatcher can share it as its StatusFlipper.
-	ftRunner := bot.NewFirstThingRunner(cfg, home, store, poster, tokenSource, worktreeResolver).
-		WithProjectUpdater(ftProjectUpdater).
-		WithEventRecorder(eventRec)
-
 	// #145: Tasks breakdown runner kept for backward compat (still used by poller
 	// for RecordStatus) but no longer auto-fired (#159 removes Discussion→Tasks auto-fire).
 	tasksRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
@@ -1102,8 +1101,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 
 	// #206: Backlog 🚀 reaction runner. Adds skip-tasks marker + flips to Ready
 	// when an allowed user reacts with 🚀 on a Backlog issue body. Reuses the
-	// same project status updater as the First thing runner.
-	backlogRocketRunner := bot.NewBacklogRocketRunner(cfg, poster, ftProjectUpdater).
+	// same project status flipper as `/retry`.
+	backlogRocketRunner := bot.NewBacklogRocketRunner(cfg, poster, statusFlipper).
 		WithEventRecorder(eventRec).
 		WithDetectionRecorder(detectionRec)
 	// #255: Ready 🚀 guide-comment runner. When an allowed user reacts with 🚀
@@ -1129,14 +1128,14 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		}
 	}
 	// #328: context doc sweeper. Generates context docs for items that
-	// bypassed the first_thing flow (e.g. Backlog-only parent issues).
+	// have not yet had docs generated (e.g. Backlog-only parent issues).
 	contextDocSweeper := bot.NewContextDocSweeper(cfg, home)
 
 	// #350: In Review CI dispatcher. Checks CI status for In Review PRs and
 	// injects ci.pass when CI is failing so Claude fixes the build automatically.
 	inReviewCIRunner := bot.NewInReviewCIRunner(cfg, sink, &issuePRListerAdapter{store})
 
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, ftRunner, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec, detectionRec, inReviewCIRunner)
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec, detectionRec, inReviewCIRunner)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.

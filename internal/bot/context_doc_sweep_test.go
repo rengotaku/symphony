@@ -203,7 +203,7 @@ func TestPollerTickContextDocSweep_GeneratesMissingDocs(t *testing.T) {
 	require.NoError(t, store.Upsert(context.Background(), []Item{item}))
 
 	p := &Poller{
-		cfg:               ftTestConfig(),
+		cfg:               clarifyTestConfig(),
 		projectItems:      store,
 		contextDocSweeper: sweeper,
 	}
@@ -219,7 +219,7 @@ func TestPollerTickContextDocSweep_GeneratesMissingDocs(t *testing.T) {
 func TestPollerTickContextDocSweep_NoopWhenSweeperNil(t *testing.T) {
 	store := newInMemoryProjectItemStore()
 	p := &Poller{
-		cfg:               ftTestConfig(),
+		cfg:               clarifyTestConfig(),
 		projectItems:      store,
 		contextDocSweeper: nil,
 	}
@@ -237,7 +237,7 @@ func TestPollerTickContextDocSweep_NoopWhenProjectItemsNil(t *testing.T) {
 		confirmed: make(map[string]bool),
 	}
 	p := &Poller{
-		cfg:               ftTestConfig(),
+		cfg:               clarifyTestConfig(),
 		projectItems:      nil,
 		contextDocSweeper: sweeper,
 	}

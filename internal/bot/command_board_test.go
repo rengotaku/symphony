@@ -116,28 +116,6 @@ func TestPoller_Tick_CommandsSkipsBacklogRocket(t *testing.T) {
 		"BacklogRocket must not fire for Commands-status items")
 }
 
-// TestPoller_Tick_CommandsSkipsFirstThing verifies that Commands items do
-// NOT trigger the FirstThing dispatcher — Commands threads are not
-// implementation tasks and must not be sent for first-thing verification.
-func TestPoller_Tick_CommandsSkipsFirstThing(t *testing.T) {
-	cmdItem := projects.Item{
-		ID:             "PVTI_cmd_skip_ft",
-		URL:            "https://github.com/owner/repo/issues/327",
-		NameWithOwner:  "owner/repo",
-		Number:         327,
-		StatusOptionID: config.StatusCommands,
-	}
-	client := &fakeProjectClient{all: []projects.Item{cmdItem}}
-	dispatcher := &fakeFirstThingDispatcher{}
-
-	p := NewPoller(client, commandBoardTestConfig()).WithFirstThingDispatcher(dispatcher)
-
-	require.NoError(t, p.tick(context.Background()))
-
-	assert.Empty(t, dispatcher.dispatched,
-		"FirstThing must not fire for Commands-status items")
-}
-
 // TestPoller_Tick_CommandsSkipsReadyFlip verifies that Commands items do NOT
 // trigger the ReadyFlip dispatcher — they are not part of the Ready flow.
 func TestPoller_Tick_CommandsSkipsReadyFlip(t *testing.T) {

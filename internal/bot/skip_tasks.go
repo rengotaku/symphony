@@ -120,8 +120,9 @@ type BacklogRocketDispatcher interface {
 }
 
 // BacklogRocketProjectUpdater is the slice of project-status mutation the
-// Phase 1 runner depends on. Reuses the same shape as FirstThingProjectUpdater
-// so cmd/daemon can wire the same adapter.
+// Phase 1 runner depends on. Reuses the same shape used by the legacy
+// First-thing project updater (now /retry's StatusFlipper) so cmd/daemon
+// can wire the same adapter.
 type BacklogRocketProjectUpdater interface {
 	FlipStatus(ctx context.Context, itemID, optionID string) error
 }

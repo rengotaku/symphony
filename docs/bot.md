@@ -140,6 +140,7 @@ The currently supported commands are:
 | Command | What it does |
 |---------|--------------|
 | `/codereset` | Runs `git fetch origin <base>` + `git reset --hard origin/<base>` + `git clean -fdx` in the thread's worktree, then posts a success / failure comment. `<base>` is resolved dynamically from `origin/HEAD` so `master`-default repos work without configuration. Host-side `exec` only — no sandbox, no claude. No rate limit (誤爆しても再実行で復旧できるため). The author allowlist still applies (off-list invocations are silent-dropped). |
+| `/clarify` | Runs the spec-review Claude pass for the thread's issue (formerly the Status-triggered First thing flow, #410). Status-independent — works from Backlog / Discussion / etc. Always uses opus and records metrics under `issue_kind = "clarify"` so the Q&A turn quota is unaffected. Never flips Project Status. See [`/clarify` 仕様レビュー](#clarify-仕様レビュー-410) below. |
 
 `/codereset` is best understood as "drop everything I told the bot to
 do in this worktree": uncommitted edits the bot or the user staged
@@ -653,76 +654,87 @@ query strings are dropped before any output to keep URL-embedded tokens
 out of stdout. The `--format json` flag emits the same data as a JSON
 array for piping into a longer-term aggregator.
 
-## First thing 自動検証 (#124)
+## `/clarify` 仕様レビュー (#410)
 
-When a Project v2 item is moved to the **First thing** status (`eb310bc8`,
-env override `SYMPHONY_STATUS_FIRST_THING_ID`), the bot poller runs a
-one-shot Claude QA pass before the engineer begins implementation.
+`/clarify` は **明示的にユーザーが起動する** スラッシュコマンドで、issue
+本文の仕様レビュー（曖昧表現・未確定 marker・親子矛盾の検出）を Claude
+に依頼する。Status とは無関係に動作するので、Backlog でも Discussion
+でも実行できる。
 
-### Flow
+> 旧 "First thing 自動検証" (#124) は Project v2 Status `First thing`
+> への遷移を契機に発火していたが、暗黙的トリガーで意図せず走るケースが
+> あったため #410 でスラッシュコマンド化された。Status 検知・自動 Status
+> 遷移はすべて撤去済み。
 
-1. On each poll tick, items in `First thing` status are partitioned away
-   from comment-scope items so they never reach the mention dispatcher.
-2. For each First thing item, `FirstThingRunner.Dispatch` is called:
-   - **Cap check** — `metrics` table records one row per item ID with
-     `issue_kind = "first_thing"`. If a row already exists the runner
-     posts a warning comment and returns without calling Claude:
-     > 🤔 既に First thing 検証は実施済みです。…
-   - **Issue fetch** — the classic PAT fetches title, body, and
-     `parent_issue_url` from `GET /repos/{owner}/{repo}/issues/{n}`.
-   - **Parent + siblings** — when `parent_issue_url` is set, the runner
-     also fetches the parent issue body and all *closed* sub-issues
-     (`GET /repos/{owner}/{repo}/issues/{parent}/sub_issues?state=closed`).
-     Open siblings are excluded because their scope is still evolving.
-   - **Prompt** — `runner.BuildFirstThingPrompt` assembles a structured
-     prompt asking Claude to list ambiguities, contradictions, and design
-     gaps in numbered `(1)(2)(3)` format (3–7 items, 50–150 chars each).
-     When closed siblings exist the prompt also asks Claude to flag scope
-     conflicts with their DoD.
-   - **Run** — `runner.RunBot` executes Claude in the standard bubblewrap
-     sandbox with the App installation token as `GH_TOKEN`. The run uses a
-     fresh session UUID each time (no resume) under a stable per-item
-     workspace at `~/.config/symphony/first-thing/<thread>/`.
-   - **Post** — the reply is posted as a comment with header
-     `🤔 First thing 自動検証 (model: <alias>, attempt: 1)`. An empty
-     Claude reply produces `不明点は検出されませんでした。` instead of a
-     blank comment.
-3. The **human** reviews the comment and decides whether to move the item
-   to **Ready**. The bot never auto-flips from First thing to Ready.
+### 使い方
 
-### Error handling
+```
+@s:opus /clarify
+```
 
-If Claude fails (non-zero exit, network error, etc.), the runner:
-- Records the run in `metrics` with `status = "error"` so the one-run cap
-  fires on any subsequent re-flip.
-- Posts `⚠️ First thing 検証中にエラー (cause: …)` to the issue.
-- Leaves the item in First thing status.
+- `@<alias>:<model>` の `:<model>` は省略可（既定値の sonnet が使われる
+  が、`/clarify` 自体は内部的に opus に強制される）。
+- 引数は不要。本文は無視される。
+- 認可ユーザー（`SYMPHONY_BOT_ALLOWED_AUTHORS`）のみが起動できる。それ
+  以外はパース段階で silent-drop される（mention 共通の挙動）。
 
-### Comment leak guard
+### フロー
 
-The verification comment passes through `AssertNoLeak` before posting so
-home-directory paths, workspace roots, `.ssh/` fragments, and token
-assignments are never surfaced in GitHub.
+1. ディスパッチャは `/clarify` を検出すると、`ClarifyRunner.Dispatch` を
+   `MentionEvent` 付きで呼び出す。Q&A pipeline には進まない。
+2. ランナーは以下を順に行う:
+   - **Issue fetch** — classic PAT で `GET /repos/{owner}/{repo}/issues/{n}`
+     を取得し、本文 / タイトル / `parent_issue_url` を抜き出す。
+   - **Parent + closed siblings** — `parent_issue_url` がある場合は親
+     issue 本文と closed な兄弟 sub-issue 群を fetch する（open 兄弟は
+     対象外、まだスコープが変わる可能性があるため）。
+   - **Context docs sync** — `~/.symphony/context/<owner>/<repo>/<top-level-parent>/`
+     を確認し、未生成なら `_index.md` と `<number>.md` を再生成。
+   - **Prompt** — `runner.BuildClarifyPrompt` で「仕様の穴」検出用プロン
+     プトを組み立てる（決断ポイント 0〜3 件、0 件が "正しい出力" であ
+     ることを明示）。
+   - **Run** — `runner.RunBot` を opus 固定で実行。新しい session UUID
+     を毎回発行する（resume はしない）。ログは `~/.config/symphony/logs/clarify/`。
+   - **Post** — `🤔 /clarify 仕様レビュー (model: <alias>, attempt: 1)`
+     を見出しに結果コメントを投稿する。Claude が決断ポイント 0 件と判
+     定した場合は `仕様判断ポイントは検出されませんでした。` を返す。
+3. Status は **絶対に変更しない**。`/clarify` は Backlog でも Discussion
+   でも同じ振る舞いで、終了後も元の Status に残る。
 
-### Metrics
+### エラー処理
+
+Claude の起動・通信に失敗した場合:
+- `metrics` テーブルに `issue_kind = "clarify"`, `status = "error"` の行
+  を残す。
+- `⚠️ /clarify 仕様レビューが失敗しました (cause: …)` を issue にコメ
+  ントする（best-effort、投稿失敗時もログのみ）。
+- Status は変更しない。ユーザーが再度 `/clarify` を打てば再実行できる
+  （per-item cap は撤去済み）。
+
+### コメント漏えいガード
+
+結果コメントは投稿前に `AssertNoLeak` を通り、`$HOME` パスや `.ssh/`
+の断片、token 代入が GitHub に漏れないことを保証する。
+
+### メトリクス
 
 | Column | Value |
 |---|---|
-| `issue_kind` | `first_thing` |
+| `issue_kind` | `clarify` |
 | `status` | `success` \| `error` |
-| `attempt` | always `1` (no retry) |
+| `attempt` | 常に `1`（retry なし） |
+| `decision_count` | Claude 応答に含まれる `### 決断ポイント` の数 |
 
-The `HasFirstThingRun` query on the metrics store uses `issue_kind =
-'first_thing'` so it is fully isolated from the bot turn-quota counters.
+`issue_kind = "clarify"` は bot Q&A の turn quota とは独立した分類で、
+QA quota の消費にはカウントされない。
 
 ### Context docs (#261)
 
-Before each `first_thing` dispatch the runner ensures that
-`~/.symphony/context/<owner>/<repo>/<top-level-parent>/` exists with an
-`_index.md` (parent summary) and one `<number>.md` per descendant. The
-directory is `--ro-bind` mounted into the sandbox and the prompt points
-Claude at it. See [`docs/context-docs.md`](./context-docs.md) for the
-folder layout, section schemas, and update policy.
+`/clarify` 起動時にもトップレベル親 issue の context 文書
+（`~/.symphony/context/<owner>/<repo>/<top-level-parent>/`）を
+未生成であれば自動生成する。生成済みなら no-op。ディレクトリは
+`--ro-bind` で sandbox に bind され、プロンプトから参照される。
+詳細は [`docs/context-docs.md`](./context-docs.md) 参照。
 
 ## GitHub reactions 凡例 (#250)
 
