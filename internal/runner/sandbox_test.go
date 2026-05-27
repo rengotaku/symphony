@@ -940,3 +940,35 @@ func TestSelectSandboxGHToken_NonEmptyPATWinsEvenWhenInstallationTokenEmpty(t *t
 		t.Errorf("PAT override must apply regardless of installation-token freshness; got %q", got)
 	}
 }
+
+// #419 regression: BuildWorkSandboxConfig must leave BinDir empty when the
+// host has not yet been seeded with the #416 gh shim layout. bwrap aborts
+// every spawn with `Can't find source path` if --ro-bind targets a missing
+// dir, so the bot+pool path stayed broken until `make install-sandbox` ran.
+// Gating BinDir on dirExists keeps mention dispatch online while the shim
+// (and its metrics) silently degrades.
+func TestBuildWorkSandboxConfig_BinDirOmittedWhenMissing(t *testing.T) {
+	home := t.TempDir() // no .config/symphony/sandbox/bin under here
+	cfg := BuildWorkSandboxConfig(WorkSandboxInputs{
+		Home:         home,
+		WorktreePath: filepath.Join(home, "wt"),
+	})
+	if cfg.BinDir != "" {
+		t.Fatalf("BinDir must be empty when host bin/ is missing; got %q", cfg.BinDir)
+	}
+}
+
+func TestBuildWorkSandboxConfig_BinDirSetWhenPresent(t *testing.T) {
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".config", "symphony", "sandbox", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("seed bin dir: %v", err)
+	}
+	cfg := BuildWorkSandboxConfig(WorkSandboxInputs{
+		Home:         home,
+		WorktreePath: filepath.Join(home, "wt"),
+	})
+	if cfg.BinDir != binDir {
+		t.Fatalf("BinDir must be set to %q when present; got %q", binDir, cfg.BinDir)
+	}
+}

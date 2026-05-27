@@ -938,6 +938,19 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		"pruned", skillReport.Pruned,
 	)
 
+	// #419: warn once at startup if the #416 gh PATH shim dir is missing.
+	// BuildWorkSandboxConfig silently disables the BinDir bind so the bot stays
+	// online, but gh API call accounting (Charts → "GitHub API calls") will be
+	// incomplete until the operator runs `make install-sandbox` against the
+	// #416-aware Makefile.
+	sandboxBinDir := filepath.Join(sandboxBaseDir, "bin")
+	if fi, err := os.Stat(sandboxBinDir); err != nil || !fi.IsDir() {
+		slog.WarnContext(ctx, "sandbox bin/ dir missing; gh PATH shim disabled (gh API call metrics will be incomplete)",
+			"expected_path", sandboxBinDir,
+			"hint", "run 'make install-sandbox' to enable the shim",
+		)
+	}
+
 	poster := bot.NewIssueResponseClient(hc)
 	// #102: WorktreeManager owns the in-process worktree lifecycle. The
 	// installation token is minted by the dispatcher just before

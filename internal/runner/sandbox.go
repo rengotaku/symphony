@@ -544,6 +544,17 @@ type WorkSandboxInputs struct {
 // RoBinds / MiseTrustedConfigPaths land in the resulting struct.
 func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 	sandboxBaseDir := filepath.Join(in.Home, ".config", "symphony", "sandbox")
+	// #419: bind the gh shim dir only when it actually exists on the host.
+	// bwrap aborts the spawn with `Can't find source path` (no `-try`) if the
+	// source is missing, so an installation that hasn't run `make
+	// install-sandbox` for the #416 layout would lose every pool spawn and
+	// every bot_resume fallback. Falling back to BinDir="" disables both the
+	// --ro-bind and the PATH prepend, so gh metrics degrade gracefully while
+	// the bot itself stays online.
+	binDir := filepath.Join(sandboxBaseDir, "bin")
+	if !dirExists(binDir) {
+		binDir = ""
+	}
 	cfg := WorkSandboxConfig{
 		WorktreePath:      in.WorktreePath,
 		ProxyEnvVars:      in.ProxyEnvVars,
@@ -557,7 +568,7 @@ func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 		ClaudeProjectsDir: in.ClaudeProjectsDir,
 		RulesDir:          filepath.Join(sandboxBaseDir, "rules"),
 		SkillCacheDir:     filepath.Join(in.Home, ".config", "symphony", "sandbox-cache", "skills"),
-		BinDir:            filepath.Join(sandboxBaseDir, "bin"),
+		BinDir:            binDir,
 		ClaudeMdPath:      filepath.Join(sandboxBaseDir, "CLAUDE.md"),
 		GitAuthorName:     in.GitAuthorName,
 		GitAuthorEmail:    in.GitAuthorEmail,
