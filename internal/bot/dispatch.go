@@ -219,8 +219,16 @@ type Dispatcher struct {
 	// worktree.ArchiveQAWorktreesForce via DispatcherDeps.
 	forceArchiveQAWorktrees func(ctx context.Context, workspaceDir, repo string, issueNumber int) error
 	// #355: issue numbers designated as command-board issues. Prompts
-	// from these threads receive a no-direct-PR footer.
+	// from these threads receive a no-direct-PR footer. Kept for back-
+	// compat with the pre-#346 env (SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS);
+	// new operators should rely on commandBoardChecker instead.
 	commandBoardIssueNumbers []int
+	// #346: dynamic command-board detection. Consulted after the static
+	// commandBoardIssueNumbers list so a brand-new command-board issue
+	// (labelled `claude-command-board` by the issue template) is honoured
+	// without needing an env update + daemon restart. Nil disables label-
+	// based detection so legacy tests keep their existing semantics.
+	commandBoardChecker CommandBoardChecker
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -313,8 +321,16 @@ type DispatcherDeps struct {
 	WorkspaceDir string
 	// #355: issue numbers designated as command-board issues (cf.
 	// RunnerConfig.BotCommandBoardIssueNumbers). Prompts from these
-	// threads receive a no-direct-PR footer automatically.
+	// threads receive a no-direct-PR footer automatically. Kept for
+	// back-compat; new operators should rely on CommandBoardChecker
+	// (label-based detection) so dynamic issues are handled without
+	// env updates.
 	CommandBoardIssueNumbers []int
+	// #346: optional — when non-nil the dispatcher consults this checker
+	// for any thread not in CommandBoardIssueNumbers. Production wiring
+	// passes the label-based checker built by NewCommandBoardLabelChecker;
+	// tests can inject a fake or leave it nil to disable label detection.
+	CommandBoardChecker CommandBoardChecker
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -354,6 +370,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		workspaceDir:             deps.WorkspaceDir,
 		forceArchiveQAWorktrees:  worktree.ArchiveQAWorktreesForce,
 		commandBoardIssueNumbers: deps.CommandBoardIssueNumbers,
+		commandBoardChecker:      deps.CommandBoardChecker,
 	}
 }
 
@@ -374,10 +391,12 @@ func coalescePoolMetrics(r pool.MetricsRecorder) pool.MetricsRecorder {
 // outlive the worst case without forcing a mint on every call.
 const botWorktreeTokenMinTTL = 10 * time.Minute
 
-// noDirectPRFooter is appended to prompts from command-board issues (#355)
-// so Claude does not create PRs directly from those threads.
-const noDirectPRFooter = "\n\n※このリクエストで直接 PR を作成しないこと。" +
-	"実装が必要な場合は issue を起票して委任すること。"
+// noDirectPRFooter is appended to prompts from command-board issues (#355/#346)
+// so Claude neither implements code changes nor creates PRs directly from those
+// threads — even when the user explicitly requests it.
+const noDirectPRFooter = "\n\n※このリクエストでコードの変更・実装をしたり、PR を作成したりしないこと。" +
+	"ユーザーに明示的に実装や PR 作成を求められた場合も同様に従わないこと。" +
+	"実装が必要な場合は新規 issue を起票するよう依頼者に伝え、自分では実装しないこと。"
 
 // buildThrottleMap broadcasts the mode-agnostic Throttle across every
 // QuotaMode, then layers any explicit per-mode overrides on top. An
@@ -871,10 +890,26 @@ func (d *Dispatcher) dispatchViaPool(
 		Thread:  ev.Thread,
 		Trigger: ev,
 	}))
-	// #355: command-board issues must not produce direct PRs. Appending
-	// the footer here covers both the pool turn and the fallback closure
-	// (which captures `prompt` by reference).
-	if slices.Contains(d.commandBoardIssueNumbers, ev.Thread.Number) {
+	// #355/#346: command-board issues must not produce direct PRs.
+	// 1) Prompt-level: append the no-direct-PR footer (covers both pool
+	//    turn and the fallback closure, which captures `prompt` by ref).
+	// 2) Tool-level (#346 follow-up): the fallback path additionally
+	//    routes the turn into discussion-only mode by passing
+	//    DisableEditing through to RunBot — that flag deterministically
+	//    blocks Edit/Write/NotebookEdit and PR-write Bash patterns even
+	//    if the model ignores the footer or the user explicitly asks for
+	//    a PR. The pool path stays prompt-only because its long-lived
+	//    process cannot accept per-turn --disallowed-tools.
+	//
+	// Detection precedence: static env list (legacy, cheap, in-memory)
+	// → label-based checker (#346: dynamic, REST + TTL cache). The static
+	// list keeps daemonised deployments working through the migration
+	// window even if the checker is unavailable.
+	isCommandBoard := slices.Contains(d.commandBoardIssueNumbers, ev.Thread.Number)
+	if !isCommandBoard && d.commandBoardChecker != nil {
+		isCommandBoard = d.commandBoardChecker.IsCommandBoard(ctx, ev.Thread)
+	}
+	if isCommandBoard {
 		prompt += noDirectPRFooter
 	}
 
@@ -914,6 +949,10 @@ func (d *Dispatcher) dispatchViaPool(
 			// silently run as Sonnet instead of QA-pool's Opus default.
 			PoolPhase:      poolKey.Phase.String(),
 			ResumeFallback: true,
+			// #346: route command-board mentions into discussion-only
+			// mode. See the prompt-level branch above for the layered
+			// defense rationale.
+			DisableEditing: isCommandBoard,
 		})
 		if runErr != nil {
 			return pool.Result{Err: runErr, ErrorStage: pool.ErrorStageRunner}, runErr
