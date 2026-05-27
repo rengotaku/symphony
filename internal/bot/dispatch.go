@@ -1221,7 +1221,8 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 		return state, false, allowDecision, nil
 	}
 
-	throttleDecision := throttle.Check(state, d.now())
+	now := d.now()
+	throttleDecision := throttle.Check(state, now)
 	switch throttleDecision.Action {
 	case ThrottleSkipCooldown:
 		// #339: a mention that waited in the FIFO queue must not be dropped
@@ -1243,10 +1244,29 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 		// surface. We post it BEFORE returning gateOK=false so the
 		// existing skip path (no claude run, no comment) is preserved.
 		d.tryReactCooldown(ctx, ev)
+		// #413: compute observability fields before logging and recording.
+		cooldownRemaining := throttle.Cooldown - now.Sub(state.LastResponseAt)
+		mentionVsLastResp := ev.CreatedAt.Sub(state.LastResponseAt)
 		slog.InfoContext(ctx, "bot dispatch: skipped (cooldown)",
 			"thread", ev.Thread.String(),
 			"mode", string(mode),
 			"comment_id", ev.CommentID,
+			"last_response_at", state.LastResponseAt,
+			"cooldown_remaining_sec", cooldownRemaining.Seconds(),
+			"mention_created_at", ev.CreatedAt,
+			"mention_vs_last_response_sec", mentionVsLastResp.Seconds(),
+		)
+		d.events.Record(ctx, ev.Thread, "bot.dispatch.cooldown_dropped",
+			WithEventActor("system"),
+			WithEventCommentID(ev.CommentID),
+			WithEventBody(fmt.Sprintf(
+				"mode=%s last_response_at=%s cooldown_remaining_sec=%.0f mention_created_at=%s mention_vs_last_response_sec=%.0f",
+				string(mode),
+				state.LastResponseAt.UTC().Format(time.RFC3339),
+				cooldownRemaining.Seconds(),
+				ev.CreatedAt.UTC().Format(time.RFC3339),
+				mentionVsLastResp.Seconds(),
+			)),
 		)
 		return state, false, throttleDecision, nil
 	case ThrottleSkipTurnCap:
