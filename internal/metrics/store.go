@@ -43,7 +43,7 @@ const walCheckpointTimeout = 30 * time.Second
 // — #378 split them physically) so a stale daemon (older binary opening a
 // newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 12
+const BinarySchemaVersion = 13
 
 // metricsSchema is the CREATE statements for the tables that live in
 // `metrics.db` — i.e. the rolled-up run / API-call history that the web
@@ -248,6 +248,8 @@ CREATE TABLE IF NOT EXISTS detection_events (
     external_id      TEXT NOT NULL,
     github_created_at TEXT NOT NULL,
     detected_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    started_at       TEXT,
+    completed_at     TEXT,
     lag_ms           INTEGER NOT NULL DEFAULT 0,
     op               TEXT NOT NULL DEFAULT '',
     attrs            TEXT NOT NULL DEFAULT '{}',
@@ -268,6 +270,12 @@ var metricsAlters = []string{
 	`ALTER TABLE metrics ADD COLUMN is_retry INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE metrics ADD COLUMN rate_limit_reset_at INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE metrics ADD COLUMN decision_count INTEGER NOT NULL DEFAULT 0`,
+}
+
+// detectionEventsAlters adds the processing-timestamp columns introduced in #403.
+var detectionEventsAlters = []string{
+	`ALTER TABLE detection_events ADD COLUMN started_at TEXT`,
+	`ALTER TABLE detection_events ADD COLUMN completed_at TEXT`,
 }
 
 // botThreadsAlters migrates existing DBs that were created before columns
@@ -617,7 +625,10 @@ func Open(metricsPath string) (*Store, error) {
 		_ = metricsDB.Close()
 		return nil, fmt.Errorf("open state db: %w", err)
 	}
-	if err := applyMigrations(stateDB, stateSchema, botThreadsAlters); err != nil {
+	stateAlters := make([]string, 0, len(botThreadsAlters)+len(detectionEventsAlters))
+	stateAlters = append(stateAlters, botThreadsAlters...)
+	stateAlters = append(stateAlters, detectionEventsAlters...)
+	if err := applyMigrations(stateDB, stateSchema, stateAlters); err != nil {
 		_ = metricsDB.Close()
 		_ = stateDB.Close()
 		return nil, fmt.Errorf("migrate state db: %w", err)
@@ -1571,6 +1582,8 @@ type DetectionEvent struct {
 	ExternalID      string
 	GithubCreatedAt string // RFC3339
 	DetectedAt      string // RFC3339
+	StartedAt       string // RFC3339; empty when dispatch has not started
+	CompletedAt     string // RFC3339; empty when dispatch has not completed
 	LagMs           int64
 	Op              string
 	Attrs           string
@@ -1615,7 +1628,8 @@ func (s *Store) InsertDetectionEvent(ctx context.Context, ev DetectionEventInser
 // ListDetectionEvents returns rows matching f ordered by detected_at DESC, id DESC.
 func (s *Store) ListDetectionEvents(ctx context.Context, f DetectionEventsFilter) ([]DetectionEvent, error) {
 	where, args := detectionEventsWhere(f)
-	q := `SELECT id, kind, thread_key, external_id, github_created_at, detected_at, lag_ms, op, attrs
+	q := `SELECT id, kind, thread_key, external_id, github_created_at, detected_at,
+	             COALESCE(started_at,''), COALESCE(completed_at,''), lag_ms, op, attrs
 	      FROM detection_events` + where + ` ORDER BY detected_at DESC, id DESC`
 	if f.Limit > 0 {
 		q += " LIMIT ?"
@@ -1635,7 +1649,7 @@ func (s *Store) ListDetectionEvents(ctx context.Context, f DetectionEventsFilter
 		var e DetectionEvent
 		if scanErr := rows.Scan(
 			&e.ID, &e.Kind, &e.ThreadKey, &e.ExternalID,
-			&e.GithubCreatedAt, &e.DetectedAt, &e.LagMs, &e.Op, &e.Attrs,
+			&e.GithubCreatedAt, &e.DetectedAt, &e.StartedAt, &e.CompletedAt, &e.LagMs, &e.Op, &e.Attrs,
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan detection_events: %w", scanErr)
 		}
@@ -1656,6 +1670,32 @@ func (s *Store) CountDetectionEvents(ctx context.Context, f DetectionEventsFilte
 		return 0, fmt.Errorf("count detection_events: %w", err)
 	}
 	return n, nil
+}
+
+// UpdateDetectionEventStarted sets started_at for the first matching row.
+// The WHERE clause guards against overwriting when called more than once.
+func (s *Store) UpdateDetectionEventStarted(ctx context.Context, kind, externalID string) error {
+	const q = `UPDATE detection_events SET started_at = ?
+	            WHERE kind = ? AND external_id = ? AND started_at IS NULL`
+	_, err := s.stateDB.ExecContext(ctx, q,
+		time.Now().UTC().Format(time.RFC3339), kind, externalID,
+	)
+	if err != nil {
+		return fmt.Errorf("update detection_events started_at: %w", err)
+	}
+	return nil
+}
+
+// UpdateDetectionEventCompleted sets completed_at for the matching row.
+func (s *Store) UpdateDetectionEventCompleted(ctx context.Context, kind, externalID string) error {
+	const q = `UPDATE detection_events SET completed_at = ? WHERE kind = ? AND external_id = ?`
+	_, err := s.stateDB.ExecContext(ctx, q,
+		time.Now().UTC().Format(time.RFC3339), kind, externalID,
+	)
+	if err != nil {
+		return fmt.Errorf("update detection_events completed_at: %w", err)
+	}
+	return nil
 }
 
 func detectionEventsWhere(f DetectionEventsFilter) (where string, args []any) {

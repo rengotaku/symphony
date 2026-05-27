@@ -208,3 +208,84 @@ func TestListDetectionEvents_Pagination(t *testing.T) {
 		ids[row.ExternalID] = true
 	}
 }
+
+func TestUpdateDetectionEventStarted(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+		Kind:            "issue_comment",
+		ThreadKey:       "owner/repo#1",
+		ExternalID:      "c1",
+		GithubCreatedAt: time.Now().Add(-time.Second),
+		Op:              "test.op",
+		Attrs:           "{}",
+	}))
+
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, rows[0].StartedAt, "started_at should be empty before update")
+
+	require.NoError(t, s.UpdateDetectionEventStarted(ctx, "issue_comment", "c1"))
+
+	rows, err = s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.NotEmpty(t, rows[0].StartedAt, "started_at should be set after update")
+	assert.Empty(t, rows[0].CompletedAt, "completed_at should still be empty")
+}
+
+func TestUpdateDetectionEventCompleted(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+		Kind:            "reaction",
+		ThreadKey:       "owner/repo#1",
+		ExternalID:      "r1",
+		GithubCreatedAt: time.Now().Add(-time.Second),
+		Op:              "test.op",
+		Attrs:           "{}",
+	}))
+
+	require.NoError(t, s.UpdateDetectionEventStarted(ctx, "reaction", "r1"))
+	require.NoError(t, s.UpdateDetectionEventCompleted(ctx, "reaction", "r1"))
+
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.NotEmpty(t, rows[0].StartedAt, "started_at should be set")
+	assert.NotEmpty(t, rows[0].CompletedAt, "completed_at should be set")
+}
+
+func TestUpdateDetectionEventStarted_IdempotentGuard(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+		Kind:            "issue_comment",
+		ThreadKey:       "owner/repo#1",
+		ExternalID:      "c1",
+		GithubCreatedAt: time.Now().Add(-time.Second),
+		Op:              "test.op",
+		Attrs:           "{}",
+	}))
+
+	require.NoError(t, s.UpdateDetectionEventStarted(ctx, "issue_comment", "c1"))
+	first, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	firstStarted := first[0].StartedAt
+
+	// Second call must not overwrite the first timestamp.
+	require.NoError(t, s.UpdateDetectionEventStarted(ctx, "issue_comment", "c1"))
+	second, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, firstStarted, second[0].StartedAt, "started_at must not be overwritten")
+}
+
+func TestUpdateDetectionEvent_NoMatchIsNoOp(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	// Updates on a non-existent row must not error.
+	require.NoError(t, s.UpdateDetectionEventStarted(ctx, "issue_comment", "nonexistent"))
+	require.NoError(t, s.UpdateDetectionEventCompleted(ctx, "issue_comment", "nonexistent"))
+}

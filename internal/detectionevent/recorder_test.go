@@ -25,6 +25,8 @@ func TestRecorder_NilSafe(t *testing.T) {
 	// nil receiver must not panic.
 	r.RecordReaction(context.Background(), "owner/repo#1", "42", time.Now().Add(-5*time.Second), "test.op", "rocket", "alice")
 	r.RecordComment(context.Background(), "owner/repo#1", "99", time.Now().Add(-5*time.Second), "test.op", "bob")
+	r.RecordStarted(context.Background(), "issue_comment", "99")
+	r.RecordCompleted(context.Background(), "issue_comment", "99")
 }
 
 func TestRecorder_RecordReaction(t *testing.T) {
@@ -68,6 +70,33 @@ func TestRecorder_RecordComment(t *testing.T) {
 	assert.Equal(t, "issues.FetchComments", row.Op)
 	assert.GreaterOrEqual(t, row.LagMs, int64(10000))
 	assert.Contains(t, row.Attrs, "bob")
+}
+
+func TestRecorder_RecordStartedCompleted(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-5 * time.Second)
+	r.RecordComment(ctx, "owner/repo#1", "c1", github, "issues.FetchComments", "alice")
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Empty(t, rows[0].StartedAt, "started_at should be empty before RecordStarted")
+	assert.Empty(t, rows[0].CompletedAt, "completed_at should be empty before RecordCompleted")
+
+	r.RecordStarted(ctx, "issue_comment", "c1")
+	rows, err = s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.NotEmpty(t, rows[0].StartedAt, "started_at should be set after RecordStarted")
+	assert.Empty(t, rows[0].CompletedAt, "completed_at should still be empty")
+
+	r.RecordCompleted(ctx, "issue_comment", "c1")
+	rows, err = s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.NotEmpty(t, rows[0].StartedAt)
+	assert.NotEmpty(t, rows[0].CompletedAt, "completed_at should be set after RecordCompleted")
 }
 
 func TestRecorder_FirstDetectionWins(t *testing.T) {

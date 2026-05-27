@@ -782,6 +782,8 @@ func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync
 		defer tickWg.Done()
 		defer p.inFlightWg.Done()
 		defer func() { <-p.workerSem }() // release slot
+		externalID := fmt.Sprintf("%d", ev.CommentID)
+		p.detection.RecordStarted(ctx, "issue_comment", externalID)
 		if err := p.sink.Handle(ctx, ev); err != nil {
 			slog.WarnContext(ctx, "bot mention sink failed",
 				"thread", ev.Thread.String(),
@@ -789,6 +791,7 @@ func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync
 				"comment_id", ev.CommentID,
 				"error", err)
 		}
+		p.detection.RecordCompleted(ctx, "issue_comment", externalID)
 	}()
 	return true
 }

@@ -7,6 +7,8 @@ export const detectionEventRowSchema = z.object({
   external_id: z.string(),
   github_created_at: z.string(),
   detected_at: z.string(),
+  started_at: z.string(),
+  completed_at: z.string(),
   lag_ms: z.number().int().nonnegative(),
   op: z.string(),
   attrs: z.string(),

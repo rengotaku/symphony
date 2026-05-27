@@ -63,6 +63,8 @@ func TestDetectionEventsAPI_ListRows(t *testing.T) {
 				ExternalID:      "react-10",
 				GithubCreatedAt: "2026-05-24T09:00:00Z",
 				DetectedAt:      "2026-05-24T09:00:05Z",
+				StartedAt:       "2026-05-24T09:00:06Z",
+				CompletedAt:     "2026-05-24T09:00:07Z",
 				LagMs:           5000,
 				Op:              "issues.FetchReactions",
 				Attrs:           `{"content":"rocket","user_login":"alice"}`,
@@ -87,6 +89,8 @@ func TestDetectionEventsAPI_ListRows(t *testing.T) {
 	assert.Equal(t, "owner/repo#5", row.ThreadKey)
 	assert.Equal(t, int64(5000), row.LagMs)
 	assert.Equal(t, "issues.FetchReactions", row.Op)
+	assert.Equal(t, "2026-05-24T09:00:06Z", row.StartedAt)
+	assert.Equal(t, "2026-05-24T09:00:07Z", row.CompletedAt)
 }
 
 func TestDetectionEventsAPI_InvalidLimit(t *testing.T) {
