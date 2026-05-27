@@ -21,7 +21,7 @@ type SyncResult struct {
 // the resolved top-level parent — the caller is expected to rely on a future
 // incremental updater (sub-issue close hook) for subsequent refreshes.
 //
-// This is the first_thing initial-generation fallback described in #261's
+// This is the clarify initial-generation fallback described in #261's
 // 検討事項 #4: when the context doc does not yet exist, generate it from the
 // GitHub API; further updates happen incrementally.
 func SyncFromGitHub(ctx context.Context, doer HTTPDoer, home, owner, repo string, startNumber int, force bool) (*SyncResult, error) {

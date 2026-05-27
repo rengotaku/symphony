@@ -17,7 +17,6 @@ const (
 	StatusFieldID = "PVTSSF_lAHOADGAFs4BWfYuzhRzN14"
 
 	StatusBacklog    = "132beccd"
-	StatusFirstThing = "eb310bc8"
 	StatusDiscussion = "4cc7ec45"
 	StatusTasks      = "ecacfb03"
 	StatusReady      = "61e5a76f"
@@ -28,9 +27,9 @@ const (
 	// StatusCommands is the Project v2 Status option ID for "Commands" —
 	// the dedicated bucket for command-board issues (#354). Items in this
 	// status reply to mentions but are excluded from the implementation
-	// flow (BacklogRocket / FirstThing / Tasks / Ready flip) so a
-	// permanent command-board issue does not get a skip-tasks marker
-	// inserted or its status flipped to Ready.
+	// flow (BacklogRocket / Tasks / Ready flip) so a permanent
+	// command-board issue does not get a skip-tasks marker inserted or
+	// its status flipped to Ready.
 	StatusCommands = "e205d492"
 )
 
@@ -42,7 +41,6 @@ const (
 // the canonical project.
 var statusNames = map[string]string{
 	StatusBacklog:    "Backlog",
-	StatusFirstThing: "First thing",
 	StatusDiscussion: "Discussion",
 	StatusTasks:      "Tasks",
 	StatusReady:      "Ready",
@@ -71,9 +69,6 @@ type Config struct {
 	PollInterval   time.Duration `env:"SYMPHONY_POLL_INTERVAL,default=30s"`
 	ProjectID      string        `env:"SYMPHONY_PROJECT_ID,default=PVT_kwHOADGAFs4BWfYu"`
 	StatusFieldID  string        `env:"SYMPHONY_STATUS_FIELD_ID,default=PVTSSF_lAHOADGAFs4BWfYuzhRzN14"`
-	// StatusFirstThingID is the Project v2 Status option ID for "First thing".
-	// Override via SYMPHONY_STATUS_FIRST_THING_ID when the board uses a different ID.
-	StatusFirstThingID string `env:"SYMPHONY_STATUS_FIRST_THING_ID,default=eb310bc8"`
 	// StatusDiscussionID is the Project v2 Status option ID for "Discussion".
 	// Override via SYMPHONY_STATUS_DISCUSSION_ID when the board uses a different ID.
 	StatusDiscussionID string `env:"SYMPHONY_STATUS_DISCUSSION_ID,default=4cc7ec45"`
@@ -87,9 +82,9 @@ type Config struct {
 	// "Commands" — the dedicated bucket for command-board issues (#354).
 	// Items in this status participate in mention dispatch (comment
 	// polling) but are excluded from the implementation flow
-	// (BacklogRocket / FirstThing / Tasks / Ready flip), so a permanent
-	// command-board issue stays in scope without acquiring a skip-tasks
-	// marker or being flipped to Ready. Override via
+	// (BacklogRocket / Tasks / Ready flip), so a permanent command-board
+	// issue stays in scope without acquiring a skip-tasks marker or
+	// being flipped to Ready. Override via
 	// SYMPHONY_STATUS_COMMAND_BOARD_ID when the board uses a different ID;
 	// unset / empty falls back to the canonical e205d492.
 	StatusCommandBoardID string `env:"SYMPHONY_STATUS_COMMAND_BOARD_ID,default=e205d492"`
@@ -102,7 +97,7 @@ type Config struct {
 	// because the bot's scope is wider but its work is lighter.
 	BotPollInterval time.Duration `env:"SYMPHONY_BOT_POLL_INTERVAL,default=60s"`
 	// BotReactionInterval controls how often the DB item pollers (backlog_rocket,
-	// ready_rocket, ready_flip, first_thing, comment_polling) read from
+	// ready_rocket, ready_flip, comment_polling) read from
 	// bot_project_items. These goroutines only do SQLite SELECTs — no GitHub API
 	// calls — so a shorter interval (e.g. 30s) does not affect the GraphQL rate
 	// limit. When unset (zero), falls back to BotPollInterval for backward compat.

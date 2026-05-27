@@ -88,7 +88,6 @@ func botTestConfig() *config.Config {
 		// (which would mask regressions unrelated to authorisation).
 		// Allowlist-specific tests construct their own config to override.
 		BotAllowedAuthors:  []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"},
-		StatusFirstThingID: config.StatusFirstThing,
 		StatusDiscussionID: config.StatusDiscussion,
 	}
 }
@@ -142,7 +141,7 @@ func TestPoller_Poll_ReturnsInReviewItems(t *testing.T) {
 }
 
 // TestPoller_Poll_ExcludesOtherStatuses verifies that statuses outside of
-// {Backlog, In Review, Failed, First thing, Discussion} are filtered at the
+// {Backlog, In Review, Failed, Discussion} are filtered at the
 // GraphQL layer per parent #12 Decision Log #2.
 func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	client := &fakeProjectClient{
@@ -169,11 +168,11 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 		"Backlog, In Review, Failed, and Discussion must be returned; Ready/InProgress/Done must be excluded")
 
 	// Defensive: the poller is also expected to *request* Backlog, In Review,
-	// Failed, First thing, and Discussion at the GraphQL layer rather than rely
-	// on post-filtering.
+	// Failed, and Discussion at the GraphQL layer rather than rely on
+	// post-filtering.
 	assert.ElementsMatch(t, []string{
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		config.StatusFirstThing, config.StatusDiscussion,
+		config.StatusDiscussion,
 	}, client.filterSnapshot())
 }
 
@@ -266,156 +265,10 @@ func TestStart_EnabledRunsPoll(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t,
-		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed, config.StatusFirstThing, config.StatusDiscussion},
+		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed, config.StatusDiscussion},
 		client.filterSnapshot(),
-		"FetchItems must be called with the bot's status filter (including First thing and Discussion)",
+		"FetchItems must be called with the bot's status filter (including Discussion)",
 	)
-}
-
-// --- First thing poller tests (#124) ---
-
-// fakeFirstThingDispatcher records Dispatch calls.
-type fakeFirstThingDispatcher struct {
-	dispatched []Item
-	err        error
-}
-
-func (f *fakeFirstThingDispatcher) Dispatch(_ context.Context, item Item) error {
-	f.dispatched = append(f.dispatched, item)
-	return f.err
-}
-
-// TestPoller_Poll_ReturnsFirstThingItems verifies that items with the First thing
-// status are included in Poll() results.
-func TestPoller_Poll_ReturnsFirstThingItems(t *testing.T) {
-	client := &fakeProjectClient{
-		all: []projects.Item{
-			{
-				ID:             "PVTI_ft_1",
-				URL:            "https://github.com/owner/repo/issues/5",
-				NameWithOwner:  "owner/repo",
-				Number:         5,
-				Title:          "first thing item",
-				StatusOptionID: config.StatusFirstThing,
-			},
-		},
-	}
-	p := NewPoller(client, botTestConfig())
-
-	items, err := p.Poll(context.Background())
-	require.NoError(t, err)
-	require.Len(t, items, 1)
-	assert.Equal(t, "PVTI_ft_1", items[0].ProjectItemID)
-	assert.Equal(t, config.StatusFirstThing, items[0].StatusOptionID)
-}
-
-// TestPoller_Tick_DispatchesFirstThingItems verifies that when a
-// FirstThingDispatcher is wired, first-thing items are dispatched.
-func TestPoller_Tick_DispatchesFirstThingItems(t *testing.T) {
-	ftItem := projects.Item{
-		ID:             "PVTI_ft_2",
-		URL:            "https://github.com/owner/repo/issues/6",
-		NameWithOwner:  "owner/repo",
-		Number:         6,
-		Title:          "needs verification",
-		StatusOptionID: config.StatusFirstThing,
-	}
-	client := &fakeProjectClient{all: []projects.Item{ftItem}}
-
-	dispatcher := &fakeFirstThingDispatcher{}
-	p := NewPoller(client, botTestConfig()).WithFirstThingDispatcher(dispatcher)
-
-	err := p.tick(context.Background())
-	require.NoError(t, err)
-
-	require.Len(t, dispatcher.dispatched, 1)
-	assert.Equal(t, "PVTI_ft_2", dispatcher.dispatched[0].ProjectItemID)
-}
-
-// TestPoller_Tick_FirstThingItemsInCommentScope verifies that First thing
-// items DO reach the comment polling scope alongside Backlog items.
-// Automatic verification and mention-driven Q&A are parallel paths sharing
-// the same worktree, so First thing issues must be included in the scope.
-func TestPoller_Tick_FirstThingItemsInCommentScope(t *testing.T) {
-	ftItem := projects.Item{
-		ID:             "PVTI_ft_3",
-		URL:            "https://github.com/owner/repo/issues/7",
-		NameWithOwner:  "owner/repo",
-		Number:         7,
-		Title:          "first thing",
-		StatusOptionID: config.StatusFirstThing,
-	}
-	backlogItem := projects.Item{
-		ID:             "PVTI_bl_1",
-		URL:            "https://github.com/owner/repo/issues/8",
-		NameWithOwner:  "owner/repo",
-		Number:         8,
-		Title:          "backlog",
-		StatusOptionID: config.StatusBacklog,
-	}
-	client := &fakeProjectClient{all: []projects.Item{ftItem, backlogItem}}
-
-	repos := &fakeRepoCursorStore{}
-	comments := &fakeMentionFetcher{}
-	// captureScopeSink records which repos are polled. pollRepo is called once
-	// per repo in scope; since both items share the same repo, it fires once.
-	polledRepos := &captureRepoStore{}
-	p := NewPoller(client, botTestConfig()).WithCommentPolling(polledRepos, comments, LogSink{})
-
-	err := p.tick(context.Background())
-	require.NoError(t, err)
-
-	// Both items share "owner/repo". pollRepo must be called exactly once,
-	// meaning the First thing item's repo was included in the comment scope.
-	assert.True(t, polledRepos.wasQueried("owner/repo"),
-		"First thing item's repo must appear in comment polling scope")
-	_ = repos // suppress unused warning
-}
-
-// TestPoller_Tick_MultipleFirstThingItems verifies all first-thing items are
-// dispatched in a single tick.
-func TestPoller_Tick_MultipleFirstThingItems(t *testing.T) {
-	items := []projects.Item{
-		{
-			ID:             "PVTI_ft_4a",
-			URL:            "https://github.com/owner/repo/issues/11",
-			NameWithOwner:  "owner/repo",
-			Number:         11,
-			Title:          "first",
-			StatusOptionID: config.StatusFirstThing,
-		},
-		{
-			ID:             "PVTI_ft_4b",
-			URL:            "https://github.com/owner/repo/issues/12",
-			NameWithOwner:  "owner/repo",
-			Number:         12,
-			Title:          "second",
-			StatusOptionID: config.StatusFirstThing,
-		},
-	}
-	client := &fakeProjectClient{all: items}
-
-	dispatcher := &fakeFirstThingDispatcher{}
-	p := NewPoller(client, botTestConfig()).WithFirstThingDispatcher(dispatcher)
-
-	require.NoError(t, p.tick(context.Background()))
-	assert.Len(t, dispatcher.dispatched, 2)
-}
-
-// TestFilterFirstThing verifies that filterFirstThing returns only First thing items.
-func TestFilterFirstThing(t *testing.T) {
-	items := []Item{
-		{ProjectItemID: "ft1", StatusOptionID: config.StatusFirstThing},
-		{ProjectItemID: "bl1", StatusOptionID: config.StatusBacklog},
-		{ProjectItemID: "ft2", StatusOptionID: config.StatusFirstThing},
-		{ProjectItemID: "rv1", StatusOptionID: config.StatusInReview},
-		{ProjectItemID: "ds1", StatusOptionID: config.StatusDiscussion},
-	}
-	ftItems := filterFirstThing(items, config.StatusFirstThing)
-
-	require.Len(t, ftItems, 2)
-	assert.Equal(t, "ft1", ftItems[0].ProjectItemID)
-	assert.Equal(t, "ft2", ftItems[1].ProjectItemID)
 }
 
 // TestPoller_Poll_ReturnsDiscussionItems verifies that Discussion items are
@@ -464,15 +317,6 @@ func TestPoller_Tick_DiscussionItemsInCommentScope(t *testing.T) {
 	assert.True(t, polledRepos.wasQueried("owner/repo"),
 		"Discussion item's repo must appear in comment polling scope")
 }
-
-// fakeRepoCursorStore is a minimal RepoCursorStore for tests that just
-// need the comment-polling path to run without error.
-type fakeRepoCursorStore struct{}
-
-func (f *fakeRepoCursorStore) Get(_ context.Context, repo string) (RepoCursor, bool, error) {
-	return RepoCursor{Repo: repo}, false, nil
-}
-func (f *fakeRepoCursorStore) Upsert(_ context.Context, c RepoCursor) error { return nil }
 
 // fakeMentionFetcher is a minimal RepoCommenter that returns 304 Not Modified.
 type fakeMentionFetcher struct{}
@@ -779,7 +623,7 @@ func (f *fakeBlockingBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item
 // is not blocked when GraphQL ProjectV2 is temporarily down (#300).
 //
 // #316: tick() no longer propagates the Poll error to its caller. Per the
-// refactor, downstream processes (FirstThing / BacklogRocket / comment
+// refactor, downstream processes (BacklogRocket / comment
 // polling / etc.) must continue against the DB (or in-memory cache when no
 // store is wired) regardless of whether FetchItems succeeded, so callers
 // cannot key off the error to know "did the GraphQL call work" — they
@@ -858,7 +702,6 @@ func TestRunSplit_FetchIntervalSeparated(t *testing.T) {
 		ProjectID:          "proj",
 		BotPollInterval:    50 * time.Millisecond,
 		BotFetchInterval:   10 * time.Millisecond,
-		StatusFirstThingID: config.StatusFirstThing,
 		StatusDiscussionID: config.StatusDiscussion,
 		StatusReadyID:      config.StatusReady,
 		BotMentionAliases:  []string{"symphony"},
@@ -894,7 +737,6 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 		ProjectID:          "proj",
 		BotPollInterval:    20 * time.Millisecond,
 		BotFetchInterval:   0, // unset → fallback to BotPollInterval
-		StatusFirstThingID: config.StatusFirstThing,
 		StatusDiscussionID: config.StatusDiscussion,
 		StatusReadyID:      config.StatusReady,
 		BotMentionAliases:  []string{"symphony"},
@@ -968,7 +810,7 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 		context.Background(),
 		nil, cfg,
 		nil, nil, nil, nil, nil,
-		nil, nil, nil,
+		nil, nil,
 		nil, nil, nil,
 		nil, nil,
 		nil, nil, nil,

@@ -74,8 +74,8 @@ type PRReviewCommenter interface {
 
 // ProjectItemRepository is the persistence layer for fetched Project v2
 // items (#316). The GitHub item poller goroutine writes to it on every
-// successful FetchItems response; the downstream goroutines (FirstThing,
-// BacklogRocket, ReadyRocket, ReadyFlip, comment polling) read from it
+// successful FetchItems response; the downstream goroutines (BacklogRocket,
+// ReadyRocket, ReadyFlip, comment polling) read from it
 // on their own ticker so a transient FetchItems failure cannot freeze
 // Dispatch. *ProjectItemStore satisfies this interface in production;
 // tests substitute an in-memory implementation.
@@ -114,10 +114,12 @@ type IssueCloseHandler interface {
 // /pulls/comments stream. Both fields may be nil — when they are, the
 // poller behaves exactly as before (#31 path only).
 //
-// firstThingDispatcher is added by #124: when non-nil the poller dispatches
-// First thing verification runs for items whose Status is First thing.
 // readyFlipDispatcher is added by #159: when non-nil the poller dispatches
 // Ready flip daemon runs for items whose Status is Ready.
+//
+// #410 removed firstThingDispatcher: First thing was replaced by the
+// `/clarify` slash command (mention-driven), so the poller no longer needs
+// to dispatch status-triggered verification runs.
 type Poller struct {
 	client                  ProjectClient
 	cfg                     *config.Config
@@ -129,7 +131,6 @@ type Poller struct {
 	prReviewBodyFetcher     PRReviewBodyFetcher
 	issuePRLister           IssuePRLister  // #311: Issue thread → linked PR lookup
 	prParentCache           map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
-	firstThingDispatcher    FirstThingDispatcher
 	tasksDispatcher         TasksDispatcher
 	readyFlipDispatcher     ReadyFlipDispatcher
 	backlogRocketDispatcher BacklogRocketDispatcher
@@ -175,7 +176,7 @@ type Poller struct {
 	inReviewCIInFlight   map[string]bool
 	// #316: persistence-backed item store. When wired the GitHub item poller
 	// goroutine writes fetched items to bot_project_items on every successful
-	// Poll, and each downstream goroutine (FirstThing / BacklogRocket /
+	// Poll, and each downstream goroutine (BacklogRocket /
 	// ReadyRocket / ReadyFlip / comment polling) reads from the DB on its own
 	// independent ticker. A transient FetchItems failure no longer blocks
 	// dispatch because the DB is the single source of truth.
@@ -260,15 +261,6 @@ func (p *Poller) WithPRReviewBodyMentions(fetcher PRReviewBodyFetcher) *Poller {
 // are fetched).
 func (p *Poller) WithIssuePRLookup(lister IssuePRLister) *Poller {
 	p.issuePRLister = lister
-	return p
-}
-
-// WithFirstThingDispatcher wires the First thing verification runner (#124).
-// When non-nil the poller dispatches a verification run for every item whose
-// Status is First thing. Pass nil to keep the poller in the pre-#124 mode
-// (First thing items are fetched but ignored).
-func (p *Poller) WithFirstThingDispatcher(d FirstThingDispatcher) *Poller {
-	p.firstThingDispatcher = d
 	return p
 }
 
@@ -402,25 +394,28 @@ func (p *Poller) WithContextDocSweeper(s *ContextDocSweeper) *Poller {
 	return p
 }
 
-// Poll fetches the current Backlog, In Review, Failed, First thing, Tasks, Ready,
+// Poll fetches the current Backlog, In Review, Failed, Tasks, Ready,
 // Discussion, and Commands items.
 //
 // Per parent #12 Decision Log #2 the bot scope is limited to those statuses,
 // so Poll passes all option IDs to the GraphQL layer rather than fetching
-// everything and post-filtering. First thing items (#124) are dispatched for
-// verification. Ready items (#159) are dispatched for the Ready flip daemon.
-// Discussion items are fetched so their observed status can be recorded;
-// they also participate in the comment-polling scope so clarification mentions
-// are dispatched. Commands items (#354) participate in comment polling only —
-// mentions are processed but the implementation flow (BacklogRocket /
-// FirstThing / Tasks / Ready flip) intentionally skips them so permanent
-// command-board issues stay quiet outside of explicit mentions. Items whose
-// content has no repo/number coordinates (DraftIssue or unexpected schema rows)
-// are dropped defensively.
+// everything and post-filtering. Ready items (#159) are dispatched for the
+// Ready flip daemon. Discussion items are fetched so their observed status
+// can be recorded; they also participate in the comment-polling scope so
+// clarification mentions are dispatched. Commands items (#354) participate
+// in comment polling only — mentions are processed but the implementation
+// flow (BacklogRocket / Tasks / Ready flip) intentionally skips them so
+// permanent command-board issues stay quiet outside of explicit mentions.
+// Items whose content has no repo/number coordinates (DraftIssue or
+// unexpected schema rows) are dropped defensively.
+//
+// #410 removed First thing from the scope: the `/clarify` slash command
+// is invoked on demand from any status, so status-based polling is no
+// longer needed.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	filter := nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
+		p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
 		p.cfg.StatusReadyID, p.cfg.StatusCommandBoardID,
 	)
 	sysevEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
@@ -548,7 +543,7 @@ func (p *Poller) runLegacy(ctx context.Context, interval time.Duration) {
 // pool) so the dedup invariants from #257/#300 still hold across the split.
 //
 // fetchInterval controls how often fetch_items hits GitHub Projects v2.
-// reactionInterval controls the DB item pollers (first_thing, backlog_rocket,
+// reactionInterval controls the DB item pollers (backlog_rocket,
 // ready_rocket, ready_flip, comment_polling) which only do SQLite SELECTs and
 // can safely run at a shorter interval without affecting the GraphQL rate limit.
 // When BotReactionInterval/BotFetchInterval are unset, Run passes the same
@@ -574,7 +569,6 @@ func (p *Poller) runSplit(ctx context.Context, fetchInterval, reactionInterval t
 
 	spawnFetch("fetch_items", p.tickFetchItems)
 	spawnFetch("context_doc_sweep", p.tickContextDocSweep)
-	spawnReaction("first_thing", p.tickFirstThing)
 	spawnReaction("backlog_rocket", p.tickBacklogRocket)
 	spawnReaction("ready_rocket", p.tickReadyRocket)
 	spawnReaction("ready_flip", p.tickReadyFlip)
@@ -631,20 +625,6 @@ func (p *Poller) tickFetchItems(ctx context.Context) {
 		slog.WarnContext(ctx, "bot poll: bot_project_items mark-removed failed", "error", err)
 	}
 	slog.DebugContext(ctx, "bot poll fetched items", "count", len(fetched))
-}
-
-// tickFirstThing is the First thing verification goroutine (#316). It
-// reads First thing items from the DB and dispatches verification.
-func (p *Poller) tickFirstThing(ctx context.Context) {
-	if p.firstThingDispatcher == nil || p.cfg.StatusFirstThingID == "" {
-		return
-	}
-	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.StatusFirstThingID)
-	if err != nil {
-		slog.WarnContext(ctx, "bot poll: first_thing DB select failed", "error", err)
-		return
-	}
-	p.processFirstThingItems(ctx, items)
 }
 
 // tickBacklogRocket is the Backlog 🚀 dispatcher goroutine (#316). Reading
@@ -842,11 +822,6 @@ func (p *Poller) tick(ctx context.Context) error {
 	// from this tick's Poll (or the previous successful Poll's cache).
 	items := p.itemsForTick(ctx, fetched, pollErr)
 
-	// Dispatch First thing verification (#124/#136). First thing items remain
-	// in the comment-polling scope below so @-mentions still reach the mention
-	// dispatcher (verification and Q&A share the same worktree).
-	p.processFirstThingItems(ctx, filterFirstThing(items, p.cfg.StatusFirstThingID))
-
 	// Dispatch Backlog 🚀 reaction handler (#206) asynchronously (#300). Each
 	// item runs in its own goroutine with in-flight dedup to prevent concurrent
 	// double-dispatch. Called before processReadyFlipItems so backlog goroutines
@@ -911,7 +886,7 @@ func (p *Poller) itemsForTick(ctx context.Context, fetched []Item, pollErr error
 func (p *Poller) allConfiguredStatusIDs() []string {
 	return nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		p.cfg.StatusFirstThingID, p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
+		p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
 		p.cfg.StatusReadyID, p.cfg.StatusCommandBoardID,
 	)
 }
@@ -952,37 +927,6 @@ func (p *Poller) runCommentPolling(ctx context.Context, items []Item) {
 	tickWg.Wait()
 	for _, adv := range advances {
 		adv()
-	}
-}
-
-// filterFirstThing returns the subset of items whose status matches firstThingID.
-// Unlike the former partitionFirstThing, this does not exclude First thing items
-// from the comment scope — callers include all items in buildScope and only pass
-// the filtered slice to processFirstThingItems for the initial verification.
-func filterFirstThing(items []Item, firstThingID string) []Item {
-	var ft []Item
-	for _, it := range items {
-		if it.StatusOptionID == firstThingID {
-			ft = append(ft, it)
-		}
-	}
-	return ft
-}
-
-// processFirstThingItems dispatches First thing verification for each item
-// that has not yet been verified. Errors are logged at warn level so one
-// failing item does not block the rest.
-func (p *Poller) processFirstThingItems(ctx context.Context, items []Item) {
-	if p.firstThingDispatcher == nil || len(items) == 0 {
-		return
-	}
-	for _, it := range items {
-		slog.InfoContext(ctx, "bot poller: dispatching first thing verification",
-			"thread", it.Thread.String(), "item", it.ProjectItemID)
-		if err := p.firstThingDispatcher.Dispatch(ctx, it); err != nil {
-			slog.WarnContext(ctx, "bot poller: first thing dispatch failed",
-				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
-		}
 	}
 }
 
@@ -1190,8 +1134,8 @@ func (p *Poller) commentPollingEnabled() bool {
 	return p.repos != nil && p.comments != nil && p.sink != nil
 }
 
-// buildScope groups in-scope (Backlog / In Review / First thing / Discussion)
-// items by ThreadKey and returns both a thread→Item lookup and the distinct,
+// buildScope groups in-scope (Backlog / In Review / Discussion / etc.) items
+// by ThreadKey and returns both a thread→Item lookup and the distinct,
 // deterministic list of repositories to poll. The deterministic order keeps
 // log output and test expectations stable across runs.
 func buildScope(items []Item) (scope map[ThreadKey]Item, repos []string) {
@@ -1799,23 +1743,22 @@ func StartWithComments(ctx context.Context, client ProjectClient, cfg *config.Co
 // practice). When both are nil the poller behaves exactly like
 // StartWithComments.
 func StartWithCommentsAndPR(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter) (started bool, done <-chan struct{}) {
-	return StartFull(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, nil)
+	return StartFull(ctx, client, cfg, repos, comments, sink, resolver, reviewComments)
 }
 
-// StartFull is the full-featured variant of StartWithCommentsAndPR that also
-// wires the First thing verification dispatcher (#124). When ftDispatcher is
-// non-nil the poller triggers a verification run for every item in First thing
-// status. Pass nil to keep the pre-#124 behaviour.
-func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher) (started bool, done <-chan struct{}) {
-	return StartWithTasksDispatcher(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, nil)
+// StartFull is the full-featured variant of StartWithCommentsAndPR. The
+// First thing dispatcher parameter was removed in #410 — clarify is now
+// driven by the `/clarify` slash command instead of a status trigger.
+func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter) (started bool, done <-chan struct{}) {
+	return StartWithTasksDispatcher(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, nil)
 }
 
 // StartWithTasksDispatcher is the full-featured variant of StartFull that also
 // wires the Tasks breakdown dispatcher (#145). When tasksDispatcher is non-nil
 // the poller generates task breakdowns for items in Tasks status and records
 // observed statuses for non-Tasks items to enable re-entry detection.
-func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBody(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, nil)
+func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher) (started bool, done <-chan struct{}) {
+	return StartWithPRReviewBody(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, nil)
 }
 
 // StartWithPRReviewBody is the full-featured variant of StartWithTasksDispatcher
@@ -1823,8 +1766,8 @@ func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *co
 // reviewBodyFetcher is non-nil the poller detects @-mentions in PR review
 // submission bodies and dispatches them as SourceKindPRReviewBody events.
 // Pass nil to keep the pre-#137 behaviour.
-func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, nil, nil, nil, nil, nil)
+func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, nil, nil, nil, nil, nil)
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
@@ -1832,8 +1775,8 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // that also wires the Ready flip daemon dispatcher (#159), Backlog 🚀 reaction
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
-func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, ftDispatcher, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil)
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1860,7 +1803,11 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 //
 // inReviewCIDispatcher (#350): when non-nil the poller checks CI status for
 // each In Review PR and injects ci.pass when CI is failing.
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, ftDispatcher FirstThingDispatcher, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher) (started bool, done <-chan struct{}) {
+//
+// #410 removed the FirstThingDispatcher parameter from this signature: the
+// clarify flow is now invoked via the `/clarify` slash command and no longer
+// needs a status-driven dispatch path.
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher) (started bool, done <-chan struct{}) {
 	if !cfg.BotEnabled {
 		return false, nil
 	}
@@ -1882,9 +1829,6 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if issuePRLister != nil {
 		p.WithIssuePRLookup(issuePRLister)
-	}
-	if ftDispatcher != nil {
-		p.WithFirstThingDispatcher(ftDispatcher)
 	}
 	if tasksDispatcher != nil {
 		p.WithTasksDispatcher(tasksDispatcher)

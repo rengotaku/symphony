@@ -338,8 +338,8 @@ func buildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
 
 	// Context docs directory: ~/.symphony/context/<owner>/<repo>/<parent>/ → same path inside sandbox.
 	// ro-bind (not rw) — Claude reads context docs but does not write them
-	// directly during a first_thing / mention run. Updates go through a
-	// separate Claude run with rw access (future work).
+	// directly during a clarify / mention run. Updates go through a separate
+	// Claude run with rw access (future work).
 	if cfg.ContextDocsDir != "" {
 		args = append(args, "--ro-bind", cfg.ContextDocsDir, cfg.ContextDocsDir)
 	}

@@ -26,7 +26,7 @@ import (
 var (
 	_ bot.RetryStore     = (*metrics.Store)(nil)
 	_ bot.RetryScheduler = (*retry.Scheduler)(nil)
-	_ bot.StatusFlipper  = (*firstThingProjectUpdater)(nil)
+	_ bot.StatusFlipper  = (*projectStatusFlipper)(nil)
 )
 
 // TestBuildPollerForDaemon_SchedulerIsWired verifies that buildPollerForDaemon

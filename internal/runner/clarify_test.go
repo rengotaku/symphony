@@ -7,8 +7,8 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestBuildFirstThingPrompt_StandaloneIssue(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_StandaloneIssue(t *testing.T) {
+	in := ClarifyInput{
 		ItemID:      "item-1",
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
@@ -16,7 +16,7 @@ func TestBuildFirstThingPrompt_StandaloneIssue(t *testing.T) {
 		IssueTitle:  "Implement auth module",
 		IssueBody:   "This issue describes the auth module implementation.",
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	assert.Contains(t, prompt, "owner/repo#42")
 	assert.Contains(t, prompt, "Implement auth module")
@@ -38,8 +38,8 @@ func TestBuildFirstThingPrompt_StandaloneIssue(t *testing.T) {
 	assert.NotContains(t, prompt, "完了済み兄弟 sub-issue がある場合")
 }
 
-func TestBuildFirstThingPrompt_SubIssueWithParentAndSiblings(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_SubIssueWithParentAndSiblings(t *testing.T) {
+	in := ClarifyInput{
 		ItemID:      "item-2",
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
@@ -63,7 +63,7 @@ func TestBuildFirstThingPrompt_SubIssueWithParentAndSiblings(t *testing.T) {
 			},
 		},
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	// Main issue present
 	assert.Contains(t, prompt, "owner/repo#10")
@@ -84,8 +84,8 @@ func TestBuildFirstThingPrompt_SubIssueWithParentAndSiblings(t *testing.T) {
 	assert.Contains(t, prompt, "完了済み兄弟 sub-issue がある場合")
 }
 
-func TestBuildFirstThingPrompt_SubIssueNoSiblings(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_SubIssueNoSiblings(t *testing.T) {
+	in := ClarifyInput{
 		ItemID:      "item-3",
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
@@ -101,7 +101,7 @@ func TestBuildFirstThingPrompt_SubIssueNoSiblings(t *testing.T) {
 		},
 		DoneSiblings: nil,
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	assert.Contains(t, prompt, "## 親 issue: owner/repo#5")
 	// No sibling section when DoneSiblings is empty
@@ -110,44 +110,44 @@ func TestBuildFirstThingPrompt_SubIssueNoSiblings(t *testing.T) {
 	assert.NotContains(t, prompt, "完了済み兄弟 sub-issue がある場合")
 }
 
-func TestBuildFirstThingPrompt_TruncatesLongBody(t *testing.T) {
-	longBody := strings.Repeat("a", firstThingMaxBodyBytes+1000)
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_TruncatesLongBody(t *testing.T) {
+	longBody := strings.Repeat("a", clarifyMaxBodyBytes+1000)
+	in := ClarifyInput{
 		IssueOwner:  "o",
 		IssueRepo:   "r",
 		IssueNumber: 1,
 		IssueTitle:  "t",
 		IssueBody:   longBody,
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	assert.Contains(t, prompt, "以下省略")
-	// Prompt length should be well below firstThingMaxBodyBytes * 4 (generous headroom)
-	assert.Less(t, len(prompt), firstThingMaxBodyBytes*4)
+	// Prompt length should be well below clarifyMaxBodyBytes * 4 (generous headroom)
+	assert.Less(t, len(prompt), clarifyMaxBodyBytes*4)
 }
 
-func TestBuildFirstThingPrompt_EmptyBody(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_EmptyBody(t *testing.T) {
+	in := ClarifyInput{
 		IssueOwner:  "o",
 		IssueRepo:   "r",
 		IssueNumber: 99,
 		IssueTitle:  "empty body issue",
 		IssueBody:   "",
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 	assert.Contains(t, prompt, "o/r#99")
 	assert.NotContains(t, prompt, "以下省略")
 }
 
-func TestBuildFirstThingPrompt_ContainsDecisionPointTemplate(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_ContainsDecisionPointTemplate(t *testing.T) {
+	in := ClarifyInput{
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
 		IssueNumber: 1,
 		IssueTitle:  "Some feature",
 		IssueBody:   "Feature body.",
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	// Decision-point template markers must be present.
 	assert.Contains(t, prompt, "### 決断ポイント")
@@ -165,22 +165,22 @@ func TestBuildFirstThingPrompt_ContainsDecisionPointTemplate(t *testing.T) {
 	assert.Contains(t, prompt, "0〜3")
 }
 
-func TestBuildFirstThingPrompt_HardPenaltyWording(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_HardPenaltyWording(t *testing.T) {
+	in := ClarifyInput{
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
 		IssueNumber: 2,
 		IssueTitle:  "Another feature",
 		IssueBody:   "Body.",
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	// Hard penalty wording must appear (論点2=B).
 	assert.Contains(t, prompt, "無効とみなされます")
 }
 
-func TestBuildFirstThingPrompt_SiblingCheckAppearsOnlyWithSiblings(t *testing.T) {
-	withSiblings := FirstThingInput{
+func TestBuildClarifyPrompt_SiblingCheckAppearsOnlyWithSiblings(t *testing.T) {
+	withSiblings := ClarifyInput{
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
 		IssueNumber: 3,
@@ -191,7 +191,7 @@ func TestBuildFirstThingPrompt_SiblingCheckAppearsOnlyWithSiblings(t *testing.T)
 			{Owner: "owner", Repo: "repo", Number: 2, Title: "Sib", Body: "S."},
 		},
 	}
-	withoutSiblings := FirstThingInput{
+	withoutSiblings := ClarifyInput{
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
 		IssueNumber: 4,
@@ -199,21 +199,21 @@ func TestBuildFirstThingPrompt_SiblingCheckAppearsOnlyWithSiblings(t *testing.T)
 		IssueBody:   "Body.",
 	}
 
-	assert.Contains(t, BuildFirstThingPrompt(withSiblings), "完了済み兄弟 sub-issue がある場合",
+	assert.Contains(t, BuildClarifyPrompt(withSiblings), "完了済み兄弟 sub-issue がある場合",
 		"sibling check instruction must appear when DoneSiblings is non-empty")
-	assert.NotContains(t, BuildFirstThingPrompt(withoutSiblings), "完了済み兄弟 sub-issue がある場合",
+	assert.NotContains(t, BuildClarifyPrompt(withoutSiblings), "完了済み兄弟 sub-issue がある場合",
 		"sibling check instruction must not appear for standalone issues")
 }
 
-func TestBuildFirstThingPrompt_NoQuotaPressure(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_NoQuotaPressure(t *testing.T) {
+	in := ClarifyInput{
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
 		IssueNumber: 3,
 		IssueTitle:  "Some feature",
 		IssueBody:   "Body.",
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	// Old quota "3〜7 件" must not appear — it induces hallucination.
 	assert.NotContains(t, prompt, "3〜7")
@@ -225,15 +225,15 @@ func TestBuildFirstThingPrompt_NoQuotaPressure(t *testing.T) {
 	assert.Contains(t, prompt, "無理に絞り出さないでください")
 }
 
-func TestBuildFirstThingPrompt_NoRecommendationTemplate(t *testing.T) {
-	in := FirstThingInput{
+func TestBuildClarifyPrompt_NoRecommendationTemplate(t *testing.T) {
+	in := ClarifyInput{
 		IssueOwner:  "owner",
 		IssueRepo:   "repo",
 		IssueNumber: 4,
 		IssueTitle:  "Another feature",
 		IssueBody:   "Body.",
 	}
-	prompt := BuildFirstThingPrompt(in)
+	prompt := BuildClarifyPrompt(in)
 
 	// Recommendation template must be completely absent — it induces rubber-stamp.
 	assert.NotContains(t, prompt, "**推奨:**")
@@ -242,22 +242,22 @@ func TestBuildFirstThingPrompt_NoRecommendationTemplate(t *testing.T) {
 	assert.Contains(t, prompt, "> ")
 }
 
-func TestTruncateFirstThingBody_NoBelowLimit(t *testing.T) {
+func TestTruncateClarifyBody_NoBelowLimit(t *testing.T) {
 	body := "short body"
-	got := truncateFirstThingBody(body)
+	got := truncateClarifyBody(body)
 	assert.Equal(t, body, got)
 }
 
-func TestTruncateFirstThingBody_AtLimit(t *testing.T) {
-	body := strings.Repeat("x", firstThingMaxBodyBytes)
-	got := truncateFirstThingBody(body)
+func TestTruncateClarifyBody_AtLimit(t *testing.T) {
+	body := strings.Repeat("x", clarifyMaxBodyBytes)
+	got := truncateClarifyBody(body)
 	assert.Equal(t, body, got)
 	assert.NotContains(t, got, "以下省略")
 }
 
-func TestTruncateFirstThingBody_OverLimit(t *testing.T) {
-	body := strings.Repeat("x", firstThingMaxBodyBytes+1)
-	got := truncateFirstThingBody(body)
+func TestTruncateClarifyBody_OverLimit(t *testing.T) {
+	body := strings.Repeat("x", clarifyMaxBodyBytes+1)
+	got := truncateClarifyBody(body)
 	assert.Contains(t, got, "以下省略")
 	assert.True(t, len(got) < len(body))
 }

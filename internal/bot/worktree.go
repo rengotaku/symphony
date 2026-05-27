@@ -229,15 +229,15 @@ func (m *WorktreeManager) WithIssueLinkRecorder(r IssueLinkRecorder) *WorktreeMa
 
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
-// Under #89's unification, Backlog, First thing, Discussion, and In Review
+// Under #89's unification, Backlog, Discussion, Commands, and In Review
 // threads share the same `<repo>--feat-issue-<N>-<hash>` worktree. The
 // manager always globs first and only delegates to the WorktreeAdder on a
-// Backlog/First thing/Discussion miss — In Review without an existing
-// worktree is an error (the flow runner should have created it by the time
-// the issue is on the review lane).
+// Backlog/Discussion miss — In Review without an existing worktree is an
+// error (the flow runner should have created it by the time the issue is on
+// the review lane).
 //
-// status must be one of config.StatusBacklog / config.StatusFirstThing /
-// config.StatusDiscussion / config.StatusInReview; other values are rejected
+// status must be one of config.StatusBacklog / config.StatusDiscussion /
+// config.StatusCommands / config.StatusInReview; other values are rejected
 // so the bot poller cannot accidentally create worktrees for items it should
 // not be acting on. prNumber is recorded in the row but is otherwise
 // informational at this layer.
@@ -323,8 +323,8 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 
 	var path string
 	switch status {
-	case config.StatusBacklog, config.StatusFirstThing, config.StatusDiscussion, config.StatusCommands:
-		// First thing and Discussion use the same create-on-demand path as
+	case config.StatusBacklog, config.StatusDiscussion, config.StatusCommands:
+		// Discussion and Commands use the same create-on-demand path as
 		// Backlog: reuse an existing worktree when present, otherwise
 		// EnsureMain + AddWorktree. All three statuses share one worktree so
 		// the bot session persists across status transitions.
@@ -379,7 +379,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		}
 		path = p
 	default:
-		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / First thing / Discussion / In Review)", status)
+		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / Discussion / In Review)", status)
 	}
 
 	// Invalidate session_id only on actual path rotation. With unified

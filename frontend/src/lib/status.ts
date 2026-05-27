@@ -4,7 +4,6 @@
 // here too so the Issues page does not regress to a raw 8-char hash.
 const STATUS_NAMES: Record<string, string> = {
   "132beccd": "Backlog",
-  eb310bc8: "First thing",
   "4cc7ec45": "Discussion",
   // ecacfb03: "Tasks", // removed in #159 — Tasks is no longer an active flow status
   "61e5a76f": "Ready",

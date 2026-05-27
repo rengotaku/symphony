@@ -167,6 +167,10 @@ type Dispatcher struct {
 	// #159: optional command runners for sync and tasks.
 	syncRunner         *SyncRunner
 	tasksCommandRunner *TasksRunner
+	// #410: optional /clarify command runner. When nil the slash command
+	// is silent-dropped at the parse gate, so this is only wired when the
+	// daemon supplies a runner.
+	clarifyDispatcher ClarifyDispatcher
 	// #169: sysevent lifecycle recorder.
 	sysev *sysevent.Recorder
 	// #326: optional — when non-nil the /clear command resets the thread's
@@ -277,6 +281,10 @@ type DispatcherDeps struct {
 	// #159: optional — sync and tasks command runners.
 	SyncRunner         *SyncRunner
 	TasksCommandRunner *TasksRunner
+	// #410: optional — `/clarify` command runner. Nil disables the
+	// command (the mention is silently dropped by the KnownSlashCommands
+	// parse gate before reaching dispatch).
+	ClarifyDispatcher ClarifyDispatcher
 	// #169: optional — sysevent lifecycle recorder.
 	SysEventRecorder *sysevent.Recorder
 	// #326: optional — when non-nil enables the /clear slash command.
@@ -360,6 +368,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		events:                   deps.Events,
 		syncRunner:               deps.SyncRunner,
 		tasksCommandRunner:       deps.TasksCommandRunner,
+		clarifyDispatcher:        deps.ClarifyDispatcher,
 		sysev:                    deps.SysEventRecorder,
 		sessionClearer:           deps.SessionClearer,
 		mentions:                 deps.MentionStore,
@@ -523,6 +532,19 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// pipeline so codereset stays a pure side effect.
 	if ev.SlashCmd == "codereset" {
 		return d.handleCodereset(ctx, ev)
+	}
+
+	// #410: /clarify — manual specification review. Host-side only path:
+	// no guard / cost-cap (clarify uses an isolated metrics row with
+	// issue_kind = "clarify"), no status flip. Status-independent, so it
+	// runs from Backlog / Discussion / etc. without the prior auto-trigger.
+	if ev.SlashCmd == "clarify" {
+		if d.clarifyDispatcher == nil {
+			err := fmt.Errorf("clarify dispatcher not configured")
+			d.postFallback(ctx, ev, "clarify dispatch", err)
+			return fmt.Errorf("clarify %s: %w", ev.Thread.String(), err)
+		}
+		return d.clarifyDispatcher.Dispatch(ctx, ev)
 	}
 
 	// #159: sync command — issue body sync from discussion.

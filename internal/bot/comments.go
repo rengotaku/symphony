@@ -20,6 +20,7 @@ import (
 // rule (#55): a typo'd command should surface as silence so the author
 // notices, not be misrouted to Q&A.
 var KnownSlashCommands = map[string]bool{
+	"clarify":   true,
 	"clear":     true,
 	"codereset": true,
 	"retry":     true,

@@ -69,10 +69,10 @@ AI 作業を効率化する内部ドキュメント。**人間は読まない**�
 
 ## 更新タイミング
 
-- **主トリガー**: `first_thing` 実行前。ドキュメントが存在しない場合は GitHub API から生成する（[`internal/contextdoc/sync.go`](../internal/contextdoc/sync.go) 参照）。
+- **主トリガー**: `/clarify` 実行前と、`context_doc_sweep` ticker（バックログ系 issue の補完用）。ドキュメントが存在しない場合は GitHub API から生成する（[`internal/contextdoc/sync.go`](../internal/contextdoc/sync.go) 参照）。
 - **副トリガー** (将来): sub-issue close 時の増分更新。
 
-現バージョンでは `first_thing` 実行前の **初回生成のみ** を実装している。ドキュメントが既に存在する場合は再生成しない（`SyncFromGitHub(..., force=false)`）。
+現バージョンでは **初回生成のみ** を実装している。ドキュメントが既に存在する場合は再生成しない（`SyncFromGitHub(..., force=false)`）。
 
 ## Sandbox 統合
 
@@ -87,7 +87,7 @@ AI 作業を効率化する内部ドキュメント。**人間は読まない**�
 - `internal/contextdoc/github.go`: 親チェーン traversal + descendants 収集
 - `internal/contextdoc/generator.go`: markdown テンプレート生成
 - `internal/contextdoc/sync.go`: GitHub API 同期エントリポイント
-- `internal/bot/first_thing.go`: `Dispatch` の中で `SyncFromGitHub` を呼び、`ContextDocsDir` を `runner.BotRunOptions` に伝搬
+- `internal/bot/clarify.go`: `Dispatch` の中で `SyncFromGitHub` を呼び、`ContextDocsDir` を `runner.BotRunOptions` に伝搬
 - `internal/runner/sandbox.go`: `ContextDocsDir` の `--ro-bind` を `buildBwrapArgs` に追加
 
 ## やってはいけないこと
@@ -100,4 +100,4 @@ AI 作業を効率化する内部ドキュメント。**人間は読まない**�
 
 - [ ] sub-issue close 時の増分更新トリガー
 - [ ] Claude による初回サマリ生成（現状は GitHub API からの raw body + テンプレート構造のみ書き出し、要約は別途）
-- [ ] `--context-dir` 専用オプション（現在は `CLAUDE.md` の `@` 参照ではなく、`first_thing` プロンプト本文にパスを埋め込む方式）
+- [ ] `--context-dir` 専用オプション（現在は `CLAUDE.md` の `@` 参照ではなく、`/clarify` プロンプト本文にパスを埋め込む方式）
