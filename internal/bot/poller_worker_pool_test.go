@@ -231,12 +231,13 @@ func TestPoller_WorkerPool_BoundedConcurrency(t *testing.T) {
 	assert.Equal(t, 1, maxConcurrent, "with pool size 1, at most 1 Handle should run at the same time")
 }
 
-// TestPoller_WorkerPool_PoolFullBlocks verifies back-pressure: when all pool
-// slots are occupied the submission loop blocks (does not drop events or skip
-// the semaphore). We confirm this by ensuring every event is eventually handled
-// even when pool size < number of events submitted simultaneously.
-func TestPoller_WorkerPool_PoolFullBlocks(t *testing.T) {
-	// 3 events, pool size 2 — the 3rd event must wait for a slot.
+// TestPoller_WorkerPool_PoolFullBuffersInQueue verifies that when more events
+// are submitted than worker count, every event is still handled (none dropped).
+// Surplus events queue up in the internal channel buffer rather than blocking
+// the detection loop — see TestPoller_WorkerPool_DetectionLoopDoesNotBlock for
+// that specific property.
+func TestPoller_WorkerPool_PoolFullBuffersInQueue(t *testing.T) {
+	// 3 events, pool size 2 — the 3rd waits in the queue until a worker frees.
 	threads := []ThreadKey{
 		{NameWithOwner: "owner/repo", Number: 1},
 		{NameWithOwner: "owner/repo", Number: 2},
@@ -273,7 +274,7 @@ func TestPoller_WorkerPool_PoolFullBlocks(t *testing.T) {
 
 	repos := newMemRepoStore()
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 2 // pool size 2, but 3 events
+	cfg.BotMaxConcurrentRuns = 2 // 2 workers, but 3 events
 
 	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
 
@@ -282,7 +283,6 @@ func TestPoller_WorkerPool_PoolFullBlocks(t *testing.T) {
 		tickDone <- p.tick(context.Background())
 	}()
 
-	// Give the pool time to fill (2 goroutines start, 3rd blocks on semaphore).
 	time.Sleep(30 * time.Millisecond)
 	assert.Equal(t, int32(0), handled.Load(), "no handles should have completed before unblock")
 
@@ -295,7 +295,59 @@ func TestPoller_WorkerPool_PoolFullBlocks(t *testing.T) {
 		t.Fatal("tick did not complete after releasing pool")
 	}
 
-	assert.Equal(t, int32(3), handled.Load(), "all 3 events must be handled (pool must not drop events)")
+	assert.Equal(t, int32(3), handled.Load(), "all 3 events must be handled (none dropped)")
+}
+
+// TestPoller_WorkerPool_DetectionLoopDoesNotBlock verifies the core #408
+// property: when every worker is busy, submitHandle still returns without
+// blocking the caller (the queue absorbs the surplus). This is the structural
+// guarantee that long Claude runs cannot stall comment-fetching for other
+// repositories.
+func TestPoller_WorkerPool_DetectionLoopDoesNotBlock(t *testing.T) {
+	cfg := botTestConfig()
+	cfg.BotMaxConcurrentRuns = 1 // one worker — easy to saturate
+
+	unblock := make(chan struct{})
+	sink := &funcSink{func(ctx context.Context, ev MentionEvent) error {
+		<-unblock
+		return nil
+	}}
+
+	p := NewPoller(&fakeProjectClient{}, cfg)
+	p.sink = sink
+	p.initWorkerPool()
+
+	// Saturate the single worker, then enqueue many extra events. With the
+	// pre-#408 semaphore design every submit beyond the first would block;
+	// here they all return immediately because the queue has headroom.
+	ctx := context.Background()
+	var tickWg sync.WaitGroup
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 1}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 10; i++ {
+			ev := MentionEvent{
+				Thread:    thread,
+				Source:    thread,
+				CommentID: int64(100 + i),
+			}
+			if !p.submitHandle(ctx, ev, &tickWg) {
+				t.Errorf("submitHandle returned false at i=%d", i)
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+		// All 10 submits completed without blocking — exactly the property #408 fixes.
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("submitHandle blocked the detection loop while workers were saturated")
+	}
+
+	close(unblock)
+	tickWg.Wait()
 }
 
 // TestPoller_WorkerPool_DefaultMaxConcurrentRuns verifies that the default
@@ -307,7 +359,7 @@ func TestPoller_WorkerPool_DefaultMaxConcurrentRuns(t *testing.T) {
 	p := NewPoller(&fakeProjectClient{}, cfg)
 	p.initWorkerPool()
 
-	assert.Equal(t, 3, cap(p.workerSem), "default pool size should be 3")
+	assert.Equal(t, 3, p.workerCount, "default worker count should be 3")
 }
 
 // TestPoller_WorkerPool_ConfigurableMaxConcurrentRuns verifies that
@@ -319,5 +371,5 @@ func TestPoller_WorkerPool_ConfigurableMaxConcurrentRuns(t *testing.T) {
 	p := NewPoller(&fakeProjectClient{}, cfg)
 	p.initWorkerPool()
 
-	assert.Equal(t, 5, cap(p.workerSem), "pool size should match BotMaxConcurrentRuns")
+	assert.Equal(t, 5, p.workerCount, "worker count should match BotMaxConcurrentRuns")
 }
