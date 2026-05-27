@@ -3,12 +3,15 @@ package bot
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"symphony/internal/metrics"
 )
 
 // fakeGuard is the in-memory GuardStore used by the dispatcher tests in
@@ -248,6 +251,78 @@ func TestDispatcher_Cooldown_ReactionFailureStillSilentDrops(t *testing.T) {
 	require.Len(t, reactor.cooldownSnapshot(), 1)
 	assert.Empty(t, poster.posts, "reaction failure must NOT degrade into a fallback comment")
 	assert.Empty(t, run.inputs)
+}
+
+// TestDispatcher_Cooldown_RecordsCooldownDroppedEvent asserts #413: on a
+// cooldown silent-drop the dispatcher records a bot.dispatch.cooldown_dropped
+// event with observability fields needed to analyse mention timing vs
+// LastResponseAt (parent #412 論点 #1).
+func TestDispatcher_Cooldown_RecordsCooldownDroppedEvent(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	lastResponseAt := now.Add(-30 * time.Second)
+	mentionCreatedAt := now.Add(-5 * time.Second)
+
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt: lastResponseAt,
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
+	poster := &fakePoster{}
+	reactor := &fakeReactor{}
+
+	ms, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ms.Close() })
+	eventRec := NewEventRecorder(ms)
+
+	ev := sampleEvent()
+	ev.CreatedAt = mentionCreatedAt
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{id: "uuid"},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    run,
+		Poster:    poster,
+		Reactor:   reactor,
+		Guard:     guard,
+		Throttle:  DefaultThrottle(),
+		CostCap:   DefaultCostCap(),
+		Events:    eventRec,
+	})
+	d = d.WithNow(fixedNow(now))
+
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	ctx := context.Background()
+	events, err := ms.ListBotEvents(ctx, thread7.String(), 0)
+	require.NoError(t, err)
+
+	var dropped *metrics.BotEvent
+	for i := range events {
+		if events[i].Event == "bot.dispatch.cooldown_dropped" {
+			e := events[i]
+			dropped = &e
+			break
+		}
+	}
+	require.NotNil(t, dropped, "bot.dispatch.cooldown_dropped must be recorded on cooldown drop")
+	assert.Equal(t, ev.CommentID, dropped.CommentID, "comment_id must match the mention")
+
+	body := dropped.Body
+	assert.True(t, strings.Contains(body, "last_response_at="), "body must contain last_response_at: %s", body)
+	assert.True(t, strings.Contains(body, "cooldown_remaining_sec="), "body must contain cooldown_remaining_sec: %s", body)
+	assert.True(t, strings.Contains(body, "mention_created_at="), "body must contain mention_created_at: %s", body)
+	assert.True(t, strings.Contains(body, "mention_vs_last_response_sec="), "body must contain mention_vs_last_response_sec: %s", body)
+
+	// remaining = 60s cooldown - 30s elapsed = 30s
+	assert.True(t, strings.Contains(body, "cooldown_remaining_sec=30"), "cooldown_remaining_sec must be 30: %s", body)
+	// mention_created_at is 5s before now, lastResponseAt is 30s before now
+	// mentionVsLastResp = mentionCreatedAt - lastResponseAt = (-5s) - (-30s) = +25s
+	assert.True(t, strings.Contains(body, "mention_vs_last_response_sec=25"), "mention_vs_last_response_sec must be 25: %s", body)
+
+	// Regression: existing behaviour unchanged
+	assert.Empty(t, run.inputs, "claude must not run on cooldown drop")
+	assert.Empty(t, poster.posts, "no reply comment on cooldown drop")
 }
 
 // TestDispatcher_QueuedMention_BypassesCooldown asserts #339 + cooldown fix:
