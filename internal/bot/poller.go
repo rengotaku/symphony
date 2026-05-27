@@ -170,9 +170,9 @@ type Poller struct {
 	backlogRocketInFlight map[string]bool
 	// #350: in-flight set for async in-review-ci goroutines. inReviewCIDispatcher
 	// injects ci.pass when an In Review PR's CI is failing.
-	inReviewCIDispatcher    InReviewCIDispatcher
-	inReviewCIMu            sync.Mutex
-	inReviewCIInFlight      map[string]bool
+	inReviewCIDispatcher InReviewCIDispatcher
+	inReviewCIMu         sync.Mutex
+	inReviewCIInFlight   map[string]bool
 	// #316: persistence-backed item store. When wired the GitHub item poller
 	// goroutine writes fetched items to bot_project_items on every successful
 	// Poll, and each downstream goroutine (FirstThing / BacklogRocket /
