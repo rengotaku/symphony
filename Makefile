@@ -76,24 +76,29 @@ check: lint test
 ## ci: Run lint + test with coverage threshold check + frontend lint and format check
 ci: lint test-cov-check lint-frontend format-check
 
-## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist} to ~/.config/symphony/sandbox/
+## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist,bin} to ~/.config/symphony/sandbox/
 install-sandbox:
-	@mkdir -p $(SANDBOX_DST)/rules $(SANDBOX_DST)/hooks
+	@mkdir -p $(SANDBOX_DST)/rules $(SANDBOX_DST)/hooks $(SANDBOX_DST)/bin
 	cp $(SANDBOX_SRC)/CLAUDE.md $(SANDBOX_DST)/CLAUDE.md
 	cp $(SANDBOX_SRC)/settings.json $(SANDBOX_DST)/settings.json
 	cp $(SANDBOX_SRC)/skills.allowlist $(SANDBOX_DST)/skills.allowlist
 	rsync -a --delete $(SANDBOX_SRC)/rules/ $(SANDBOX_DST)/rules/
 	rsync -a --delete $(SANDBOX_SRC)/hooks/ $(SANDBOX_DST)/hooks/
+	# #416: PATH-front shim that records every `gh` invocation as a
+	# kind:"gh_invoke" line in $SYMPHONY_ACTION_LOG. Mode bits must stay
+	# executable across rsync.
+	rsync -a --delete --chmod=u+rwx,go+rx $(SANDBOX_SRC)/bin/ $(SANDBOX_DST)/bin/
 	@echo "sandbox installed at $(SANDBOX_DST)"
 	@echo "skills cache will be (re)built on the next 'symphony daemon' start"
 
-## sandbox-check: Verify sandbox/{CLAUDE.md,settings.json,rules,skills.allowlist} are present at ~/.config/symphony/sandbox/
+## sandbox-check: Verify sandbox/{CLAUDE.md,settings.json,rules,skills.allowlist,bin/gh} are present at ~/.config/symphony/sandbox/
 sandbox-check:
 	@missing=0; \
-	for f in CLAUDE.md settings.json skills.allowlist; do \
+	for f in CLAUDE.md settings.json skills.allowlist bin/gh; do \
 	  test -f $(SANDBOX_DST)/$$f || { echo "missing: $(SANDBOX_DST)/$$f"; missing=1; }; \
 	done; \
 	test -d $(SANDBOX_DST)/rules || { echo "missing: $(SANDBOX_DST)/rules/"; missing=1; }; \
+	test -x $(SANDBOX_DST)/bin/gh || { echo "not executable: $(SANDBOX_DST)/bin/gh"; missing=1; }; \
 	for stale in CLAUDE-qa.md CLAUDE-issue-ops.md CLAUDE-pr-ops.md rules/qa-role.md rules/issue-ops-role.md rules/pr-ops-role.md rules/role.md; do \
 	  test -e $(SANDBOX_DST)/$$stale && echo "warning: $(SANDBOX_DST)/$$stale exists but is no longer used (#77 unified sandbox); rerun 'make install-sandbox' to clean up" || true; \
 	done; \

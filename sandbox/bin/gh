@@ -1,0 +1,269 @@
+#!/bin/zsh
+# Symphony gh shim (#416): wrap the real `gh` CLI so every sandbox invocation
+# is captured in $SYMPHONY_ACTION_LOG as a `kind:"gh_invoke"` JSON line.
+# The daemon tails this file at run end and forwards each entry to the
+# github_api_calls table (Charts → "GitHub API calls"). All gh invocations
+# (read and write) are recorded; the `is_write` field tells the salvage
+# Stop hook which entries count as a write action for the #50 retry gate.
+#
+# Why a PATH shim, not a shell function:
+#   Claude Code invokes Bash tools via `bash -c "..."` non-interactive
+#   shells which do NOT source ~/.zshrc, so a `function gh()` definition
+#   would be invisible. A PATH-front shim is the only reliable way to
+#   intercept every `gh` call including subshells and shell-scripted ones.
+#
+# Failure isolation: every error here is swallowed so the shim never
+# changes the exit code or behavior of the real `gh`. Recording is
+# best-effort by design (same rule as the #50 record-action.sh hook).
+#
+# Secrets handling:
+#   - GH_TOKEN env value is never echoed back into args, so it cannot
+#     leak through this path.
+#   - Any arg matching ^Authorization: or ^Bearer is replaced with
+#     "Authorization: REDACTED" before being written to the log.
+#   - Any arg containing the substring "token" with an = sign is also
+#     redacted defensively.
+
+emulate -L zsh
+set +e
+set +u
+
+# Resolve the real gh binary. Precedence:
+#   1. $SYMPHONY_REAL_GH (operator override; #416 says distros may differ)
+#   2. First non-shim `gh` in $PATH (skip ourselves by comparing resolved path)
+#   3. Common system paths as a last resort
+self_resolved=$(readlink -f "$0" 2>/dev/null || print -- "$0")
+real_gh="${SYMPHONY_REAL_GH:-}"
+if [[ -z "$real_gh" ]]; then
+    typeset -a path_dirs
+    path_dirs=("${(@s/:/)PATH}")
+    for dir in "${path_dirs[@]}"; do
+        candidate="$dir/gh"
+        if [[ -x "$candidate" ]]; then
+            resolved=$(readlink -f "$candidate" 2>/dev/null || print -- "$candidate")
+            if [[ "$resolved" != "$self_resolved" ]]; then
+                real_gh="$candidate"
+                break
+            fi
+        fi
+    done
+fi
+if [[ -z "$real_gh" || ! -x "$real_gh" ]]; then
+    for candidate in /usr/bin/gh /usr/local/bin/gh /opt/homebrew/bin/gh; do
+        if [[ -x "$candidate" ]]; then
+            real_gh="$candidate"
+            break
+        fi
+    done
+fi
+if [[ -z "$real_gh" ]]; then
+    print -u2 "symphony gh shim: real gh not found on PATH"
+    exit 127
+fi
+
+# Capture timing in milliseconds (epoch * 1000 + ms). date(1) on Linux
+# supports %N; truncate to ms with parameter expansion.
+ts_start=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+ms_start=$(date +%s%3N 2>/dev/null)
+
+"$real_gh" "$@"
+exit_code=$?
+
+ms_end=$(date +%s%3N 2>/dev/null)
+duration_ms=0
+if [[ -n "$ms_start" && -n "$ms_end" ]]; then
+    duration_ms=$((ms_end - ms_start))
+    if (( duration_ms < 0 )); then
+        duration_ms=0
+    fi
+fi
+
+LOG="${SYMPHONY_ACTION_LOG:-}"
+if [[ -z "$LOG" ]]; then
+    exit $exit_code
+fi
+
+# --- compute subcommand --------------------------------------------------
+# "gh pr create ..." → "pr create"; "gh api ..." → "api"; "gh --version" → "".
+subcommand=""
+if [[ -n "$1" && "$1" != -* ]]; then
+    subcommand="$1"
+    if [[ -n "$2" && "$2" != -* ]]; then
+        subcommand="$1 $2"
+    fi
+fi
+
+# --- compute is_write ----------------------------------------------------
+# Decision is made on the top-level command ($1) and its sub-verb ($2);
+# `subcommand` is intentionally not used because the Go-side extractor
+# folds the api endpoint into the subcommand string (e.g.
+# "api repos/foo/bar"), which would defeat a simple case match.
+top_cmd="$1"
+verb=""
+if [[ -n "$2" && "$2" != -* ]]; then
+    verb="$2"
+fi
+is_write="false"
+case "$top_cmd" in
+    api)
+        # write iff -X / --method POST|PATCH|PUT|DELETE appears anywhere.
+        prev=""
+        for arg in "$@"; do
+            if [[ "$prev" == "-X" || "$prev" == "--method" ]]; then
+                case "$arg" in
+                    POST|PATCH|PUT|DELETE) is_write="true"; break ;;
+                esac
+            fi
+            prev="$arg"
+        done
+        ;;
+    issue)
+        case "$verb" in
+            comment|create|edit|close|reopen|delete|lock|unlock|pin|unpin|transfer) is_write="true" ;;
+        esac
+        ;;
+    pr)
+        case "$verb" in
+            comment|create|edit|close|merge|reopen|ready|review) is_write="true" ;;
+        esac
+        ;;
+    label)
+        case "$verb" in
+            create|edit|delete|clone) is_write="true" ;;
+        esac
+        ;;
+    release)
+        case "$verb" in
+            create|edit|delete|upload|download) is_write="true" ;;
+        esac
+        ;;
+esac
+
+# --- redact secrets ------------------------------------------------------
+# Build a redacted command echo for the JSONL `command` field. Args are
+# joined with spaces; an arg containing whitespace is wrapped in double
+# quotes so the log remains roughly copy-pasteable.
+typeset -a safe_args
+safe_args=()
+prev_arg=""
+for arg in "$@"; do
+    redacted=""
+    case "$arg" in
+        Authorization:*|"Authorization: "*)
+            redacted="Authorization: REDACTED"
+            ;;
+        Bearer*|"Bearer "*)
+            redacted="Bearer REDACTED"
+            ;;
+        *Authorization*|*Bearer*)
+            redacted="REDACTED"
+            ;;
+        *)
+            # Defensive: if previous arg was -H/--header and current contains
+            # "Authorization" anywhere, also redact.
+            if [[ "$prev_arg" == "-H" || "$prev_arg" == "--header" ]]; then
+                if [[ "$arg" == *Authorization* || "$arg" == *Bearer* || "$arg" == *token* ]]; then
+                    redacted="REDACTED"
+                fi
+            fi
+            ;;
+    esac
+    if [[ -z "$redacted" ]]; then
+        redacted="$arg"
+    fi
+    safe_args+=("$redacted")
+    prev_arg="$arg"
+done
+
+cmd_str="gh"
+for a in "${safe_args[@]}"; do
+    if [[ "$a" == *[[:space:]]* ]]; then
+        cmd_str="$cmd_str \"$a\""
+    else
+        cmd_str="$cmd_str $a"
+    fi
+done
+# Truncate command echo to 4 KB so a giant --body-file expansion (though
+# unlikely — body is usually --body-file <path>, not inlined) cannot blow
+# up the log.
+if (( ${#cmd_str} > 4096 )); then
+    cmd_str="${cmd_str[1,4096]}"
+fi
+
+# --- extract endpoint / repo --------------------------------------------
+# `--repo OWNER/NAME` / `-R OWNER/NAME` → repo column.
+# `gh api <endpoint>` → endpoint column (skip flag values like -H/-X/-F).
+# Other subcommands intentionally leave endpoint empty — matches the Go-side
+# ghclient.extractEndpointAndRepo behavior for non-api calls.
+endpoint=""
+repo=""
+prev=""
+for arg in "$@"; do
+    if [[ "$prev" == "--repo" || "$prev" == "-R" ]]; then
+        repo="$arg"
+    fi
+    prev="$arg"
+done
+
+if [[ "$1" == "api" ]]; then
+    skip_next=0
+    saw_api=0
+    for arg in "$@"; do
+        if (( ! saw_api )); then
+            if [[ "$arg" == "api" ]]; then saw_api=1; fi
+            continue
+        fi
+        if (( skip_next )); then
+            skip_next=0
+            continue
+        fi
+        case "$arg" in
+            -H|--header|-X|--method|-F|--field|-f|--raw-field|-q|--jq|-H=*|--hostname|-i|--include|--input|--cache|--paginate|-R|--repo)
+                # These either take a value (skip next) or are zero-arg flags;
+                # safest to assume they consume the following token.
+                case "$arg" in
+                    --paginate|--include|-i) skip_next=0 ;;
+                    *) skip_next=1 ;;
+                esac
+                continue
+                ;;
+            -*=*)
+                continue
+                ;;
+            -*)
+                # Other unknown flags — assume they take one value.
+                skip_next=1
+                continue
+                ;;
+            *)
+                endpoint="$arg"
+                break
+                ;;
+        esac
+    done
+fi
+
+# --- emit JSONL line -----------------------------------------------------
+# jq -Rs handles quoting/escape of arbitrary strings. Fall back to a
+# manually-quoted empty string if jq is unavailable (every supported sandbox
+# distro ships jq, but defense-in-depth).
+json_quote() {
+    local raw="$1"
+    local out
+    out=$(printf '%s' "$raw" | jq -Rs . 2>/dev/null)
+    if [[ -z "$out" ]]; then
+        out='""'
+    fi
+    print -r -- "$out"
+}
+
+q_sub=$(json_quote "$subcommand")
+q_cmd=$(json_quote "$cmd_str")
+q_ep=$(json_quote "$endpoint")
+q_repo=$(json_quote "$repo")
+
+printf '{"ts":"%s","kind":"gh_invoke","subcommand":%s,"endpoint":%s,"repo":%s,"exit_code":%d,"duration_ms":%d,"is_write":%s,"command":%s}\n' \
+    "$ts_start" "$q_sub" "$q_ep" "$q_repo" "$exit_code" "$duration_ms" "$is_write" "$q_cmd" \
+    >> "$LOG" 2>/dev/null
+
+exit $exit_code

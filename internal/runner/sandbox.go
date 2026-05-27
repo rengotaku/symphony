@@ -75,6 +75,16 @@ type WorkSandboxConfig struct {
 	// skills don't silently affect bot runs.
 	SkillCacheDir string
 
+	// BinDir is the host path of <sandboxBaseDir>/bin/. It contains the
+	// `gh` PATH shim (#416) and any future PATH-injected helpers. When
+	// non-empty it is ro-bound at ~/.symphony/bin/ inside the sandbox
+	// and prepended to PATH so every `gh` invocation — including ones
+	// issued via `bash -c "..."` non-interactive subshells that bypass
+	// ~/.zshrc — is intercepted by the shim and written to
+	// SYMPHONY_ACTION_LOG. Empty skips the bind and PATH prepend
+	// (legacy / unit-test path; the shim is not present).
+	BinDir string
+
 	// GitAuthorName / GitAuthorEmail are emitted as GIT_AUTHOR_NAME /
 	// GIT_AUTHOR_EMAIL (and the matching GIT_COMMITTER_* pair) so commits
 	// made inside the sandbox carry the configured identity regardless of
@@ -240,6 +250,16 @@ func buildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
 		)
 	}
 
+	// gh PATH shim dir (#416): <sandboxBaseDir>/bin/ → ~/.symphony/bin/
+	// (ro-bind). The PATH prepend happens in the --setenv PATH below so
+	// every `gh` call lands on the shim before the system `gh`.
+	if cfg.BinDir != "" {
+		args = append(args, "--ro-bind",
+			cfg.BinDir,
+			filepath.Join(cfg.Home, ".symphony", "bin"),
+		)
+	}
+
 	// Claude session JSONL store (#19, DL #7). The host directory is
 	// pre-created by the bot dispatch path (chmod 700) and rw-bound here
 	// so `claude -p --session-id <uuid>` can write the transcript and
@@ -262,7 +282,7 @@ func buildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
 		"--clearenv",
 		"--setenv", "HOME", cfg.Home,
 		"--setenv", "PATH",
-		filepath.Join(cfg.Home, ".local", "share", "mise", "shims")+":"+filepath.Join(cfg.Home, ".local", "bin")+":/usr/local/bin:/usr/bin:/bin",
+		buildSandboxPath(cfg.Home, cfg.BinDir != ""),
 		"--setenv", "GH_TOKEN", cfg.SandboxGHToken,
 
 		"--bind", cfg.EventsLogPath, cfg.EventsLogPath,
@@ -537,6 +557,7 @@ func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 		ClaudeProjectsDir: in.ClaudeProjectsDir,
 		RulesDir:          filepath.Join(sandboxBaseDir, "rules"),
 		SkillCacheDir:     filepath.Join(in.Home, ".config", "symphony", "sandbox-cache", "skills"),
+		BinDir:            filepath.Join(sandboxBaseDir, "bin"),
 		ClaudeMdPath:      filepath.Join(sandboxBaseDir, "CLAUDE.md"),
 		GitAuthorName:     in.GitAuthorName,
 		GitAuthorEmail:    in.GitAuthorEmail,
@@ -562,6 +583,24 @@ func SelectSandboxGHToken(cfg *config.Config, installationToken string) string {
 		return cfg.SandboxBotPAT
 	}
 	return installationToken
+}
+
+// buildSandboxPath constructs the PATH env var for the sandbox. When
+// includeShim is true, the symphony bin dir (where the #416 gh shim lives)
+// is prepended so it wins over /usr/bin/gh in resolution. The remaining
+// entries match the legacy fixed order: mise shims → ~/.local/bin → system.
+func buildSandboxPath(home string, includeShim bool) string {
+	parts := []string{
+		filepath.Join(home, ".local", "share", "mise", "shims"),
+		filepath.Join(home, ".local", "bin"),
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+	}
+	if includeShim {
+		parts = append([]string{filepath.Join(home, ".symphony", "bin")}, parts...)
+	}
+	return strings.Join(parts, ":")
 }
 
 // expandTildePaths replaces a leading "~/" or bare "~" with home in each path.
