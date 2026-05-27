@@ -270,24 +270,29 @@ The pass does not migrate the JSONL itself; session continuity across a base ren
 
 ## Concurrency
 
-### Worker pool — parallel mention dispatch (#138)
+### Worker pool — parallel mention dispatch (#138, #408)
 
 The bot poller dispatches `sink.Handle` calls through a **worker pool** bounded
-by `SYMPHONY_BOT_MAX_CONCURRENT_RUNS` (default **3**). This means up to 3
+by `SYMPHONY_BOT_MAX_CONCURRENT_RUNS` (default **3**). This means up to N
 mention events from different threads — including threads in different
-repositories — can be processed simultaneously within a single tick.
+repositories — can be processed simultaneously.
 
 | Setting | Env var | Default | Effect |
 |---------|---------|---------|--------|
-| `BotMaxConcurrentRuns` | `SYMPHONY_BOT_MAX_CONCURRENT_RUNS` | `3` | Maximum concurrent mention Handle calls per tick. Raise for higher throughput; lower if Claude API rate limits or SQLite write contention become a concern at scale. |
+| `BotMaxConcurrentRuns` | `SYMPHONY_BOT_MAX_CONCURRENT_RUNS` | `3` | Number of worker goroutines that run `sink.Handle` in parallel. Raise for higher throughput; lower if Claude API rate limits or SQLite write contention become a concern at scale. |
 | TOML | `[bot] max_concurrent_runs` | same | TOML equivalent; env wins when both are set. |
 
-**Back-pressure**: The pool uses a bounded semaphore (capacity =
-`BotMaxConcurrentRuns`). When all slots are occupied the submission loop
-blocks rather than dropping events — the poller stalls for a slot to free,
-while the tick's remaining repos queue up behind. Events are never silently
-dropped because of pool congestion; a full pool simply delays submission
-until capacity is available.
+**Decoupled detection and execution (#408)**: The poller maintains an internal
+bounded channel (capacity = `BotMaxConcurrentRuns × 64`) between the detection
+loop (`submitHandle`) and the worker goroutines. `submitHandle` enqueues
+non-blockingly under realistic loads, so a long Claude run on one repository
+no longer stalls comment-fetching for other repositories. Back-pressure only
+kicks in when the channel buffer is exhausted — a deep flood the operator
+likely wants to throttle anyway.
+
+**No event drop**: When the buffer is fully saturated the caller does block
+on the enqueue, but no event is ever silently dropped because of pool
+congestion; the detection loop pauses until a worker frees a slot.
 
 **Cursor advance**: The repo cursor (`last_seen_comment_id`,
 `last_polled_at`, `last_etag`) is **not** advanced until all Handle calls
@@ -295,7 +300,9 @@ from the current tick complete (`sync.WaitGroup` wait). This preserves
 at-least-once delivery: a transient Handle failure is logged, and the
 cursor advances past the comment regardless (same semantics as the
 pre-#138 serial path), but no Handle can lose a comment because the cursor
-raced ahead of it.
+raced ahead of it. Note that after #408 the WaitGroup still counts each
+event submitted by a tick — the per-event Done() fires from the worker
+goroutine after Handle returns, regardless of which tick enqueued it.
 
 **Log interleave**: Because multiple Handle calls run in parallel, `stdout`
 log lines from different mentions will be interleaved. Each log line carries
@@ -303,11 +310,13 @@ structured fields (`comment_id`, `thread`, `session_id`, `started_at` /
 `finished_at` in `metrics`) so you can reconstruct per-mention timelines
 with `grep` or a log viewer.
 
-**Shutdown**: When the poller's context is cancelled, the submission loop
-stops accepting new events. Any Handle calls already in-flight continue
-running and are waited on for up to `SYMPHONY_RUNNER_CLAUDE_TIMEOUT`
-(default 30 minutes) before the poller exits. This avoids killing in-progress
-claude runs mid-stream.
+**Shutdown**: When the poller's context is cancelled, `submitHandle` stops
+accepting new events. Workers keep draining the queue, and any Handle calls
+already executing continue running. The poller waits up to
+`SYMPHONY_RUNNER_CLAUDE_TIMEOUT` (default 30 minutes) for the queue to drain
+and in-flight handles to finish, then closes the queue so the worker
+goroutines exit cleanly. This avoids killing in-progress claude runs
+mid-stream.
 
 ### Per-thread mutex
 

@@ -134,12 +134,17 @@ type Poller struct {
 	readyFlipDispatcher     ReadyFlipDispatcher
 	backlogRocketDispatcher BacklogRocketDispatcher
 	readyRocketDispatcher   ReadyRocketDispatcher
-	// Worker pool for concurrent mention dispatch (#138).
-	// workerSem is a counting semaphore: its capacity = BotMaxConcurrentRuns.
-	// inFlightWg tracks all in-flight sink.Handle calls globally so Run() can
-	// wait for them on shutdown.
-	workerSem  chan struct{}
-	inFlightWg sync.WaitGroup
+	// Worker pool for concurrent mention dispatch (#138, decoupled in #408).
+	// workQueue is a bounded channel sized at workerCount * workQueueBufferRatio
+	// so submitHandle can enqueue without blocking the detection loop in
+	// realistic spikes. workerCount worker goroutines pull from the queue and
+	// invoke sink.Handle, providing the actual concurrency cap.
+	// inFlightWg tracks every event from the moment submitHandle enqueues it
+	// until the worker finishes Handle, so Run() can wait for them on shutdown.
+	workQueue   chan workItem
+	workerWg    sync.WaitGroup
+	workerCount int
+	inFlightWg  sync.WaitGroup
 	// sysev records lifecycle events for the /system-log UI (#169).
 	sysev *sysevent.Recorder
 	// detection records GitHub event detection lag for the /detection-log UI (#313).
@@ -491,7 +496,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		"reaction_interval", reactionInterval,
 		"fetch_interval", fetchInterval,
 		"project", p.cfg.ProjectID,
-		"max_concurrent_runs", cap(p.workerSem),
+		"max_concurrent_runs", p.workerCount,
 		"projectItems_wired", p.projectItems != nil,
 	)
 
@@ -516,6 +521,13 @@ func (p *Poller) Run(ctx context.Context) error {
 	case <-time.After(timeout):
 		slog.WarnContext(context.Background(), "bot poller: timed out waiting for in-flight handles on shutdown",
 			"timeout", timeout)
+	}
+	// Tell mention workers to exit so the goroutines are reclaimed. We close
+	// the queue only after inFlightWg drains (or the timeout fires) so we do
+	// not panic on a worker still holding a work item.
+	if p.workQueue != nil {
+		close(p.workQueue)
+		p.workerWg.Wait()
 	}
 	slog.InfoContext(ctx, "bot poller stopped")
 	return nil
@@ -738,17 +750,71 @@ func (p *Poller) tickContextDocSweep(ctx context.Context) {
 	}
 }
 
-// initWorkerPool creates the semaphore-based worker pool if it has not been
-// set up yet. Safe to call multiple times (no-op after the first call).
+// workQueueBufferRatio is the per-worker queue capacity multiplier. The total
+// channel buffer is workerCount * workQueueBufferRatio, sized so the detection
+// loop can enqueue without blocking even when several long-running Claude
+// handles are in flight. 64 events per worker handles realistic bursts (~hundreds
+// of pending mentions) while keeping memory bounded.
+const workQueueBufferRatio = 64
+
+// workItem carries one mention event from submitHandle (detection loop) to a
+// worker goroutine (execution loop). ctx is the per-tick context; tickWg counts
+// down when Handle completes so the originating tick can advance the cursor
+// only after all of its events have been processed.
+type workItem struct {
+	ctx    context.Context
+	ev     MentionEvent
+	tickWg *sync.WaitGroup
+}
+
+// initWorkerPool initializes the bounded queue + worker goroutines once.
+// Detection (submitHandle) and execution (workerLoop) are decoupled here:
+// submitHandle just enqueues; workerCount goroutines drain the queue and
+// invoke sink.Handle. This means the detection loop never blocks on a busy
+// worker pool — back-pressure is absorbed by the queue, and only fills when
+// the buffer is exhausted (workerCount * workQueueBufferRatio events deep).
 func (p *Poller) initWorkerPool() {
-	if p.workerSem != nil {
+	if p.workQueue != nil {
 		return
 	}
 	n := p.cfg.BotMaxConcurrentRuns
 	if n <= 0 {
 		n = 3
 	}
-	p.workerSem = make(chan struct{}, n)
+	p.workerCount = n
+	p.workQueue = make(chan workItem, n*workQueueBufferRatio)
+	for i := 0; i < n; i++ {
+		p.workerWg.Add(1)
+		go p.workerLoop()
+	}
+}
+
+// workerLoop is one mention-dispatch worker. It pulls work items from the
+// shared queue and runs sink.Handle synchronously, capping concurrency at
+// workerCount goroutines. Exits when workQueue is closed (Poller shutdown
+// after inFlightWg drains).
+func (p *Poller) workerLoop() {
+	defer p.workerWg.Done()
+	for work := range p.workQueue {
+		p.runWorkItem(work)
+	}
+}
+
+// runWorkItem executes one queued mention. Extracted so the deferred
+// counters fire even if sink.Handle panics.
+func (p *Poller) runWorkItem(work workItem) {
+	defer work.tickWg.Done()
+	defer p.inFlightWg.Done()
+	externalID := fmt.Sprintf("%d", work.ev.CommentID)
+	p.detection.RecordStarted(work.ctx, "issue_comment", externalID)
+	if err := p.sink.Handle(work.ctx, work.ev); err != nil {
+		slog.WarnContext(work.ctx, "bot mention sink failed",
+			"thread", work.ev.Thread.String(),
+			"source", work.ev.Source.String(),
+			"comment_id", work.ev.CommentID,
+			"error", err)
+	}
+	p.detection.RecordCompleted(work.ctx, "issue_comment", externalID)
 }
 
 // botTimeout returns the per-Handle timeout used during shutdown. It reuses
@@ -760,40 +826,30 @@ func (p *Poller) botTimeout() time.Duration {
 	return 30 * time.Minute
 }
 
-// submitHandle dispatches ev to the worker pool. It acquires a semaphore slot
-// (blocking if the pool is full — back-pressure so the caller's loop stalls
-// rather than dropping events) then spawns a goroutine that calls sink.Handle.
+// submitHandle enqueues ev for asynchronous Handle by the worker pool. The
+// enqueue is non-blocking under realistic loads (queue capacity =
+// workerCount * workQueueBufferRatio); only when the buffer is exhausted does
+// the caller block until a worker drains. Crucially, the detection loop is no
+// longer coupled to the per-event Handle latency, so a long Claude run can no
+// longer stall comment-fetching for other repositories (#408).
 //
-// tickWg tracks the goroutines launched within a single tick. Callers must
-// call tickWg.Wait() before advancing the cursor so that Handle failures are
-// known and the at-least-once delivery invariant is preserved.
+// tickWg counts events submitted by one tick. Callers MUST call tickWg.Wait()
+// before advancing the cursor so a failed Handle does not lose a comment
+// (at-least-once invariant from #138).
 //
-// Returns false without spawning when ctx is already cancelled so callers can
-// break out of their event loops early.
+// Returns false without enqueueing when ctx is already cancelled so callers
+// can break out of their event loops early.
 func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync.WaitGroup) bool {
-	select {
-	case p.workerSem <- struct{}{}: // acquire slot (blocks when full)
-	case <-ctx.Done():
-		return false
-	}
 	tickWg.Add(1)
 	p.inFlightWg.Add(1)
-	go func() {
-		defer tickWg.Done()
-		defer p.inFlightWg.Done()
-		defer func() { <-p.workerSem }() // release slot
-		externalID := fmt.Sprintf("%d", ev.CommentID)
-		p.detection.RecordStarted(ctx, "issue_comment", externalID)
-		if err := p.sink.Handle(ctx, ev); err != nil {
-			slog.WarnContext(ctx, "bot mention sink failed",
-				"thread", ev.Thread.String(),
-				"source", ev.Source.String(),
-				"comment_id", ev.CommentID,
-				"error", err)
-		}
-		p.detection.RecordCompleted(ctx, "issue_comment", externalID)
-	}()
-	return true
+	select {
+	case p.workQueue <- workItem{ctx: ctx, ev: ev, tickWg: tickWg}:
+		return true
+	case <-ctx.Done():
+		tickWg.Done()
+		p.inFlightWg.Done()
+		return false
+	}
 }
 
 // tick is the synchronous "drive every process once" entry point used by
