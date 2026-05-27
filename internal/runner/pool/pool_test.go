@@ -52,8 +52,8 @@ func (f *fakeProcess) Close(_ context.Context, _ time.Duration) CloseReport {
 	return CloseReport{ForcedKill: fk}
 }
 
-func (f *fakeProcess) Alive() bool        { return f.alive.Load() }
-func (f *fakeProcess) SessionID() string  { return "" }
+func (f *fakeProcess) Alive() bool          { return f.alive.Load() }
+func (f *fakeProcess) SessionID() string    { return "" }
 func (f *fakeProcess) WorktreePath() string { return f.worktreePath }
 
 func (f *fakeProcess) calls() int {

@@ -23,8 +23,8 @@ import (
 //
 // claudeProcess satisfies pool.Process.
 type claudeProcess struct {
-	cmd         *exec.Cmd
-	session     *streamSession
+	cmd          *exec.Cmd
+	session      *streamSession
 	worktreePath string
 
 	// stderr is the optional sink for the bwrap+claude stderr stream. Held
