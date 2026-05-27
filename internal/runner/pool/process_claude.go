@@ -23,8 +23,9 @@ import (
 //
 // claudeProcess satisfies pool.Process.
 type claudeProcess struct {
-	cmd     *exec.Cmd
-	session *streamSession
+	cmd         *exec.Cmd
+	session     *streamSession
+	worktreePath string
 
 	// stderr is the optional sink for the bwrap+claude stderr stream. Held
 	// here so Close can flush + close it after Wait returns.
@@ -45,10 +46,13 @@ type claudeProcess struct {
 // preference *before* this call — newClaudeProcess installs pipes for
 // stdin and stdout via StdinPipe / StdoutPipe and starts the process.
 //
+// worktreePath is stored on the returned claudeProcess and exposed via
+// WorktreePath() so the issue-close handler can pass it to SummarizeWithClaude.
+//
 // On error the caller's cmd is left in whatever state Go's exec package
 // left it; newClaudeProcess does not attempt to clean up partial state
 // (start failures are deterministic and not racy).
-func newClaudeProcess(cmd *exec.Cmd, stderr io.Closer) (*claudeProcess, error) {
+func newClaudeProcess(cmd *exec.Cmd, stderr io.Closer, worktreePath string) (*claudeProcess, error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("pool process: stdin pipe: %w", err)
@@ -65,10 +69,11 @@ func newClaudeProcess(cmd *exec.Cmd, stderr io.Closer) (*claudeProcess, error) {
 	}
 
 	p := &claudeProcess{
-		cmd:      cmd,
-		session:  newStreamSession(stdin, stdout),
-		stderr:   stderr,
-		waitDone: make(chan struct{}),
+		cmd:          cmd,
+		session:      newStreamSession(stdin, stdout),
+		worktreePath: worktreePath,
+		stderr:       stderr,
+		waitDone:     make(chan struct{}),
 	}
 	p.exitCode.Store(-1)
 	go p.waitLoop()
@@ -123,6 +128,12 @@ func (p *claudeProcess) Alive() bool {
 // closure so the on-demand fallback can --resume the same transcript.
 func (p *claudeProcess) SessionID() string {
 	return p.session.SessionID()
+}
+
+// WorktreePath returns the host filesystem path of the worktree this process
+// was started in. Set at spawn time via newClaudeProcess and immutable.
+func (p *claudeProcess) WorktreePath() string {
+	return p.worktreePath
 }
 
 // Close gracefully shuts the process down:
