@@ -644,3 +644,157 @@ func TestDispatcher_FallbackPath_NonCommandBoardLeavesDisableEditingFalse(t *tes
 	assert.False(t, run.inputs[0].DisableEditing,
 		"non-command-board issue must keep editing enabled")
 }
+
+// fakeCommandBoardChecker records every IsCommandBoard call and returns a
+// caller-controlled boolean so dispatcher tests can exercise the #346
+// label-detection branch without standing up a real HTTP server.
+type fakeCommandBoardChecker struct {
+	mu      sync.Mutex
+	calls   []ThreadKey
+	matches map[ThreadKey]bool
+}
+
+func (f *fakeCommandBoardChecker) IsCommandBoard(_ context.Context, t ThreadKey) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, t)
+	return f.matches[t]
+}
+
+// TestDispatcher_PoolPath_CommandBoardChecker_LabelDetected verifies #346:
+// even when the static env-numbers list does NOT contain the mention's issue
+// number, the dispatcher honours a CommandBoardChecker that reports true
+// (i.e. the issue carries the `claude-command-board` label). This is the
+// path that handles newly-created command-board issues without an env
+// update / daemon restart.
+func TestDispatcher_PoolPath_CommandBoardChecker_LabelDetected(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-cb-label"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "ok"},
+		src: pool.DispatchSourcePool,
+	}
+
+	ev := sampleEvent() // thread = owner/repo#7
+	checker := &fakeCommandBoardChecker{matches: map[ThreadKey]bool{ev.Thread: true}}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:            sess,
+		Worktrees:           wt,
+		Runner:              run,
+		Poster:              poster,
+		Pool:                fpd,
+		CommandBoardChecker: checker,
+		// CommandBoardIssueNumbers intentionally empty — the legacy path
+		// must NOT match #7 so we know the label checker carried the call.
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, fpd.calls, 1)
+	assert.Contains(t, fpd.calls[0].Prompt, noDirectPRFooter,
+		"label-only command-board match must still append the no-direct-PR footer")
+	require.Len(t, checker.calls, 1, "label checker must be consulted exactly once")
+	assert.Equal(t, ev.Thread, checker.calls[0])
+}
+
+// TestDispatcher_PoolPath_CommandBoardChecker_LabelMissing verifies the
+// negative path: when the checker reports false (no label) and the env list
+// does not match either, the prompt stays clean. Together with the previous
+// test this proves the OR semantics of the two-tier detection.
+func TestDispatcher_PoolPath_CommandBoardChecker_LabelMissing(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-cb-no-label"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "ok"},
+		src: pool.DispatchSourcePool,
+	}
+
+	ev := sampleEvent()
+	checker := &fakeCommandBoardChecker{matches: map[ThreadKey]bool{}}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:            sess,
+		Worktrees:           wt,
+		Runner:              run,
+		Poster:              poster,
+		Pool:                fpd,
+		CommandBoardChecker: checker,
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, fpd.calls, 1)
+	assert.NotContains(t, fpd.calls[0].Prompt, noDirectPRFooter,
+		"absent label + absent env number must keep the prompt clean")
+}
+
+// TestDispatcher_CommandBoardChecker_ShortCircuitsOnEnvHit verifies the
+// precedence rule: when the static env-numbers list already matches, the
+// dispatcher must NOT call the checker (avoids unnecessary REST traffic on
+// every mention of a long-known command-board issue).
+func TestDispatcher_CommandBoardChecker_ShortCircuitsOnEnvHit(t *testing.T) {
+	sess := &fakeSessionResolver{id: "uuid-cb-shortcut"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{AssistantText: "ok"},
+		src: pool.DispatchSourcePool,
+	}
+
+	ev := sampleEvent() // thread = owner/repo#7
+	checker := &fakeCommandBoardChecker{matches: map[ThreadKey]bool{ev.Thread: true}}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:                 sess,
+		Worktrees:                wt,
+		Runner:                   run,
+		Poster:                   poster,
+		Pool:                     fpd,
+		CommandBoardIssueNumbers: []int{7, 100}, // env list matches first
+		CommandBoardChecker:      checker,
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, fpd.calls, 1)
+	assert.Contains(t, fpd.calls[0].Prompt, noDirectPRFooter,
+		"env-hit must still produce the footer")
+	assert.Empty(t, checker.calls,
+		"checker must not be consulted when env list already matched")
+}
+
+// TestDispatcher_FallbackPath_CommandBoardChecker_SetsDisableEditing verifies
+// the label-only path also propagates DisableEditing through to RunBot on
+// the fallback path — i.e. the tool-level guard (--disallowed-tools) fires
+// for label-detected command-boards just as it does for env-listed ones.
+func TestDispatcher_FallbackPath_CommandBoardChecker_SetsDisableEditing(t *testing.T) {
+	sess := &fakeSessionResolver{id: "fb-cb-label"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt-cb-label"}
+	run := &fakeRunner{out: BotRunOutput{Reply: "fb"}}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		invokeFallback: true,
+		src:            pool.DispatchSourceFallback,
+	}
+
+	ev := sampleEvent()
+	checker := &fakeCommandBoardChecker{matches: map[ThreadKey]bool{ev.Thread: true}}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:            sess,
+		Worktrees:           wt,
+		Runner:              run,
+		Poster:              poster,
+		Pool:                fpd,
+		CommandBoardChecker: checker,
+	})
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Equal(t, int32(1), fpd.fallbackCount.Load(), "fallback must fire")
+	require.Len(t, run.inputs, 1)
+	assert.True(t, run.inputs[0].DisableEditing,
+		"label-detected command-board must also route fallback into discussion-only mode")
+}

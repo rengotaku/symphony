@@ -219,8 +219,16 @@ type Dispatcher struct {
 	// worktree.ArchiveQAWorktreesForce via DispatcherDeps.
 	forceArchiveQAWorktrees func(ctx context.Context, workspaceDir, repo string, issueNumber int) error
 	// #355: issue numbers designated as command-board issues. Prompts
-	// from these threads receive a no-direct-PR footer.
+	// from these threads receive a no-direct-PR footer. Kept for back-
+	// compat with the pre-#346 env (SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS);
+	// new operators should rely on commandBoardChecker instead.
 	commandBoardIssueNumbers []int
+	// #346: dynamic command-board detection. Consulted after the static
+	// commandBoardIssueNumbers list so a brand-new command-board issue
+	// (labelled `claude-command-board` by the issue template) is honoured
+	// without needing an env update + daemon restart. Nil disables label-
+	// based detection so legacy tests keep their existing semantics.
+	commandBoardChecker CommandBoardChecker
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -313,8 +321,16 @@ type DispatcherDeps struct {
 	WorkspaceDir string
 	// #355: issue numbers designated as command-board issues (cf.
 	// RunnerConfig.BotCommandBoardIssueNumbers). Prompts from these
-	// threads receive a no-direct-PR footer automatically.
+	// threads receive a no-direct-PR footer automatically. Kept for
+	// back-compat; new operators should rely on CommandBoardChecker
+	// (label-based detection) so dynamic issues are handled without
+	// env updates.
 	CommandBoardIssueNumbers []int
+	// #346: optional — when non-nil the dispatcher consults this checker
+	// for any thread not in CommandBoardIssueNumbers. Production wiring
+	// passes the label-based checker built by NewCommandBoardLabelChecker;
+	// tests can inject a fake or leave it nil to disable label detection.
+	CommandBoardChecker CommandBoardChecker
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -354,6 +370,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		workspaceDir:             deps.WorkspaceDir,
 		forceArchiveQAWorktrees:  worktree.ArchiveQAWorktreesForce,
 		commandBoardIssueNumbers: deps.CommandBoardIssueNumbers,
+		commandBoardChecker:      deps.CommandBoardChecker,
 	}
 }
 
@@ -883,7 +900,15 @@ func (d *Dispatcher) dispatchViaPool(
 	//    if the model ignores the footer or the user explicitly asks for
 	//    a PR. The pool path stays prompt-only because its long-lived
 	//    process cannot accept per-turn --disallowed-tools.
+	//
+	// Detection precedence: static env list (legacy, cheap, in-memory)
+	// → label-based checker (#346: dynamic, REST + TTL cache). The static
+	// list keeps daemonised deployments working through the migration
+	// window even if the checker is unavailable.
 	isCommandBoard := slices.Contains(d.commandBoardIssueNumbers, ev.Thread.Number)
+	if !isCommandBoard && d.commandBoardChecker != nil {
+		isCommandBoard = d.commandBoardChecker.IsCommandBoard(ctx, ev.Thread)
+	}
 	if isCommandBoard {
 		prompt += noDirectPRFooter
 	}

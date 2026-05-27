@@ -1035,7 +1035,16 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		WorkspaceDir: workspaceDir,
 		// #355: command-board issue numbers whose prompts receive the
 		// no-direct-PR footer. Loaded from SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS.
+		// Kept for back-compat; new operators rely on CommandBoardChecker
+		// (label-based, dynamic) instead.
 		CommandBoardIssueNumbers: cfg.Runner.BotCommandBoardIssueNumbers,
+		// #346: label-based command-board detection. Picks up issues
+		// labelled SYMPHONY_BOT_COMMAND_BOARD_LABEL (default
+		// "claude-command-board") at dispatch time so newly created
+		// command-board issues are honoured without an env update.
+		// Returns nil when the label is empty so the dispatcher's
+		// nil-check disables label detection cleanly.
+		CommandBoardChecker: bot.NewCommandBoardLabelChecker(cfg.Runner.BotCommandBoardLabel, hc),
 		// #271: `/retry` slash command dependencies. The same scheduler
 		// instance the poller uses for auto-retry; the metrics store for
 		// last-run lookup; the projects updater (shared with the First

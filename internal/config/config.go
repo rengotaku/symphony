@@ -406,11 +406,20 @@ type RunnerConfig struct {
 	// start (~$0.13) per detected switch.
 	PoolRestartOnModeSwitch bool `env:"SYMPHONY_POOL_RESTART_ON_MODE_SWITCH,default=false"`
 
-	// BotCommandBoardIssueNumbers はコマンドボード issue 番号一覧。
+	// BotCommandBoardIssueNumbers はコマンドボード issue 番号一覧（後方互換）。
 	// カンマ区切りで複数指定可。該当 issue からのメンションには「直接PR禁止」
-	// フッターを自動付与する。
+	// フッターを自動付与する。新規運用では BotCommandBoardLabel によるラベル
+	// 判定を推奨。
 	// Env: SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS="326,327"
 	BotCommandBoardIssueNumbers []int `env:"SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS"`
+
+	// BotCommandBoardLabel はコマンドボード判定に使う GitHub ラベル名。
+	// 該当ラベルが付与された issue/PR からのメンションは BotCommandBoardIssueNumbers
+	// と同等の扱い（no-direct-PR フッター + fallback path での編集ツール無効化）
+	// となる。issue 番号のハードコードと違い、新規 issue を立てるたびに env や
+	// daemon 再起動を要しない。空文字に設定するとラベル判定を無効化する。
+	// Env: SYMPHONY_BOT_COMMAND_BOARD_LABEL="claude-command-board"
+	BotCommandBoardLabel string `env:"SYMPHONY_BOT_COMMAND_BOARD_LABEL,default=claude-command-board"`
 
 	Retry RunnerRetry
 }
