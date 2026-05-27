@@ -250,6 +250,45 @@ func TestDispatcher_Cooldown_ReactionFailureStillSilentDrops(t *testing.T) {
 	assert.Empty(t, run.inputs)
 }
 
+// TestDispatcher_QueuedMention_BypassesCooldown asserts #339 + cooldown fix:
+// a mention that had to wait behind an in-flight one (TryLock failed → queued)
+// must NOT be dropped by the cooldown that the in-flight mention triggered.
+func TestDispatcher_QueuedMention_BypassesCooldown(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	// Seed cooldown active: last response was 30s ago (inside 60s cooldown).
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt: now.Add(-30 * time.Second),
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "queued reply"}}
+	poster := &fakePoster{}
+	reactor := &fakeReactor{}
+
+	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
+
+	// Hold the thread mutex directly to simulate an in-flight mention so that
+	// the next Handle call will block on Lock() (TryLock fails → queued=true).
+	mu := d.threadMutex(thread7)
+	mu.Lock()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- d.Handle(context.Background(), sampleEvent())
+	}()
+
+	// Give the goroutine time to reach Lock() and block.
+	time.Sleep(20 * time.Millisecond)
+
+	// Release the mutex — Handle unblocks, TryLock had failed → queued=true.
+	mu.Unlock()
+
+	require.NoError(t, <-done)
+
+	// The queued mention must have bypassed cooldown and invoked claude.
+	assert.Len(t, run.inputs, 1, "queued mention must bypass cooldown and invoke claude")
+	assert.Empty(t, reactor.cooldownSnapshot(), "no 😕 reaction on queued mention")
+}
+
 // TestDispatcher_TurnCap_PostsWarningOnceAndSkips asserts the per-window
 // turn cap behaviour from #21:
 //  1. exceed the cap → warning is posted exactly once

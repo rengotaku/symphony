@@ -457,8 +457,15 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// after the first). Go's sync.Mutex enters starvation-avoidance mode
 	// once a waiter exceeds 1ms, which is trivially the case here (mentions
 	// take seconds-to-minutes), so the queue is effectively FIFO.
+	//
+	// queued=true when TryLock fails: this mention waited behind an in-flight
+	// one. checkGuards bypasses the cooldown for queued mentions so the FIFO
+	// queue actually delivers them instead of dropping with 😕.
 	mu := d.threadMutex(ev.Thread)
-	mu.Lock()
+	queued := !mu.TryLock()
+	if queued {
+		mu.Lock()
+	}
 	defer mu.Unlock()
 
 	// #236: record mention lifecycle before any GitHub-visible work.
@@ -544,7 +551,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("status resolve %s: %w", ev.Thread.String(), quotaErr)
 	}
 	streaming := ev.ItemStatusOptionID == config.StatusInReview
-	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev, quotaMode)
+	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev, quotaMode, queued)
 	if err != nil {
 		return err
 	}
@@ -1113,7 +1120,11 @@ func (d *Dispatcher) threadMutex(key ThreadKey) *sync.Mutex {
 // throttle decision (carried forward so recordTurn can persist the
 // rolled-over window). When Guard is nil — callers exercising the legacy
 // unguarded path in tests — the gate is a no-op.
-func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode QuotaMode) (QuotaState, bool, ThrottleDecision, error) {
+//
+// skipCooldown bypasses the ThrottleSkipCooldown check for mentions that
+// waited in the FIFO queue (#339): if a mention was serialised behind an
+// in-flight one, the cooldown from that run must not drop it.
+func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode QuotaMode, skipCooldown bool) (QuotaState, bool, ThrottleDecision, error) {
 	qkey := QuotaKey{Thread: ev.Thread, Mode: mode}
 	state := QuotaState{Key: qkey}
 	allowDecision := ThrottleDecision{Action: ThrottleAllow}
@@ -1163,6 +1174,18 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 	throttleDecision := throttle.Check(state, d.now())
 	switch throttleDecision.Action {
 	case ThrottleSkipCooldown:
+		// #339: a mention that waited in the FIFO queue must not be dropped
+		// by the cooldown from the run it was queued behind — promote it to
+		// allow so the queue actually delivers it.
+		if skipCooldown {
+			slog.InfoContext(ctx, "bot dispatch: cooldown bypassed (queued mention)",
+				"thread", ev.Thread.String(),
+				"mode", string(mode),
+				"comment_id", ev.CommentID,
+			)
+			throttleDecision = ThrottleDecision{Action: ThrottleAllow, Reason: "queued"}
+			break
+		}
 		// #87: silent-drop is intentional (the cooldown exists precisely
 		// to avoid piling up replies during a burst), but the user needs
 		// SOME signal that the mention reached the bot. A reply comment
