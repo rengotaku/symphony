@@ -91,9 +91,13 @@ func (r *ReadyRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		return fmt.Errorf("ready rocket: fetch reactions: %w", err)
 	}
 	r.recordReactions(ctx, reactions, item.Thread.NameWithOwner, item.Thread.Number)
-	if !HasAllowedRocketReaction(reactions, allowed) {
+	trigger := firstAllowedRocketReaction(reactions, allowed)
+	if trigger == nil {
 		return nil
 	}
+	triggerID := fmt.Sprintf("%d", trigger.ID)
+	r.detection.RecordStarted(ctx, "reaction", triggerID)
+	defer r.detection.RecordCompleted(ctx, "reaction", triggerID)
 
 	body, err := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
 	if err != nil {

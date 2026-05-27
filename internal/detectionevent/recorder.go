@@ -17,6 +17,8 @@ import (
 // detectionStore is the subset of metrics.Store the Recorder depends on.
 type detectionStore interface {
 	InsertDetectionEvent(ctx context.Context, ev metrics.DetectionEventInsert) error
+	UpdateDetectionEventStarted(ctx context.Context, kind, externalID string) error
+	UpdateDetectionEventCompleted(ctx context.Context, kind, externalID string) error
 }
 
 // Recorder records detection_events rows. A nil *Recorder is safe and is
@@ -66,6 +68,30 @@ func (r *Recorder) RecordComment(ctx context.Context, threadKey, externalID stri
 		Op:              op,
 		Attrs:           attrs,
 	})
+}
+
+// RecordStarted marks the dispatch start time for the detection row identified
+// by (kind, externalID). A nil Recorder or nil store is a no-op.
+func (r *Recorder) RecordStarted(ctx context.Context, kind, externalID string) {
+	if r == nil || r.store == nil {
+		return
+	}
+	if err := r.store.UpdateDetectionEventStarted(ctx, kind, externalID); err != nil {
+		slog.WarnContext(ctx, "detectionevent: started_at update failed (non-fatal)",
+			"kind", kind, "external_id", externalID, "err", err)
+	}
+}
+
+// RecordCompleted marks the dispatch completion time for the detection row
+// identified by (kind, externalID). A nil Recorder or nil store is a no-op.
+func (r *Recorder) RecordCompleted(ctx context.Context, kind, externalID string) {
+	if r == nil || r.store == nil {
+		return
+	}
+	if err := r.store.UpdateDetectionEventCompleted(ctx, kind, externalID); err != nil {
+		slog.WarnContext(ctx, "detectionevent: completed_at update failed (non-fatal)",
+			"kind", kind, "external_id", externalID, "err", err)
+	}
 }
 
 func (r *Recorder) write(ctx context.Context, ev metrics.DetectionEventInsert) {

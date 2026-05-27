@@ -129,8 +129,9 @@ export function DetectionLogPage() {
       </header>
 
       <p className="text-sm text-muted-foreground">
-        GitHub イベント（reaction / comment）が投稿された時刻と daemon
-        が検知した時刻のラグ履歴。 ラグが{" "}
+        GitHub イベント（reaction / comment）の (1)検知・(2)処理開始・(3)処理完了
+        タイムスタンプ履歴。既存の{" "}
+        <span className="font-mono">lag_ms</span> は GitHub 投稿〜検知の差分。ラグが{" "}
         <span className="font-semibold text-destructive">赤</span> = 60s 超、
         <span className="text-muted-foreground"> グレー</span> = 1h
         超（再起動直後の古い観測）。
@@ -234,7 +235,9 @@ export function DetectionLogPage() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-52">観測時刻</TableHead>
+                  <TableHead className="w-44">検知時刻 (1)</TableHead>
+                  <TableHead className="w-44">処理開始 (2)</TableHead>
+                  <TableHead className="w-44">処理完了 (3)</TableHead>
                   <TableHead className="w-24">種別</TableHead>
                   <TableHead>Issue</TableHead>
                   <TableHead className="w-48">GitHub 時刻</TableHead>
@@ -251,6 +254,20 @@ export function DetectionLogPage() {
                       <span className="ml-1 text-muted-foreground">
                         ({formatRelativeTime(row.detected_at)})
                       </span>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs" title={row.started_at || undefined}>
+                      {row.started_at ? (
+                        formatAbsoluteTime(row.started_at)
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs" title={row.completed_at || undefined}>
+                      {row.completed_at ? (
+                        formatAbsoluteTime(row.completed_at)
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1">

@@ -90,10 +90,10 @@ func FetchIssueReactions(ctx context.Context, hc *http.Client, owner, repo strin
 	return out, nil
 }
 
-// HasAllowedRocketReaction reports whether any 🚀 reaction belongs to an
-// author in allowedAuthors (case-insensitive logins, "@" already stripped).
-func HasAllowedRocketReaction(reactions []ghReaction, allowedAuthors []string) bool {
-	for _, r := range reactions {
+// firstAllowedRocketReaction returns the first 🚀 reaction from an allowed author, or nil.
+func firstAllowedRocketReaction(reactions []ghReaction, allowedAuthors []string) *ghReaction {
+	for i := range reactions {
+		r := &reactions[i]
 		if r.Content != RocketReaction {
 			continue
 		}
@@ -101,10 +101,16 @@ func HasAllowedRocketReaction(reactions []ghReaction, allowedAuthors []string) b
 			continue
 		}
 		if authorAllowed(r.User.Login, allowedAuthors) {
-			return true
+			return r
 		}
 	}
-	return false
+	return nil
+}
+
+// HasAllowedRocketReaction reports whether any 🚀 reaction belongs to an
+// author in allowedAuthors (case-insensitive logins, "@" already stripped).
+func HasAllowedRocketReaction(reactions []ghReaction, allowedAuthors []string) bool {
+	return firstAllowedRocketReaction(reactions, allowedAuthors) != nil
 }
 
 // BacklogRocketDispatcher dispatches the Phase 1 fast-path for a Backlog item
@@ -245,9 +251,13 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		}
 	}
 
-	if !HasAllowedRocketReaction(reactions, allowed) {
+	trigger := firstAllowedRocketReaction(reactions, allowed)
+	if trigger == nil {
 		return nil
 	}
+	triggerID := fmt.Sprintf("%d", trigger.ID)
+	r.detection.RecordStarted(ctx, "reaction", triggerID)
+	defer r.detection.RecordCompleted(ctx, "reaction", triggerID)
 
 	// #359: Idempotent guard — if the skip-tasks marker is already in the body,
 	// check whether the Backlog→Ready flip was also recorded in DB.

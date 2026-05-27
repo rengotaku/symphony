@@ -40,6 +40,8 @@ type DetectionEventRow struct {
 	ExternalID      string `json:"external_id"`
 	GithubCreatedAt string `json:"github_created_at"`
 	DetectedAt      string `json:"detected_at"`
+	StartedAt       string `json:"started_at"`
+	CompletedAt     string `json:"completed_at"`
 	LagMs           int64  `json:"lag_ms"`
 	Op              string `json:"op"`
 	Attrs           string `json:"attrs"`
@@ -114,6 +116,8 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 			ExternalID:      r.ExternalID,
 			GithubCreatedAt: r.GithubCreatedAt,
 			DetectedAt:      r.DetectedAt,
+			StartedAt:       r.StartedAt,
+			CompletedAt:     r.CompletedAt,
 			LagMs:           r.LagMs,
 			Op:              r.Op,
 			Attrs:           r.Attrs,
