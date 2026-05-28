@@ -455,3 +455,111 @@ func TestDispatcher_Clear_NoClaudeRun(t *testing.T) {
 	require.NoError(t, d.Handle(context.Background(), clearEvent()))
 	assert.Empty(t, run.inputs, "claude runner must not be invoked for /clear")
 }
+
+// TestDefaultCommandsReset_HappyPath verifies the git sequence used by the
+// automatic Commands-board pre-dispatch reset:
+// symbolic-ref → fetch (via worktreeFetch) → reset --hard origin/<base> → clean -fdx.
+func TestDefaultCommandsReset_HappyPath(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "origin/main\n"}, // symbolic-ref
+		gitResult{out: ""},              // reset --hard
+		gitResult{out: ""},              // clean
+	)
+	withFakeGit(t, fg)
+	fetches := withFakeFetch(t, nil)
+
+	err := defaultCommandsReset(context.Background(), "/tmp/wt-commands", "install-tok")
+	require.NoError(t, err)
+
+	require.Len(t, fg.calls, 3, "expected symbolic-ref, reset, clean via gitExec")
+	assert.Equal(t, []string{"symbolic-ref", "refs/remotes/origin/HEAD", "--short"}, fg.calls[0].Args)
+	assert.Equal(t, "/tmp/wt-commands", fg.calls[0].Workdir)
+	assert.Equal(t, []string{"reset", "--hard", "origin/main"}, fg.calls[1].Args)
+	assert.Equal(t, "/tmp/wt-commands", fg.calls[1].Workdir)
+	assert.Equal(t, []string{"clean", "-fdx"}, fg.calls[2].Args)
+
+	require.Len(t, *fetches, 1)
+	assert.Equal(t, "/tmp/wt-commands", (*fetches)[0].RepoDir)
+	assert.Equal(t, "main", (*fetches)[0].Branch)
+	assert.Equal(t, "install-tok", (*fetches)[0].Token)
+}
+
+// TestDefaultCommandsReset_MasterDefault verifies that the dynamic base
+// branch lookup works for master-default repos — same invariant as codereset.
+func TestDefaultCommandsReset_MasterDefault(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "origin/master\n"}, // symbolic-ref → master
+		gitResult{},                       // reset
+		gitResult{},                       // clean
+	)
+	withFakeGit(t, fg)
+	fetches := withFakeFetch(t, nil)
+
+	require.NoError(t, defaultCommandsReset(context.Background(), "/tmp/wt", "tok"))
+
+	assert.Equal(t, "master", (*fetches)[0].Branch)
+	assert.Equal(t, []string{"reset", "--hard", "origin/master"}, fg.calls[1].Args)
+}
+
+// TestDefaultCommandsReset_BaseBranchResolveFails verifies that a
+// symbolic-ref failure stops execution before fetch/reset/clean.
+func TestDefaultCommandsReset_BaseBranchResolveFails(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "fatal: not a symbolic ref", err: errors.New("exit status 128")},
+	)
+	withFakeGit(t, fg)
+	fetches := withFakeFetch(t, nil)
+
+	err := defaultCommandsReset(context.Background(), "/tmp/wt", "tok")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "resolve base branch")
+	assert.Len(t, fg.calls, 1, "must stop after symbolic-ref failure")
+	assert.Empty(t, *fetches, "must not fetch when base branch resolve fails")
+}
+
+// TestDefaultCommandsReset_FetchFails verifies that a fetch failure stops
+// execution before reset/clean.
+func TestDefaultCommandsReset_FetchFails(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "origin/main\n"}, // symbolic-ref succeeds
+	)
+	withFakeGit(t, fg)
+	withFakeFetch(t, errors.New("fatal: unable to access remote"))
+
+	err := defaultCommandsReset(context.Background(), "/tmp/wt", "tok")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "git fetch origin main")
+	assert.Len(t, fg.calls, 1, "must not call reset/clean after fetch failure")
+}
+
+// TestDefaultCommandsReset_ResetFails verifies that a reset --hard failure
+// stops execution before clean.
+func TestDefaultCommandsReset_ResetFails(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "origin/main\n"},
+		gitResult{out: "fatal: ambiguous ref", err: errors.New("exit status 128")},
+	)
+	withFakeGit(t, fg)
+	withFakeFetch(t, nil)
+
+	err := defaultCommandsReset(context.Background(), "/tmp/wt", "tok")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "git reset --hard origin/main")
+	assert.Len(t, fg.calls, 2, "must not call clean after reset failure")
+}
+
+// TestDefaultCommandsReset_CleanFails verifies that a clean failure is
+// surfaced as an error.
+func TestDefaultCommandsReset_CleanFails(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "origin/main\n"},
+		gitResult{out: ""},
+		gitResult{out: "error: cannot remove .git", err: errors.New("exit status 1")},
+	)
+	withFakeGit(t, fg)
+	withFakeFetch(t, nil)
+
+	err := defaultCommandsReset(context.Background(), "/tmp/wt", "tok")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "git clean -fdx")
+}

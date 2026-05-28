@@ -88,6 +88,37 @@ type WorktreeAdder func(ctx context.Context, opts worktree.AddOptions) (worktree
 // worktree-add step. Tests inject a fake to avoid filesystem/git effects.
 type EnsureMainFunc func(ctx context.Context, owner, repo string, opts worktree.AddOptions) error
 
+// CommandsResetter performs the automatic pre-dispatch reset for a Commands-board
+// worktree. It is called by GetOrCreate immediately before returning the path
+// when status == StatusCommands, ensuring every mention starts from an
+// origin/main-latest, uncommitted-change-free state.
+//
+// The default implementation delegates to defaultCommandsReset (symbolic-ref →
+// fetch → reset --hard → clean). Tests inject a fake via WithCommandsResetter
+// to avoid shelling out to git.
+type CommandsResetter func(ctx context.Context, worktreePath, token string) error
+
+// defaultCommandsReset is the production CommandsResetter. It mirrors the
+// /codereset git sequence (symbolic-ref → worktreeFetch → reset --hard →
+// clean -fdx) without posting a GitHub comment, since this is an automatic
+// pre-dispatch step rather than a user-initiated command (#427).
+func defaultCommandsReset(ctx context.Context, worktreePath, token string) error {
+	base, _, err := resolveBaseBranch(ctx, worktreePath)
+	if err != nil {
+		return fmt.Errorf("resolve base branch: %w", err)
+	}
+	if err := worktreeFetch(ctx, worktreePath, base, token); err != nil {
+		return fmt.Errorf("git fetch origin %s: %w", base, err)
+	}
+	if _, err := gitExec(ctx, worktreePath, "reset", "--hard", "origin/"+base); err != nil {
+		return fmt.Errorf("git reset --hard origin/%s: %w", base, err)
+	}
+	if _, err := gitExec(ctx, worktreePath, "clean", "-fdx"); err != nil {
+		return fmt.Errorf("git clean -fdx: %w", err)
+	}
+	return nil
+}
+
 // WorktreeManager owns the lifecycle of bot-side worktrees under the
 // unified #89 convention (1 issue = 1 worktree):
 //   - Backlog mention: glob `<workspace>/<repo>/<repo>--feat-issue-<N>-*`;
@@ -106,6 +137,7 @@ type WorktreeManager struct {
 	ensureMain       EnsureMainFunc
 	recreateWorktree WorktreeRecreator
 	validate         WorktreeValidator
+	commandsResetter CommandsResetter
 
 	// orphanPoster posts a one-line warning to the issue thread when an
 	// orphan worktree is detected so the user sees the regeneration in
@@ -140,6 +172,7 @@ func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManag
 		ensureMain:            defaultEnsureMain,
 		recreateWorktree:      defaultWorktreeRecreate,
 		validate:              isValidWorktree,
+		commandsResetter:      defaultCommandsReset,
 		lastOrphanComment:     map[ThreadKey]time.Time{},
 		orphanCommentCooldown: defaultOrphanCommentCooldown,
 		orphanClock:           time.Now,
@@ -220,6 +253,13 @@ func (m *WorktreeManager) WithSysEventRecorder(r *sysevent.Recorder) *WorktreeMa
 	return m
 }
 
+// WithCommandsResetter overrides the automatic Commands-board worktree reset.
+// Used in tests to inject a fake that avoids shelling out to git.
+func (m *WorktreeManager) WithCommandsResetter(fn CommandsResetter) *WorktreeManager {
+	m.commandsResetter = fn
+	return m
+}
+
 // WithIssueLinkRecorder wires the per-issue worktree link recorder
 // (#274). nil keeps the manager's slog-only behaviour.
 func (m *WorktreeManager) WithIssueLinkRecorder(r IssueLinkRecorder) *WorktreeManager {
@@ -276,6 +316,19 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 				if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
 					return "", fmt.Errorf("worktree upsert: %w", upErr)
 				}
+			}
+			// Commands-board worktrees are continuously reused across unrelated
+			// requests. Reset to origin/main before every dispatch so stale
+			// uncommitted files and drift from merged PRs do not affect the run.
+			if status == config.StatusCommands {
+				if resetErr := m.commandsResetter(ctx, st.WorktreePath, token); resetErr != nil {
+					return "", fmt.Errorf("commands auto-reset: %w", resetErr)
+				}
+				slog.InfoContext(ctx, "commands board worktree auto-reset completed",
+					"thread", threadTag,
+					"event", "worktree.commands_auto_reset",
+					"path", st.WorktreePath,
+				)
 			}
 			return st.WorktreePath, nil
 		}
@@ -397,6 +450,18 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 	st.PRNumber = prNumber
 	if err := m.store.UpsertSession(ctx, st); err != nil {
 		return "", fmt.Errorf("worktree upsert: %w", err)
+	}
+	// Commands-board worktrees may have been found on disk or freshly created.
+	// In either case, reset to origin/main so the dispatch starts clean.
+	if status == config.StatusCommands {
+		if resetErr := m.commandsResetter(ctx, path, token); resetErr != nil {
+			return "", fmt.Errorf("commands auto-reset: %w", resetErr)
+		}
+		slog.InfoContext(ctx, "commands board worktree auto-reset completed",
+			"thread", threadTag,
+			"event", "worktree.commands_auto_reset",
+			"path", path,
+		)
 	}
 	return path, nil
 }
