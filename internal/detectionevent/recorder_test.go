@@ -99,6 +99,48 @@ func TestRecorder_RecordStartedCompleted(t *testing.T) {
 	assert.NotEmpty(t, rows[0].CompletedAt, "completed_at should be set after RecordCompleted")
 }
 
+func TestRecorder_RecordSkipReason_NilSafe(t *testing.T) {
+	var r *detectionevent.Recorder
+	// nil receiver must not panic.
+	r.RecordSkipReason(context.Background(), "issue_comment", "99", "no_mention")
+}
+
+func TestRecorder_RecordSkipReason(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-5 * time.Second)
+	r.RecordComment(ctx, "owner/repo#1", "c10", github, "issues.FetchComments", "alice")
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Empty(t, rows[0].SkipReason, "skip_reason should be empty before RecordSkipReason")
+
+	r.RecordSkipReason(ctx, "issue_comment", "c10", "no_mention")
+
+	rows, err = s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, "no_mention", rows[0].SkipReason)
+}
+
+func TestRecorder_RecordSkipReason_EmptyIsNoOp(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-5 * time.Second)
+	r.RecordComment(ctx, "owner/repo#1", "c11", github, "issues.FetchComments", "alice")
+	// Empty skipReason must be a no-op (not write empty string to DB).
+	r.RecordSkipReason(ctx, "issue_comment", "c11", "")
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Empty(t, rows[0].SkipReason, "empty skip_reason must remain NULL")
+}
+
 func TestRecorder_FirstDetectionWins(t *testing.T) {
 	s := openStore(t)
 	r := detectionevent.NewRecorder(s)

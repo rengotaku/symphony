@@ -432,6 +432,42 @@ export const handlers = [
     })
   ),
 
+  http.get(`${API_BASE}/api/detection-events`, () =>
+    HttpResponse.json({
+      data: [
+        {
+          id: 1,
+          kind: "issue_comment",
+          thread_key: "owner/repo#1",
+          external_id: "comment-10",
+          github_created_at: "2026-05-28T09:00:00Z",
+          detected_at: "2026-05-28T09:00:01Z",
+          started_at: "2026-05-28T09:00:02Z",
+          completed_at: "2026-05-28T09:00:03Z",
+          lag_ms: 1000,
+          op: "issues.FetchComments",
+          attrs: '{"user_login":"alice"}',
+          skip_reason: "",
+        },
+        {
+          id: 2,
+          kind: "issue_comment",
+          thread_key: "owner/repo#2",
+          external_id: "comment-20",
+          github_created_at: "2026-05-28T09:01:00Z",
+          detected_at: "2026-05-28T09:01:01Z",
+          started_at: "",
+          completed_at: "",
+          lag_ms: 1000,
+          op: "issues.FetchComments",
+          attrs: '{"user_login":"bob"}',
+          skip_reason: "no_mention",
+        },
+      ],
+      total: 2,
+    })
+  ),
+
   http.get(`${API_BASE}/api/issues`, ({ request }) => {
     const url = new URL(request.url);
     const page = Number(url.searchParams.get("page") ?? 1);

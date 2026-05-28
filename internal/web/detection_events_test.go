@@ -129,3 +129,36 @@ func TestDetectionEventsAPI_InvalidMinLagMs(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
+
+func TestDetectionEventsAPI_SkipReasonIncludedInResponse(t *testing.T) {
+	store := &fakeDetectionStore{
+		total: 1,
+		rows: []metrics.DetectionEvent{
+			{
+				ID:              2,
+				Kind:            "issue_comment",
+				ThreadKey:       "owner/repo#1",
+				ExternalID:      "comment-77",
+				GithubCreatedAt: "2026-05-28T09:00:00Z",
+				DetectedAt:      "2026-05-28T09:00:01Z",
+				LagMs:           1000,
+				Op:              "issues.FetchComments",
+				Attrs:           `{"user_login":"alice"}`,
+				SkipReason:      "no_mention",
+			},
+		},
+	}
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: store})
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Data  []DetectionEventRow `json:"data"`
+		Total int64               `json:"total"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Len(t, body.Data, 1)
+	assert.Equal(t, "no_mention", body.Data[0].SkipReason)
+}

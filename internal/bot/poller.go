@@ -1295,16 +1295,18 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		if !ok {
 			continue
 		}
+		cID := fmt.Sprintf("%d", c.ID)
 		if p.detection != nil && !c.CreatedAt.IsZero() {
 			threadKey := fmt.Sprintf("%s#%d", repo, num)
 			var login string
 			if c.User != nil {
 				login = c.User.Login
 			}
-			p.detection.RecordComment(ctx, threadKey, fmt.Sprintf("%d", c.ID), c.CreatedAt, "issues.FetchComments", login)
+			p.detection.RecordComment(ctx, threadKey, cID, c.CreatedAt, "issues.FetchComments", login)
 		}
 		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "no_mention")
 			// #195: hint mechanism — detect alias-recognized-but-invalid
 			// mentions and post a 24h-throttled hint comment.
 			var login string
@@ -1332,6 +1334,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		// first would consume rate-limit budget on attacker-driven
 		// traffic and could leak side-channel timing.
 		if !authorAllowed(login, allowedAuthors) {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "author_not_allowed")
 			continue
 		}
 		// PR vs Issue: the issues/comments endpoint returns both. For
@@ -1339,8 +1342,9 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		// ThreadKey so the dispatcher's state (session/worktree/lock)
 		// stays keyed on the work item, while Source carries the actual
 		// PR thread so the reply lands where the user is talking.
-		stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, num, c.IsPullRequest(), SourceKindPRConversation, scope)
-		if !ok {
+		stateThread, sourceThread, kind, item, resolveSkipReason := p.resolveTopic(ctx, repo, num, c.IsPullRequest(), SourceKindPRConversation, scope)
+		if resolveSkipReason != "" {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, resolveSkipReason)
 			// #270: surface scope-missing drops so a mention that was
 			// fetched but skipped (because the parent Issue's Project
 			// item is not currently in scope — typically a GraphQL
@@ -1377,6 +1381,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			LegacyForm:         legacyForm,
 		}
 		if !p.submitHandle(ctx, ev, tickWg) {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "shutdown")
 			break // ctx cancelled; remaining events will be retried next tick
 		}
 	}
@@ -1469,16 +1474,18 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		if !ok {
 			continue
 		}
+		cID := fmt.Sprintf("%d", c.ID)
 		if p.detection != nil && !c.CreatedAt.IsZero() {
 			threadKey := fmt.Sprintf("%s#%d", repo, num)
 			var login string
 			if c.User != nil {
 				login = c.User.Login
 			}
-			p.detection.RecordComment(ctx, threadKey, fmt.Sprintf("%d", c.ID), c.CreatedAt, "pullsComments.FetchPRReviewStream", login)
+			p.detection.RecordComment(ctx, threadKey, cID, c.CreatedAt, "pullsComments.FetchPRReviewStream", login)
 		}
 		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "no_mention")
 			continue
 		}
 		_ = legacyForm // PR review-line mentions don't trigger hint posting
@@ -1490,6 +1497,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		// Issue resolution so attacker-driven traffic does not consume
 		// the GraphQL rate limit budget.
 		if !authorAllowed(login, allowedAuthors) {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "author_not_allowed")
 			continue
 		}
 		// A review-line comment is always on a PR by construction, so
@@ -1497,8 +1505,9 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		// PR review-line so the prompt builder renders the diff-anchor
 		// block and the dispatcher posts the reply via the /pulls/comments
 		// endpoint instead of /issues/comments.
-		stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, num, true, SourceKindPRReviewLine, scope)
-		if !ok {
+		stateThread, sourceThread, kind, item, resolveSkipReason := p.resolveTopic(ctx, repo, num, true, SourceKindPRReviewLine, scope)
+		if resolveSkipReason != "" {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, resolveSkipReason)
 			continue
 		}
 		ev := MentionEvent{
@@ -1524,6 +1533,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			SlashArgs:          slashArgs,
 		}
 		if !p.submitHandle(ctx, ev, tickWg) {
+			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "shutdown")
 			break // ctx cancelled
 		}
 	}
@@ -1619,16 +1629,18 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 					"repo", repo, "pr_number", prNumber, "review_id", r.ID)
 				continue
 			}
+			rID := fmt.Sprintf("%d", r.ID)
 			if p.detection != nil && !r.SubmittedAt.IsZero() {
 				threadKey := fmt.Sprintf("%s#%d", repo, prNumber)
 				var login string
 				if r.User != nil {
 					login = r.User.Login
 				}
-				p.detection.RecordComment(ctx, threadKey, fmt.Sprintf("%d", r.ID), r.SubmittedAt, "pulls.FetchPRReviews", login)
+				p.detection.RecordComment(ctx, threadKey, rID, r.SubmittedAt, "pulls.FetchPRReviews", login)
 			}
 			matched, modelAlias, slashCmd, slashArgs, _ := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 			if !matched {
+				p.detection.RecordSkipReason(ctx, "issue_comment", rID, "no_mention")
 				continue
 			}
 			var login string
@@ -1636,10 +1648,12 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 				login = r.User.Login
 			}
 			if !authorAllowed(login, allowedAuthors) {
+				p.detection.RecordSkipReason(ctx, "issue_comment", rID, "author_not_allowed")
 				continue
 			}
-			stateThread, sourceThread, kind, item, ok := p.resolveTopic(ctx, repo, prNumber, true, SourceKindPRReviewBody, scope)
-			if !ok {
+			stateThread, sourceThread, kind, item, resolveSkipReason := p.resolveTopic(ctx, repo, prNumber, true, SourceKindPRReviewBody, scope)
+			if resolveSkipReason != "" {
+				p.detection.RecordSkipReason(ctx, "issue_comment", rID, resolveSkipReason)
 				continue
 			}
 			ev := MentionEvent{
@@ -1660,6 +1674,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 			}
 			dispatched = true
 			if !p.submitHandle(ctx, ev, tickWg) {
+				p.detection.RecordSkipReason(ctx, "issue_comment", rID, "shutdown")
 				// ctx cancelled; build cursor with what we have and return.
 				goto buildCursor
 			}
@@ -1687,30 +1702,35 @@ buildCursor:
 // scope, external PR with no detectable parent, etc.) and the caller
 // silent-skips per #37 ① (外部 PR).
 //
+// When ok=false, skipReason holds the detection-log skip_reason value (#449):
+//   - "scope_missing"              — Issue comment whose parent is not in scope
+//   - "external_pr_parent_unknown" — PR comment with no resolvable parent Issue
+//   - "scope_missing_pr"           — PR comment whose parent Issue is not in scope
+//
 // prKind controls whether SourceKind is PR conversation or PR
 // review-line; pass SourceKindPRConversation/SourceKindPRReviewLine
 // explicitly so the same helper drives both polling paths. For Issue
 // comments prKind is ignored and SourceKindIssueConversation is used.
-func (p *Poller) resolveTopic(ctx context.Context, repo string, num int, isPR bool, prKind SourceKind, scope map[ThreadKey]Item) (stateThread, sourceThread ThreadKey, kind SourceKind, item Item, ok bool) {
+func (p *Poller) resolveTopic(ctx context.Context, repo string, num int, isPR bool, prKind SourceKind, scope map[ThreadKey]Item) (stateThread, sourceThread ThreadKey, kind SourceKind, item Item, skipReason string) {
 	if !isPR {
 		// Issue comment: Thread == Source, the scope map's own key works.
 		thread := ThreadKey{NameWithOwner: repo, Number: num}
 		it, inScope := scope[thread]
 		if !inScope {
-			return ThreadKey{}, ThreadKey{}, "", Item{}, false
+			return ThreadKey{}, ThreadKey{}, "", Item{}, "scope_missing"
 		}
-		return thread, thread, SourceKindIssueConversation, it, true
+		return thread, thread, SourceKindIssueConversation, it, ""
 	}
 
 	// PR comment: resolve the parent Issue, then look up its scope entry.
-	parent, ok := p.lookupPRParent(ctx, repo, num)
-	if !ok {
+	parent, found := p.lookupPRParent(ctx, repo, num)
+	if !found {
 		// External PR (#37 ① 外部 PR): no `feat/issue-<N>-...` branch
 		// and no `closingIssuesReferences`. Silent skip with a warn so
 		// operators can spot misconfigured PRs in logs.
 		slog.WarnContext(ctx, "bot: PR mention has no resolvable parent Issue, skipping",
 			"repo", repo, "pr_number", num)
-		return ThreadKey{}, ThreadKey{}, "", Item{}, false
+		return ThreadKey{}, ThreadKey{}, "", Item{}, "external_pr_parent_unknown"
 	}
 	parentThread := ThreadKey{NameWithOwner: repo, Number: parent}
 	prThread := ThreadKey{NameWithOwner: repo, Number: num}
@@ -1724,9 +1744,9 @@ func (p *Poller) resolveTopic(ctx context.Context, repo string, num int, isPR bo
 		// eventual-consistency hiccup) are greppable in operator logs.
 		slog.WarnContext(ctx, "bot: PR mention parent Issue not in scope, skipping",
 			"repo", repo, "pr_number", num, "parent_issue", parent)
-		return ThreadKey{}, ThreadKey{}, "", Item{}, false
+		return ThreadKey{}, ThreadKey{}, "", Item{}, "scope_missing_pr"
 	}
-	return parentThread, prThread, prKind, it, true
+	return parentThread, prThread, prKind, it, ""
 }
 
 // lookupPRParent returns the parent Issue number for a PR, using a

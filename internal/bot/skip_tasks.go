@@ -209,7 +209,7 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 	if err != nil {
 		return fmt.Errorf("backlog rocket: fetch reactions: %w", err)
 	}
-	r.recordReactions(ctx, reactions, item.Thread.NameWithOwner, item.Thread.Number)
+	r.recordReactions(ctx, reactions, item.Thread.NameWithOwner, item.Thread.Number, allowed)
 
 	// Wait for body (needed for Marker Eraser even when no 🚀 is present).
 	res := <-bodyCh
@@ -343,12 +343,17 @@ func (r *BacklogRocketRunner) doFlipAndRecord(ctx context.Context, item Item, em
 	return nil
 }
 
-// recordReactions records all reactions into the detection_events table.
-func (r *BacklogRocketRunner) recordReactions(ctx context.Context, reactions []ghReaction, nameWithOwner string, issueNumber int) {
+// recordReactions records all reactions into the detection_events table and sets
+// skip_reason for reactions that will not trigger dispatch (#449):
+//   - "not_rocket_reaction" — non-🚀 reactions (heart, eyes, +1, etc.)
+//   - "reactor_not_allowed" — 🚀 from a user not in the allowlist
+//   - "duplicate_rocket"    — 🚀 from an allowed user, but the first allowed 🚀 was already seen
+func (r *BacklogRocketRunner) recordReactions(ctx context.Context, reactions []ghReaction, nameWithOwner string, issueNumber int, allowed []string) {
 	if r.detection == nil {
 		return
 	}
 	threadKey := fmt.Sprintf("%s#%d", nameWithOwner, issueNumber)
+	firstRocketSeen := false
 	for _, rx := range reactions {
 		if rx.ID == 0 || rx.CreatedAt.IsZero() {
 			continue
@@ -357,6 +362,20 @@ func (r *BacklogRocketRunner) recordReactions(ctx context.Context, reactions []g
 		if rx.User != nil {
 			login = rx.User.Login
 		}
-		r.detection.RecordReaction(ctx, threadKey, fmt.Sprintf("%d", rx.ID), rx.CreatedAt, "issues.FetchReactions", rx.Content, login)
+		rxID := fmt.Sprintf("%d", rx.ID)
+		r.detection.RecordReaction(ctx, threadKey, rxID, rx.CreatedAt, "issues.FetchReactions", rx.Content, login)
+
+		var skipReason string
+		switch {
+		case rx.Content != RocketReaction:
+			skipReason = "not_rocket_reaction"
+		case !authorAllowed(login, allowed):
+			skipReason = "reactor_not_allowed"
+		case firstRocketSeen:
+			skipReason = "duplicate_rocket"
+		default:
+			firstRocketSeen = true
+		}
+		r.detection.RecordSkipReason(ctx, "reaction", rxID, skipReason)
 	}
 }

@@ -43,7 +43,7 @@ const walCheckpointTimeout = 30 * time.Second
 // — #378 split them physically) so a stale daemon (older binary opening a
 // newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 13
+const BinarySchemaVersion = 14
 
 // metricsSchema is the CREATE statements for the tables that live in
 // `metrics.db` — i.e. the rolled-up run / API-call history that the web
@@ -253,6 +253,7 @@ CREATE TABLE IF NOT EXISTS detection_events (
     lag_ms           INTEGER NOT NULL DEFAULT 0,
     op               TEXT NOT NULL DEFAULT '',
     attrs            TEXT NOT NULL DEFAULT '{}',
+    skip_reason      TEXT,
     UNIQUE(kind, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_detection_events_detected ON detection_events(detected_at DESC);
@@ -272,10 +273,12 @@ var metricsAlters = []string{
 	`ALTER TABLE metrics ADD COLUMN decision_count INTEGER NOT NULL DEFAULT 0`,
 }
 
-// detectionEventsAlters adds the processing-timestamp columns introduced in #403.
+// detectionEventsAlters adds the processing-timestamp columns introduced in #403
+// and the skip_reason column introduced in #449.
 var detectionEventsAlters = []string{
 	`ALTER TABLE detection_events ADD COLUMN started_at TEXT`,
 	`ALTER TABLE detection_events ADD COLUMN completed_at TEXT`,
+	`ALTER TABLE detection_events ADD COLUMN skip_reason TEXT`,
 }
 
 // botThreadsAlters migrates existing DBs that were created before columns
@@ -1562,6 +1565,7 @@ type DetectionEventInsert struct {
 	GithubCreatedAt time.Time // from GitHub API
 	Op              string    // op name that detected the event
 	Attrs           string    // JSON extra info (content, user_login, etc.)
+	SkipReason      string    // empty string → NULL; non-empty stores the skip reason (#449)
 }
 
 // DetectionEvent is one detection_events row as returned by ListDetectionEvents.
@@ -1577,6 +1581,7 @@ type DetectionEvent struct {
 	LagMs           int64
 	Op              string
 	Attrs           string
+	SkipReason      string // empty when not skipped (#449)
 }
 
 // DetectionEventsFilter holds query parameters for the /api/detection-events endpoint.
@@ -1593,6 +1598,7 @@ type DetectionEventsFilter struct {
 // InsertDetectionEvent appends one row to detection_events using INSERT OR IGNORE
 // so duplicate (kind, external_id) pairs keep the first-detection timestamp.
 // lag_ms is computed at call time from GithubCreatedAt.
+// SkipReason may be empty (→ NULL) for events that are expected to be dispatched.
 func (s *Store) InsertDetectionEvent(ctx context.Context, ev DetectionEventInsert) error {
 	attrs := ev.Attrs
 	if attrs == "" {
@@ -1603,14 +1609,31 @@ func (s *Store) InsertDetectionEvent(ctx context.Context, ev DetectionEventInser
 		lagMs = 0
 	}
 	githubCreatedAt := ev.GithubCreatedAt.UTC().Format(time.RFC3339)
+	var skipReason any
+	if ev.SkipReason != "" {
+		skipReason = ev.SkipReason
+	}
 	const q = `INSERT OR IGNORE INTO detection_events
-	    (kind, thread_key, external_id, github_created_at, lag_ms, op, attrs)
-	    VALUES (?, ?, ?, ?, ?, ?, ?)`
+	    (kind, thread_key, external_id, github_created_at, lag_ms, op, attrs, skip_reason)
+	    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.stateDB.ExecContext(ctx, q,
-		ev.Kind, ev.ThreadKey, ev.ExternalID, githubCreatedAt, lagMs, ev.Op, attrs,
+		ev.Kind, ev.ThreadKey, ev.ExternalID, githubCreatedAt, lagMs, ev.Op, attrs, skipReason,
 	)
 	if err != nil {
 		return fmt.Errorf("insert detection_events: %w", err)
+	}
+	return nil
+}
+
+// UpdateDetectionEventSkipReason sets skip_reason for the matching row only when
+// skip_reason is currently NULL. This first-write-wins guard prevents a re-poll
+// of the same event from overwriting an already-recorded reason.
+func (s *Store) UpdateDetectionEventSkipReason(ctx context.Context, kind, externalID, skipReason string) error {
+	const q = `UPDATE detection_events SET skip_reason = ?
+	            WHERE kind = ? AND external_id = ? AND skip_reason IS NULL`
+	_, err := s.stateDB.ExecContext(ctx, q, skipReason, kind, externalID)
+	if err != nil {
+		return fmt.Errorf("update detection_events skip_reason: %w", err)
 	}
 	return nil
 }
@@ -1619,7 +1642,8 @@ func (s *Store) InsertDetectionEvent(ctx context.Context, ev DetectionEventInser
 func (s *Store) ListDetectionEvents(ctx context.Context, f DetectionEventsFilter) ([]DetectionEvent, error) {
 	where, args := detectionEventsWhere(f)
 	q := `SELECT id, kind, thread_key, external_id, github_created_at, detected_at,
-	             COALESCE(started_at,''), COALESCE(completed_at,''), lag_ms, op, attrs
+	             COALESCE(started_at,''), COALESCE(completed_at,''), lag_ms, op, attrs,
+	             COALESCE(skip_reason,'')
 	      FROM detection_events` + where + ` ORDER BY detected_at DESC, id DESC`
 	if f.Limit > 0 {
 		q += " LIMIT ?"
@@ -1640,6 +1664,7 @@ func (s *Store) ListDetectionEvents(ctx context.Context, f DetectionEventsFilter
 		if scanErr := rows.Scan(
 			&e.ID, &e.Kind, &e.ThreadKey, &e.ExternalID,
 			&e.GithubCreatedAt, &e.DetectedAt, &e.StartedAt, &e.CompletedAt, &e.LagMs, &e.Op, &e.Attrs,
+			&e.SkipReason,
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan detection_events: %w", scanErr)
 		}

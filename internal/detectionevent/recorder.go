@@ -19,6 +19,7 @@ type detectionStore interface {
 	InsertDetectionEvent(ctx context.Context, ev metrics.DetectionEventInsert) error
 	UpdateDetectionEventStarted(ctx context.Context, kind, externalID string) error
 	UpdateDetectionEventCompleted(ctx context.Context, kind, externalID string) error
+	UpdateDetectionEventSkipReason(ctx context.Context, kind, externalID, skipReason string) error
 }
 
 // Recorder records detection_events rows. A nil *Recorder is safe and is
@@ -91,6 +92,20 @@ func (r *Recorder) RecordCompleted(ctx context.Context, kind, externalID string)
 	if err := r.store.UpdateDetectionEventCompleted(ctx, kind, externalID); err != nil {
 		slog.WarnContext(ctx, "detectionevent: completed_at update failed (non-fatal)",
 			"kind", kind, "external_id", externalID, "err", err)
+	}
+}
+
+// RecordSkipReason sets skip_reason for the row identified by (kind, externalID).
+// It is a no-op when called on a nil Recorder, when skipReason is empty, or when
+// skip_reason is already set (first-write-wins). DB failures are logged but never
+// propagated so the caller's primary operation is unaffected.
+func (r *Recorder) RecordSkipReason(ctx context.Context, kind, externalID, skipReason string) {
+	if r == nil || r.store == nil || skipReason == "" {
+		return
+	}
+	if err := r.store.UpdateDetectionEventSkipReason(ctx, kind, externalID, skipReason); err != nil {
+		slog.WarnContext(ctx, "detectionevent: skip_reason update failed (non-fatal)",
+			"kind", kind, "external_id", externalID, "skip_reason", skipReason, "err", err)
 	}
 }
 
