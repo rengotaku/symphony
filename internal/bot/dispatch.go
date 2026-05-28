@@ -233,6 +233,10 @@ type Dispatcher struct {
 	// without needing an env update + daemon restart. Nil disables label-
 	// based detection so legacy tests keep their existing semantics.
 	commandBoardChecker CommandBoardChecker
+	// #429: optional — when non-nil, newly created issues mentioned in a
+	// command-board turn reply are automatically added to the Projects v2
+	// board with Status=Backlog. Nil disables the behaviour.
+	projectAttacher ProjectAttacher
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -339,6 +343,10 @@ type DispatcherDeps struct {
 	// passes the label-based checker built by NewCommandBoardLabelChecker;
 	// tests can inject a fake or leave it nil to disable label detection.
 	CommandBoardChecker CommandBoardChecker
+	// #429: optional — when non-nil the dispatcher parses newly created
+	// issue numbers from command-board turn replies and attaches each to
+	// the Projects v2 board with Status=Backlog. Nil disables the feature.
+	ProjectAttacher ProjectAttacher
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -380,6 +388,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		forceArchiveQAWorktrees:  worktree.ArchiveQAWorktreesForce,
 		commandBoardIssueNumbers: deps.CommandBoardIssueNumbers,
 		commandBoardChecker:      deps.CommandBoardChecker,
+		projectAttacher:          deps.ProjectAttacher,
 	}
 }
 
@@ -669,6 +678,15 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		Trigger: ev,
 	})
 
+	// #429: detect command-board threads using the same logic as
+	// dispatchViaPool so the project-attach step runs consistently on
+	// non-pool turns (e.g. when the pool is disabled or an explicit model
+	// alias bypasses it).
+	isCommandBoard := slices.Contains(d.commandBoardIssueNumbers, ev.Thread.Number)
+	if !isCommandBoard && d.commandBoardChecker != nil {
+		isCommandBoard = d.commandBoardChecker.IsCommandBoard(ctx, ev.Thread)
+	}
+
 	// #145: inject Tasks comment URL as --append-system-prompt when a Tasks
 	// comment has been generated for this thread, so In Progress Claude runs
 	// have the task breakdown in their system context without having to search
@@ -775,6 +793,13 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// on-demand fallback must NOT re-post for this comment_id even if
 	// the pool process dies after this line (PoC #233 race window).
 	d.markMentionResponded(ctx, ev.CommentID)
+
+	// #429: after a successful command-board turn, scan the reply for newly
+	// created issue URLs and attach each one to the Projects v2 board with
+	// Status=Backlog. Best-effort — failures are logged but do not abort.
+	if isCommandBoard {
+		d.attachNewIssues(ctx, ev, out.Reply)
+	}
 
 	d.recordTurn(ctx, ev, quotaMode, state, throttleDecision, out)
 
@@ -1052,6 +1077,14 @@ func (d *Dispatcher) dispatchViaPool(
 	}
 
 	d.markMentionResponded(ctx, ev.CommentID)
+
+	// #429: attach any newly created issues mentioned in the pool reply to
+	// the Projects v2 board with Status=Backlog. Best-effort — same
+	// rationale as the non-pool path above.
+	if isCommandBoard {
+		d.attachNewIssues(ctx, ev, res.AssistantText)
+	}
+
 	// Token counters are not surfaced by pool.Result yet (PR-B2 ships
 	// without parsing Result.RawResult). Zero values preserve cost-cap
 	// state and still advance the throttle window via lastResponseAt.

@@ -258,6 +258,17 @@ func NewTokenedClient(source InstallationTokenSource) *http.Client {
 	}
 }
 
+// NewClassicTokenClient returns an *http.Client that authenticates with the
+// given static GitHub Classic PAT. Used for REST API calls that require the
+// Classic PAT scope (e.g. fetching issue node IDs for Projects v2 attachment)
+// rather than the App installation token.
+func NewClassicTokenClient(token string) *http.Client {
+	return &http.Client{
+		Transport: &classicTokenTransport{token: token},
+		Timeout:   30 * time.Second,
+	}
+}
+
 // resolveAllowedAuthors returns the case-insensitive set of GitHub logins
 // whose `@<bot>` mentions are honored on the given repository (#75).
 //

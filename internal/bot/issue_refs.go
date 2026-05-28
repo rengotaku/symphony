@@ -119,6 +119,45 @@ type ghIssueBodyPayload struct {
 	Body string `json:"body"`
 }
 
+// ghIssueNodePayload is used to decode the node_id field from
+// GET /repos/.../issues/{N}. node_id is the GraphQL global node ID required
+// by addProjectV2ItemById mutations.
+type ghIssueNodePayload struct {
+	NodeID string `json:"node_id"`
+}
+
+// FetchIssueNodeID retrieves the GraphQL global node ID for a GitHub issue.
+// The node ID is required to add the issue to a GitHub Projects v2 via the
+// addProjectV2ItemById mutation.
+func FetchIssueNodeID(ctx context.Context, hc *http.Client, owner, repo string, number int) (string, error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d", owner, repo, number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch issue node ID: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
+		return "", fmt.Errorf("GitHub API %d for %s/%s#%d: %s", resp.StatusCode, owner, repo, number, b)
+	}
+	var payload ghIssueNodePayload
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", fmt.Errorf("decode issue node ID: %w", err)
+	}
+	if payload.NodeID == "" {
+		return "", fmt.Errorf("GitHub API returned empty node_id for %s/%s#%d", owner, repo, number)
+	}
+	return payload.NodeID, nil
+}
+
 // FetchIssueBody retrieves the current body of a GitHub issue.
 //
 // Note: GitHub's Issues update endpoint does not support conditional requests
