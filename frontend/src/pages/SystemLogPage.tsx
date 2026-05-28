@@ -28,6 +28,36 @@ import type {
 const PAGE_LIMIT = 200;
 const LEVELS = ["INFO", "WARN", "ERROR"] as const;
 
+function AttrsTooltip({ attrs }: { attrs: string }) {
+  if (!attrs || attrs === "{}") return null;
+  let entries: [string, unknown][] = [];
+  try {
+    entries = Object.entries(JSON.parse(attrs));
+  } catch {
+    return null;
+  }
+  if (entries.length === 0) return null;
+  return (
+    <Tooltip delayDuration={0}>
+      <TooltipTrigger asChild>
+        <span className="ml-1 cursor-default text-muted-foreground underline decoration-dotted">
+          ⓘ
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>
+        <dl className="space-y-0.5 text-xs">
+          {entries.map(([k, v]) => (
+            <div key={k} className="flex gap-2">
+              <dt className="font-medium">{k}:</dt>
+              <dd className="font-mono">{String(v)}</dd>
+            </div>
+          ))}
+        </dl>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 function ErrorCell({ error }: { error: string }) {
   if (!error) {
     return <TableCell className="text-xs" />;
@@ -308,13 +338,22 @@ export function SystemLogPage() {
                   {query.data.data.map((row) => (
                     <TableRow
                       key={row.id}
-                      className={row.level === "ERROR" ? "bg-destructive/5" : ""}
+                      className={
+                        row.phase === "startup"
+                          ? "bg-blue-50 dark:bg-blue-950/20"
+                          : row.level === "ERROR"
+                            ? "bg-destructive/5"
+                            : ""
+                      }
                     >
                       <TableCell className="font-mono text-xs">
                         {`${formatAbsoluteTime(row.ts)} (${formatRelativeTime(row.ts)})`}
                       </TableCell>
                       <TableCell className="font-mono text-xs">{row.op}</TableCell>
-                      <TableCell className="font-mono text-xs">{row.phase}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {row.phase}
+                        <AttrsTooltip attrs={row.attrs} />
+                      </TableCell>
                       <TableCell className="text-xs">{row.scope}</TableCell>
                       <TableCell className="font-mono text-xs">
                         {row.target_repo

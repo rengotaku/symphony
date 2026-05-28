@@ -147,6 +147,11 @@ func daemonCmd() *cobra.Command {
 				slog.InfoContext(ctx, "daemon: marked abandoned sys_events (sqlite) from previous run", "count", n)
 			}
 
+			// #423: record daemon startup so System Log shows when the daemon
+			// (re)started. Called after the abandoned-event sweep so the marker
+			// appears after any orphan cleanup in the log timeline.
+			sysRec.RecordStartup(ctx, Version)
+
 			// #76: the GitHub App installation token now powers the
 			// sandbox GH_TOKEN for both coding and bot flows. Build the
 			// shared http.Client + token source once so a misconfigured
