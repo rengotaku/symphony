@@ -806,6 +806,7 @@ func startPoolManagerIfEnabled(
 	worktreeMgr *bot.WorktreeManager,
 	tokenSource bot.InstallationTokenSource,
 	metricsRecorder pool.MetricsRecorder,
+	sysRec *sysevent.Recorder,
 ) (*pool.Manager, *pool.Breaker, func(), error) {
 	if !daemonCfg.Runner.PoolEnabled {
 		return nil, nil, func() {}, nil
@@ -844,6 +845,9 @@ func startPoolManagerIfEnabled(
 		// spawn always finds a valid token (20 min ≈ 3× / MaxProcessAge).
 		MaxProcessAge:        maxProcessAge,
 		OAuthRefreshInterval: 20 * time.Minute,
+		// #420: surface bwrap stderr in System Log when a pool process
+		// dies within 1s of spawn (e.g. missing sandbox bind path).
+		SysEvents: sysRec,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build pool bwrap spawner: %w", err)
@@ -1001,7 +1005,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// the dispatcher then keeps every mention on the legacy on-demand
 	// RunBot flow. The shutdown closure is invoked after the poller
 	// returns so in-flight turns can drain.
-	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource, poolMetrics)
+	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource, poolMetrics, sysRec)
 	if err != nil {
 		return nil, err
 	}

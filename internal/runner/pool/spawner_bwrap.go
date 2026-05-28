@@ -19,6 +19,7 @@ import (
 	"symphony/internal/proxy"
 	"symphony/internal/runner"
 	"symphony/internal/runner/sandboxauth"
+	"symphony/internal/sysevent"
 )
 
 // WorktreeResolver is the pool-package-local view of the bot.WorktreeResolver
@@ -85,6 +86,14 @@ type BwrapSpawnerConfig struct {
 	// unaffected; the guard serves future spawns only.
 	// 0 disables the periodic ticker.
 	OAuthRefreshInterval time.Duration
+
+	// SysEvents, when non-nil, receives a pool.spawn.died_early event when
+	// a spawned process exits with non-zero exit code within 1 second of
+	// start. The event payload includes the exit code, elapsed ms, and the
+	// last 50 lines / 8 KB of stderr (redacted for host paths and tokens)
+	// so operators can diagnose bwrap mount failures via System Log without
+	// tailing the per-pool log file. nil disables the event.
+	SysEvents *sysevent.Recorder
 }
 
 // BwrapSpawner is the production Spawner: it launches one long-running
@@ -292,6 +301,13 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 		cleanupProxy()
 		return nil, fmt.Errorf("start claude for %s: %w", key, err)
 	}
+
+	// Monitor the new process for a crash within earlyDeathThreshold. If it
+	// dies before 1s with non-zero exit code, the goroutine reads stderrLogPath
+	// and writes a pool.spawn.died_early event to sys_events so the root cause
+	// (e.g. "bwrap: Can't find source path") surfaces in System Log without
+	// requiring operators to tail per-pool log files.
+	go watchForEarlyDeath(ctx, key, cp, stderrLogPath, s.cfg.SysEvents)
 
 	slog.Info("pool: spawned",
 		"key", key,
