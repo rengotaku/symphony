@@ -46,6 +46,7 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.Equal(t, 5, cfg.Runner.ContextCommentLimit)
 	assert.Equal(t, 1000, cfg.Runner.ContextCommentBodyMaxChars)
 	assert.Equal(t, 200, cfg.Runner.ContextRelatedBodyMaxChars)
+	assert.Equal(t, 3, cfg.MaxConcurrentRuns)
 }
 
 func TestLoad_FromEnv(t *testing.T) {
