@@ -155,6 +155,15 @@ func newGuardedDispatcherWithReactor(guard *fakeGuard, run *fakeRunner, poster *
 // with sampleEvent() in dispatch_test.go.
 var thread7 = ThreadKey{NameWithOwner: "owner/repo", Number: 7}
 
+// sampleAutoTriggeredEvent returns a MentionEvent with AutoTriggered=true,
+// simulating an internal system path (e.g. InReviewCIRunner). Used to test
+// that cooldown still applies to non-user-origin mentions after #412 案D.
+func sampleAutoTriggeredEvent() MentionEvent {
+	ev := sampleEvent()
+	ev.AutoTriggered = true
+	return ev
+}
+
 // sampleEventBacklog returns the same MentionEvent as sampleEvent() —
 // the Status is Backlog, so the dispatcher resolves Mode = IssueOps and
 // the quota bucket is QuotaModeIssueOps.
@@ -185,9 +194,9 @@ func TestDispatcher_BotComment_NotEvenSeen(t *testing.T) {
 	}
 }
 
-// TestDispatcher_Cooldown_SkipsAndDoesNotPost asserts that a mention
-// arriving inside the cooldown is dropped silently — the user is NOT
-// spammed with a comment for every connection inside the burst.
+// TestDispatcher_Cooldown_SkipsAndDoesNotPost asserts that an auto-triggered
+// mention arriving inside the cooldown is dropped silently. After #412 案D
+// the cooldown only applies to auto-triggered (non-user-origin) mentions.
 func TestDispatcher_Cooldown_SkipsAndDoesNotPost(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
@@ -198,7 +207,7 @@ func TestDispatcher_Cooldown_SkipsAndDoesNotPost(t *testing.T) {
 	poster := &fakePoster{}
 
 	d := newGuardedDispatcher(guard, run, poster, DefaultThrottle(), DefaultCostCap(), now)
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	require.NoError(t, d.Handle(context.Background(), sampleAutoTriggeredEvent()))
 
 	assert.Empty(t, run.inputs, "claude must not run while the cooldown is active")
 	assert.Empty(t, poster.posts, "no comment must be posted on cooldown skip")
@@ -206,10 +215,9 @@ func TestDispatcher_Cooldown_SkipsAndDoesNotPost(t *testing.T) {
 }
 
 // TestDispatcher_Cooldown_AddsConfusedReaction asserts #87: on a cooldown
-// silent-drop the dispatcher invokes AddCooldownReaction so the user
-// sees feedback ("届いた but throttled") even though no reply is posted.
-// The reaction call must happen BEFORE the gate returns gateOK=false —
-// otherwise the user is left guessing.
+// silent-drop for an auto-triggered mention the dispatcher invokes
+// AddCooldownReaction. After #412 案D user-origin mentions bypass cooldown
+// entirely, so only auto-triggered mentions can trigger the 😕 reaction.
 func TestDispatcher_Cooldown_AddsConfusedReaction(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
@@ -221,7 +229,7 @@ func TestDispatcher_Cooldown_AddsConfusedReaction(t *testing.T) {
 	reactor := &fakeReactor{}
 
 	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	require.NoError(t, d.Handle(context.Background(), sampleAutoTriggeredEvent()))
 
 	require.Len(t, reactor.cooldownSnapshot(), 1, "cooldown skip must trigger AddCooldownReaction exactly once")
 	assert.Empty(t, reactor.snapshot(), "👀 mention reaction must NOT fire on a cooldown skip (Q&A pipeline did not start)")
@@ -232,9 +240,9 @@ func TestDispatcher_Cooldown_AddsConfusedReaction(t *testing.T) {
 // TestDispatcher_Cooldown_ReactionFailureStillSilentDrops asserts the
 // best-effort contract: even when AddCooldownReaction returns an error
 // (5xx on the reaction endpoint, missing `reactions:write` scope, …) the
-// dispatcher must still silently drop the mention without posting a
-// fallback comment. A reaction failure is cosmetic and must not regress
-// the silent-drop guarantee.
+// dispatcher must still silently drop the auto-triggered mention without
+// posting a fallback comment. A reaction failure is cosmetic and must not
+// regress the silent-drop guarantee.
 func TestDispatcher_Cooldown_ReactionFailureStillSilentDrops(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
@@ -246,7 +254,7 @@ func TestDispatcher_Cooldown_ReactionFailureStillSilentDrops(t *testing.T) {
 	reactor := &fakeReactor{cooldownErr: errors.New("HTTP 503")}
 
 	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	require.NoError(t, d.Handle(context.Background(), sampleAutoTriggeredEvent()))
 
 	require.Len(t, reactor.cooldownSnapshot(), 1)
 	assert.Empty(t, poster.posts, "reaction failure must NOT degrade into a fallback comment")
@@ -275,7 +283,7 @@ func TestDispatcher_Cooldown_RecordsCooldownDroppedEvent(t *testing.T) {
 	t.Cleanup(func() { _ = ms.Close() })
 	eventRec := NewEventRecorder(ms)
 
-	ev := sampleEvent()
+	ev := sampleAutoTriggeredEvent()
 	ev.CreatedAt = mentionCreatedAt
 
 	d := NewDispatcher(DispatcherDeps{
@@ -362,6 +370,51 @@ func TestDispatcher_QueuedMention_BypassesCooldown(t *testing.T) {
 	// The queued mention must have bypassed cooldown and invoked claude.
 	assert.Len(t, run.inputs, 1, "queued mention must bypass cooldown and invoke claude")
 	assert.Empty(t, reactor.cooldownSnapshot(), "no 😕 reaction on queued mention")
+}
+
+// TestDispatcher_UserMention_BypassesCooldownAfterRecentResponse asserts
+// #412 案D: a user-origin mention (AutoTriggered=false, the default) is
+// never dropped by the cooldown guard, even when LastResponseAt was just
+// 1 second ago. This is the exact scenario that slipped through the #350
+// fix — the poller detected the mention right after the mutex was released
+// (TryLock succeeded → queued=false) but inside the 60s cooldown window.
+func TestDispatcher_UserMention_BypassesCooldownAfterRecentResponse(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	// Seed cooldown active with response just 1 second ago (the exact bug scenario).
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt: now.Add(-1 * time.Second),
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "user reply"}}
+	poster := &fakePoster{}
+	reactor := &fakeReactor{}
+
+	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+
+	assert.Len(t, run.inputs, 1, "user-origin mention must bypass cooldown and invoke claude")
+	assert.Empty(t, reactor.cooldownSnapshot(), "no 😕 reaction on user-origin mention bypass")
+}
+
+// TestDispatcher_AutoTriggeredMention_RespectsCooldown asserts #412 案D
+// complement: cooldown suppression only applies to user-origin mentions.
+// An auto-triggered mention (AutoTriggered=true, e.g. InReviewCIRunner)
+// must still be dropped when inside the cooldown window.
+func TestDispatcher_AutoTriggeredMention_RespectsCooldown(t *testing.T) {
+	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt: now.Add(-30 * time.Second), // inside the 60s cooldown
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
+	poster := &fakePoster{}
+	reactor := &fakeReactor{}
+
+	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
+	require.NoError(t, d.Handle(context.Background(), sampleAutoTriggeredEvent()))
+
+	assert.Empty(t, run.inputs, "auto-triggered mention must still be dropped by cooldown")
+	require.Len(t, reactor.cooldownSnapshot(), 1, "auto-triggered mention must get 😕 reaction on cooldown drop")
 }
 
 // TestDispatcher_TurnCap_PostsWarningOnceAndSkips asserts the per-window
@@ -489,7 +542,8 @@ func TestDispatcher_GuardReadFailure_ProceedsUnguarded(t *testing.T) {
 
 // TestDispatcher_ConfigOverride_TightCooldownFires asserts that a
 // shorter cooldown threshold (e.g. set via SYMPHONY_BOT_COOLDOWN) is
-// honored end-to-end through ThrottleFromConfig.
+// honored end-to-end through ThrottleFromConfig. Uses an auto-triggered
+// event because user-origin mentions bypass cooldown (#412 案D).
 func TestDispatcher_ConfigOverride_TightCooldownFires(t *testing.T) {
 	now := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
 	guard := newFakeGuard()
@@ -501,7 +555,7 @@ func TestDispatcher_ConfigOverride_TightCooldownFires(t *testing.T) {
 
 	tight := Throttle{Cooldown: 5 * time.Minute, MaxTurns: 20, WindowWidth: 24 * time.Hour}
 	d := newGuardedDispatcher(guard, run, poster, tight, DefaultCostCap(), now)
-	require.NoError(t, d.Handle(context.Background(), sampleEvent()))
+	require.NoError(t, d.Handle(context.Background(), sampleAutoTriggeredEvent()))
 
 	assert.Empty(t, run.inputs, "tighter cooldown override must skip a turn the default would have allowed")
 }

@@ -601,7 +601,11 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return fmt.Errorf("status resolve %s: %w", ev.Thread.String(), quotaErr)
 	}
 	streaming := ev.ItemStatusOptionID == config.StatusInReview
-	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev, quotaMode, queued)
+	// #412 案D: user-origin mentions bypass cooldown entirely so a mention
+	// posted while the bot was busy is never dropped on the next dispatch.
+	// Auto-triggered mentions (InReviewCIRunner, etc.) still respect cooldown.
+	skipCooldown := queued || !ev.AutoTriggered
+	state, gateOK, throttleDecision, err := d.checkGuards(ctx, ev, quotaMode, skipCooldown)
 	if err != nil {
 		return err
 	}
@@ -1283,13 +1287,20 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 		// #339: a mention that waited in the FIFO queue must not be dropped
 		// by the cooldown from the run it was queued behind — promote it to
 		// allow so the queue actually delivers it.
+		// #412 案D: user-origin mentions bypass cooldown regardless of queue
+		// state so a mention posted while the bot was busy is never dropped.
 		if skipCooldown {
-			slog.InfoContext(ctx, "bot dispatch: cooldown bypassed (queued mention)",
+			bypassReason := "queued"
+			if !ev.AutoTriggered {
+				bypassReason = "user-origin"
+			}
+			slog.InfoContext(ctx, "bot dispatch: cooldown bypassed",
+				"reason", bypassReason,
 				"thread", ev.Thread.String(),
 				"mode", string(mode),
 				"comment_id", ev.CommentID,
 			)
-			throttleDecision = ThrottleDecision{Action: ThrottleAllow, Reason: "queued"}
+			throttleDecision = ThrottleDecision{Action: ThrottleAllow, Reason: bypassReason}
 			break
 		}
 		// #87: silent-drop is intentional (the cooldown exists precisely

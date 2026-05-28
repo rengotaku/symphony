@@ -376,6 +376,13 @@ type MentionEvent struct {
 	// field lets the poller fire observability events and post hint
 	// comments for frequency monitoring.
 	LegacyForm bool
+
+	// AutoTriggered is true when this event was synthesised by an internal
+	// system path (e.g. InReviewCIRunner) rather than posted by a human user.
+	// User-origin mentions (AutoTriggered=false, the default) bypass the
+	// cooldown guard so a mention posted while the bot was processing a prior
+	// turn is never silently dropped (#412 案D).
+	AutoTriggered bool
 }
 
 // SourceKind enumerates the GitHub surface a mention came from. Issue and
