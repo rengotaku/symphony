@@ -76,7 +76,7 @@ check: lint test
 ## ci: Run lint + test with coverage threshold check + frontend lint and format check
 ci: lint test-cov-check lint-frontend format-check
 
-## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist,bin} to ~/.config/symphony/sandbox/
+## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist,bin,skills} to ~/.config/symphony/sandbox/
 install-sandbox:
 	@mkdir -p $(SANDBOX_DST)/rules $(SANDBOX_DST)/hooks $(SANDBOX_DST)/bin
 	cp $(SANDBOX_SRC)/CLAUDE.md $(SANDBOX_DST)/CLAUDE.md
@@ -88,6 +88,12 @@ install-sandbox:
 	# kind:"gh_invoke" line in $SYMPHONY_ACTION_LOG. Mode bits must stay
 	# executable across rsync.
 	rsync -a --delete --chmod=u+rwx,go+rx $(SANDBOX_SRC)/bin/ $(SANDBOX_DST)/bin/
+	# In-repo skill overrides: sync sandbox/skills/ so skillcache.Sync() can
+	# prefer these over ~/.claude/skills/ (fixes host-specific path references).
+	@if [ -d $(SANDBOX_SRC)/skills ]; then \
+		mkdir -p $(SANDBOX_DST)/skills; \
+		rsync -a --delete $(SANDBOX_SRC)/skills/ $(SANDBOX_DST)/skills/; \
+	fi
 	@echo "sandbox installed at $(SANDBOX_DST)"
 	@echo "skills cache will be (re)built on the next 'symphony daemon' start"
 
