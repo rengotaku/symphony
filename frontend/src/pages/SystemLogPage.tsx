@@ -17,13 +17,9 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { getSysEventsSummary, listSysEvents } from "@/api";
+import { listSysEvents } from "@/api";
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/format";
-import type {
-  RateLimitRow,
-  SysEventsSummaryResponse,
-  SysEventsListResponse,
-} from "@/schemas";
+import type { SysEventsListResponse } from "@/schemas";
 
 const PAGE_LIMIT = 200;
 const LEVELS = ["INFO", "WARN", "ERROR"] as const;
@@ -74,136 +70,24 @@ function ErrorCell({ error }: { error: string }) {
   );
 }
 
-function formatResetIn(resetAt: string): string {
-  if (!resetAt) return "—";
-  const diff = new Date(resetAt).getTime() - Date.now();
-  if (diff <= 0) return "まもなく";
-  const mins = Math.ceil(diff / 60_000);
-  return mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m 後` : `${mins}m 後`;
-}
-
-function RateLimitBar({ row }: { row: RateLimitRow }) {
-  const pct = row.limit > 0 ? (row.remaining / row.limit) * 100 : 100;
-  const isLow = pct < 10;
-  return (
-    <div className="flex items-center gap-3">
-      <span className="w-16 font-mono text-xs">{row.resource}</span>
-      <div className="relative h-2 w-32 overflow-hidden rounded-full bg-muted">
-        <div
-          className={`h-full rounded-full transition-all ${isLow ? "bg-destructive" : "bg-primary"}`}
-          style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
-        />
-      </div>
-      <span
-        className={`font-mono text-xs ${isLow ? "font-semibold text-destructive" : ""}`}
-      >
-        {row.remaining.toLocaleString()} / {row.limit.toLocaleString()}
-      </span>
-      <span className="text-xs text-muted-foreground">
-        ({formatResetIn(row.reset_at)} リセット)
-      </span>
-    </div>
-  );
-}
-
-function GitHubAPISummaryCard({
-  summary,
-  onOpClick,
-}: {
-  summary: SysEventsSummaryResponse;
-  onOpClick: (op: string) => void;
-}) {
-  return (
-    <div className="rounded-lg border bg-card p-4 space-y-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">GitHub API (直近 {summary.window})</h2>
-        {summary.rate_limit.length === 0 && summary.api_calls.length === 0 && (
-          <span className="text-xs text-muted-foreground">
-            データなし（daemon 起動後に更新されます）
-          </span>
-        )}
-      </div>
-
-      {summary.rate_limit.length > 0 && (
-        <div className="space-y-1.5">
-          <p className="text-xs text-muted-foreground">Rate Limit</p>
-          {summary.rate_limit.map((r) => (
-            <RateLimitBar key={r.resource} row={r} />
-          ))}
-        </div>
-      )}
-
-      {summary.api_calls.length > 0 && (
-        <div className="space-y-1">
-          <p className="text-xs text-muted-foreground">呼び出し件数</p>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b text-left text-muted-foreground">
-                  <th className="pb-1 pr-4 font-normal">Op</th>
-                  <th className="pb-1 pr-4 text-right font-normal">件数</th>
-                  <th className="pb-1 text-right font-normal">エラー</th>
-                </tr>
-              </thead>
-              <tbody>
-                {summary.api_calls.map((ac) => (
-                  <tr
-                    key={ac.op}
-                    className="cursor-pointer hover:bg-muted/50"
-                    onClick={() => onOpClick(ac.op)}
-                    title={`${ac.op} でフィルタ`}
-                  >
-                    <td className="py-0.5 pr-4 font-mono">{ac.op}</td>
-                    <td className="py-0.5 pr-4 text-right">
-                      {ac.count.toLocaleString()}
-                    </td>
-                    <td
-                      className={`py-0.5 text-right ${ac.error_count > 0 ? "font-semibold text-destructive" : "text-muted-foreground"}`}
-                    >
-                      {ac.error_count > 0 ? ac.error_count.toLocaleString() : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function SystemLogPage() {
   const [offset, setOffset] = useState(0);
-  const [opFilter, setOpFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState("");
-
-  const summaryQuery = useQuery<SysEventsSummaryResponse>({
-    queryKey: ["sys-events-summary"],
-    queryFn: () => getSysEventsSummary("1h"),
-    refetchInterval: 15_000,
-  });
 
   const query = useQuery<SysEventsListResponse>({
     queryKey: [
       "sys-events",
-      { limit: PAGE_LIMIT, offset, op: opFilter, level: levelFilter },
+      { limit: PAGE_LIMIT, offset, level: levelFilter },
     ],
     queryFn: () =>
       listSysEvents({
         limit: PAGE_LIMIT,
         offset,
-        op: opFilter || undefined,
         level: levelFilter || undefined,
       }),
     placeholderData: (previous) => previous,
     refetchInterval: offset === 0 ? 15_000 : false,
   });
-
-  function handleOpClick(op: string) {
-    setOpFilter((prev) => (prev === op ? "" : op));
-    setOffset(0);
-  }
 
   function handleLevelClick(level: string) {
     setLevelFilter((prev) => (prev === level ? "" : level));
@@ -252,30 +136,7 @@ export function SystemLogPage() {
           {PAGE_LIMIT} 件）。
         </p>
 
-        {summaryQuery.data && (
-          <GitHubAPISummaryCard summary={summaryQuery.data} onOpClick={handleOpClick} />
-        )}
-
         <div className="flex flex-wrap items-center gap-4">
-          {opFilter && (
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-muted-foreground">
-                フィルタ中: <code className="font-mono">{opFilter}</code>
-              </span>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 px-2 text-xs"
-                onClick={() => {
-                  setOpFilter("");
-                  setOffset(0);
-                }}
-              >
-                クリア
-              </Button>
-            </div>
-          )}
-
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Level:</span>
             {LEVELS.map((lvl) => (
@@ -313,7 +174,7 @@ export function SystemLogPage() {
             className="rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground"
             role="status"
           >
-            {opFilter || levelFilter
+            {levelFilter
               ? "フィルタ条件に一致するログがありません。"
               : "まだシステムログがありません。"}
           </p>
@@ -389,3 +250,4 @@ export function SystemLogPage() {
     </TooltipProvider>
   );
 }
+

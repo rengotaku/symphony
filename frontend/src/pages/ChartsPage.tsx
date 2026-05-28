@@ -14,6 +14,7 @@ import { TokenChart } from "@/components/TokenChart";
 import { TokenChartSplit } from "@/components/TokenChartSplit";
 import { useMetricsAggregate, useGitHubApiCallsAggregate } from "@/hooks";
 import { aggregateGroupBySchema, type AggregateGroupBy } from "@/schemas";
+import type { RateLimitRow } from "@/schemas";
 
 const DEFAULT_PRESET: PeriodPreset = "7d";
 const DEFAULT_GROUP_BY: AggregateGroupBy = "day";
@@ -30,6 +31,38 @@ function parsePreset(raw: string | null): PeriodPreset {
     return raw as PeriodPreset;
   }
   return DEFAULT_PRESET;
+}
+
+function formatResetIn(resetAt: string): string {
+  if (!resetAt) return "—";
+  const diff = new Date(resetAt).getTime() - Date.now();
+  if (diff <= 0) return "まもなく";
+  const mins = Math.ceil(diff / 60_000);
+  return mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m 後` : `${mins}m 後`;
+}
+
+function RateLimitBar({ row }: { row: RateLimitRow }) {
+  const pct = row.limit > 0 ? (row.remaining / row.limit) * 100 : 100;
+  const isLow = pct < 10;
+  return (
+    <div className="flex items-center gap-3">
+      <span className="w-16 font-mono text-xs">{row.resource}</span>
+      <div className="relative h-2 w-32 overflow-hidden rounded-full bg-muted">
+        <div
+          className={`h-full rounded-full transition-all ${isLow ? "bg-destructive" : "bg-primary"}`}
+          style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
+        />
+      </div>
+      <span
+        className={`font-mono text-xs ${isLow ? "font-semibold text-destructive" : ""}`}
+      >
+        {row.remaining.toLocaleString()} / {row.limit.toLocaleString()}
+      </span>
+      <span className="text-xs text-muted-foreground">
+        ({formatResetIn(row.reset_at)} リセット)
+      </span>
+    </div>
+  );
 }
 
 export function ChartsPage() {
@@ -100,6 +133,8 @@ export function ChartsPage() {
     });
   };
 
+  const rateLimits = githubApiCallsQuery.data?.rate_limit ?? [];
+
   return (
     <div className="space-y-6">
       <header className="space-y-1">
@@ -161,6 +196,16 @@ export function ChartsPage() {
             Number of <code>gh</code> CLI invocations per day in the selected period.
           </p>
         </header>
+
+        {rateLimits.length > 0 && (
+          <div className="rounded-md border bg-card p-3 space-y-1.5">
+            <p className="text-xs font-medium text-muted-foreground">Rate Limit (最新スナップショット)</p>
+            {rateLimits.map((r) => (
+              <RateLimitBar key={r.resource} row={r} />
+            ))}
+          </div>
+        )}
+
         {githubApiCallsQuery.isError ? (
           <Alert variant="destructive">
             <AlertTitle>Failed to load GitHub API calls</AlertTitle>

@@ -424,3 +424,54 @@ func (s *Store) AggregateGitHubAPICallsByDay(ctx context.Context, from, to strin
 	}
 	return out, rows.Err()
 }
+
+// GitHubAPICallAggByOp is one row of the github_api_calls aggregate grouped by date and subcommand.
+type GitHubAPICallAggByOp struct {
+	Date       string // YYYY-MM-DD
+	Op         string // subcommand value
+	Count      int64
+	ErrorCount int64
+}
+
+// AggregateGitHubAPICallsByDayAndOp groups github_api_calls by (called_at[:10], subcommand).
+// ErrorCount counts rows where exit_code != 0.
+// Returns an empty slice when the table does not exist.
+func (s *Store) AggregateGitHubAPICallsByDayAndOp(ctx context.Context, from, to string) ([]GitHubAPICallAggByOp, error) {
+	var tableExists int
+	if err := s.metricsDB.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='github_api_calls'`).Scan(&tableExists); err != nil || tableExists == 0 {
+		return []GitHubAPICallAggByOp{}, nil
+	}
+
+	q := `SELECT substr(called_at, 1, 10) AS day,
+	             subcommand,
+	             COUNT(*) AS count,
+	             SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END) AS error_count
+	      FROM github_api_calls WHERE 1=1`
+	var args []any
+	if from != "" {
+		q += " AND called_at >= ?"
+		args = append(args, from)
+	}
+	if to != "" {
+		q += " AND called_at < ?"
+		args = append(args, to)
+	}
+	q += " GROUP BY day, subcommand ORDER BY day, subcommand"
+
+	rows, err := s.metricsDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate github api calls by day and op: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]GitHubAPICallAggByOp, 0)
+	for rows.Next() {
+		var a GitHubAPICallAggByOp
+		if err := rows.Scan(&a.Date, &a.Op, &a.Count, &a.ErrorCount); err != nil {
+			return nil, fmt.Errorf("scan github api call agg by op: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}

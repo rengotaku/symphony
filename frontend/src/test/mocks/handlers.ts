@@ -388,6 +388,28 @@ export const handlers = [
     })
   ),
 
+  http.get(`${API_BASE}/api/github-api-calls/aggregate`, ({ request }) => {
+    const url = new URL(request.url);
+    const from = url.searchParams.get("from") ?? "";
+    const to = url.searchParams.get("to") ?? "";
+    return HttpResponse.json({
+      data: [
+        { date: "2026-05-10", op: "pr view", count: 3, error_count: 0 },
+        { date: "2026-05-11", op: "pr list", count: 2, error_count: 1 },
+      ],
+      meta: { from, to },
+      rate_limit: [
+        {
+          resource: "graphql",
+          limit: 5000,
+          remaining: 4523,
+          reset_at: "2026-05-19T11:00:00Z",
+          observed_at: "2026-05-19T10:22:00Z",
+        },
+      ],
+    });
+  }),
+
   http.get(`${API_BASE}/api/sys-events`, () =>
     HttpResponse.json({
       data: [

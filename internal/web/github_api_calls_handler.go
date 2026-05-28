@@ -11,7 +11,8 @@ import (
 
 // githubAPICallsStore is the subset of metrics.Store used by GitHubAPICallsAPI.
 type githubAPICallsStore interface {
-	AggregateGitHubAPICallsByDay(ctx context.Context, from, to string) ([]metrics.GitHubAPICallAgg, error)
+	AggregateGitHubAPICallsByDayAndOp(ctx context.Context, from, to string) ([]metrics.GitHubAPICallAggByOp, error)
+	ListGitHubRateLimits(ctx context.Context) ([]metrics.GitHubRateLimit, error)
 }
 
 // GitHubAPICallsAPI wires the `/api/github-api-calls/aggregate` endpoint.
@@ -22,8 +23,10 @@ type GitHubAPICallsAPI struct {
 
 // GitHubAPICallAggRow is the JSON shape for one aggregate row.
 type GitHubAPICallAggRow struct {
-	Date  string `json:"date"`
-	Count int64  `json:"count"`
+	Date       string `json:"date"`
+	Op         string `json:"op"`
+	Count      int64  `json:"count"`
+	ErrorCount int64  `json:"error_count"`
 }
 
 func (a *GitHubAPICallsAPI) register(r *gin.Engine) {
@@ -47,11 +50,23 @@ func (a *GitHubAPICallsAPI) aggregate(c *gin.Context) {
 	meta := gin.H{"from": from, "to": to}
 
 	if a.Store == nil {
-		c.JSON(http.StatusOK, gin.H{"data": []GitHubAPICallAggRow{}, "meta": meta})
+		c.JSON(http.StatusOK, gin.H{
+			"data":       []GitHubAPICallAggRow{},
+			"meta":       meta,
+			"rate_limit": []rateLimitRow{},
+		})
 		return
 	}
 
-	rows, err := a.Store.AggregateGitHubAPICallsByDay(c.Request.Context(), from, to)
+	ctx := c.Request.Context()
+
+	rows, err := a.Store.AggregateGitHubAPICallsByDayAndOp(ctx, from, to)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		return
+	}
+
+	rateLimits, err := a.Store.ListGitHubRateLimits(ctx)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
 		return
@@ -59,7 +74,19 @@ func (a *GitHubAPICallsAPI) aggregate(c *gin.Context) {
 
 	out := make([]GitHubAPICallAggRow, len(rows))
 	for i, r := range rows {
-		out[i] = GitHubAPICallAggRow{Date: r.Date, Count: r.Count}
+		out[i] = GitHubAPICallAggRow{Date: r.Date, Op: r.Op, Count: r.Count, ErrorCount: r.ErrorCount}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": out, "meta": meta})
+
+	rlOut := make([]rateLimitRow, 0, len(rateLimits))
+	for _, r := range rateLimits {
+		rlOut = append(rlOut, rateLimitRow{
+			Resource:   r.Resource,
+			Limit:      r.Limit,
+			Remaining:  r.Remaining,
+			ResetAt:    r.ResetAt,
+			ObservedAt: r.ObservedAt,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{"data": out, "meta": meta, "rate_limit": rlOut})
 }
