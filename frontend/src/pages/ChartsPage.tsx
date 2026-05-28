@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { GroupByTabs } from "@/components/GroupByTabs";
+import { GitHubApiBreakdown } from "@/components/GitHubApiBreakdown";
 import { GitHubApiChart } from "@/components/GitHubApiChart";
 import { PeriodPicker } from "@/components/PeriodPicker";
 import {
@@ -12,7 +13,11 @@ import {
 } from "@/components/PeriodPicker.helpers";
 import { TokenChart } from "@/components/TokenChart";
 import { TokenChartSplit } from "@/components/TokenChartSplit";
-import { useMetricsAggregate, useGitHubApiCallsAggregate } from "@/hooks";
+import {
+  useMetricsAggregate,
+  useGitHubApiCallsAggregate,
+  useSysEventsSummary,
+} from "@/hooks";
 import { aggregateGroupBySchema, type AggregateGroupBy } from "@/schemas";
 
 const DEFAULT_PRESET: PeriodPreset = "7d";
@@ -76,6 +81,12 @@ export function ChartsPage() {
     from: effectiveRange.from || undefined,
     to: effectiveRange.to || undefined,
   });
+
+  const summaryQuery = useSysEventsSummary(
+    effectiveRange.from && effectiveRange.to
+      ? { from: effectiveRange.from, to: effectiveRange.to }
+      : {}
+  );
 
   const updateParams = (next: Record<string, string | undefined>) => {
     setSearchParams((current) => {
@@ -186,6 +197,28 @@ export function ChartsPage() {
         ) : (
           <GitHubApiChart rows={githubApiCallsQuery.data.data} />
         )}
+
+        {summaryQuery.isError ? (
+          <Alert variant="destructive">
+            <AlertTitle>Failed to load rate limit / op breakdown</AlertTitle>
+            <AlertDescription className="flex items-center justify-between gap-3">
+              <span className="break-all">
+                {summaryQuery.error instanceof Error
+                  ? summaryQuery.error.message
+                  : "Unknown error"}
+              </span>
+              <button
+                type="button"
+                onClick={() => summaryQuery.refetch()}
+                className="rounded-md border border-current px-3 py-1 text-xs font-medium hover:bg-destructive/10"
+              >
+                Retry
+              </button>
+            </AlertDescription>
+          </Alert>
+        ) : summaryQuery.data ? (
+          <GitHubApiBreakdown summary={summaryQuery.data} />
+        ) : null}
       </section>
     </div>
   );

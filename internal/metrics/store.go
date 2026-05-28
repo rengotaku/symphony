@@ -1486,12 +1486,18 @@ func (s *Store) ListGitHubRateLimits(ctx context.Context) ([]GitHubRateLimit, er
 }
 
 // SummarizeGitHubAPICalls aggregates sys_events rows whose op is a known
-// GitHub API op and whose ts >= since. Returns one row per op with total call
-// count and error count (phase='error' or level='ERROR').
-func (s *Store) SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([]GitHubAPICallStat, error) {
+// GitHub API op and whose ts >= since (and ts < until when until is non-zero).
+// Returns one row per op with total call count and error count
+// (phase='error' or level='ERROR').
+func (s *Store) SummarizeGitHubAPICalls(ctx context.Context, since, until time.Time) ([]GitHubAPICallStat, error) {
 	placeholders := strings.Repeat("?,", len(githubAPIOps))
 	placeholders = placeholders[:len(placeholders)-1]
 	args := []any{since.UTC().Format(time.RFC3339Nano)}
+	upperClause := ""
+	if !until.IsZero() {
+		upperClause = " AND ts < ?"
+		args = append(args, until.UTC().Format(time.RFC3339Nano))
+	}
 	for _, op := range githubAPIOps {
 		args = append(args, op)
 	}
@@ -1499,7 +1505,7 @@ func (s *Store) SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([
 	             COUNT(*) AS count,
 	             SUM(CASE WHEN phase = 'error' OR level = 'ERROR' THEN 1 ELSE 0 END) AS error_count
 	      FROM sys_events
-	      WHERE ts >= ? AND op IN (` + placeholders + `)
+	      WHERE ts >= ?` + upperClause + ` AND op IN (` + placeholders + `)
 	        AND phase IN ('ok', 'error', 'heartbeat')
 	      GROUP BY op
 	      ORDER BY op`

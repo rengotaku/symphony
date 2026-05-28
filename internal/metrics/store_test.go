@@ -1225,7 +1225,7 @@ func TestStore_SummarizeGitHubAPICalls(t *testing.T) {
 	insertEvent("runner.Run", "ok", "INFO", past.Format(time.RFC3339Nano))
 
 	since := now.Add(-time.Hour)
-	stats, err := s.SummarizeGitHubAPICalls(ctx, since)
+	stats, err := s.SummarizeGitHubAPICalls(ctx, since, time.Time{})
 	if err != nil {
 		t.Fatalf("SummarizeGitHubAPICalls: %v", err)
 	}
@@ -1259,5 +1259,30 @@ func TestStore_SummarizeGitHubAPICalls(t *testing.T) {
 
 	if _, ok := statMap["runner.Run"]; ok {
 		t.Error("runner.Run must not appear in summary (not a GitHub API op)")
+	}
+
+	// until bound: between past (-30m) and now → only events in [since, until).
+	// past (-30m) is included; ts === until is excluded (strict <).
+	upper := now.Add(-15 * time.Minute)
+	bounded, err := s.SummarizeGitHubAPICalls(ctx, since, upper)
+	if err != nil {
+		t.Fatalf("SummarizeGitHubAPICalls bounded: %v", err)
+	}
+	boundedMap := make(map[string]GitHubAPICallStat)
+	for _, st := range bounded {
+		boundedMap[st.Op] = st
+	}
+	if got := boundedMap["projects.FetchItems"].Count; got != 4 {
+		t.Errorf("bounded FetchItems count = %d, want 4", got)
+	}
+
+	// until bound that excludes all past events.
+	veryEarly := now.Add(-2 * time.Hour)
+	excluded, err := s.SummarizeGitHubAPICalls(ctx, since, veryEarly)
+	if err != nil {
+		t.Fatalf("SummarizeGitHubAPICalls excluded: %v", err)
+	}
+	if len(excluded) != 0 {
+		t.Errorf("until=%v should exclude all events, got %d stats", veryEarly, len(excluded))
 	}
 }

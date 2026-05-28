@@ -90,4 +90,70 @@ describe("ChartsPage", () => {
     renderChartsPage(["/charts?groupBy=repo"]);
     expect(await screen.findByTestId("token-chart-split")).toBeInTheDocument();
   });
+
+  it("renders rate limit and op breakdown in the GitHub API calls section", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/sys-events/summary`, () =>
+        HttpResponse.json({
+          window: "7d",
+          rate_limit: [
+            {
+              resource: "graphql",
+              limit: 5000,
+              remaining: 4523,
+              reset_at: "2030-01-01T00:00:00Z",
+              observed_at: "2026-05-19T10:22:00Z",
+            },
+          ],
+          api_calls: [
+            { op: "projects.FetchItems", count: 134, error_count: 0 },
+            { op: "projects.UpdateStatus", count: 42, error_count: 1 },
+          ],
+        })
+      )
+    );
+
+    renderChartsPage();
+    await screen.findByTestId("github-api-breakdown");
+    expect(screen.getByText("graphql")).toBeInTheDocument();
+    expect(screen.getByText("projects.FetchItems")).toBeInTheDocument();
+    expect(screen.getByText("projects.UpdateStatus")).toBeInTheDocument();
+  });
+
+  it("passes from/to of the selected preset to /api/sys-events/summary", async () => {
+    const captured: { from?: string; to?: string }[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/sys-events/summary`, ({ request }) => {
+        const url = new URL(request.url);
+        captured.push({
+          from: url.searchParams.get("from") ?? undefined,
+          to: url.searchParams.get("to") ?? undefined,
+        });
+        return HttpResponse.json({
+          window: "7d",
+          rate_limit: [],
+          api_calls: [],
+        });
+      })
+    );
+
+    renderChartsPage();
+    await screen.findByTestId("github-api-breakdown");
+    await waitFor(() => {
+      expect(captured.some((c) => Boolean(c.from) && Boolean(c.to))).toBe(true);
+    });
+  });
+
+  it("shows error UI when the summary endpoint fails", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/sys-events/summary`, () =>
+        HttpResponse.json(
+          { error: { code: "QUERY_FAILED", message: "db" } },
+          { status: 500 }
+        )
+      )
+    );
+    renderChartsPage();
+    expect(await screen.findByText(/Failed to load rate limit/i)).toBeInTheDocument();
+  });
 });

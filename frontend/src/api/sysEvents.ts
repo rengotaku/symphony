@@ -36,11 +36,25 @@ export async function listSysEvents(
   return sysEventsListResponseSchema.parse(json);
 }
 
+export interface SysEventsSummaryParams {
+  /** Relative window like "1h", "15m". Ignored when both `from` and `to` are set. */
+  window?: string;
+  /** RFC3339 start. Requires `to`. */
+  from?: string;
+  /** RFC3339 end. Requires `from`. */
+  to?: string;
+}
+
 export async function getSysEventsSummary(
-  window = "1h"
+  params: SysEventsSummaryParams = {}
 ): Promise<SysEventsSummaryResponse> {
-  const json = await apiClient
-    .get(`api/sys-events/summary?window=${encodeURIComponent(window)}`)
-    .json();
+  const search = new URLSearchParams();
+  if (params.from && params.to) {
+    search.set("from", params.from);
+    search.set("to", params.to);
+  } else {
+    search.set("window", params.window ?? "1h");
+  }
+  const json = await apiClient.get(`api/sys-events/summary?${search.toString()}`).json();
   return sysEventsSummaryResponseSchema.parse(json);
 }

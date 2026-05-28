@@ -17,7 +17,7 @@ type sysEventsStore interface {
 	ListSysEvents(ctx context.Context, f metrics.SysEventsFilter) ([]metrics.SysEvent, error)
 	CountSysEvents(ctx context.Context, f metrics.SysEventsFilter) (int64, error)
 	ListGitHubRateLimits(ctx context.Context) ([]metrics.GitHubRateLimit, error)
-	SummarizeGitHubAPICalls(ctx context.Context, since time.Time) ([]metrics.GitHubAPICallStat, error)
+	SummarizeGitHubAPICalls(ctx context.Context, since, until time.Time) ([]metrics.GitHubAPICallStat, error)
 }
 
 // SysEventsAPI wires the GET /api/sys-events endpoint.
@@ -216,25 +216,63 @@ type apiCallStatRow struct {
 
 const defaultSummaryWindow = time.Hour
 
-// summary handles GET /api/sys-events/summary with optional ?window=<duration>
-// (e.g. "1h", "15m", "6h"). Returns:
+// summary handles GET /api/sys-events/summary. Accepts either:
+//
+//   - ?window=<duration> (e.g. "1h", "15m") — relative window ending now (default 1h).
+//   - ?from=<RFC3339>&to=<RFC3339> — explicit absolute range. Both must be set
+//     together; supplying only one returns 400.
+//
+// Returns:
 //
 //	{
-//	  "window": "1h",
+//	  "window": "1h"  // or "<from>..<to>" when from/to were supplied
 //	  "rate_limit": [{resource, limit, remaining, reset_at, observed_at}...],
 //	  "api_calls":  [{op, count, error_count}...]
 //	}
+//
+// rate_limit is always the latest snapshot (period-independent).
 func (a *SysEventsAPI) summary(c *gin.Context) {
-	window := defaultSummaryWindow
-	if ws := c.Query("window"); ws != "" {
-		if d, err := time.ParseDuration(ws); err == nil && d > 0 {
-			window = d
+	q := c.Request.URL.Query()
+	fromRaw := q.Get("from")
+	toRaw := q.Get("to")
+
+	var (
+		since, until time.Time
+		windowLabel  string
+	)
+
+	switch {
+	case fromRaw != "" && toRaw != "":
+		from, err := parseRFC3339("from", fromRaw)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from must be RFC3339")
+			return
 		}
+		to, err := parseRFC3339("to", toRaw)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "to must be RFC3339")
+			return
+		}
+		since, _ = time.Parse(time.RFC3339, from)
+		until, _ = time.Parse(time.RFC3339, to)
+		windowLabel = from + ".." + to
+	case fromRaw != "" || toRaw != "":
+		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from and to must be provided together")
+		return
+	default:
+		window := defaultSummaryWindow
+		if ws := q.Get("window"); ws != "" {
+			if d, err := time.ParseDuration(ws); err == nil && d > 0 {
+				window = d
+			}
+		}
+		since = time.Now().Add(-window)
+		windowLabel = window.String()
 	}
 
 	if a.Store == nil {
 		c.JSON(http.StatusOK, gin.H{
-			"window":     window.String(),
+			"window":     windowLabel,
 			"rate_limit": []rateLimitRow{},
 			"api_calls":  []apiCallStatRow{},
 		})
@@ -242,7 +280,6 @@ func (a *SysEventsAPI) summary(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	since := time.Now().Add(-window)
 
 	rateLimits, err := a.Store.ListGitHubRateLimits(ctx)
 	if err != nil {
@@ -250,7 +287,7 @@ func (a *SysEventsAPI) summary(c *gin.Context) {
 		return
 	}
 
-	apiCalls, err := a.Store.SummarizeGitHubAPICalls(ctx, since)
+	apiCalls, err := a.Store.SummarizeGitHubAPICalls(ctx, since, until)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
 		return
@@ -277,7 +314,7 @@ func (a *SysEventsAPI) summary(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"window":     window.String(),
+		"window":     windowLabel,
 		"rate_limit": rlOut,
 		"api_calls":  acOut,
 	})

@@ -20,6 +20,10 @@ type fakeSysEventsStore struct {
 	listErr    error
 	rateLimits []metrics.GitHubRateLimit
 	apiCalls   []metrics.GitHubAPICallStat
+
+	// Captured args from the most recent SummarizeGitHubAPICalls call.
+	gotSince time.Time
+	gotUntil time.Time
 }
 
 func (f *fakeSysEventsStore) ListSysEvents(_ context.Context, _ metrics.SysEventsFilter) ([]metrics.SysEvent, error) {
@@ -40,7 +44,9 @@ func (f *fakeSysEventsStore) ListGitHubRateLimits(_ context.Context) ([]metrics.
 	return f.rateLimits, nil
 }
 
-func (f *fakeSysEventsStore) SummarizeGitHubAPICalls(_ context.Context, _ time.Time) ([]metrics.GitHubAPICallStat, error) {
+func (f *fakeSysEventsStore) SummarizeGitHubAPICalls(_ context.Context, since, until time.Time) ([]metrics.GitHubAPICallStat, error) {
+	f.gotSince = since
+	f.gotUntil = until
 	return f.apiCalls, nil
 }
 
@@ -166,4 +172,58 @@ func TestSysEventsAPI_SummaryWithData(t *testing.T) {
 	assert.Equal(t, "projects.FetchItems", body.APICalls[0].Op)
 	assert.Equal(t, int64(134), body.APICalls[0].Count)
 	assert.Equal(t, int64(1), body.APICalls[1].ErrorCount)
+	// window= path → until should be zero (no upper bound).
+	assert.True(t, store.gotUntil.IsZero(), "window= path should not set until")
+	assert.False(t, store.gotSince.IsZero(), "window= path should set since")
+}
+
+func TestSysEventsAPI_SummaryFromTo(t *testing.T) {
+	store := &fakeSysEventsStore{
+		apiCalls: []metrics.GitHubAPICallStat{
+			{Op: "projects.FetchItems", Count: 7, ErrorCount: 0},
+		},
+	}
+	h := newSysEventsHandler(&SysEventsAPI{Store: store})
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/sys-events/summary?from=2026-05-01T00:00:00Z&to=2026-05-08T00:00:00Z", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body struct {
+		Window string `json:"window"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, "2026-05-01T00:00:00Z..2026-05-08T00:00:00Z", body.Window)
+	wantSince, _ := time.Parse(time.RFC3339, "2026-05-01T00:00:00Z")
+	wantUntil, _ := time.Parse(time.RFC3339, "2026-05-08T00:00:00Z")
+	assert.True(t, store.gotSince.Equal(wantSince), "since=%v want=%v", store.gotSince, wantSince)
+	assert.True(t, store.gotUntil.Equal(wantUntil), "until=%v want=%v", store.gotUntil, wantUntil)
+}
+
+func TestSysEventsAPI_SummaryFromOnly(t *testing.T) {
+	h := newSysEventsHandler(&SysEventsAPI{Store: &fakeSysEventsStore{}})
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/sys-events/summary?from=2026-05-01T00:00:00Z", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestSysEventsAPI_SummaryToOnly(t *testing.T) {
+	h := newSysEventsHandler(&SysEventsAPI{Store: &fakeSysEventsStore{}})
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/sys-events/summary?to=2026-05-01T00:00:00Z", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestSysEventsAPI_SummaryFromToInvalidFormat(t *testing.T) {
+	h := newSysEventsHandler(&SysEventsAPI{Store: &fakeSysEventsStore{}})
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/sys-events/summary?from=bad&to=2026-05-01T00:00:00Z", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
