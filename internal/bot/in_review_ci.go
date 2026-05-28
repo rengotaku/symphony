@@ -125,6 +125,7 @@ func (r *InReviewCIRunner) Dispatch(ctx context.Context, item Item) error {
 		IssueTitle:         item.Title,
 		ItemStatusOptionID: item.StatusOptionID,
 		ProjectItemID:      item.ProjectItemID,
+		AutoTriggered:      true,
 	}
 	return r.sink.Handle(ctx, ev)
 }
