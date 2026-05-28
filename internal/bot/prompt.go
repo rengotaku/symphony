@@ -26,7 +26,21 @@ import (
 type IssueContext struct {
 	Thread  ThreadKey
 	Trigger MentionEvent
+
+	// ExitPlanModeGuard when true causes BuildPrompt to prepend a guard
+	// instruction that prevents Claude from treating the incoming message
+	// as a plan approval/rejection (#435 案1). Set by the dispatcher on
+	// resume turns of implementation (streaming) workflows where Claude's
+	// plan-first workflow could otherwise stall with "Plan was not approved".
+	ExitPlanModeGuard bool
 }
+
+// exitPlanModeGuardText is prepended to the user prompt on resume turns of
+// implementation workflows (#435 案1). It signals that the incoming message
+// is the user's direct reply, not a plan approval/rejection input.
+// Belt-and-suspenders with the --append-system-prompt inhibitor injected by
+// runner.BuildAppendSystemPrompt (#435 案2).
+const exitPlanModeGuardText = "[注意: この入力は plan 承認待ちの入力ではなく、ユーザーからの直接の回答です。ExitPlanMode は呼び出さないでください。直接実装または回答に進んでください。]"
 
 // BuildPrompt renders the per-turn instruction piped to `claude -p` over
 // stdin. Behavioral rules (output reply text only; no direct GitHub posting)
@@ -41,6 +55,9 @@ type IssueContext struct {
 // PR-direct mentions (#37) carry Source = PR while Thread = parent Issue;
 // we route on Trigger.ResolvedSource so the model replies in the surface
 // the user is actually looking at.
+//
+// When ctx.ExitPlanModeGuard is true, the guard text is prepended so Claude
+// reads the inhibitor before the user's message (#435 案1).
 func BuildPrompt(ctx IssueContext) string {
 	target := ctx.Trigger.ResolvedSource()
 	label := "issue"
@@ -55,10 +72,14 @@ func BuildPrompt(ctx IssueContext) string {
 	}
 	body := strings.TrimSpace(ctx.Trigger.Body)
 
-	return fmt.Sprintf(
+	prompt := fmt.Sprintf(
 		"%s (%s)\n\n@%s:\n%s\n",
 		target.String(), label, author, body,
 	)
+	if ctx.ExitPlanModeGuard {
+		prompt = exitPlanModeGuardText + "\n\n" + prompt
+	}
+	return prompt
 }
 
 // BuildSalvageRetryPrompt is the #50 salvage retry prompt. It is sent

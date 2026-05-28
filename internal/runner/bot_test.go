@@ -212,3 +212,40 @@ func TestAppendDisallowedToolsArg_EnabledBlocksEditAndPRWrites(t *testing.T) {
 	assert.NotContains(t, value, "Bash(gh issue", "gh issue subcommands must stay allowed")
 	assert.NotContains(t, value, "Read", "read-only file access must stay allowed")
 }
+
+// TestBuildAppendSystemPrompt_AlwaysIncludesNoPlanModeGuard guards #435 案2:
+// the ExitPlanMode inhibitor must be present in the --append-system-prompt
+// value regardless of whether a base prompt is supplied. This prevents Claude
+// from entering the plan-first workflow on every bot and pool turn.
+func TestBuildAppendSystemPrompt_AlwaysIncludesNoPlanModeGuard(t *testing.T) {
+	for _, base := range []string{"", "Tasks comment: https://example.com/1#issuecomment-99"} {
+		t.Run(fmt.Sprintf("base=%q", base), func(t *testing.T) {
+			got := BuildAppendSystemPrompt(base)
+			assert.Contains(t, got, "ExitPlanMode",
+				"ExitPlanMode inhibitor must be present regardless of base prompt")
+		})
+	}
+}
+
+// TestBuildAppendSystemPrompt_CombinesWithBase guards that when a base prompt
+// (e.g. Tasks comment URL) is supplied it still appears in the final value,
+// separated from the inhibitor by a blank line.
+func TestBuildAppendSystemPrompt_CombinesWithBase(t *testing.T) {
+	base := "Tasks comment: https://github.com/o/r/issues/1#issuecomment-42"
+	got := BuildAppendSystemPrompt(base)
+	assert.Contains(t, got, base, "base prompt must be preserved in output")
+	assert.Contains(t, got, "ExitPlanMode", "inhibitor must still be present")
+	// Inhibitor must come first so it takes precedence over any later instructions.
+	inhibitorIdx := strings.Index(got, "ExitPlanMode")
+	baseIdx := strings.Index(got, base)
+	assert.Less(t, inhibitorIdx, baseIdx, "inhibitor must precede the base prompt")
+}
+
+// TestBuildAppendSystemPrompt_EmptyBaseReturnsInhibitorOnly verifies that
+// passing an empty base returns just the inhibitor constant, not an
+// inhibitor + trailing blank lines.
+func TestBuildAppendSystemPrompt_EmptyBaseReturnsInhibitorOnly(t *testing.T) {
+	got := BuildAppendSystemPrompt("")
+	assert.NotContains(t, got, "\n\n",
+		"no blank-line separator when base is empty")
+}

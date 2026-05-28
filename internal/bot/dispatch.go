@@ -676,6 +676,10 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	prompt := BuildPrompt(IssueContext{
 		Thread:  ev.Thread,
 		Trigger: ev,
+		// #435 案1: guard resume turns of implementation workflows against
+		// Claude treating the user's reply as a plan approval/rejection.
+		// Q&A turns (streaming=false) are excluded: they do not use plan mode.
+		ExitPlanModeGuard: isResume && streaming,
 	})
 
 	// #429: detect command-board threads using the same logic as
@@ -943,6 +947,10 @@ func (d *Dispatcher) dispatchViaPool(
 	prompt := WithModePreamble(BuildPrompt(IssueContext{
 		Thread:  ev.Thread,
 		Trigger: ev,
+		// #435 案1: pool turns are always implementation workflows (streaming).
+		// Guard every pool turn: the long-running process has session history
+		// and ExitPlanMode could have been entered in a prior turn.
+		ExitPlanModeGuard: streaming,
 	}))
 	// #355/#346: command-board issues must not produce direct PRs.
 	// 1) Prompt-level: append the no-direct-PR footer (covers both pool

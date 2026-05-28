@@ -142,6 +142,23 @@ type BotRunOptions struct {
 	DisableEditing bool
 }
 
+// noExitPlanModeSystemPrompt is injected as --append-system-prompt on every
+// bot and pool turn (#435 案2). Claude's plan-first workflow (ExitPlanMode
+// tool) treats the next user message as a plan approval/rejection; when the
+// user responds with free text, Claude outputs "Plan was not approved" and
+// stalls. This constant inhibits plan mode across all code paths.
+const noExitPlanModeSystemPrompt = "plan-first ワークフロー（ExitPlanMode ツール）は使用禁止。実装可能なときは plan を挟まず直接実装に進め。ユーザーの返信を plan 承認待ち入力として解釈しないこと。"
+
+// BuildAppendSystemPrompt returns the final --append-system-prompt value to
+// pass to claude. The ExitPlanMode inhibitor (#435 案2) is always prepended;
+// when base is non-empty it is appended after a blank line.
+func BuildAppendSystemPrompt(base string) string {
+	if base == "" {
+		return noExitPlanModeSystemPrompt
+	}
+	return noExitPlanModeSystemPrompt + "\n\n" + base
+}
+
 // commandBoardDisallowedTools is the --disallowed-tools list applied when
 // BotRunOptions.DisableEditing is true (#346). The list blocks file edits and
 // the Bash patterns that turn a worktree into a commit / PR, while leaving
@@ -356,9 +373,7 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 	} else {
 		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
 	}
-	if opts.AppendSystemPrompt != "" {
-		bwrapArgs = append(bwrapArgs, "--append-system-prompt", opts.AppendSystemPrompt)
-	}
+	bwrapArgs = append(bwrapArgs, "--append-system-prompt", BuildAppendSystemPrompt(opts.AppendSystemPrompt))
 	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
@@ -463,9 +478,7 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 	} else {
 		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
 	}
-	if opts.AppendSystemPrompt != "" {
-		bwrapArgs = append(bwrapArgs, "--append-system-prompt", opts.AppendSystemPrompt)
-	}
+	bwrapArgs = append(bwrapArgs, "--append-system-prompt", BuildAppendSystemPrompt(opts.AppendSystemPrompt))
 	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
