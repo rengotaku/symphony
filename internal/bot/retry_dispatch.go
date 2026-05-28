@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/runner"
 	"symphony/internal/runner/retry"
 	"symphony/internal/sysevent"
 	"symphony/internal/worktree"
@@ -234,7 +235,7 @@ func (d *Dispatcher) handleRetryForce(ctx context.Context, ev MentionEvent) erro
 	// next visible event will be the runner's startup comment on the next
 	// poller tick, which can be ≥1 minute away.
 	if d.poster != nil {
-		body := formatRetryForceSuccess(ev.AuthorLogin)
+		body := runner.FormatReplyTo(formatRetryForceSuccess(ev.AuthorLogin), ev.HTMLURL)
 		if err := d.poster.Post(ctx, ev.ResolvedSource(), body); err != nil {
 			slog.WarnContext(ctx, "bot retry-force: success notice post failed",
 				"thread", ev.Thread.String(), "error", err)

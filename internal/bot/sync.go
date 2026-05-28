@@ -93,6 +93,9 @@ func (r *SyncRunner) WithEventRecorder(ev *EventRecorder) *SyncRunner {
 // ("", "approve all", "approve 1,3", "reject all") which ParseMention has
 // already split off from the body (#195).
 func (r *SyncRunner) Handle(ctx context.Context, ev MentionEvent) error {
+	rCopy := *r
+	rCopy.poster = withReplyTo(r.poster, ev.HTMLURL)
+	r = &rCopy
 	if r.runFn == nil {
 		r.runFn = runner.RunBot
 	}

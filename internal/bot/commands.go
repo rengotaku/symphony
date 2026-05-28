@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"symphony/internal/runner"
 	"symphony/internal/runner/pool"
 	"symphony/internal/worktree"
 )
@@ -114,7 +115,7 @@ func (d *Dispatcher) handleCodereset(ctx context.Context, ev MentionEvent) error
 		return fmt.Errorf("codereset clean %s: %w", ev.Thread.String(), err)
 	}
 
-	body := formatCoderesetSuccess(ev.AuthorLogin, worktreePath, base)
+	body := runner.FormatReplyTo(formatCoderesetSuccess(ev.AuthorLogin, worktreePath, base), ev.HTMLURL)
 	if err := d.poster.Post(ctx, ev.ResolvedSource(), body); err != nil {
 		slog.WarnContext(ctx, "bot codereset: success notice post failed",
 			"thread", ev.Thread.String(), "error", err)
@@ -182,7 +183,7 @@ func (d *Dispatcher) postCoderesetFailure(ctx context.Context, ev MentionEvent, 
 	if d.poster == nil {
 		return
 	}
-	body := formatCoderesetFailure(ev.AuthorLogin, worktreePath, stage, cause, output)
+	body := runner.FormatReplyTo(formatCoderesetFailure(ev.AuthorLogin, worktreePath, stage, cause, output), ev.HTMLURL)
 	if err := d.poster.Post(ctx, ev.ResolvedSource(), body); err != nil {
 		slog.WarnContext(ctx, "bot codereset: failure notice post failed",
 			"thread", ev.Thread.String(), "error", err)
@@ -206,7 +207,7 @@ func (d *Dispatcher) handleClear(ctx context.Context, ev MentionEvent) error {
 		if err := d.sessionClearer.ClearSession(ctx, ev.Thread); err != nil {
 			slog.WarnContext(ctx, "bot clear: session clear failed",
 				"thread", ev.Thread.String(), "error", err)
-			body := formatClearFailure(ev.AuthorLogin, err)
+			body := runner.FormatReplyTo(formatClearFailure(ev.AuthorLogin, err), ev.HTMLURL)
 			if postErr := d.poster.Post(ctx, ev.ResolvedSource(), body); postErr != nil {
 				slog.WarnContext(ctx, "bot clear: failure notice post failed",
 					"thread", ev.Thread.String(), "error", postErr)
@@ -232,7 +233,7 @@ func (d *Dispatcher) handleClear(ctx context.Context, ev MentionEvent) error {
 		}
 	}
 
-	body := formatClearSuccess(ev.AuthorLogin)
+	body := runner.FormatReplyTo(formatClearSuccess(ev.AuthorLogin), ev.HTMLURL)
 	if err := d.poster.Post(ctx, ev.ResolvedSource(), body); err != nil {
 		slog.WarnContext(ctx, "bot clear: success notice post failed",
 			"thread", ev.Thread.String(), "error", err)
