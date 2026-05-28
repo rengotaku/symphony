@@ -38,9 +38,6 @@ func TestFormatReplyTo_startsWithBlockquote(t *testing.T) {
 func TestFormatReplyTo_blankLineBetweenHeaderAndBody(t *testing.T) {
 	got := FormatReplyTo("my body", "https://example.com")
 	lines := strings.Split(got, "\n")
-	// lines[0] = "> 返信先: ..."
-	// lines[1] = ""  (blank)
-	// lines[2] = "my body"
 	if len(lines) < 3 {
 		t.Fatalf("expected at least 3 lines, got %d: %q", len(lines), got)
 	}

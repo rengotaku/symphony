@@ -829,7 +829,7 @@ func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.I
 
 // postWarningComment posts a non-fatal warning on the issue when the PR is missing
 // a Closes #N reference.
-func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message string, replyToURL string) {
+func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := FormatReplyTo(formatWarningComment(prURL, message), replyToURL)
 	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
