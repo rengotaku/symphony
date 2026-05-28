@@ -45,6 +45,7 @@ type DetectionEventRow struct {
 	LagMs           int64  `json:"lag_ms"`
 	Op              string `json:"op"`
 	Attrs           string `json:"attrs"`
+	SkipReason      string `json:"skip_reason"`
 }
 
 // list handles GET /api/detection-events with optional query params:
@@ -121,6 +122,7 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 			LagMs:           r.LagMs,
 			Op:              r.Op,
 			Attrs:           r.Attrs,
+			SkipReason:      r.SkipReason,
 		})
 	}
 

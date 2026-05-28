@@ -289,3 +289,98 @@ func TestUpdateDetectionEvent_NoMatchIsNoOp(t *testing.T) {
 	require.NoError(t, s.UpdateDetectionEventStarted(ctx, "issue_comment", "nonexistent"))
 	require.NoError(t, s.UpdateDetectionEventCompleted(ctx, "issue_comment", "nonexistent"))
 }
+
+func TestInsertDetectionEvent_WithSkipReason(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	ev := DetectionEventInsert{
+		Kind:            "reaction",
+		ThreadKey:       "owner/repo#1",
+		ExternalID:      "r1",
+		GithubCreatedAt: time.Now().Add(-2 * time.Second),
+		Op:              "test.op",
+		Attrs:           "{}",
+		SkipReason:      "not_rocket_reaction",
+	}
+	require.NoError(t, s.InsertDetectionEvent(ctx, ev))
+
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "not_rocket_reaction", rows[0].SkipReason)
+}
+
+func TestInsertDetectionEvent_SkipReasonEmptyIsNull(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	ev := DetectionEventInsert{
+		Kind:            "issue_comment",
+		ThreadKey:       "owner/repo#1",
+		ExternalID:      "c1",
+		GithubCreatedAt: time.Now().Add(-2 * time.Second),
+		Op:              "test.op",
+		Attrs:           "{}",
+		SkipReason:      "",
+	}
+	require.NoError(t, s.InsertDetectionEvent(ctx, ev))
+
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Empty(t, rows[0].SkipReason)
+}
+
+func TestUpdateDetectionEventSkipReason(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+		Kind:            "issue_comment",
+		ThreadKey:       "owner/repo#1",
+		ExternalID:      "c1",
+		GithubCreatedAt: time.Now().Add(-time.Second),
+		Op:              "test.op",
+		Attrs:           "{}",
+	}))
+
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, rows[0].SkipReason, "skip_reason should be empty before update")
+
+	require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", "c1", "no_mention"))
+
+	rows, err = s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, "no_mention", rows[0].SkipReason)
+}
+
+func TestUpdateDetectionEventSkipReason_FirstWriteWins(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+		Kind:            "issue_comment",
+		ThreadKey:       "owner/repo#1",
+		ExternalID:      "c1",
+		GithubCreatedAt: time.Now().Add(-time.Second),
+		Op:              "test.op",
+		Attrs:           "{}",
+	}))
+
+	require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", "c1", "no_mention"))
+	require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", "c1", "other_reason"))
+
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Equal(t, "no_mention", rows[0].SkipReason, "first write must win")
+}
+
+func TestUpdateDetectionEventSkipReason_NoMatchIsNoOp(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+
+	// Must not error when no row matches.
+	require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", "nonexistent", "no_mention"))
+}

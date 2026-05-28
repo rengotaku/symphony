@@ -12,6 +12,7 @@ export const detectionEventRowSchema = z.object({
   lag_ms: z.number().int().nonnegative(),
   op: z.string(),
   attrs: z.string(),
+  skip_reason: z.string(),
 });
 
 export type DetectionEventRow = z.infer<typeof detectionEventRowSchema>;

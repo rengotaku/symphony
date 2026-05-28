@@ -396,6 +396,10 @@ func (f *fakeDetectionStore) UpdateDetectionEventCompleted(_ context.Context, _,
 	return nil
 }
 
+func (f *fakeDetectionStore) UpdateDetectionEventSkipReason(_ context.Context, _, _, _ string) error {
+	return nil
+}
+
 // TestPoller_RunWorkItem_RecordCompleted_DeferredOnPanic verifies that
 // RecordCompleted is called via defer even when sink.Handle panics, ensuring
 // completed_at is always recorded in the detection log (#432).

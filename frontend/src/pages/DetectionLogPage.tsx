@@ -71,6 +71,28 @@ function attrsContent(kind: string, attrs: string): string {
   return "—";
 }
 
+const skipReasonLabel: Record<string, string> = {
+  no_mention: "メンション未検出",
+  author_not_allowed: "送信者対象外",
+  scope_missing: "スコープ未設定",
+  external_pr_parent_unknown: "PR 親 Issue 不明",
+  scope_missing_pr: "PR 親 Issue がスコープ外",
+  shutdown: "シャットダウン",
+  not_rocket_reaction: "🚀 以外の reaction",
+  reactor_not_allowed: "reaction 送信者対象外",
+  duplicate_rocket: "🚀 重複",
+};
+
+function SkipReasonBadge({ reason }: { reason: string }) {
+  if (!reason) return <span className="text-muted-foreground">—</span>;
+  const label = skipReasonLabel[reason] ?? reason;
+  return (
+    <span className="rounded px-1.5 py-0.5 text-xs font-medium bg-slate-100 text-slate-600">
+      処理対象外（{label}）
+    </span>
+  );
+}
+
 export function DetectionLogPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [offset, setOffset] = useState(0);
@@ -239,6 +261,7 @@ export function DetectionLogPage() {
                   <TableHead className="w-44">処理開始 (2)</TableHead>
                   <TableHead className="w-44">処理完了 (3)</TableHead>
                   <TableHead className="w-24">種別</TableHead>
+                  <TableHead className="w-52">状態</TableHead>
                   <TableHead>Issue</TableHead>
                   <TableHead className="w-48">GitHub 時刻</TableHead>
                   <TableHead className="w-24 text-right">ラグ</TableHead>
@@ -284,6 +307,9 @@ export function DetectionLogPage() {
                           </span>
                         )}
                       </div>
+                    </TableCell>
+                    <TableCell>
+                      <SkipReasonBadge reason={row.skip_reason} />
                     </TableCell>
                     <TableCell className="font-mono text-xs">
                       <button

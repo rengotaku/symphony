@@ -3,11 +3,14 @@ package bot
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
+	"symphony/internal/detectionevent"
+	"symphony/internal/metrics"
 )
 
 // --- marker helpers ---
@@ -160,4 +163,45 @@ func TestReadyRocketRunner_Dispatch_Idempotent(t *testing.T) {
 
 	assert.Equal(t, 0, env.patchCalls, "no PATCH when marker already present")
 	assert.Empty(t, poster.posts, "no comment when marker already present")
+}
+
+// TestReadyRocketRunner_RecordReactions_SkipReasons verifies that recordReactions
+// sets the correct skip_reason for each reaction category (#449):
+//   - non-🚀 reaction → "not_rocket_reaction"
+//   - 🚀 from non-allowed user → "reactor_not_allowed"
+//   - first 🚀 from allowed user → empty (this is the dispatch trigger)
+//   - second 🚀 from allowed user → "duplicate_rocket"
+func TestReadyRocketRunner_RecordReactions_SkipReasons(t *testing.T) {
+	now := time.Now()
+	env := newRocketTestEnv(t, []ghReaction{
+		{ID: 1, Content: "heart", User: &commentUser{Login: "alice"}, CreatedAt: now},
+		{ID: 2, Content: "rocket", User: &commentUser{Login: "stranger"}, CreatedAt: now},
+		{ID: 3, Content: "rocket", User: &commentUser{Login: "alice"}, CreatedAt: now},
+		{ID: 4, Content: "rocket", User: &commentUser{Login: "alice"}, CreatedAt: now},
+	}, "# Title\n\nSome spec.")
+	poster := &fakePoster{}
+	r := newTestReadyRocketRunner(t, env, poster)
+
+	ms, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ms.Close() })
+	rec := detectionevent.NewRecorder(ms)
+	r.WithDetectionRecorder(rec)
+
+	ctx := context.Background()
+	require.NoError(t, r.Dispatch(ctx, readyRocketTestItem()))
+
+	rows, listErr := ms.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 20})
+	require.NoError(t, listErr)
+	require.Len(t, rows, 4)
+
+	byID := make(map[string]metrics.DetectionEvent)
+	for _, row := range rows {
+		byID[row.ExternalID] = row
+	}
+
+	assert.Equal(t, "not_rocket_reaction", byID["1"].SkipReason, "non-rocket reaction")
+	assert.Equal(t, "reactor_not_allowed", byID["2"].SkipReason, "rocket from non-allowed user")
+	assert.Empty(t, byID["3"].SkipReason, "first allowed rocket: no skip reason (dispatch trigger)")
+	assert.Equal(t, "duplicate_rocket", byID["4"].SkipReason, "second allowed rocket")
 }
