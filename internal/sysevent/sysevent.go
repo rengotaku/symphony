@@ -339,6 +339,28 @@ func marshalAttrs(attrs map[string]any) string {
 	return string(b)
 }
 
+// RecordPoint writes a single standalone event with no matching start/end
+// pair. Use for one-shot conditions detected externally (e.g.
+// pool.spawn.died_early) where the lifecycle Start/end pattern would be
+// misleading.
+func (r *Recorder) RecordPoint(ctx context.Context, op, scope, targetRepo string, targetNumber *int64, durationMs int64, level, errStr, attrs string) {
+	if r == nil {
+		return
+	}
+	r.write(ctx, metrics.SysEventInsert{
+		Op:           op,
+		Phase:        PhaseError,
+		OpID:         uuid.New().String(),
+		Scope:        scope,
+		TargetRepo:   targetRepo,
+		TargetNumber: targetNumber,
+		DurationMs:   durationMs,
+		Level:        level,
+		Error:        errStr,
+		Attrs:        attrs,
+	})
+}
+
 // RecordStartup records a one-shot daemon.startup event to sys_events.
 // Called once at daemon boot so System Log shows when the daemon (re)started.
 // attrs includes pid and version for operator identification (#423).
