@@ -424,6 +424,14 @@ export const handlers = [
     })
   ),
 
+  http.get(`${API_BASE}/api/sys-events/summary`, () =>
+    HttpResponse.json({
+      window: "1h",
+      rate_limit: [],
+      api_calls: [],
+    })
+  ),
+
   http.get(`${API_BASE}/api/issues`, ({ request }) => {
     const url = new URL(request.url);
     const page = Number(url.searchParams.get("page") ?? 1);

@@ -12,6 +12,7 @@ export { useRunLogStream } from "./useRunLogStream";
 export { useHistoryRuns, useHistoryLog, useHistoryEvents } from "./useHistoryRuns";
 export { useItemRunsHistory } from "./useItemRunsHistory";
 export { useGitHubApiCallsAggregate } from "./useGitHubAPICalls";
+export { useSysEventsSummary } from "./useSysEventsSummary";
 export type {
   StreamStatus,
   RunLogStreamState,
