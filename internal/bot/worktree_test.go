@@ -224,7 +224,8 @@ func TestWorktreeManager_CommandsCreatesNewWorktree(t *testing.T) {
 			path := filepath.Join(workspaceDir, "myrepo", "myrepo--"+sanitize(branch))
 			require.NoError(t, os.MkdirAll(path, 0o700))
 			return path, branch, nil
-		})
+		}).
+		WithCommandsResetter(func(_ context.Context, _, _ string) error { return nil })
 
 	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 327}
 	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "install-token-xyz")
@@ -819,6 +820,221 @@ func TestWorktreeManager_OrphanCommentSkippedWhenNoPoster(t *testing.T) {
 
 	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
 	require.NoError(t, err)
+}
+
+// TestWorktreeManager_Commands_AutoResets_CacheHit verifies that GetOrCreate
+// calls the CommandsResetter when the worktree path is served from the DB
+// cache — the common code path for a reused Commands-board worktree.
+func TestWorktreeManager_Commands_AutoResets_CacheHit(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 327}
+
+	existing := filepath.Join(workspaceDir, "myrepo", "myrepo--feat-issue-327-e205d492")
+	require.NoError(t, os.MkdirAll(existing, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: existing,
+		Status:       config.StatusCommands,
+	}
+
+	type resetCall struct{ path, token string }
+	var resetCalls []resetCall
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithCommandsResetter(func(_ context.Context, path, token string) error {
+			resetCalls = append(resetCalls, resetCall{path, token})
+			return nil
+		})
+
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "install-token-xyz")
+	require.NoError(t, err)
+	assert.Equal(t, existing, got)
+	require.Len(t, resetCalls, 1, "resetter must be called once for Commands cache hit")
+	assert.Equal(t, existing, resetCalls[0].path)
+	assert.Equal(t, "install-token-xyz", resetCalls[0].token)
+}
+
+// TestWorktreeManager_Commands_AutoResets_OnEachCall verifies that the
+// CommandsResetter fires on every GetOrCreate call, not only on the first.
+// Each command-board mention must start from a clean origin/main state.
+func TestWorktreeManager_Commands_AutoResets_OnEachCall(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 327}
+
+	existing := filepath.Join(workspaceDir, "myrepo", "myrepo--feat-issue-327-e205d492")
+	require.NoError(t, os.MkdirAll(existing, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: existing,
+		Status:       config.StatusCommands,
+	}
+
+	resetCount := 0
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithCommandsResetter(func(_ context.Context, _, _ string) error {
+			resetCount++
+			return nil
+		})
+
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "tok")
+	require.NoError(t, err)
+	_, err = mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "tok")
+	require.NoError(t, err)
+	assert.Equal(t, 2, resetCount, "resetter must fire on every call, not only the first")
+}
+
+// TestWorktreeManager_Commands_AutoResets_ExistingWorktree verifies that the
+// resetter fires when the path comes from the glob-on-disk path (no DB cache,
+// but an existing worktree directory is found on disk).
+func TestWorktreeManager_Commands_AutoResets_ExistingWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	existing := filepath.Join(repoDir, "myrepo--feat-issue-327-e205d492")
+	require.NoError(t, os.MkdirAll(existing, 0o700))
+
+	type resetCall struct{ path, token string }
+	var resetCalls []resetCall
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithCommandsResetter(func(_ context.Context, path, token string) error {
+			resetCalls = append(resetCalls, resetCall{path, token})
+			return nil
+		})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 327}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "install-token-abc")
+	require.NoError(t, err)
+	assert.Equal(t, existing, got)
+	require.Len(t, resetCalls, 1)
+	assert.Equal(t, existing, resetCalls[0].path)
+	assert.Equal(t, "install-token-abc", resetCalls[0].token)
+}
+
+// TestWorktreeManager_Commands_AutoResets_NewWorktree verifies that the
+// resetter fires even when the worktree was just freshly created by the adder.
+func TestWorktreeManager_Commands_AutoResets_NewWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	type resetCall struct{ path, token string }
+	var resetCalls []resetCall
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, opts worktree.AddOptions) (string, string, error) {
+			branch := "feat/issue-327-e205d492"
+			path := filepath.Join(workspaceDir, "myrepo", "myrepo--"+sanitize(branch))
+			require.NoError(t, os.MkdirAll(path, 0o700))
+			return path, branch, nil
+		}).
+		WithCommandsResetter(func(_ context.Context, path, token string) error {
+			resetCalls = append(resetCalls, resetCall{path, token})
+			return nil
+		})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 327}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "tok-new")
+	require.NoError(t, err)
+	assert.Contains(t, got, "myrepo--feat-issue-327-")
+	require.Len(t, resetCalls, 1, "resetter must fire even for a freshly created Commands worktree")
+	assert.Equal(t, got, resetCalls[0].path)
+	assert.Equal(t, "tok-new", resetCalls[0].token)
+}
+
+// TestWorktreeManager_Commands_AutoResetFailure_ReturnsError verifies that
+// a CommandsResetter failure is surfaced as an error from GetOrCreate so the
+// dispatcher can post a fallback comment to the user.
+func TestWorktreeManager_Commands_AutoResetFailure_ReturnsError(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 327}
+
+	existing := filepath.Join(workspaceDir, "myrepo", "myrepo--feat-issue-327-e205d492")
+	require.NoError(t, os.MkdirAll(existing, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: existing,
+		Status:       config.StatusCommands,
+	}
+
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithCommandsResetter(func(_ context.Context, _, _ string) error {
+			return fmt.Errorf("git fetch origin main: remote unreachable")
+		})
+
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusCommands, 0, "tok")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "commands auto-reset")
+}
+
+// TestWorktreeManager_Backlog_NoAutoReset verifies that the CommandsResetter
+// is NOT called when status is StatusBacklog — auto-reset is scoped to
+// StatusCommands only.
+func TestWorktreeManager_Backlog_NoAutoReset(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 1}
+
+	existing := filepath.Join(workspaceDir, "myrepo", "myrepo--feat-issue-1-deadbeef")
+	require.NoError(t, os.MkdirAll(existing, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: existing,
+		Status:       config.StatusBacklog,
+	}
+
+	resetCalled := false
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithCommandsResetter(func(_ context.Context, _, _ string) error {
+			resetCalled = true
+			return nil
+		})
+
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "tok")
+	require.NoError(t, err)
+	assert.False(t, resetCalled, "CommandsResetter must NOT be called for StatusBacklog")
+}
+
+// TestWorktreeManager_InReview_NoAutoReset verifies that the CommandsResetter
+// is NOT called when status is StatusInReview.
+func TestWorktreeManager_InReview_NoAutoReset(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 2}
+
+	existing := filepath.Join(workspaceDir, "myrepo", "myrepo--feat-issue-2-cafebabe")
+	require.NoError(t, os.MkdirAll(existing, 0o700))
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: existing,
+		Status:       config.StatusInReview,
+	}
+
+	resetCalled := false
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithCommandsResetter(func(_ context.Context, _, _ string) error {
+			resetCalled = true
+			return nil
+		})
+
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusInReview, 10, "tok")
+	require.NoError(t, err)
+	assert.False(t, resetCalled, "CommandsResetter must NOT be called for StatusInReview")
 }
 
 // sanitize is the test-side approximation of the worktree → suffix
