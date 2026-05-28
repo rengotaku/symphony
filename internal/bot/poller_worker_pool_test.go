@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"symphony/internal/detectionevent"
+	"symphony/internal/metrics"
 	"symphony/internal/projects"
 )
 
@@ -372,4 +374,60 @@ func TestPoller_WorkerPool_ConfigurableMaxConcurrentRuns(t *testing.T) {
 	p.initWorkerPool()
 
 	assert.Equal(t, 5, p.workerCount, "worker count should match BotMaxConcurrentRuns")
+}
+
+// fakeDetectionStore is a test-local stub for the detectionevent store interface.
+// It counts calls to UpdateDetectionEventCompleted so tests can verify that
+// RecordCompleted fires even when sink.Handle panics (#432).
+type fakeDetectionStore struct {
+	completedCalls atomic.Int32
+}
+
+func (f *fakeDetectionStore) InsertDetectionEvent(_ context.Context, _ metrics.DetectionEventInsert) error {
+	return nil
+}
+
+func (f *fakeDetectionStore) UpdateDetectionEventStarted(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func (f *fakeDetectionStore) UpdateDetectionEventCompleted(_ context.Context, _, _ string) error {
+	f.completedCalls.Add(1)
+	return nil
+}
+
+// TestPoller_RunWorkItem_RecordCompleted_DeferredOnPanic verifies that
+// RecordCompleted is called via defer even when sink.Handle panics, ensuring
+// completed_at is always recorded in the detection log (#432).
+func TestPoller_RunWorkItem_RecordCompleted_DeferredOnPanic(t *testing.T) {
+	store := &fakeDetectionStore{}
+	rec := detectionevent.NewRecorder(store)
+
+	p := NewPoller(&fakeProjectClient{}, botTestConfig())
+	p.WithDetectionRecorder(rec)
+	p.sink = &funcSink{func(_ context.Context, _ MentionEvent) error {
+		panic("simulated sink panic (#432)")
+	}}
+
+	var tickWg sync.WaitGroup
+	tickWg.Add(1)
+	p.inFlightWg.Add(1)
+
+	work := workItem{
+		ctx:    context.Background(),
+		ev:     MentionEvent{CommentID: 42, Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}},
+		tickWg: &tickWg,
+	}
+
+	// runWorkItem panics — recover so the test goroutine doesn't crash.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		p.runWorkItem(work)
+	}()
+	<-done
+
+	assert.Equal(t, int32(1), store.completedCalls.Load(),
+		"RecordCompleted must be called via defer even when sink.Handle panics")
 }
