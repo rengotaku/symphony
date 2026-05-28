@@ -42,12 +42,25 @@ function lagClass(ms: number): string {
 }
 
 function KindBadge({ kind }: { kind: string }) {
-  const label = kind === "reaction" ? "reaction" : "comment";
-  const cls =
-    kind === "reaction"
-      ? "rounded px-1.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800"
-      : "rounded px-1.5 py-0.5 text-xs font-medium bg-blue-100 text-blue-800";
-  return <span className={cls}>{label}</span>;
+  if (kind === "reaction") {
+    return (
+      <span className="rounded px-1.5 py-0.5 text-xs font-medium bg-amber-100 text-amber-800">
+        reaction
+      </span>
+    );
+  }
+  if (kind === "synthetic") {
+    return (
+      <span className="rounded px-1.5 py-0.5 text-xs font-medium bg-purple-100 text-purple-800">
+        synthetic
+      </span>
+    );
+  }
+  return (
+    <span className="rounded px-1.5 py-0.5 text-xs font-medium bg-blue-100 text-blue-800">
+      comment
+    </span>
+  );
 }
 
 function attrsUser(attrs: string): string {
@@ -96,6 +109,8 @@ function SkipReasonBadge({ reason }: { reason: string }) {
 export function DetectionLogPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [offset, setOffset] = useState(0);
+  // デフォルト ON: synthetic を非表示にして既存 UX を維持する (#450)
+  const [excludeSynthetic, setExcludeSynthetic] = useState(true);
 
   const kindFilter = searchParams.get("kind") ?? "";
   const threadKeyFilter = searchParams.get("thread_key") ?? "";
@@ -109,7 +124,14 @@ export function DetectionLogPage() {
   const query = useQuery<DetectionEventsListResponse>({
     queryKey: [
       "detection-events",
-      { limit: PAGE_LIMIT, offset, kindFilter, threadKeyFilter, minLagMs },
+      {
+        limit: PAGE_LIMIT,
+        offset,
+        kindFilter,
+        threadKeyFilter,
+        minLagMs,
+        excludeSynthetic,
+      },
     ],
     queryFn: () =>
       listDetectionEvents({
@@ -118,6 +140,7 @@ export function DetectionLogPage() {
         kind: kindFilter || undefined,
         thread_key: threadKeyFilter || undefined,
         min_lag_ms: minLagMs,
+        exclude_synthetic: excludeSynthetic || undefined,
       }),
     placeholderData: (previous) => previous,
     refetchInterval: offset === 0 ? 15_000 : false,
@@ -136,10 +159,12 @@ export function DetectionLogPage() {
   function clearFilters() {
     setSearchParams({});
     setMinLagInput("");
+    setExcludeSynthetic(true);
     setOffset(0);
   }
 
-  const hasFilters = !!kindFilter || !!threadKeyFilter || minLagMs !== undefined;
+  const hasFilters =
+    !!kindFilter || !!threadKeyFilter || minLagMs !== undefined || !excludeSynthetic;
 
   return (
     <div className="space-y-6">
@@ -162,8 +187,34 @@ export function DetectionLogPage() {
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex items-center gap-1">
+          <span className="text-xs text-muted-foreground">表示:</span>
+          <Button
+            size="sm"
+            variant={excludeSynthetic ? "default" : "outline"}
+            className="h-7 px-2 text-xs"
+            onClick={() => {
+              setExcludeSynthetic(true);
+              setOffset(0);
+            }}
+          >
+            ユーザー操作のみ
+          </Button>
+          <Button
+            size="sm"
+            variant={!excludeSynthetic ? "default" : "outline"}
+            className="h-7 px-2 text-xs"
+            onClick={() => {
+              setExcludeSynthetic(false);
+              setOffset(0);
+            }}
+          >
+            すべて（synthetic 含む）
+          </Button>
+        </div>
+
+        <div className="flex items-center gap-1">
           <span className="text-xs text-muted-foreground">種別:</span>
-          {(["", "reaction", "issue_comment"] as const).map((k) => (
+          {(["", "reaction", "issue_comment", "synthetic"] as const).map((k) => (
             <Button
               key={k}
               size="sm"
@@ -171,7 +222,13 @@ export function DetectionLogPage() {
               className="h-7 px-2 text-xs"
               onClick={() => setKind(k)}
             >
-              {k === "" ? "すべて" : k === "reaction" ? "reaction" : "comment"}
+              {k === ""
+                ? "すべて"
+                : k === "reaction"
+                  ? "reaction"
+                  : k === "synthetic"
+                    ? "synthetic"
+                    : "comment"}
             </Button>
           ))}
         </div>

@@ -383,6 +383,16 @@ type MentionEvent struct {
 	// cooldown guard so a mention posted while the bot was processing a prior
 	// turn is never silently dropped (#412 案D).
 	AutoTriggered bool
+
+	// DetectionKind overrides the kind stored in detection_events for this event.
+	// When empty, runWorkItem defaults to "issue_comment". Set to "synthetic" by
+	// InReviewCIRunner for auto-generated mentions (#450).
+	DetectionKind string
+
+	// DetectionExternalID is the external_id pre-recorded in detection_events
+	// by the event producer. When empty, runWorkItem derives it from CommentID.
+	// Set by InReviewCIRunner alongside DetectionKind (#450).
+	DetectionExternalID string
 }
 
 // SourceKind enumerates the GitHub surface a mention came from. Issue and

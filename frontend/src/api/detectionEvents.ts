@@ -10,6 +10,7 @@ export interface DetectionEventsParams {
   since?: string;
   until?: string;
   min_lag_ms?: number;
+  exclude_synthetic?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -24,6 +25,7 @@ export async function listDetectionEvents(
   if (params.until) searchParams.set("until", params.until);
   if (params.min_lag_ms != null)
     searchParams.set("min_lag_ms", String(params.min_lag_ms));
+  if (params.exclude_synthetic) searchParams.set("exclude_synthetic", "true");
   if (params.limit != null) searchParams.set("limit", String(params.limit));
   if (params.offset != null) searchParams.set("offset", String(params.offset));
 
