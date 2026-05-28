@@ -155,3 +155,49 @@ func TestBuildSalvageRetryPrompt_OutputsReplyTextForOptions(t *testing.T) {
 	assert.Contains(t, prompt, "直前のターン",
 		"salvage prompt must reference the prior turn context")
 }
+
+// TestBuildPrompt_ExitPlanModeGuard_AddedWhenTrue guards #435 案1: when
+// ExitPlanModeGuard is set on the IssueContext, BuildPrompt must prepend
+// the plan-mode inhibitor text so Claude does not treat the next user
+// message as a plan approval/rejection on resume turns.
+func TestBuildPrompt_ExitPlanModeGuard_AddedWhenTrue(t *testing.T) {
+	prompt := BuildPrompt(IssueContext{
+		Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		Trigger: MentionEvent{
+			Thread:      ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+			AuthorLogin: "alice",
+			Body:        "実装を進めてください",
+		},
+		ExitPlanModeGuard: true,
+	})
+	assert.Contains(t, prompt, "ExitPlanMode",
+		"guard text must reference ExitPlanMode when ExitPlanModeGuard is true")
+	assert.Contains(t, prompt, "owner/repo#42",
+		"thread must still appear in the guarded prompt")
+	assert.Contains(t, prompt, "実装を進めてください",
+		"mention body must still appear in the guarded prompt")
+	// Guard must come before the mention body so Claude reads the instruction
+	// before interpreting the user message.
+	guardIdx := strings.Index(prompt, "ExitPlanMode")
+	bodyIdx := strings.Index(prompt, "実装を進めてください")
+	assert.Less(t, guardIdx, bodyIdx, "guard text must precede the mention body")
+}
+
+// TestBuildPrompt_ExitPlanModeGuard_AbsentWhenFalse guards #435 案1: when
+// ExitPlanModeGuard is false (default) the prompt is identical to the
+// pre-#435 format so existing callers that do not set the field are
+// unaffected.
+func TestBuildPrompt_ExitPlanModeGuard_AbsentWhenFalse(t *testing.T) {
+	ctx := IssueContext{
+		Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+		Trigger: MentionEvent{
+			Thread:      ThreadKey{NameWithOwner: "owner/repo", Number: 42},
+			AuthorLogin: "alice",
+			Body:        "調査してください",
+		},
+		// ExitPlanModeGuard intentionally omitted (false by default)
+	}
+	prompt := BuildPrompt(ctx)
+	assert.NotContains(t, prompt, "ExitPlanMode",
+		"guard text must not appear when ExitPlanModeGuard is false")
+}

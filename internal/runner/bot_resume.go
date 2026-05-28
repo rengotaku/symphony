@@ -112,9 +112,7 @@ func runBotResumeStreaming(ctx context.Context, opts BotRunOptions, logFile *os.
 			"[bot-resume] session jsonl missing or empty, falling back to fresh --session-id %s\n",
 			opts.SessionID)
 	}
-	if opts.AppendSystemPrompt != "" {
-		bwrapArgs = append(bwrapArgs, "--append-system-prompt", opts.AppendSystemPrompt)
-	}
+	bwrapArgs = append(bwrapArgs, "--append-system-prompt", BuildAppendSystemPrompt(opts.AppendSystemPrompt))
 	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)

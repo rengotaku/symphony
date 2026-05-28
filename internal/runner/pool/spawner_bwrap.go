@@ -286,6 +286,7 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 		"--dangerously-skip-permissions",
 		"--model", resolvedModel,
 		"--session-id", sessionID,
+		"--append-system-prompt", runner.BuildAppendSystemPrompt(""),
 	)
 
 	cmd := exec.Command("bwrap", bwrapArgs...)
