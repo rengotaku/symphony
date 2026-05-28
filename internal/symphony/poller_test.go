@@ -69,10 +69,11 @@ func (r *mockRunner) Run(_ context.Context, item projects.Item, opts runner.RunO
 
 func testConfig() *config.Config {
 	return &config.Config{
-		GHClassicToken: "test",
-		PollInterval:   100 * time.Millisecond,
-		ProjectID:      "proj-id",
-		StatusFieldID:  "field-id",
+		GHClassicToken:    "test",
+		PollInterval:      100 * time.Millisecond,
+		ProjectID:         "proj-id",
+		StatusFieldID:     "field-id",
+		MaxConcurrentRuns: 1,
 	}
 }
 
@@ -600,4 +601,182 @@ func TestPoller_NoRateLimitState_NormalDispatch(t *testing.T) {
 
 	require.Len(t, r.calls, 1)
 	assert.Equal(t, "item1", r.calls[0].itemID)
+}
+
+// TestPoller_MaxConcurrentRuns_Default verifies that maxConcurrent() falls
+// back to 3 when MaxConcurrentRuns is zero (Config constructed without setting it).
+func TestPoller_MaxConcurrentRuns_Default(t *testing.T) {
+	cfg := &config.Config{
+		GHClassicToken: "test",
+		ProjectID:      "proj-id",
+		StatusFieldID:  "field-id",
+		// MaxConcurrentRuns intentionally left at zero value.
+	}
+	poller := NewPoller(&mockClient{}, &mockRunner{}, NewState(), cfg)
+	assert.Equal(t, 3, poller.maxConcurrent())
+}
+
+// TestPoller_ParallelPickup verifies that with MaxConcurrentRuns=3 and 4 Ready
+// items, exactly 3 are dispatched concurrently and the 4th is skipped until
+// a slot opens.
+func TestPoller_ParallelPickup(t *testing.T) {
+	dispatched := make(chan string, 10)
+	blockCh := make(chan struct{})
+
+	client := &mockClient{
+		items: []projects.Item{
+			{ID: "item1", URL: "https://github.com/owner/repo/issues/1", Title: "task-1"},
+			{ID: "item2", URL: "https://github.com/owner/repo/issues/2", Title: "task-2"},
+			{ID: "item3", URL: "https://github.com/owner/repo/issues/3", Title: "task-3"},
+			{ID: "item4", URL: "https://github.com/owner/repo/issues/4", Title: "task-4"},
+		},
+	}
+	r := &blockingRunner{dispatched: dispatched, blockCh: blockCh}
+	state := NewState()
+	cfg := testConfig()
+	cfg.MaxConcurrentRuns = 3
+	poller := NewPoller(client, r, state, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	require.NoError(t, poller.poll(ctx))
+
+	// Exactly 3 items must be dispatched (concurrency cap = 3).
+	var got []string
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < 3; i++ {
+		select {
+		case id := <-dispatched:
+			got = append(got, id)
+		case <-deadline:
+			t.Fatalf("timed out waiting for dispatch %d/3", i+1)
+		}
+	}
+	assert.Len(t, got, 3)
+	assert.ElementsMatch(t, []string{"item1", "item2", "item3"}, got)
+
+	// 4th item must NOT be dispatched while 3 are in-flight.
+	select {
+	case id := <-dispatched:
+		t.Fatalf("4th item %s was dispatched beyond N=3", id)
+	case <-time.After(200 * time.Millisecond):
+		// expected
+	}
+
+	close(blockCh)
+	poller.wg.Wait()
+}
+
+// TestPoller_SameIssueNotPickedTwice verifies that a duplicate item.ID in the
+// FetchItems response is not dispatched more than once within a single poll cycle.
+func TestPoller_SameIssueNotPickedTwice(t *testing.T) {
+	client := &mockClient{
+		items: []projects.Item{
+			{ID: "item1", URL: "https://github.com/owner/repo/issues/1", Title: "task"},
+			{ID: "item1", URL: "https://github.com/owner/repo/issues/1", Title: "task"},
+		},
+	}
+	r := &mockRunner{}
+	state := NewState()
+	cfg := testConfig()
+	cfg.MaxConcurrentRuns = 3
+	poller := NewPoller(client, r, state, cfg)
+
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	assert.Len(t, r.calls, 1, "same item.ID must not be dispatched twice in one poll cycle")
+}
+
+// TestPoller_ShutdownDrain verifies that cancelling ctx while runners are
+// in-flight causes poller.wg.Wait() to return once all goroutines complete.
+func TestPoller_ShutdownDrain(t *testing.T) {
+	dispatched := make(chan string, 10)
+	blockCh := make(chan struct{})
+
+	client := &mockClient{
+		items: []projects.Item{
+			{ID: "item1", URL: "https://github.com/owner/repo/issues/1", Title: "task-1"},
+			{ID: "item2", URL: "https://github.com/owner/repo/issues/2", Title: "task-2"},
+		},
+	}
+	r := &blockingRunner{dispatched: dispatched, blockCh: blockCh}
+	state := NewState()
+	cfg := testConfig()
+	cfg.MaxConcurrentRuns = 3
+	poller := NewPoller(client, r, state, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	require.NoError(t, poller.poll(ctx))
+
+	// Wait for both runners to start.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-dispatched:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("runner %d did not start", i+1)
+		}
+	}
+	assert.Equal(t, 2, state.Len(), "both items should be in-flight")
+
+	// Cancel context while goroutines are blocked.
+	cancel()
+
+	// Release goroutines and wait for cleanup.
+	close(blockCh)
+	done := make(chan struct{})
+	go func() {
+		poller.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wg.Wait() timed out: goroutine or Release leaked")
+	}
+	assert.Equal(t, 0, state.Len(), "all items must be released after drain")
+}
+
+// TestPoller_MaxConcurrentRuns_One_BackwardCompat verifies that setting
+// MaxConcurrentRuns=1 produces exactly the same behaviour as the legacy
+// Decision Log 20 hardcoded limit: only one item in-flight at a time.
+func TestPoller_MaxConcurrentRuns_One_BackwardCompat(t *testing.T) {
+	dispatched := make(chan string, 10)
+	blockCh := make(chan struct{})
+
+	client := &mockClient{
+		items: []projects.Item{
+			{ID: "item1", URL: "https://github.com/owner/repo/issues/1", Title: "task-1"},
+			{ID: "item2", URL: "https://github.com/owner/repo/issues/2", Title: "task-2"},
+		},
+	}
+	r := &blockingRunner{dispatched: dispatched, blockCh: blockCh}
+	state := NewState()
+	cfg := testConfig() // single-run limit
+	poller := NewPoller(client, r, state, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	require.NoError(t, poller.poll(ctx))
+
+	select {
+	case id := <-dispatched:
+		assert.Equal(t, "item1", id)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for item dispatch")
+	}
+
+	// Second item must NOT be dispatched while the first is still running.
+	select {
+	case id := <-dispatched:
+		t.Fatalf("second item %s dispatched while first still running (MaxConcurrentRuns=1)", id)
+	case <-time.After(200 * time.Millisecond):
+		// expected
+	}
+
+	close(blockCh)
 }

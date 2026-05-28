@@ -241,9 +241,14 @@ type Config struct {
 	// 127.0.0.1:7118 is loopback-only to mirror #6's localhost-only
 	// posture for the web UI.
 	MetricsAddr string `env:"SYMPHONY_METRICS_ADDR,default=127.0.0.1:7118"`
-	Runner      RunnerConfig
-	Sandbox     SandboxConfig
-	GithubApp   GithubAppConfig
+	// MaxConcurrentRuns caps the number of simultaneously in-progress symphony
+	// implementation runs (Ready → In progress). Default 3. Set 1 for legacy
+	// single-run behaviour. Override via SYMPHONY_MAX_CONCURRENT_RUNS or
+	// [symphony] max_concurrent_runs in config.toml.
+	MaxConcurrentRuns int `env:"SYMPHONY_MAX_CONCURRENT_RUNS,default=3"`
+	Runner            RunnerConfig
+	Sandbox           SandboxConfig
+	GithubApp         GithubAppConfig
 }
 
 // GithubAppConfig holds GitHub App authentication settings used by the bot
@@ -512,6 +517,9 @@ type tomlFile struct {
 	Metrics struct {
 		Addr string `toml:"addr"`
 	} `toml:"metrics"`
+	Symphony struct {
+		MaxConcurrentRuns int `toml:"max_concurrent_runs"`
+	} `toml:"symphony"`
 }
 
 // DefaultBotModels returns the built-in alias → full Claude model ID map
@@ -653,6 +661,7 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlString("SYMPHONY_SANDBOX_BOT_PAT", tf.Bot.SandboxPAT, &cfg.SandboxBotPAT)
 	applyTomlString("SYMPHONY_WORKSPACE_DIR", tf.Workspace.Dir, &cfg.WorkspaceDir)
 	applyTomlString("SYMPHONY_METRICS_ADDR", tf.Metrics.Addr, &cfg.MetricsAddr)
+	applyTomlInt("SYMPHONY_MAX_CONCURRENT_RUNS", tf.Symphony.MaxConcurrentRuns, &cfg.MaxConcurrentRuns)
 
 	return &cfg, nil
 }

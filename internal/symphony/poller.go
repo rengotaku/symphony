@@ -123,8 +123,17 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 }
 
+// maxConcurrent returns the configured concurrent run limit. Falls back to 3
+// when MaxConcurrentRuns is zero (e.g. Config constructed directly in tests).
+func (p *Poller) maxConcurrent() int {
+	if n := p.cfg.MaxConcurrentRuns; n > 0 {
+		return n
+	}
+	return 3
+}
+
 // poll fetches Ready items and dispatches any not yet in-progress.
-// Decision Log 20: max concurrent = 1.
+// Concurrency is bounded by MaxConcurrentRuns (default 3; see [symphony] max_concurrent_runs).
 func (p *Poller) poll(ctx context.Context) error {
 	// Re-queue Failed items that are eligible for auto retry.
 	if p.scheduler != nil {
@@ -152,7 +161,7 @@ func (p *Poller) poll(ctx context.Context) error {
 	}
 
 	for _, item := range items {
-		if p.state.Len() >= 1 {
+		if p.state.Len() >= p.maxConcurrent() {
 			slog.DebugContext(ctx, "max concurrency reached, skipping", "item", item.ID)
 			break
 		}

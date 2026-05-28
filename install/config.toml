@@ -222,6 +222,17 @@ mise_trusted_config_paths = [
 # write_timeout = "10s"
 # idle_timeout = "60s"
 
+# [symphony] は symphony poller の動作設定。env でも上書き可:
+#   SYMPHONY_MAX_CONCURRENT_RUNS  (例: 3)
+#
+# max_concurrent_runs: Ready → In progress に同時移行できる Issue 数の上限。
+#   デフォルト 3。1 を設定すると旧来の直列動作（Decision Log 20 の max concurrent=1）
+#   に戻る。worktree は issue ごとに独立したパスで作成され、repoLockMap による
+#   in-process mutex で競合を回避しているため、値を大きくしても安全。
+#   GitHub API rate limit と手元のマシンリソース（CPU/メモリ）に合わせて調整すること。
+# [symphony]
+# max_concurrent_runs = 3
+
 # [workspace] は `symphony clone` / `symphony tree …` (#99 Phase 2) と
 # bot/runner の worktree subsystem (#98) が共有する on-disk ルートを指定する。
 # 構造:
