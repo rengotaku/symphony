@@ -530,6 +530,31 @@ func (u *projectStatusFlipper) FlipStatus(ctx context.Context, itemID, optionID 
 	return u.client.UpdateStatus(ctx, u.projectID, itemID, u.fieldID, optionID)
 }
 
+// projectAttacherImpl implements bot.ProjectAttacher. It fetches the issue's
+// GraphQL global node ID via the GitHub REST API, then calls
+// projects.Client.AddIssueToProject to add the issue to the Projects v2 board
+// and set Status=Backlog (#429).
+//
+// Both the REST call (FetchIssueNodeID) and the GraphQL mutations
+// (AddIssueToProject) share the Classic PAT-authenticated HTTP client and
+// GraphQL client respectively — same credentials as the existing StatusFlipper,
+// consistent with the comment in startBotIfEnabled about why Classic PAT is
+// used for Projects v2 instead of the App installation token.
+type projectAttacherImpl struct {
+	client    *projects.Client
+	hc        *http.Client
+	projectID string
+	fieldID   string
+}
+
+func (a *projectAttacherImpl) AttachIssueToProject(ctx context.Context, owner, repo string, issueNumber int) error {
+	nodeID, err := bot.FetchIssueNodeID(ctx, a.hc, owner, repo, issueNumber)
+	if err != nil {
+		return fmt.Errorf("fetch issue node ID for %s/%s#%d: %w", owner, repo, issueNumber, err)
+	}
+	return a.client.AddIssueToProject(ctx, a.projectID, nodeID, a.fieldID, config.StatusBacklog)
+}
+
 // flowSessionLookup adapts *bot.ThreadStore onto runner.SessionLookup so
 // the flow runner can resume a Claude session that a bot mention may have
 // already opened against the same worktree (#89). Keeping the adapter in
@@ -1017,6 +1042,19 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		fieldID:   cfg.StatusFieldID,
 	}
 
+	// #429: project attacher adds newly created issues (from command-board
+	// turns) to the Projects v2 board and sets their Status to Backlog so
+	// the downstream automation pipeline can pick them up immediately.
+	// Uses the Classic PAT HTTP client for the REST node_id fetch and the
+	// botProjects GraphQL client for the two-step mutation, same as the
+	// statusFlipper above.
+	projectAttacher := &projectAttacherImpl{
+		client:    botProjects,
+		hc:        bot.NewClassicTokenClient(cfg.GHClassicToken),
+		projectID: cfg.ProjectID,
+		fieldID:   cfg.StatusFieldID,
+	}
+
 	// #410: Clarify runner is constructed before the dispatcher deps so
 	// `/clarify` mentions can be routed to it. Uses the classic token for
 	// GitHub REST reads (parent/sibling fetch) and the App installation
@@ -1084,6 +1122,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		RetryStore:     store,
 		RetryScheduler: retrySched,
 		StatusFlipper:  statusFlipper,
+		// #429: automatically attach command-board–created issues to the
+		// Projects v2 board with Status=Backlog.
+		ProjectAttacher: projectAttacher,
 	}
 	slog.InfoContext(ctx, "bot retry path enabled",
 		"event", "bot.retry.wired",
