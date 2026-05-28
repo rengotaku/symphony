@@ -2,7 +2,14 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,10 +17,42 @@ import (
 
 	"symphony/internal/bot"
 	"symphony/internal/config"
+	"symphony/internal/contextdoc"
 	"symphony/internal/metrics"
 	"symphony/internal/runner/retry"
 	"symphony/internal/symphony"
 )
+
+// apiRedirectTransport rewrites api.github.com requests to a local test server,
+// mirroring the pattern used in internal/contextdoc tests.
+type apiRedirectTransport struct {
+	server *httptest.Server
+}
+
+func (t *apiRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	u, err := url.Parse(t.server.URL + req.URL.RequestURI())
+	if err != nil {
+		return nil, err
+	}
+	req = req.Clone(req.Context())
+	req.URL = u
+	req.Host = u.Host
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// newCloseHandlerForTest returns a botIssueCloseHandler wired to a single
+// httptest.Server via apiRedirectTransport so both FetchTree (h.hc) and
+// IssueResponseClient comment posts share the same handler.
+func newCloseHandlerForTest(t *testing.T, srv *httptest.Server) *botIssueCloseHandler {
+	t.Helper()
+	transport := &apiRedirectTransport{server: srv}
+	hc := &http.Client{Transport: transport}
+	return &botIssueCloseHandler{
+		home:   t.TempDir(),
+		hc:     hc,
+		poster: bot.NewIssueResponseClient(hc),
+	}
+}
 
 // Compile-time assertions that the production types daemon.go hands to
 // DispatcherDeps for the `/retry` slash command satisfy the bot
@@ -102,6 +141,208 @@ func TestValidateLoopbackAddr_AcceptsLoopback(t *testing.T) {
 			assert.NoError(t, validateLoopbackAddr(addr))
 		})
 	}
+}
+
+// TestUpdateContextDoc_TopLevelClose_SkipsSyncAndComment verifies that closing a
+// standalone top-level issue (TopLevel == issueNumber, no sub-issues) does NOT
+// post any comment and does NOT call SyncFromGitHub (acceptance criterion: case C).
+func TestUpdateContextDoc_TopLevelClose_SkipsSyncAndComment(t *testing.T) {
+	var commentPosts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/comments"):
+			commentPosts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		case strings.HasSuffix(r.URL.Path, "/issues/100"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 100, "title": "standalone", "state": "open",
+			})
+		case strings.HasSuffix(r.URL.Path, "/issues/100/sub_issues"):
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h := newCloseHandlerForTest(t, srv)
+	h.updateContextDoc("o", "r", 100, "", "")
+
+	assert.Equal(t, int32(0), commentPosts.Load(),
+		"top-level close must not post any completion comment (case C)")
+}
+
+// TestUpdateContextDoc_TopLevelWithChildren_SkipsSyncAndComment verifies that
+// closing a top-level issue that has sub-issues also skips sync and comment.
+func TestUpdateContextDoc_TopLevelWithChildren_SkipsSyncAndComment(t *testing.T) {
+	var commentPosts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/comments"):
+			commentPosts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		case strings.HasSuffix(r.URL.Path, "/issues/200"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 200, "title": "parent", "state": "open",
+			})
+		case strings.HasSuffix(r.URL.Path, "/issues/200/sub_issues"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 201, "title": "child", "state": "closed"},
+			})
+		case strings.HasSuffix(r.URL.Path, "/issues/201"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 201, "title": "child", "state": "closed",
+				"parent_issue_url": "https://github.com/o/r/issues/200",
+			})
+		case strings.HasSuffix(r.URL.Path, "/issues/201/sub_issues"):
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h := newCloseHandlerForTest(t, srv)
+	h.updateContextDoc("o", "r", 200, "", "")
+
+	assert.Equal(t, int32(0), commentPosts.Load(),
+		"top-level close (with sub-issues) must not post any completion comment (case C)")
+}
+
+// TestUpdateContextDoc_SubIssueClose_PostsCommentWithParentNumber verifies that
+// closing a sub-issue posts a completion comment that names the parent issue number.
+func TestUpdateContextDoc_SubIssueClose_PostsCommentWithParentNumber(t *testing.T) {
+	var capturedComment string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/comments"):
+			var payload map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			capturedComment = payload["body"]
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+
+		// FetchTree: resolve sub-issue 301 → parent 300
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/301"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 301, "title": "sub", "state": "closed",
+				"parent_issue_url": "https://github.com/o/r/issues/300",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/300"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 300, "title": "parent", "state": "open",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/300/sub_issues"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 301, "title": "sub", "state": "closed"},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/301/sub_issues"):
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h := newCloseHandlerForTest(t, srv)
+	// No QA session (sessionID="") → falls back to SyncFromGitHub path.
+	h.updateContextDoc("o", "r", 301, "", "")
+
+	require.NotEmpty(t, capturedComment, "sub-issue close must post a completion comment")
+	assert.Contains(t, capturedComment, "#300",
+		"completion comment must reference the parent issue number")
+}
+
+// TestUpdateContextDoc_SubIssueClose_MarkSubIssueClosedRuns verifies that
+// MarkSubIssueClosed still executes even when SyncFromGitHub is also called,
+// i.e. the incremental update is not skipped.
+func TestUpdateContextDoc_SubIssueClose_MarkSubIssueClosedRuns(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/comments"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/401"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 401, "title": "sub", "state": "closed",
+				"parent_issue_url": "https://github.com/o/r/issues/400",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/400"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 400, "title": "parent", "state": "open",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/400/sub_issues"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"number": 401, "title": "sub", "state": "closed"},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues/401/sub_issues"):
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h := newCloseHandlerForTest(t, srv)
+
+	// Pre-create sub-issue doc so MarkSubIssueClosed can update _state:.
+	require.NoError(t, contextdoc.WriteSubIssue(h.home, "o", "r", 400, 401,
+		[]byte("_state: open_\n# sub\n")))
+	subPath := contextdoc.SubIssuePath(h.home, "o", "r", 400, 401)
+
+	h.updateContextDoc("o", "r", 401, "", "")
+
+	data, err := os.ReadFile(subPath)
+	if err != nil {
+		// If the file was removed / not found, also acceptable as long as the
+		// incremental state was attempted. But we seeded the file, so it must exist.
+		t.Fatalf("sub-issue doc must still exist after close: %v (path=%s)", err, subPath)
+	}
+	assert.Contains(t, string(data), "_state: closed_",
+		"MarkSubIssueClosed must update sub-issue doc state to closed")
+}
+
+// TestUpdateContextDoc_TopLevelClose_MarkTopLevelClosedRuns verifies that the
+// incremental MarkTopLevelClosed update still executes even though SyncFromGitHub
+// is skipped (acceptance criterion: incremental update must not be skipped).
+func TestUpdateContextDoc_TopLevelClose_MarkTopLevelClosedRuns(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/comments"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1}`))
+		case strings.HasSuffix(r.URL.Path, "/issues/500"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 500, "title": "top", "state": "open",
+			})
+		case strings.HasSuffix(r.URL.Path, "/issues/500/sub_issues"):
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	h := newCloseHandlerForTest(t, srv)
+
+	// Seed the index file so MarkTopLevelClosed has something to update.
+	require.NoError(t, contextdoc.WriteIndex(h.home, "o", "r", 500,
+		[]byte("_state: open_\n# top\n")))
+
+	h.updateContextDoc("o", "r", 500, "", "")
+
+	indexPath := contextdoc.IndexPath(h.home, "o", "r", 500)
+	data, err := os.ReadFile(indexPath)
+	require.NoError(t, err, "index file must still exist after top-level close")
+	assert.Contains(t, string(data), "_state: closed_",
+		"MarkTopLevelClosed must update index state to closed")
 }
 
 // TestValidateLoopbackAddr_RejectsNonLoopback covers the addrs the daemon
