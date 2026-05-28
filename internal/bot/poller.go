@@ -787,6 +787,7 @@ func (p *Poller) runWorkItem(work workItem) {
 	defer p.inFlightWg.Done()
 	externalID := fmt.Sprintf("%d", work.ev.CommentID)
 	p.detection.RecordStarted(work.ctx, "issue_comment", externalID)
+	defer p.detection.RecordCompleted(work.ctx, "issue_comment", externalID)
 	if err := p.sink.Handle(work.ctx, work.ev); err != nil {
 		slog.WarnContext(work.ctx, "bot mention sink failed",
 			"thread", work.ev.Thread.String(),
@@ -794,7 +795,6 @@ func (p *Poller) runWorkItem(work workItem) {
 			"comment_id", work.ev.CommentID,
 			"error", err)
 	}
-	p.detection.RecordCompleted(work.ctx, "issue_comment", externalID)
 }
 
 // botTimeout returns the per-Handle timeout used during shutdown. It reuses
