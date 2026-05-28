@@ -769,6 +769,19 @@ func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber 
 		}
 	}
 
+	// Case C: top-level issue closed — skip SyncFromGitHub and completion comment.
+	// Context Doc sync is only meaningful when a sub-issue closes and its parent
+	// _index.md must be updated. When the top-level itself closes, MarkTopLevelClosed
+	// above has already applied the incremental state change; no full re-generation
+	// is required and no completion comment should be posted.
+	if top.Number == issueNumber {
+		slog.InfoContext(ctx, "issue close: top-level closed, skipping context doc sync",
+			"event", "daemon.issue_close.top_level_skip",
+			"thread", fmt.Sprintf("%s/%s#%d", owner, repo, issueNumber),
+		)
+		return
+	}
+
 	if sessionID != "" {
 		summary, serr := contextdoc.SummarizeWithClaude(ctx, sessionID, worktreePath)
 		if serr != nil {
@@ -802,7 +815,7 @@ func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber 
 			postComment(fmt.Sprintf("⚠️ Context Doc の自動更新に失敗しました。（理由: %v）", uerr))
 			return
 		}
-		postComment("✅ Context Doc を更新しました（Status / Goal / Adopted Design）")
+		postComment(fmt.Sprintf("✅ 親 issue #%d の Context Doc を更新しました（Status / Goal / Adopted Design）", top.Number))
 		return
 	}
 
@@ -815,7 +828,7 @@ func (h *botIssueCloseHandler) updateContextDoc(owner, repo string, issueNumber 
 		postComment(fmt.Sprintf("⚠️ Context Doc の自動更新に失敗しました。（理由: %v）", ferr))
 		return
 	}
-	postComment("✅ Context Doc を静的再生成しました（Claude セッションなし）")
+	postComment(fmt.Sprintf("✅ 親 issue #%d の Context Doc を静的再生成しました（Claude セッションなし）", top.Number))
 }
 
 // startPoolManagerIfEnabled constructs the pool.Manager + Breaker pair when
