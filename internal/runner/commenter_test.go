@@ -11,6 +11,44 @@ import (
 	"time"
 )
 
+func TestFormatReplyTo_prependsHeaderWhenURLSet(t *testing.T) {
+	url := "https://github.com/owner/repo/issues/42#issuecomment-999"
+	body := "本文"
+	got := FormatReplyTo(body, url)
+	if got != "> 返信先: "+url+"\n\n"+body {
+		t.Errorf("unexpected body:\n%s", got)
+	}
+}
+
+func TestFormatReplyTo_returnsBodyUnchangedWhenURLEmpty(t *testing.T) {
+	body := "本文"
+	got := FormatReplyTo(body, "")
+	if got != body {
+		t.Errorf("expected unchanged body, got:\n%s", got)
+	}
+}
+
+func TestFormatReplyTo_startsWithBlockquote(t *testing.T) {
+	got := FormatReplyTo("body", "https://example.com")
+	if !strings.HasPrefix(got, "> 返信先: ") {
+		t.Errorf("expected blockquote prefix, got:\n%s", got)
+	}
+}
+
+func TestFormatReplyTo_blankLineBetweenHeaderAndBody(t *testing.T) {
+	got := FormatReplyTo("my body", "https://example.com")
+	lines := strings.Split(got, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected at least 3 lines, got %d: %q", len(lines), got)
+	}
+	if lines[1] != "" {
+		t.Errorf("expected blank line after header, got %q", lines[1])
+	}
+	if lines[2] != "my body" {
+		t.Errorf("expected original body at line 3, got %q", lines[2])
+	}
+}
+
 func TestFormatStartComment(t *testing.T) {
 	body := formatStartComment("feat/issue-99-211da21c")
 

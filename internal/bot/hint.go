@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"symphony/internal/runner"
 )
 
 const hintThrottle = 24 * time.Hour
@@ -31,10 +33,13 @@ type HintStore interface {
 // throttle allows. Returns (true, nil) when the hint was posted, (false,
 // nil) when throttled, and (false, err) on posting or store failure.
 //
+// replyToURL is the HTML URL of the mention comment that triggered the hint;
+// when non-empty it is prepended as a reply-to blockquote header.
+//
 // SetLastHintAt failure after a successful Post is logged as WARN but is
 // not returned as an error — the hint reached the user; the cursor miss
 // just means the 24h window resets sooner than intended.
-func MaybePostHint(ctx context.Context, store HintStore, poster CommentPoster, thread ThreadKey, authorLogin string, now time.Time) (bool, error) {
+func MaybePostHint(ctx context.Context, store HintStore, poster CommentPoster, thread ThreadKey, authorLogin string, now time.Time, replyToURL string) (bool, error) {
 	last, _, err := store.GetLastHintAt(ctx, thread)
 	if err != nil {
 		return false, fmt.Errorf("hint GetLastHintAt %s: %w", thread.String(), err)
@@ -42,7 +47,7 @@ func MaybePostHint(ctx context.Context, store HintStore, poster CommentPoster, t
 	if !last.IsZero() && now.Sub(last) < hintThrottle {
 		return false, nil
 	}
-	body := fmt.Sprintf(hintBody, authorLogin)
+	body := runner.FormatReplyTo(fmt.Sprintf(hintBody, authorLogin), replyToURL)
 	if err := poster.Post(ctx, thread, body); err != nil {
 		return false, fmt.Errorf("hint post %s: %w", thread.String(), err)
 	}

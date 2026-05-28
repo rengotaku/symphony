@@ -1314,7 +1314,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			if p.hintStore != nil && p.hintPoster != nil && authorAllowed(login, allowedAuthors) {
 				hintThread := ThreadKey{NameWithOwner: repo, Number: num}
 				if HandleMentionUnrecognized(ctx, p.hintEvents, hintThread, c, p.cfg.BotMentionAliases, legacyForm) {
-					if posted, hErr := MaybePostHint(ctx, p.hintStore, p.hintPoster, hintThread, login, p.nowFn()); hErr != nil {
+					if posted, hErr := MaybePostHint(ctx, p.hintStore, p.hintPoster, hintThread, login, p.nowFn(), c.HTMLURL); hErr != nil {
 						slog.WarnContext(ctx, "bot hint post failed", "thread", hintThread.String(), "error", hErr)
 					} else if posted {
 						slog.InfoContext(ctx, "bot hint comment posted", "thread", hintThread.String(), "author", login)

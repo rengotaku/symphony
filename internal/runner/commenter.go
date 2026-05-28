@@ -89,6 +89,22 @@ func (c *issueCommenter) postComment(ctx context.Context, owner, repo string, is
 	return nil
 }
 
+// FormatReplyTo prepends a reply-to blockquote header to body when replyToURL is non-empty.
+// The header follows the GitHub blockquote convention used by Symphony daemon replies:
+//
+//	> 返信先: <URL>
+//
+//	<original body>
+//
+// Returns body unchanged when replyToURL is empty so callers can pass the URL
+// unconditionally without checking whether it is set.
+func FormatReplyTo(body, replyToURL string) string {
+	if replyToURL == "" {
+		return body
+	}
+	return "> 返信先: " + replyToURL + "\n\n" + body
+}
+
 // formatStartComment assembles the comment body posted when Symphony begins processing an item.
 func formatStartComment(branchName string) string {
 	return fmt.Sprintf("## Symphony 起動\n\n- branch: `%s`", branchName)

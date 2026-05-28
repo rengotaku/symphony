@@ -1215,7 +1215,7 @@ func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source Thre
 	target := int64(source.Number)
 	sysevEnd := d.sysev.Start(ctx, "issues.PostComment", sysevent.ScopeIssue,
 		source.NameWithOwner, &target, nil)
-	postErr := d.poster.Post(ctx, source, body)
+	postErr := d.poster.Post(ctx, source, runner.FormatReplyTo(body, ev.HTMLURL))
 	sysevEnd(postErr)
 	return postErr
 }
@@ -1269,7 +1269,7 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 	if costDecision.Action != CostCapAllow {
 		now := d.now()
 		if costDecision.Action == CostCapSkipNotify {
-			notice := FormatCostCapNotice(costCap, state)
+			notice := runner.FormatReplyTo(FormatCostCapNotice(costCap, state), ev.HTMLURL)
 			if err := d.poster.Post(ctx, ev.ResolvedSource(), notice); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: cost cap notice post failed",
 					"thread", ev.Thread.String(), "mode", string(mode), "error", err)
@@ -1345,7 +1345,7 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 		return state, false, throttleDecision, nil
 	case ThrottleSkipTurnCap:
 		if !throttleDecision.WarningAlreadyPosted {
-			if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatTurnCapWarning(throttle)); err != nil {
+			if err := d.poster.Post(ctx, ev.ResolvedSource(), runner.FormatReplyTo(FormatTurnCapWarning(throttle), ev.HTMLURL)); err != nil {
 				slog.WarnContext(ctx, "bot dispatch: turn cap warning post failed",
 					"thread", ev.Thread.String(), "mode", string(mode), "error", err)
 			} else if err := d.guard.MarkQuotaWarning(ctx, qkey, d.now()); err != nil {
@@ -1459,7 +1459,7 @@ func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage st
 	if d.poster == nil {
 		return
 	}
-	if err := d.poster.Post(ctx, ev.ResolvedSource(), FormatFallback(stage)); err != nil {
+	if err := d.poster.Post(ctx, ev.ResolvedSource(), runner.FormatReplyTo(FormatFallback(stage), ev.HTMLURL)); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: fallback post failed",
 			"thread", ev.Thread.String(), "error", err)
 		// #236: nothing landed on GitHub — record FAILED so #221's

@@ -348,6 +348,9 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 // from a mention event. Unlike Dispatch (which is auto-fired by the poller),
 // HandleCommand is explicitly triggered by the user.
 func (r *TasksRunner) HandleCommand(ctx context.Context, ev MentionEvent, hc *http.Client) error {
+	rCopy := *r
+	rCopy.poster = withReplyTo(r.poster, ev.HTMLURL)
+	r = &rCopy
 	owner, repo, ok := splitNameWithOwner(ev.Thread.NameWithOwner)
 	if !ok {
 		return fmt.Errorf("tasks command: invalid NameWithOwner %q", ev.Thread.NameWithOwner)

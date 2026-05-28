@@ -295,7 +295,7 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 	resolvedModel := runner.ResolveModel(r.cfg, clarifyModelAlias)
 
 	progressMsg := fmt.Sprintf("🔄 /clarify 仕様レビューを開始しました (model: %s)。完了までしばらくお待ちください。", resolvedModel)
-	if progressErr := r.poster.Post(ctx, ev.Thread, progressMsg); progressErr != nil {
+	if progressErr := r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(progressMsg, ev.HTMLURL)); progressErr != nil {
 		slog.WarnContext(ctx, "clarify: progress comment post failed",
 			"thread", ev.Thread.String(), "error", progressErr)
 	}
@@ -362,7 +362,7 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 			clarifyCommentHeader, resolvedModel, res.Reply)
 	}
 
-	if postErr := r.poster.Post(ctx, ev.Thread, commentBody); postErr != nil {
+	if postErr := r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(commentBody, ev.HTMLURL)); postErr != nil {
 		slog.WarnContext(ctx, "clarify: comment post failed",
 			"thread", ev.Thread.String(), "error", postErr)
 		_ = r.store.Insert(ctx, metrics.Row{
@@ -418,7 +418,7 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 // caller's error log captures it.
 func (r *ClarifyRunner) postFailureComment(ctx context.Context, ev MentionEvent, cause error) error {
 	msg := fmt.Sprintf("⚠️ /clarify 仕様レビューが失敗しました (cause: %s)。", cause)
-	if postErr := r.poster.Post(ctx, ev.Thread, msg); postErr != nil {
+	if postErr := r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(msg, ev.HTMLURL)); postErr != nil {
 		slog.WarnContext(ctx, "clarify: failure comment post failed",
 			"thread", ev.Thread.String(), "error", postErr)
 	}

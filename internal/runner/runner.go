@@ -63,6 +63,11 @@ type RunOptions struct {
 	// Phase identifies whether this is an impl run (PhaseImpl, the default) or a
 	// Q&A run (PhaseQA). The symphony poller always uses PhaseImpl.
 	Phase Phase
+	// MentionURL is the HTML URL of the GitHub comment that triggered this run
+	// (e.g. the @-mention that caused the issue to enter Ready status). When
+	// non-empty it is prepended as a reply-to blockquote header on comment
+	// bodies posted during the run. Empty means no header is added.
+	MentionURL string
 }
 
 // installTokenSource is the slice of bot.InstallationTokenSource the coding
@@ -300,7 +305,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		if len(dirtyPaths) > 0 {
 			slog.WarnContext(ctx, "QA worktrees were dirty; skipping archive and continuing impl",
 				"dirty_paths", dirtyPaths)
-			r.postDirtyQAWorktreeComment(ctx, item, dirtyPaths)
+			r.postDirtyQAWorktreeComment(ctx, item, dirtyPaths, opts.MentionURL)
 		}
 	}
 
@@ -593,12 +598,12 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// This step is non-fatal: the run still succeeds either way.
 	if !prClosesIssue(ctx, r.ghClient, prURL) {
 		if linkedN, linkErr := linkPRToIssue(ctx, r.ghClient, prURL, item.Number); linkErr == nil {
-			r.postLinkReportComment(ctx, item, prURL, linkedN)
+			r.postLinkReportComment(ctx, item, prURL, linkedN, opts.MentionURL)
 		} else {
 			slog.WarnContext(ctx, "runner: auto-link failed, posting manual hint",
 				"pr", prURL, "issue", item.Number, "error", linkErr)
 			r.postWarningComment(ctx, item, prURL,
-				"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。")
+				"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。", opts.MentionURL)
 		}
 	}
 
@@ -814,9 +819,9 @@ func (r *Runner) buildRateLimitNotify() func(string, time.Time) {
 // worktrees are detected at impl-phase start. The impl run is not aborted
 // (#335), but the user is notified so they can commit or inspect the changes.
 // Failures to post are logged as warnings and do not abort the caller.
-func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.Item, dirtyPaths []string) {
+func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.Item, dirtyPaths []string, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
-	body := formatDirtyQAWorktreeComment(dirtyPaths)
+	body := FormatReplyTo(formatDirtyQAWorktreeComment(dirtyPaths), replyToURL)
 	if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
 		slog.WarnContext(ctx, "post dirty QA worktree comment failed", "error", postErr)
 	}
@@ -824,9 +829,9 @@ func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.I
 
 // postWarningComment posts a non-fatal warning on the issue when the PR is missing
 // a Closes #N reference.
-func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message string) {
+func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
-	body := formatWarningComment(prURL, message)
+	body := FormatReplyTo(formatWarningComment(prURL, message), replyToURL)
 	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post warning comment failed", "error", err)
 	}
@@ -834,9 +839,9 @@ func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prU
 
 // postLinkReportComment posts a non-fatal report on the issue confirming that
 // the runner auto-linked the PR back to this issue via `Closes #N`.
-func (r *Runner) postLinkReportComment(ctx context.Context, item projects.Item, prURL string, issueNumber int) {
+func (r *Runner) postLinkReportComment(ctx context.Context, item projects.Item, prURL string, issueNumber int, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
-	body := formatLinkReportComment(prURL, issueNumber)
+	body := FormatReplyTo(formatLinkReportComment(prURL, issueNumber), replyToURL)
 	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post auto-link report comment failed", "error", err)
 	}

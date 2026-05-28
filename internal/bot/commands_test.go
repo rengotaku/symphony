@@ -563,3 +563,56 @@ func TestDefaultCommandsReset_CleanFails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "git clean -fdx")
 }
+
+// TestDispatcher_Codereset_ReplyToHeader verifies that when HTMLURL is set on
+// the MentionEvent, the success comment is prepended with the reply-to header.
+func TestDispatcher_Codereset_ReplyToHeader(t *testing.T) {
+	fg := newFakeGit(t,
+		gitResult{out: "origin/main\n"},
+		gitResult{out: ""},
+		gitResult{out: ""},
+	)
+	withFakeGit(t, fg)
+	withFakeFetch(t, nil)
+
+	wt := &fakeWorktreeResolver{path: "/tmp/wt-reply"}
+	poster := &fakePoster{}
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{},
+		Worktrees: wt,
+		Runner:    &fakeRunner{},
+		Poster:    poster,
+	})
+
+	ev := coderesetEvent()
+	ev.HTMLURL = "https://github.com/owner/repo/issues/7#issuecomment-200"
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, poster.posts, 1)
+	assert.True(t, strings.HasPrefix(poster.posts[0], "> 返信先:"),
+		"codereset success post must have reply-to header when HTMLURL is set")
+	assert.Contains(t, poster.posts[0], "issuecomment-200")
+}
+
+// TestDispatcher_Clear_ReplyToHeader verifies that when HTMLURL is set, the
+// /clear success comment is prepended with the reply-to header.
+func TestDispatcher_Clear_ReplyToHeader(t *testing.T) {
+	clearer := &fakeSessionClearer{}
+	poster := &fakePoster{}
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:       &fakeSessionResolver{},
+		Worktrees:      &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:         &fakeRunner{},
+		Poster:         poster,
+		SessionClearer: clearer,
+	})
+
+	ev := clearEvent()
+	ev.HTMLURL = "https://github.com/owner/repo/issues/7#issuecomment-300"
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	require.Len(t, poster.posts, 1)
+	assert.True(t, strings.HasPrefix(poster.posts[0], "> 返信先:"),
+		"clear success post must have reply-to header when HTMLURL is set")
+	assert.Contains(t, poster.posts[0], "issuecomment-300")
+}
