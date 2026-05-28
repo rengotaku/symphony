@@ -199,6 +199,9 @@ func runBotResumeStreaming(ctx context.Context, opts BotRunOptions, logFile *os.
 		return res, fmt.Errorf("bot resume run: exit=%d: %w", exitCode, runErr)
 	}
 	if sres.isError {
+		if isSessionLimitResponse(sres.rawResponse) {
+			return res, fmt.Errorf("%w", ErrClaudeSessionLimit)
+		}
 		return res, fmt.Errorf("bot resume run: claude reported error in output")
 	}
 	if res.Reply == "" {
