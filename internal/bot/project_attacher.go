@@ -22,7 +22,7 @@ type ProjectAttacher interface {
 //
 // The pattern deliberately excludes anchor fragments (e.g. #issuecomment-*)
 // so only the base issue URL is matched.
-var issueURLPattern = regexp.MustCompile(`https://github\.com/([^/\s]+)/([^/\s]+)/issues/(\d+)(?:[^0-9/\w]|$)`)
+var issueURLPattern = regexp.MustCompile(`https://github\.com/([^/\s]+)/([^/\s]+)/issues/(\d+)(?:[^/\w]|$)`)
 
 // ParseNewIssueNumbers extracts distinct issue numbers from replyText that
 // belong to the given nameWithOwner (e.g. "owner/repo"). Only URLs whose
