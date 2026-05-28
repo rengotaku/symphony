@@ -169,7 +169,8 @@ export function ChartsPage() {
         <header className="space-y-1">
           <h2 className="text-lg font-semibold tracking-tight">GitHub API calls</h2>
           <p className="text-sm text-muted-foreground">
-            Number of <code>gh</code> CLI invocations per day in the selected period.
+            Number of <code>gh</code> CLI invocations per day in the selected period, counting
+            reads and writes from both the runner&apos;s Go client and the sandbox PATH shim.
           </p>
         </header>
         {githubApiCallsQuery.isError ? (
