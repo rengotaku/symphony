@@ -1469,6 +1469,14 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		if !ok {
 			continue
 		}
+		if p.detection != nil && !c.CreatedAt.IsZero() {
+			threadKey := fmt.Sprintf("%s#%d", repo, num)
+			var login string
+			if c.User != nil {
+				login = c.User.Login
+			}
+			p.detection.RecordComment(ctx, threadKey, fmt.Sprintf("%d", c.ID), c.CreatedAt, "pullsComments.FetchPRReviewStream", login)
+		}
 		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
 			continue
@@ -1610,6 +1618,14 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 				slog.DebugContext(ctx, "bot reviews-stream: skipping PENDING review",
 					"repo", repo, "pr_number", prNumber, "review_id", r.ID)
 				continue
+			}
+			if p.detection != nil && !r.SubmittedAt.IsZero() {
+				threadKey := fmt.Sprintf("%s#%d", repo, prNumber)
+				var login string
+				if r.User != nil {
+					login = r.User.Login
+				}
+				p.detection.RecordComment(ctx, threadKey, fmt.Sprintf("%d", r.ID), r.SubmittedAt, "pulls.FetchPRReviews", login)
 			}
 			matched, modelAlias, slashCmd, slashArgs, _ := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 			if !matched {
