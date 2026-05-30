@@ -349,7 +349,7 @@ type MentionEvent struct {
 
 	// ModelAlias is the optional `:<suffix>` from the mention (e.g.
 	// "opus" / "sonnet") parsed by ParseMention. Empty means "no suffix
-	// supplied" — the runner falls back to cfg.BotModels["sonnet"] (the
+	// supplied" — the runner falls back to cfg.GetStringMap("bot.models")["sonnet"] (the
 	// default). The dispatcher does NOT rewrite this field anywhere
 	// downstream; #55 requires the propagation path to be unidirectional
 	// (poller → MentionEvent → dispatcher → BotRunInput → runner) so the

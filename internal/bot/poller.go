@@ -420,11 +420,11 @@ func (p *Poller) WithContextDocSweeper(s *ContextDocSweeper) *Poller {
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 	filter := nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
-		p.cfg.StatusReadyID, p.cfg.StatusCommandBoardID,
+		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
+		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
 	)
 	sysevEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
-	raw, err := p.client.FetchItems(ctx, p.cfg.ProjectID, filter...)
+	raw, err := p.client.FetchItems(ctx, p.cfg.GetString("project_id"), filter...)
 	sysevEnd(err)
 	if err != nil {
 		return nil, fmt.Errorf("fetch items: %w", err)
@@ -473,16 +473,16 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 // driver so pre-#316 callers (and unit tests built around p.tick) keep
 // working unchanged.
 func (p *Poller) Run(ctx context.Context) error {
-	interval := p.cfg.BotPollInterval
+	interval := p.cfg.GetDuration("bot.interval")
 	if interval <= 0 {
 		interval = 60 * time.Second
 	}
-	reactionInterval := p.cfg.BotReactionInterval
+	reactionInterval := p.cfg.GetDuration("bot.reaction_interval")
 	if reactionInterval <= 0 {
 		reactionInterval = interval
 	}
 	p.initWorkerPool()
-	fetchInterval := p.cfg.BotFetchInterval
+	fetchInterval := p.cfg.GetDuration("bot.fetch_interval")
 	if fetchInterval <= 0 {
 		fetchInterval = interval
 	}
@@ -490,7 +490,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		"interval", interval,
 		"reaction_interval", reactionInterval,
 		"fetch_interval", fetchInterval,
-		"project", p.cfg.ProjectID,
+		"project", p.cfg.GetString("project_id"),
 		"max_concurrent_runs", p.workerCount,
 		"projectItems_wired", p.projectItems != nil,
 	)
@@ -657,10 +657,10 @@ func (p *Poller) tickBacklogRocket(ctx context.Context) {
 
 // tickReadyRocket is the Ready 🚀 guide-comment goroutine (#316).
 func (p *Poller) tickReadyRocket(ctx context.Context) {
-	if p.readyRocketDispatcher == nil || p.cfg.StatusReadyID == "" {
+	if p.readyRocketDispatcher == nil || p.cfg.GetString("status_ready_id") == "" {
 		return
 	}
-	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.StatusReadyID)
+	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.GetString("status_ready_id"))
 	if err != nil {
 		slog.WarnContext(ctx, "bot poll: ready_rocket DB select failed", "error", err)
 		return
@@ -670,10 +670,10 @@ func (p *Poller) tickReadyRocket(ctx context.Context) {
 
 // tickReadyFlip is the Ready flip daemon goroutine (#316).
 func (p *Poller) tickReadyFlip(ctx context.Context) {
-	if p.readyFlipDispatcher == nil || p.cfg.StatusReadyID == "" {
+	if p.readyFlipDispatcher == nil || p.cfg.GetString("status_ready_id") == "" {
 		return
 	}
-	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.StatusReadyID)
+	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.GetString("status_ready_id"))
 	if err != nil {
 		slog.WarnContext(ctx, "bot poll: ready_flip DB select failed", "error", err)
 		return
@@ -757,7 +757,7 @@ func (p *Poller) initWorkerPool() {
 	if p.workQueue != nil {
 		return
 	}
-	n := p.cfg.BotMaxConcurrentRuns
+	n := p.cfg.GetInt("bot.max_concurrent_runs")
 	if n <= 0 {
 		n = 3
 	}
@@ -807,7 +807,7 @@ func (p *Poller) runWorkItem(work workItem) {
 // botTimeout returns the per-Handle timeout used during shutdown. It reuses
 // the runner's ClaudeTimeout so operators only need one knob.
 func (p *Poller) botTimeout() time.Duration {
-	if t := p.cfg.Runner.ClaudeTimeout; t > 0 {
+	if t := p.cfg.Runner().ClaudeTimeout; t > 0 {
 		return t
 	}
 	return 30 * time.Minute
@@ -949,8 +949,8 @@ func (p *Poller) itemsForTick(ctx context.Context, fetched []Item, pollErr error
 func (p *Poller) allConfiguredStatusIDs() []string {
 	return nonEmpty(
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		p.cfg.StatusTasksID, p.cfg.StatusDiscussionID,
-		p.cfg.StatusReadyID, p.cfg.StatusCommandBoardID,
+		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
+		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
 	)
 }
 
@@ -1004,7 +1004,7 @@ func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
 		return
 	}
 	for _, it := range items {
-		if it.StatusOptionID != p.cfg.StatusReadyID {
+		if it.StatusOptionID != p.cfg.GetString("status_ready_id") {
 			continue
 		}
 		p.readyFlipMu.Lock()
@@ -1109,7 +1109,7 @@ func (p *Poller) processReadyRocketItems(ctx context.Context, items []Item) {
 		return
 	}
 	for _, it := range items {
-		if it.StatusOptionID != p.cfg.StatusReadyID {
+		if it.StatusOptionID != p.cfg.GetString("status_ready_id") {
 			continue
 		}
 		if err := p.readyRocketDispatcher.Dispatch(ctx, it); err != nil {
@@ -1242,7 +1242,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		slog.WarnContext(ctx, "bot repos get failed", "repo", repo, "error", err)
 		return nil
 	}
-	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
+	allowedAuthors := resolveAllowedAuthors(p.cfg.GetStringSlice("bot.allowed_authors"), repoOwnerOf(repo))
 
 	since := cursor.LastPolledAt
 	// First-poll seeding: avoid scanning unbounded history. Issue #31
@@ -1311,7 +1311,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			}
 			p.detection.RecordComment(ctx, threadKey, cID, c.CreatedAt, "issues.FetchComments", login)
 		}
-		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.GetStringSlice("bot.mention_aliases"), p.cfg.BotModelAliases())
 		if !matched {
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "no_mention")
 			// #195: hint mechanism — detect alias-recognized-but-invalid
@@ -1322,7 +1322,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			}
 			if p.hintStore != nil && p.hintPoster != nil && authorAllowed(login, allowedAuthors) {
 				hintThread := ThreadKey{NameWithOwner: repo, Number: num}
-				if HandleMentionUnrecognized(ctx, p.hintEvents, hintThread, c, p.cfg.BotMentionAliases, legacyForm) {
+				if HandleMentionUnrecognized(ctx, p.hintEvents, hintThread, c, p.cfg.GetStringSlice("bot.mention_aliases"), legacyForm) {
 					if posted, hErr := MaybePostHint(ctx, p.hintStore, p.hintPoster, hintThread, login, p.nowFn(), c.HTMLURL); hErr != nil {
 						slog.WarnContext(ctx, "bot hint post failed", "thread", hintThread.String(), "error", hErr)
 					} else if posted {
@@ -1427,7 +1427,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		slog.WarnContext(ctx, "bot pulls-stream repos get failed", "repo", repo, "error", err)
 		return nil
 	}
-	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
+	allowedAuthors := resolveAllowedAuthors(p.cfg.GetStringSlice("bot.allowed_authors"), repoOwnerOf(repo))
 
 	since := cursor.LastPolledAt
 	firstPoll := since.IsZero()
@@ -1490,7 +1490,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			}
 			p.detection.RecordComment(ctx, threadKey, cID, c.CreatedAt, "pullsComments.FetchPRReviewStream", login)
 		}
-		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.GetStringSlice("bot.mention_aliases"), p.cfg.BotModelAliases())
 		if !matched {
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "no_mention")
 			continue
@@ -1590,7 +1590,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 		slog.WarnContext(ctx, "bot reviews-stream repos get failed", "repo", repo, "error", err)
 		return nil
 	}
-	allowedAuthors := resolveAllowedAuthors(p.cfg.BotAllowedAuthors, repoOwnerOf(repo))
+	allowedAuthors := resolveAllowedAuthors(p.cfg.GetStringSlice("bot.allowed_authors"), repoOwnerOf(repo))
 
 	firstPoll := !found || cursor.LastPolledAt.IsZero()
 	pollStartedAt := time.Now().UTC()
@@ -1645,7 +1645,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 				}
 				p.detection.RecordComment(ctx, threadKey, rID, r.SubmittedAt, "pulls.FetchPRReviews", login)
 			}
-			matched, modelAlias, slashCmd, slashArgs, _ := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+			matched, modelAlias, slashCmd, slashArgs, _ := ParseMention(r.Body, p.cfg.GetStringSlice("bot.mention_aliases"), p.cfg.BotModelAliases())
 			if !matched {
 				p.detection.RecordSkipReason(ctx, "issue_comment", rID, "no_mention")
 				continue
@@ -1813,7 +1813,7 @@ func (p *Poller) resetTickState() {
 	p.prParentCache = make(map[string]int)
 }
 
-// Start launches the bot poller in a goroutine when cfg.BotEnabled is true.
+// Start launches the bot poller in a goroutine when cfg.GetBool("bot.enabled") is true.
 // Returns (true, done) when started, where done is closed once Run exits;
 // returns (false, nil) when the bot is disabled, leaving the existing
 // Projects-driven flow untouched.
@@ -1907,7 +1907,7 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // clarify flow is now invoked via the `/clarify` slash command and no longer
 // needs a status-driven dispatch path.
 func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher) (started bool, done <-chan struct{}) {
-	if !cfg.BotEnabled {
+	if !cfg.GetBool("bot.enabled") {
 		return false, nil
 	}
 	p := NewPoller(client, cfg)

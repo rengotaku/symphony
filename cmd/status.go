@@ -15,9 +15,9 @@ func statusCmd() *cobra.Command {
 		Short: "List In Progress items",
 		Long:  "Fetch and display all items currently In Progress in the GitHub Project.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			client := projects.NewClient(cfg.GHClassicToken)
+			client := projects.NewClient(cfg.GetString("gh_classic_token"))
 
-			items, err := client.FetchItems(cmd.Context(), cfg.ProjectID, config.StatusInProgress)
+			items, err := client.FetchItems(cmd.Context(), cfg.GetString("project_id"), config.StatusInProgress)
 			if err != nil {
 				return err
 			}

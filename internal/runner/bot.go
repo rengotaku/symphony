@@ -99,7 +99,7 @@ type BotRunOptions struct {
 	// its FallbackFunc closure. When ModelAlias is empty and PoolPhase is
 	// non-empty, RunBot resolves the model via ResolvePoolPhaseModel(Cfg,
 	// PoolPhase) instead of ResolveModel(Cfg, "") — so a `@s` QA mention
-	// served by the fallback path honours cfg.ModelQA (#364 G1). Empty
+	// served by the fallback path honours cfg.GetString("bot.model_qa") (#364 G1). Empty
 	// preserves the legacy ResolveModel(Cfg, "") behavior for any caller
 	// that does not know about pool phases.
 	PoolPhase string
@@ -396,7 +396,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 // --model`. Precedence:
 //
 //  1. An explicit ModelAlias (the `:<suffix>` parsed from `@s:opus`) wins —
-//     ResolveModel maps it through cfg.BotModels.
+//     ResolveModel maps it through cfg.GetStringMap("bot.models").
 //  2. Otherwise, when poolPhase is set (the #221 pool fallback closure passes
 //     pool.Phase.String()), apply the #364 phase default (Opus for both QA
 //     and Review). This keeps a `@s` mention served via the fallback path
@@ -520,7 +520,7 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 // Edit / Bash / `make ci` loop is governed by idle_timeout +
 // tool_idle_timeout instead of a single wall-clock cap.
 //
-// claude_timeout (cfg.Runner.ClaudeTimeout) is retained as the outer
+// claude_timeout (cfg.Runner().ClaudeTimeout) is retained as the outer
 // timeout(1) hard cap so a stuck process cannot run forever even if the
 // watchdog itself misbehaves.
 //
@@ -529,7 +529,7 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 // its worktree is the PR branch (modifications are expected), so neither
 // signal carries the same meaning as in the coding flow.
 func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg WorkSandboxConfig, resolvedModel string) (BotRunResult, error) {
-	runnerCfg := opts.Cfg.Runner
+	runnerCfg := opts.Cfg.Runner()
 
 	bwrapArgs, err := buildBwrapArgs(sbCfg)
 	if err != nil {

@@ -161,14 +161,14 @@ func daemonCmd() *cobra.Command {
 			// All GitHub API calls use hc (NewTokenedClient) so a bad
 			// cached token in the ghinstallation transport cannot cause
 			// 401 fixation across the shared hc.
-			hcForTokenSource, err := bot.NewClient(cfg.GithubApp)
+			hcForTokenSource, err := bot.NewClient(cfg.GitHubApp())
 			if err != nil {
 				if errors.Is(err, bot.ErrIncomplete) {
 					return fmt.Errorf("GitHub App config is incomplete (#76 made it mandatory for the coding sandbox GH_TOKEN): %w", err)
 				}
 				return fmt.Errorf("build github app client: %w", err)
 			}
-			tokenSource, err := bot.NewInstallationTokenSource(hcForTokenSource, cfg.GithubApp)
+			tokenSource, err := bot.NewInstallationTokenSource(hcForTokenSource, cfg.GitHubApp())
 			if err != nil {
 				return fmt.Errorf("build installation token source: %w", err)
 			}
@@ -201,7 +201,7 @@ func daemonCmd() *cobra.Command {
 			// #298: record GitHub API rate limit headers. The same store is
 			// used as both writer (daemon) and reader (web server via the
 			// github_rate_limits table) so no IPC is needed.
-			client := projects.NewClientWithRateLimitSink(cfg.GHClassicToken, store)
+			client := projects.NewClientWithRateLimitSink(cfg.GetString("gh_classic_token"), store)
 			state := symphony.NewState()
 			r, err := runner.NewRunner(cfg, rec, tokenSource)
 			if err != nil {
@@ -222,10 +222,10 @@ func daemonCmd() *cobra.Command {
 			// warning/exceeded events so new dispatch is suppressed before
 			// rate_limit_exceeded kills the running item.
 			rlState := ratelimit.NewState(
-				cfg.Runner.RateLimitWarningWindow,
-				cfg.Runner.RateLimitWarningThreshold,
-				cfg.Runner.RateLimitResetBuffer,
-				cfg.Runner.RateLimitMaxWait,
+				cfg.Runner().RateLimitWarningWindow,
+				cfg.Runner().RateLimitWarningThreshold,
+				cfg.Runner().RateLimitResetBuffer,
+				cfg.Runner().RateLimitMaxWait,
 			)
 			r = r.WithRateLimitState(rlState)
 			// #298: wire the same store so REST calls (PostComment, FetchComments)
@@ -244,12 +244,12 @@ func daemonCmd() *cobra.Command {
 			// of Failed items) and the bot dispatcher (`/retry` slash
 			// command). Without this the bot path could not see the same
 			// per-item attempt quota the poller enforces.
-			retrySched := retry.NewScheduler(store, cfg.Runner.Retry).
-				WithResetBuffer(cfg.Runner.RateLimitResetBuffer)
+			retrySched := retry.NewScheduler(store, cfg.Runner().Retry).
+				WithResetBuffer(cfg.Runner().RateLimitResetBuffer)
 			slog.InfoContext(ctx, "retry scheduler enabled",
-				"max_attempts", cfg.Runner.Retry.MaxAttempts,
-				"window_secs", cfg.Runner.Retry.WindowSecs,
-				"max_per_window", cfg.Runner.Retry.MaxPerWindow,
+				"max_attempts", cfg.Runner().Retry.MaxAttempts,
+				"window_secs", cfg.Runner().Retry.WindowSecs,
+				"max_per_window", cfg.Runner().Retry.MaxPerWindow,
 			)
 			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 
@@ -276,7 +276,7 @@ func daemonCmd() *cobra.Command {
 			// to be served from here. Best-effort: a bind failure logs
 			// and continues so an `address already in use` does not
 			// take down the poller.
-			metricsDone := startMetricsListener(ctx, cmd, cfg.MetricsAddr)
+			metricsDone := startMetricsListener(ctx, cmd, cfg.GetString("metrics.addr"))
 
 			// #154 Layer 0: snapshot every <workspace>/<repo> every 5 min
 			// to a JSONL so a future "when did this worktree go orphan?"
@@ -293,7 +293,7 @@ func daemonCmd() *cobra.Command {
 			// own, so failure only means "old days don't shrink".
 			housekeeperDone := startEventlogHousekeeper(ctx, cmd, logsRoot)
 
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.ProjectID, cfg.PollInterval)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.GetString("project_id"), cfg.GetDuration("poller.interval"))
 			runErr := poller.Run(ctx)
 			if botDone != nil {
 				<-botDone
@@ -846,7 +846,7 @@ func startPoolManagerIfEnabled(
 	metricsRecorder pool.MetricsRecorder,
 	sysRec *sysevent.Recorder,
 ) (*pool.Manager, *pool.Breaker, func(), error) {
-	if !daemonCfg.Runner.PoolEnabled {
+	if !daemonCfg.Runner().PoolEnabled {
 		return nil, nil, func() {}, nil
 	}
 
@@ -855,7 +855,7 @@ func startPoolManagerIfEnabled(
 	// the bot path already bounds at 10m.
 	const poolTokenMinTTL = 10 * time.Minute
 
-	maxProcessAge := time.Duration(daemonCfg.Runner.PoolMaxProcessAgeMin) * time.Minute
+	maxProcessAge := time.Duration(daemonCfg.Runner().PoolMaxProcessAgeMin) * time.Minute
 	spawner, err := pool.NewBwrapSpawner(pool.BwrapSpawnerConfig{
 		Cfg:  daemonCfg,
 		Home: home,
@@ -892,18 +892,18 @@ func startPoolManagerIfEnabled(
 	}
 
 	mgrCfg := pool.ManagerConfig{
-		IdleTimeout:       time.Duration(daemonCfg.Runner.PoolIdleTimeoutMin) * time.Minute,
-		MaxSize:           daemonCfg.Runner.PoolMaxSize,
-		DrainTimeout:      time.Duration(daemonCfg.Runner.PoolDrainTimeoutSec) * time.Second,
-		ShutdownGrace:     time.Duration(daemonCfg.Runner.PoolShutdownGraceSec) * time.Second,
-		MaxProcessAge:     time.Duration(daemonCfg.Runner.PoolMaxProcessAgeMin) * time.Minute,
+		IdleTimeout:       time.Duration(daemonCfg.Runner().PoolIdleTimeoutMin) * time.Minute,
+		MaxSize:           daemonCfg.Runner().PoolMaxSize,
+		DrainTimeout:      time.Duration(daemonCfg.Runner().PoolDrainTimeoutSec) * time.Second,
+		ShutdownGrace:     time.Duration(daemonCfg.Runner().PoolShutdownGraceSec) * time.Second,
+		MaxProcessAge:     time.Duration(daemonCfg.Runner().PoolMaxProcessAgeMin) * time.Minute,
 		IdleSweepInterval: 30 * time.Second,
 		Metrics:           metricsRecorder,
 	}
 	mgr := pool.NewManager(mgrCfg, spawner)
 	breaker := pool.NewBreaker(pool.BreakerConfig{
-		FailureThreshold: daemonCfg.Runner.PoolCircuitBreakerThreshold,
-		RecoveryTimeout:  time.Duration(daemonCfg.Runner.PoolCircuitBreakerRecoverySec) * time.Second,
+		FailureThreshold: daemonCfg.Runner().PoolCircuitBreakerThreshold,
+		RecoveryTimeout:  time.Duration(daemonCfg.Runner().PoolCircuitBreakerRecoverySec) * time.Second,
 	})
 
 	slog.InfoContext(ctx, "pool manager enabled",
@@ -912,8 +912,8 @@ func startPoolManagerIfEnabled(
 		"drain_timeout", mgrCfg.DrainTimeout,
 		"shutdown_grace", mgrCfg.ShutdownGrace,
 		"max_process_age", mgrCfg.MaxProcessAge,
-		"breaker_threshold", daemonCfg.Runner.PoolCircuitBreakerThreshold,
-		"breaker_recovery", time.Duration(daemonCfg.Runner.PoolCircuitBreakerRecoverySec)*time.Second,
+		"breaker_threshold", daemonCfg.Runner().PoolCircuitBreakerThreshold,
+		"breaker_recovery", time.Duration(daemonCfg.Runner().PoolCircuitBreakerRecoverySec)*time.Second,
 	)
 
 	shutdown := func() {
@@ -937,7 +937,7 @@ func startPoolManagerIfEnabled(
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
 func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler, rec *metrics.Recorder) (<-chan struct{}, error) {
-	if !cfg.BotEnabled {
+	if !cfg.GetBool("bot.enabled") {
 		return nil, nil
 	}
 
@@ -945,7 +945,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// suffix) is rendered into the system prompt so claude addresses itself
 	// by the right name. There is no sensible default — every deployment has
 	// a different App.
-	if cfg.BotName == "" {
+	if cfg.GetString("bot.name") == "" {
 		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_BOT_NAME is unset; export the GitHub App's bot login (e.g. `symphony-bot-acme`, without the `[bot]` suffix) before enabling the bot")
 	}
 
@@ -956,7 +956,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// which already drives the symphony coding poller and has the right
 	// `read:project` scope). The App credential still drives comments/
 	// issues so replies are attributed to the bot identity.
-	botProjects := projects.NewClient(cfg.GHClassicToken)
+	botProjects := projects.NewClient(cfg.GetString("gh_classic_token"))
 	threads := bot.NewThreadStore(store.StateDB())
 	repoCursors := bot.NewRepoStore(store.StateDB())
 	projectItems := bot.NewProjectItemStore(store.StateDB())
@@ -1055,8 +1055,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// to a 😕 reaction on every mention.
 	statusFlipper := &projectStatusFlipper{
 		client:    botProjects,
-		projectID: cfg.ProjectID,
-		fieldID:   cfg.StatusFieldID,
+		projectID: cfg.GetString("project_id"),
+		fieldID:   cfg.GetString("status_field_id"),
 	}
 
 	// #429: project attacher adds newly created issues (from command-board
@@ -1067,9 +1067,9 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// statusFlipper above.
 	projectAttacher := &projectAttacherImpl{
 		client:    botProjects,
-		hc:        bot.NewClassicTokenClient(cfg.GHClassicToken),
-		projectID: cfg.ProjectID,
-		fieldID:   cfg.StatusFieldID,
+		hc:        bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
+		projectID: cfg.GetString("project_id"),
+		fieldID:   cfg.GetString("status_field_id"),
 	}
 
 	// #410: Clarify runner is constructed before the dispatcher deps so
@@ -1096,7 +1096,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		CostCap:            bot.CostCapFromConfig(cfg),
 		Throttles:          bot.ThrottlesByMode(cfg),
 		CostCaps:           bot.CostCapsByMode(cfg),
-		BotName:            cfg.BotName,
+		BotName:            cfg.GetString("bot.name"),
 		TasksStateReader:   threads,
 		Events:             eventRec,
 		SyncRunner:         syncRunner,
@@ -1110,7 +1110,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// #222: opt-in pool restart on sub-mode switch. The dispatcher
 		// reads this flag once at construction; production wires it
 		// from SYMPHONY_POOL_RESTART_ON_MODE_SWITCH / config.toml.
-		PoolRestartOnModeSwitch: cfg.Runner.PoolRestartOnModeSwitch,
+		PoolRestartOnModeSwitch: cfg.Runner().PoolRestartOnModeSwitch,
 		// #223: same recorder threaded into pool.ManagerConfig.Metrics
 		// so the dispatcher and the pool emit into one registry.
 		PoolMetrics: poolMetrics,
@@ -1123,14 +1123,14 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		// no-direct-PR footer. Loaded from SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS.
 		// Kept for back-compat; new operators rely on CommandBoardChecker
 		// (label-based, dynamic) instead.
-		CommandBoardIssueNumbers: cfg.Runner.BotCommandBoardIssueNumbers,
+		CommandBoardIssueNumbers: cfg.Runner().BotCommandBoardIssueNumbers,
 		// #346: label-based command-board detection. Picks up issues
 		// labelled SYMPHONY_BOT_COMMAND_BOARD_LABEL (default
 		// "claude-command-board") at dispatch time so newly created
 		// command-board issues are honoured without an env update.
 		// Returns nil when the label is empty so the dispatcher's
 		// nil-check disables label detection cleanly.
-		CommandBoardChecker: bot.NewCommandBoardLabelChecker(cfg.Runner.BotCommandBoardLabel, hc),
+		CommandBoardChecker: bot.NewCommandBoardLabelChecker(cfg.Runner().BotCommandBoardLabel, hc),
 		// #271: `/retry` slash command dependencies. The same scheduler
 		// instance the poller uses for auto-retry; the metrics store for
 		// last-run lookup; the projects updater for the Failed → Ready
@@ -1221,8 +1221,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		}
 		return nil, nil
 	}
-	slog.InfoContext(ctx, "bot poller starting in parallel", "interval", cfg.BotPollInterval, "project", cfg.ProjectID)
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (interval=%s)\n", cfg.BotPollInterval)
+	slog.InfoContext(ctx, "bot poller starting in parallel", "interval", cfg.GetDuration("bot.interval"), "project", cfg.GetString("project_id"))
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (interval=%s)\n", cfg.GetDuration("bot.interval"))
 
 	// Chain pool shutdown onto the poller's done channel so the daemon's
 	// existing wait-on-done blocks until the pool has drained too.
@@ -1239,7 +1239,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 }
 
 // newBotRunner constructs a BotRunner wired with the given token source.
-// When cfg.BotTimeout is positive it overrides the built-in DefaultBotTimeout,
+// When cfg.GetDuration("bot.timeout") is positive it overrides the built-in DefaultBotTimeout,
 // letting operators tune the per-turn Q&A wall-clock cap via config.toml or
 // SYMPHONY_BOT_TIMEOUT without touching source code.
 //
@@ -1250,8 +1250,8 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 // rec disables ingestion; the post-run tail then no-ops.
 func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSource, rec *metrics.Recorder) *bot.BotRunner {
 	r := bot.NewBotRunner(cfg, home).WithTokenSource(ts).WithGhCallSink(rec)
-	if cfg.BotTimeout > 0 {
-		r = r.WithTimeout(cfg.BotTimeout)
+	if cfg.GetDuration("bot.timeout") > 0 {
+		r = r.WithTimeout(cfg.GetDuration("bot.timeout"))
 	}
 	return r
 }

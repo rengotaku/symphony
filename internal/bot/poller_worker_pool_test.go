@@ -70,7 +70,7 @@ func TestPoller_WorkerPool_CrossRepoParallelDispatch(t *testing.T) {
 
 	repos := newMemRepoStore()
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 3 // pool large enough for 2 concurrent events
+	cfg.Set("bot.max_concurrent_runs", 3) // pool large enough for 2 concurrent events
 
 	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
 
@@ -142,7 +142,7 @@ func TestPoller_WorkerPool_CursorAdvancesAfterHandles(t *testing.T) {
 	}}
 
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 3
+	cfg.Set("bot.max_concurrent_runs", 3)
 
 	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
 	require.NoError(t, p.tick(context.Background()))
@@ -207,7 +207,7 @@ func TestPoller_WorkerPool_BoundedConcurrency(t *testing.T) {
 
 	repos := newMemRepoStore()
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 1 // only 1 concurrent Handle at a time
+	cfg.Set("bot.max_concurrent_runs", 1) // only 1 concurrent Handle at a time
 
 	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
 
@@ -276,7 +276,7 @@ func TestPoller_WorkerPool_PoolFullBuffersInQueue(t *testing.T) {
 
 	repos := newMemRepoStore()
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 2 // 2 workers, but 3 events
+	cfg.Set("bot.max_concurrent_runs", 2) // 2 workers, but 3 events
 
 	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
 
@@ -307,7 +307,7 @@ func TestPoller_WorkerPool_PoolFullBuffersInQueue(t *testing.T) {
 // repositories.
 func TestPoller_WorkerPool_DetectionLoopDoesNotBlock(t *testing.T) {
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 1 // one worker — easy to saturate
+	cfg.Set("bot.max_concurrent_runs", 1) // one worker — easy to saturate
 
 	unblock := make(chan struct{})
 	sink := &funcSink{func(ctx context.Context, ev MentionEvent) error {
@@ -356,7 +356,7 @@ func TestPoller_WorkerPool_DetectionLoopDoesNotBlock(t *testing.T) {
 // BotMaxConcurrentRuns (3) is used when the field is zero.
 func TestPoller_WorkerPool_DefaultMaxConcurrentRuns(t *testing.T) {
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 0 // should fall back to default 3
+	cfg.Set("bot.max_concurrent_runs", 0) // should fall back to default 3
 
 	p := NewPoller(&fakeProjectClient{}, cfg)
 	p.initWorkerPool()
@@ -368,7 +368,7 @@ func TestPoller_WorkerPool_DefaultMaxConcurrentRuns(t *testing.T) {
 // BotMaxConcurrentRuns is respected when set explicitly.
 func TestPoller_WorkerPool_ConfigurableMaxConcurrentRuns(t *testing.T) {
 	cfg := botTestConfig()
-	cfg.BotMaxConcurrentRuns = 5
+	cfg.Set("bot.max_concurrent_runs", 5)
 
 	p := NewPoller(&fakeProjectClient{}, cfg)
 	p.initWorkerPool()

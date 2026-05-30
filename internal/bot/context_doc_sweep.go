@@ -29,10 +29,10 @@ type ContextDocSweeper struct {
 	confirmed   map[string]bool // "owner/repo#N" → docs confirmed present
 }
 
-// NewContextDocSweeper builds a sweeper that uses cfg.GHClassicToken for
+// NewContextDocSweeper builds a sweeper that uses cfg.GetString("gh_classic_token") for
 // GitHub REST reads. home is the user home directory (e.g. /home/user).
 func NewContextDocSweeper(cfg *config.Config, home string) *ContextDocSweeper {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &ContextDocSweeper{
 		hc:        hc,
 		home:      home,

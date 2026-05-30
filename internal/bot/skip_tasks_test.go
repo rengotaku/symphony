@@ -159,11 +159,13 @@ func (u *fakeProjectUpdater) FlipStatus(_ context.Context, itemID, optionID stri
 
 func newTestRocketRunner(t *testing.T, env *rocketTestEnv, poster CommentPoster, updater BacklogRocketProjectUpdater) *BacklogRocketRunner {
 	t.Helper()
-	cfg := &config.Config{
-		GHClassicToken:    "test-token",
-		StatusReadyID:     "ready-id",
-		BotAllowedAuthors: []string{"alice"},
-	}
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("gh_classic_token", "test-token")
+		c.Set("status_ready_id", "ready-id")
+		c.Set("bot.allowed_authors", []string{"alice"})
+		return c
+	}()
 	r := NewBacklogRocketRunner(cfg, poster, updater)
 	r.WithHTTPClient(env.httpClient())
 	return r

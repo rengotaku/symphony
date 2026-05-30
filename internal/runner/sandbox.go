@@ -564,23 +564,23 @@ func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 		ContextDocsDir:    in.ContextDocsDir,
 	}
 	if in.Cfg != nil {
-		cfg.CacheDirs = in.Cfg.Sandbox.CacheDirs
-		cfg.RoBinds = in.Cfg.Sandbox.RoBinds
-		cfg.MiseTrustedConfigPaths = in.Cfg.Sandbox.MiseTrustedConfigPaths
-		cfg.StopMaxAttempts = in.Cfg.Runner.StopMaxAttempts
+		cfg.CacheDirs = in.Cfg.Sandbox().CacheDirs
+		cfg.RoBinds = in.Cfg.Sandbox().RoBinds
+		cfg.MiseTrustedConfigPaths = in.Cfg.Sandbox().MiseTrustedConfigPaths
+		cfg.StopMaxAttempts = in.Cfg.Runner().StopMaxAttempts
 	}
 	return cfg
 }
 
 // SelectSandboxGHToken returns the token to inject as the sandbox `GH_TOKEN`.
-// When cfg.SandboxBotPAT is set (#264), the long-lived Fine-grained PAT wins
+// When cfg.GetString("bot.sandbox_pat") is set (#264), the long-lived Fine-grained PAT wins
 // — the installation token's ~1h TTL was getting consumed by long PR Ops
 // claude runs and the trailing `git push` / `gh api` calls were returning
 // 401. Empty PAT falls back to the installation token (legacy #76 path).
 // cfg may be nil; the function returns the installation token unchanged.
 func SelectSandboxGHToken(cfg *config.Config, installationToken string) string {
-	if cfg != nil && cfg.SandboxBotPAT != "" {
-		return cfg.SandboxBotPAT
+	if cfg != nil && cfg.GetString("bot.sandbox_pat") != "" {
+		return cfg.GetString("bot.sandbox_pat")
 	}
 	return installationToken
 }

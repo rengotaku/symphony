@@ -83,7 +83,7 @@ func writeStreamJSONUserMessage(w io.WriteCloser, content string) error {
 // guarantee is anchored to that loop contract — see the streaming-loop
 // test added in the same change.
 func runBotResumeStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, sbCfg WorkSandboxConfig, resolvedModel string) (BotRunResult, error) {
-	runnerCfg := opts.Cfg.Runner
+	runnerCfg := opts.Cfg.Runner()
 
 	bwrapArgs, err := buildBwrapArgs(sbCfg)
 	if err != nil {

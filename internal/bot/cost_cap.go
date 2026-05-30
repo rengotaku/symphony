@@ -19,11 +19,11 @@ func CostCapFromConfig(cfg *config.Config) CostCap {
 	if cfg == nil {
 		return c
 	}
-	if cfg.BotTokenCapInput > 0 {
-		c.InputTokens = cfg.BotTokenCapInput
+	if cfg.GetInt64("bot.token_cap_input") > 0 {
+		c.InputTokens = cfg.GetInt64("bot.token_cap_input")
 	}
-	if cfg.BotTokenCapOutput > 0 {
-		c.OutputTokens = cfg.BotTokenCapOutput
+	if cfg.GetInt64("bot.token_cap_output") > 0 {
+		c.OutputTokens = cfg.GetInt64("bot.token_cap_output")
 	}
 	return c
 }
@@ -48,9 +48,9 @@ func CostCapsByMode(cfg *config.Config) map[QuotaMode]CostCap {
 		in   int64
 		out  int64
 	}{
-		{QuotaModeQA, cfg.BotQATokenCapInput, cfg.BotQATokenCapOutput},
-		{QuotaModeIssueOps, cfg.BotIssueOpsTokenCapInput, cfg.BotIssueOpsTokenCapOutput},
-		{QuotaModePROps, cfg.BotPROpsTokenCapInput, cfg.BotPROpsTokenCapOutput},
+		{QuotaModeQA, cfg.GetInt64("bot.qa_token_cap_input"), cfg.GetInt64("bot.qa_token_cap_output")},
+		{QuotaModeIssueOps, cfg.GetInt64("bot.issue_ops_token_cap_input"), cfg.GetInt64("bot.issue_ops_token_cap_output")},
+		{QuotaModePROps, cfg.GetInt64("bot.pr_ops_token_cap_input"), cfg.GetInt64("bot.pr_ops_token_cap_output")},
 	} {
 		c := out[p.mode]
 		if p.in > 0 {
