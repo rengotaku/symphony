@@ -97,7 +97,8 @@ func TestSysEventsRoundTrip(t *testing.T) {
 
 func TestSysEventsSinceUntil(t *testing.T) {
 	root := t.TempDir()
-	l, err := NewLog(root)
+	fixedTime, _ := time.Parse(time.RFC3339, "2026-05-26T10:00:00Z")
+	l, err := NewLog(root, persistlog.WithClock(func() time.Time { return fixedTime }))
 	if err != nil {
 		t.Fatal(err)
 	}
