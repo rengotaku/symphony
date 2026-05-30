@@ -1311,7 +1311,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			}
 			p.detection.RecordComment(ctx, threadKey, cID, c.CreatedAt, "issues.FetchComments", login)
 		}
-		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, slashCmd, slashArgs, slashBody, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "no_mention")
 			// #195: hint mechanism — detect alias-recognized-but-invalid
@@ -1385,6 +1385,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			ModelAlias:         modelAlias,
 			SlashCmd:           slashCmd,
 			SlashArgs:          slashArgs,
+			SlashBody:          slashBody,
 			LegacyForm:         legacyForm,
 		}
 		if !p.submitHandle(ctx, ev, tickWg) {
@@ -1490,7 +1491,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			}
 			p.detection.RecordComment(ctx, threadKey, cID, c.CreatedAt, "pullsComments.FetchPRReviewStream", login)
 		}
-		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+		matched, modelAlias, slashCmd, slashArgs, slashBody, legacyForm := ParseMention(c.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 		if !matched {
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "no_mention")
 			continue
@@ -1538,6 +1539,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 			ModelAlias:         modelAlias,
 			SlashCmd:           slashCmd,
 			SlashArgs:          slashArgs,
+			SlashBody:          slashBody,
 		}
 		if !p.submitHandle(ctx, ev, tickWg) {
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "shutdown")
@@ -1645,7 +1647,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 				}
 				p.detection.RecordComment(ctx, threadKey, rID, r.SubmittedAt, "pulls.FetchPRReviews", login)
 			}
-			matched, modelAlias, slashCmd, slashArgs, _ := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
+			matched, modelAlias, slashCmd, slashArgs, slashBody, _ := ParseMention(r.Body, p.cfg.BotMentionAliases, p.cfg.BotModelAliases())
 			if !matched {
 				p.detection.RecordSkipReason(ctx, "issue_comment", rID, "no_mention")
 				continue
@@ -1678,6 +1680,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 				ModelAlias:         modelAlias,
 				SlashCmd:           slashCmd,
 				SlashArgs:          slashArgs,
+				SlashBody:          slashBody,
 			}
 			dispatched = true
 			if !p.submitHandle(ctx, ev, tickWg) {
