@@ -439,7 +439,7 @@ func TestFailedRunBackfill_RecordsPR(t *testing.T) {
 		{"git", "-C", repoDir, "commit", "--allow-empty", "-m", "init"},
 		{"git", "-C", repoDir, "checkout", "-b", "feat/issue-42-abcdef"},
 	} {
-		out, err := exec.Command(cmd[0], cmd[1:]...).CombinedOutput() //nolint:gosec
+		out, err := exec.Command(cmd[0], cmd[1:]...).CombinedOutput() //nolint:gosec // test-controlled git/gh commands in a temp dir
 		require.NoError(t, err, "setup %s: %s", strings.Join(cmd, " "), out)
 	}
 
