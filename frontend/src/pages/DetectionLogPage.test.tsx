@@ -4,6 +4,7 @@ import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClientProvider } from "@tanstack/react-query";
 
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { createTestQueryClient } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
 import { DetectionLogPage } from "./DetectionLogPage";
@@ -67,6 +68,81 @@ describe("DetectionLogPage", () => {
     expect(
       await screen.findByText(/Detection Log の取得に失敗しました/i)
     ).toBeInTheDocument();
+  });
+
+  it("sends exclude_synthetic=true by default (ユーザー操作のみ ON)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+    expect(capturedUrls[0]).toContain("exclude_synthetic=true");
+  });
+
+  it("hides 'ユーザー操作のみ' filter button by default, shows 'すべて（synthetic 含む）' when clicked", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    // Wait for initial render with exclude_synthetic=true
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+    expect(capturedUrls[capturedUrls.length - 1]).toContain("exclude_synthetic=true");
+
+    // Click "すべて（synthetic 含む）" to disable the filter
+    const allButton = await screen.findByText("すべて（synthetic 含む）");
+    await userEvent.click(allButton);
+
+    await waitFor(() => {
+      const lastUrl = capturedUrls[capturedUrls.length - 1];
+      expect(lastUrl).not.toContain("exclude_synthetic=true");
+    });
+  });
+
+  it("shows synthetic badge with purple style for kind='synthetic'", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              id: 1,
+              kind: "synthetic",
+              thread_key: "owner/repo#42",
+              external_id: "synthetic-owner_repo_42-99999",
+              github_created_at: "2026-05-28T09:00:00Z",
+              detected_at: "2026-05-28T09:00:01Z",
+              started_at: "2026-05-28T09:00:02Z",
+              completed_at: "2026-05-28T09:00:03Z",
+              lag_ms: 1000,
+              op: "bot.in_review_ci.inject",
+              attrs: '{"body":"ci.pass","user_login":"system"}',
+              skip_reason: "",
+            },
+          ],
+          total: 1,
+        })
+      )
+    );
+    // Render without exclude_synthetic (to show synthetic rows).
+    // We override the default by rendering and then clicking "すべて".
+    renderPage();
+    const allButton = await screen.findByText("すべて（synthetic 含む）");
+    await userEvent.click(allButton);
+
+    // The table row kind cell should contain a <span> badge with "synthetic".
+    // getAllByText to handle the kind-filter button also having "synthetic".
+    const matches = await screen.findAllByText("synthetic");
+    const badge = matches.find(
+      (el) => el.tagName === "SPAN" && el.className.includes("bg-purple-100")
+    );
+    expect(badge).toBeDefined();
   });
 
   it("shows all nine skip_reason Japanese labels", async () => {

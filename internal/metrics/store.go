@@ -1586,13 +1586,14 @@ type DetectionEvent struct {
 
 // DetectionEventsFilter holds query parameters for the /api/detection-events endpoint.
 type DetectionEventsFilter struct {
-	Kind      string // "" = all
-	ThreadKey string
-	Since     string // RFC3339 inclusive lower bound on detected_at
-	Until     string // RFC3339 exclusive upper bound on detected_at
-	MinLagMs  int64  // if > 0, only rows with lag_ms >= MinLagMs
-	Limit     int
-	Offset    int
+	Kind             string // "" = all
+	ThreadKey        string
+	Since            string // RFC3339 inclusive lower bound on detected_at
+	Until            string // RFC3339 exclusive upper bound on detected_at
+	MinLagMs         int64  // if > 0, only rows with lag_ms >= MinLagMs
+	ExcludeSynthetic bool   // when true, kind="synthetic" rows are excluded (#450)
+	Limit            int
+	Offset           int
 }
 
 // InsertDetectionEvent appends one row to detection_events using INSERT OR IGNORE
@@ -1734,6 +1735,9 @@ func detectionEventsWhere(f DetectionEventsFilter) (where string, args []any) {
 	if f.MinLagMs > 0 {
 		clauses = append(clauses, "lag_ms >= ?")
 		args = append(args, f.MinLagMs)
+	}
+	if f.ExcludeSynthetic {
+		clauses = append(clauses, "kind != 'synthetic'")
 	}
 	if len(clauses) == 0 {
 		return "", args

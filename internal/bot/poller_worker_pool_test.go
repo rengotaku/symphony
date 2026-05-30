@@ -377,22 +377,31 @@ func TestPoller_WorkerPool_ConfigurableMaxConcurrentRuns(t *testing.T) {
 }
 
 // fakeDetectionStore is a test-local stub for the detectionevent store interface.
-// It counts calls to UpdateDetectionEventCompleted so tests can verify that
-// RecordCompleted fires even when sink.Handle panics (#432).
+// It counts calls to UpdateDetectionEventCompleted and captures (kind, externalID)
+// arguments so tests can verify that RecordCompleted fires correctly (#432, #450).
 type fakeDetectionStore struct {
 	completedCalls atomic.Int32
+	startedKinds   []string
+	completedKinds []string
+	mu             sync.Mutex
 }
 
 func (f *fakeDetectionStore) InsertDetectionEvent(_ context.Context, _ metrics.DetectionEventInsert) error {
 	return nil
 }
 
-func (f *fakeDetectionStore) UpdateDetectionEventStarted(_ context.Context, _, _ string) error {
+func (f *fakeDetectionStore) UpdateDetectionEventStarted(_ context.Context, kind, _ string) error {
+	f.mu.Lock()
+	f.startedKinds = append(f.startedKinds, kind)
+	f.mu.Unlock()
 	return nil
 }
 
-func (f *fakeDetectionStore) UpdateDetectionEventCompleted(_ context.Context, _, _ string) error {
+func (f *fakeDetectionStore) UpdateDetectionEventCompleted(_ context.Context, kind, _ string) error {
 	f.completedCalls.Add(1)
+	f.mu.Lock()
+	f.completedKinds = append(f.completedKinds, kind)
+	f.mu.Unlock()
 	return nil
 }
 
@@ -434,4 +443,71 @@ func TestPoller_RunWorkItem_RecordCompleted_DeferredOnPanic(t *testing.T) {
 
 	assert.Equal(t, int32(1), store.completedCalls.Load(),
 		"RecordCompleted must be called via defer even when sink.Handle panics")
+}
+
+// TestPoller_RunWorkItem_SyntheticKind verifies that when a MentionEvent
+// carries DetectionKind="synthetic" and DetectionExternalID, runWorkItem passes
+// those values to RecordStarted/RecordCompleted instead of using "issue_comment"
+// and CommentID (#450).
+func TestPoller_RunWorkItem_SyntheticKind(t *testing.T) {
+	store := &fakeDetectionStore{}
+	rec := detectionevent.NewRecorder(store)
+
+	p := NewPoller(&fakeProjectClient{}, botTestConfig())
+	p.WithDetectionRecorder(rec)
+	p.sink = &funcSink{func(_ context.Context, _ MentionEvent) error { return nil }}
+
+	var tickWg sync.WaitGroup
+	tickWg.Add(1)
+	p.inFlightWg.Add(1)
+
+	work := workItem{
+		ctx: context.Background(),
+		ev: MentionEvent{
+			CommentID:           0, // synthetic has no real comment id
+			Thread:              ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+			DetectionKind:       "synthetic",
+			DetectionExternalID: "synthetic-owner_repo_1-99999",
+		},
+		tickWg: &tickWg,
+	}
+
+	p.runWorkItem(work)
+
+	require.Len(t, store.startedKinds, 1)
+	assert.Equal(t, "synthetic", store.startedKinds[0], "RecordStarted must use kind='synthetic'")
+	require.Len(t, store.completedKinds, 1)
+	assert.Equal(t, "synthetic", store.completedKinds[0], "RecordCompleted must use kind='synthetic'")
+}
+
+// TestPoller_RunWorkItem_DefaultKind verifies that a MentionEvent without
+// DetectionKind still uses "issue_comment" as the kind (#450 backward-compat).
+func TestPoller_RunWorkItem_DefaultKind(t *testing.T) {
+	store := &fakeDetectionStore{}
+	rec := detectionevent.NewRecorder(store)
+
+	p := NewPoller(&fakeProjectClient{}, botTestConfig())
+	p.WithDetectionRecorder(rec)
+	p.sink = &funcSink{func(_ context.Context, _ MentionEvent) error { return nil }}
+
+	var tickWg sync.WaitGroup
+	tickWg.Add(1)
+	p.inFlightWg.Add(1)
+
+	work := workItem{
+		ctx: context.Background(),
+		ev: MentionEvent{
+			CommentID: 100,
+			Thread:    ThreadKey{NameWithOwner: "owner/repo", Number: 1},
+			// DetectionKind and DetectionExternalID not set — legacy path.
+		},
+		tickWg: &tickWg,
+	}
+
+	p.runWorkItem(work)
+
+	require.Len(t, store.startedKinds, 1)
+	assert.Equal(t, "issue_comment", store.startedKinds[0], "legacy event must default to 'issue_comment'")
+	require.Len(t, store.completedKinds, 1)
+	assert.Equal(t, "issue_comment", store.completedKinds[0], "legacy event must default to 'issue_comment'")
 }

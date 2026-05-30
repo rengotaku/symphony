@@ -25,6 +25,7 @@ func TestRecorder_NilSafe(t *testing.T) {
 	// nil receiver must not panic.
 	r.RecordReaction(context.Background(), "owner/repo#1", "42", time.Now().Add(-5*time.Second), "test.op", "rocket", "alice")
 	r.RecordComment(context.Background(), "owner/repo#1", "99", time.Now().Add(-5*time.Second), "test.op", "bob")
+	r.RecordSynthetic(context.Background(), "owner/repo#1", "synthetic-owner_repo#1-1000", time.Now().Add(-5*time.Second), "bot.in_review_ci.inject", "ci.pass")
 	r.RecordStarted(context.Background(), "issue_comment", "99")
 	r.RecordCompleted(context.Background(), "issue_comment", "99")
 }
@@ -139,6 +140,47 @@ func TestRecorder_RecordSkipReason_EmptyIsNoOp(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Empty(t, rows[0].SkipReason, "empty skip_reason must remain NULL")
+}
+
+func TestRecorder_RecordSynthetic(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-2 * time.Second)
+	r.RecordSynthetic(ctx, "owner/repo#42", "synthetic-owner_repo_42-12345", github, "bot.in_review_ci.inject", "ci.pass")
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	row := rows[0]
+	assert.Equal(t, "synthetic", row.Kind)
+	assert.Equal(t, "owner/repo#42", row.ThreadKey)
+	assert.Equal(t, "synthetic-owner_repo_42-12345", row.ExternalID)
+	assert.Equal(t, "bot.in_review_ci.inject", row.Op)
+	assert.GreaterOrEqual(t, row.LagMs, int64(2000))
+	assert.Contains(t, row.Attrs, "ci.pass")
+	assert.Contains(t, row.Attrs, "system")
+}
+
+func TestRecorder_RecordSynthetic_StartedCompleted(t *testing.T) {
+	s := openStore(t)
+	r := detectionevent.NewRecorder(s)
+	ctx := context.Background()
+
+	github := time.Now().Add(-1 * time.Second)
+	externalID := "synthetic-owner_repo_42-99999"
+	r.RecordSynthetic(ctx, "owner/repo#42", externalID, github, "bot.in_review_ci.inject", "ci.pass")
+
+	r.RecordStarted(ctx, "synthetic", externalID)
+	r.RecordCompleted(ctx, "synthetic", externalID)
+
+	rows, err := s.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.NotEmpty(t, rows[0].StartedAt)
+	assert.NotEmpty(t, rows[0].CompletedAt)
 }
 
 func TestRecorder_FirstDetectionWins(t *testing.T) {

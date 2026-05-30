@@ -65,6 +65,10 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 		Limit:     defaultDetectionEventsLimit,
 	}
 
+	if c.Query("exclude_synthetic") == "true" {
+		f.ExcludeSynthetic = true
+	}
+
 	if v := c.Query("min_lag_ms"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {

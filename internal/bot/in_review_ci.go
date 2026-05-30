@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/detectionevent"
 )
 
 // InReviewCIDispatcher checks CI status for In Review PRs and injects ci.pass
@@ -34,6 +35,7 @@ type InReviewCIRunner struct {
 	hc            *http.Client
 	sink          MentionSink
 	issuePRLister IssuePRLister
+	recorder      *detectionevent.Recorder
 }
 
 // NewInReviewCIRunner constructs an InReviewCIRunner. hc uses the classic
@@ -46,6 +48,14 @@ func NewInReviewCIRunner(cfg *config.Config, sink MentionSink, issuePRLister Iss
 		sink:          sink,
 		issuePRLister: issuePRLister,
 	}
+}
+
+// WithDetectionRecorder wires the detection lag recorder (#450). When non-nil
+// the runner records synthetic mention injections in detection_events with
+// kind="synthetic".
+func (r *InReviewCIRunner) WithDetectionRecorder(rec *detectionevent.Recorder) *InReviewCIRunner {
+	r.recorder = rec
+	return r
 }
 
 // ghPR is the subset of the GitHub Pulls REST response needed by this runner.
@@ -115,18 +125,27 @@ func (r *InReviewCIRunner) Dispatch(ctx context.Context, item Item) error {
 
 	// Submit a synthetic mention so the dispatcher runs ci.pass in the PR's
 	// worktree using the same streaming path as a real In Review mention.
+	now := time.Now()
 	ev := MentionEvent{
 		Thread:             item.Thread,
 		Source:             item.Thread,
 		SourceKind:         SourceKindIssueConversation,
 		AuthorLogin:        "system",
 		Body:               "ci.pass",
-		CreatedAt:          time.Now(),
+		CreatedAt:          now,
 		IssueTitle:         item.Title,
 		ItemStatusOptionID: item.StatusOptionID,
 		ProjectItemID:      item.ProjectItemID,
 		AutoTriggered:      true,
 	}
+
+	// Record the synthetic mention in detection_events with kind="synthetic" so
+	// the Detection Log shows bot-injected ci.pass triggers (#450).
+	externalID := fmt.Sprintf("synthetic-%s-%d", item.Thread.String(), now.UnixNano())
+	r.recorder.RecordSynthetic(ctx, item.Thread.String(), externalID, now, "bot.in_review_ci.inject", ev.Body)
+	ev.DetectionKind = "synthetic"
+	ev.DetectionExternalID = externalID
+
 	return r.sink.Handle(ctx, ev)
 }
 
