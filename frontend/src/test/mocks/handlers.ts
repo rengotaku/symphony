@@ -278,7 +278,62 @@ export const mockIssueDetail = {
   meta: { events_truncated: false },
 };
 
+export const mockConfigSchema = {
+  gh_classic_token: {
+    type: "string",
+    required: true,
+    env_var: "GH_CLASSIC_TOKEN",
+    description: "GitHub Classic PAT.",
+  },
+  log_level: {
+    type: "string",
+    default: "info",
+    env_var: "LOG_LEVEL",
+    description: "Log level.",
+  },
+  "bot.enabled": {
+    type: "bool",
+    default: false,
+    env_var: "SYMPHONY_BOT_ENABLED",
+    description: "Gates the bot feature.",
+  },
+  "runner.claude_timeout": {
+    type: "duration",
+    default: 1800000000000,
+    env_var: "SYMPHONY_RUNNER_CLAUDE_TIMEOUT",
+    description: "Hard wall-clock deadline.",
+  },
+  "sandbox.cache_dirs": {
+    type: "[]string",
+    description: "Cache dirs.",
+  },
+};
+
+export const mockConfigValues = {
+  gh_classic_token: "ghp_test123",
+  log_level: "info",
+  "bot.enabled": false,
+  "runner.claude_timeout": 1800000000000,
+  "sandbox.cache_dirs": [],
+};
+
+export const mockConfigStatus = {
+  last_rollback_at: "",
+  has_backup: false,
+  pending: false,
+};
+
 export const handlers = [
+  http.get(`${API_BASE}/api/config/schema`, () => HttpResponse.json(mockConfigSchema)),
+
+  http.get(`${API_BASE}/api/config`, () => HttpResponse.json(mockConfigValues)),
+
+  http.get(`${API_BASE}/api/config/status`, () => HttpResponse.json(mockConfigStatus)),
+
+  http.post(`${API_BASE}/api/config`, () =>
+    HttpResponse.json({ status: "ok", restarting: true })
+  ),
+
   http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: mockActiveRuns })),
 
   http.get(`${API_BASE}/api/worktrees`, ({ request }) => {
