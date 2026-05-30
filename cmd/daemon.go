@@ -65,6 +65,13 @@ func daemonCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
+			// Check whether a new config is on probation and roll back if it has
+			// failed to start too many times. Daemon does not notify web on rollback
+			// (web handles its own independent check at its next startup).
+			if err := config.CheckPendingAndMaybeRollback(ctx, nil); err != nil {
+				slog.WarnContext(ctx, "daemon: rollback check failed (non-fatal)", "err", err)
+			}
+
 			home, err := os.UserHomeDir()
 			if err != nil {
 				return fmt.Errorf("get home dir: %w", err)
@@ -292,6 +299,9 @@ func daemonCmd() *cobra.Command {
 			// without rolling; the jsonl writers still date-roll on their
 			// own, so failure only means "old days don't shrink".
 			housekeeperDone := startEventlogHousekeeper(ctx, cmd, logsRoot)
+
+			// Mark boot as stable 30 seconds after the main polling loop starts.
+			time.AfterFunc(config.BootSuccessDelay, config.MarkBootSuccess)
 
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.GetString("project_id"), cfg.GetDuration("poller.interval"))
 			runErr := poller.Run(ctx)

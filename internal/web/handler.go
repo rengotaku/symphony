@@ -34,6 +34,8 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 
 	// Config schema endpoint — always registered; no external deps.
 	(&ConfigSchemaAPI{}).register(r)
+	// Config rollback status endpoint — always registered; reads marker files only.
+	(&ConfigStatusAPI{}).register(r)
 
 	if metricsAPI != nil {
 		metricsAPI.register(r)
