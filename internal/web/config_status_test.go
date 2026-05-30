@@ -59,5 +59,5 @@ func TestConfigStatusAPI_WithRollbackMarkers(t *testing.T) {
 }
 
 func setupConfigStatusRouter() http.Handler {
-	return Routes(http.NotFoundHandler(), nil, nil, nil, nil, nil, nil, nil, nil)
+	return Routes(http.NotFoundHandler(), nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }

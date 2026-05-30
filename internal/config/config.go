@@ -346,8 +346,35 @@ func DefaultBotModels() map[string]string {
 // ── loader ───────────────────────────────────────────────────────────────────
 
 // Load reads configuration from schema defaults → TOML file → env vars.
-// Env vars take the highest precedence.
-func Load(_ context.Context) (*Config, error) {
+// Env vars take the highest precedence. Returns an error if required fields
+// are absent after loading.
+func Load(ctx context.Context) (*Config, error) {
+	c, err := loadCore(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Step 5: validate required fields.
+	for key, meta := range Schema {
+		if !meta.Required {
+			continue
+		}
+		if c.GetString(key) == "" {
+			return nil, fmt.Errorf("missing required config: set env var %s", meta.EnvVar)
+		}
+	}
+	return c, nil
+}
+
+// LoadRaw reads configuration from schema defaults → TOML file → env vars,
+// skipping required-field validation. Use for GET /api/config to display the
+// effective config in the UI even when required env vars are absent.
+func LoadRaw(ctx context.Context) (*Config, error) {
+	return loadCore(ctx)
+}
+
+// loadCore implements steps 1–4 of the loading pipeline: defaults, TOML,
+// env vars, bot.models merge. Does not validate required fields.
+func loadCore(_ context.Context) (*Config, error) {
 	c := &Config{raw: make(map[string]any)}
 
 	// Step 1: apply schema defaults.
@@ -419,16 +446,6 @@ func Load(_ context.Context) (*Config, error) {
 		}
 	}
 	c.raw["bot.models"] = models
-
-	// Step 5: validate required fields.
-	for key, meta := range Schema {
-		if !meta.Required {
-			continue
-		}
-		if c.GetString(key) == "" {
-			return nil, fmt.Errorf("missing required config: set env var %s", meta.EnvVar)
-		}
-	}
 
 	return c, nil
 }

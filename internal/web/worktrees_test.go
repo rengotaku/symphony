@@ -20,10 +20,10 @@ import (
 
 // newWorktreesHandler builds a router with just the worktrees API
 // registered so individual cases don't have to spell out the full
-// Routes(...) call.
+// Routes(..., nil) call.
 func newWorktreesHandler(t *testing.T, api *WorktreesAPI) http.Handler {
 	t.Helper()
-	return Routes(staticStub(), nil, nil, api, nil, nil, nil, nil, nil)
+	return Routes(staticStub(), nil, nil, api, nil, nil, nil, nil, nil, nil)
 }
 
 func TestWorktreesAPI_ParseOwnerRepo(t *testing.T) {
