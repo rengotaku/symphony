@@ -753,6 +753,42 @@ Reactions the bot does **not** post: `+1`, `-1`, `laugh`, `hooray`,
 `heart`. If you see these on a bot-authored comment, a human reacted to
 it.
 
+## Bot アカウントセットアップ (#471)
+
+Symphony が item の処理を開始した際に投稿される「## Symphony 起動」コメントは、
+`GH_BOT_TOKEN` が設定されていると bot 専用アカウント (`symphony-bot-rengotaku` 等)
+から投稿されるように切り替わります。未設定の場合は `GH_CLASSIC_TOKEN` にフォールバックします。
+
+### GH_BOT_TOKEN / `[bot] bot_token`
+
+| 設定方法 | 例 |
+|----------|----|
+| 環境変数 | `GH_BOT_TOKEN=github_pat_xxxx` |
+| config.toml | `[bot]` セクションに `bot_token = "github_pat_xxxx"` |
+
+**env が設定されている場合は TOML より優先されます。**
+
+### bot 用 Fine-grained PAT の作成手順
+
+1. GitHub にて `symphony-bot-rengotaku` (または任意の bot アカウント) でサインイン
+2. Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token
+3. **Resource owner**: 対象リポジトリのオーナー
+4. **Repository access**: 対象リポジトリのみ
+5. **Permissions**:
+   - Issues: **Read and write** (コメント投稿に必要)
+6. 発行されたトークンを `GH_BOT_TOKEN` に設定
+
+> `GH_CLASSIC_TOKEN` (従来のオーナーアカウントトークン) は他のコメント経路
+> (失敗通知・成功通知・警告等) で引き続き使用されます。bot 用トークンは
+> 「Symphony 起動」コメントのみに使われます。他コメントの主体切り替えは
+> 別 issue に切り出す予定です。
+
+### 未設定時の挙動
+
+`GH_BOT_TOKEN` が設定されていない場合、「Symphony 起動」コメントは従来通り
+`GH_CLASSIC_TOKEN` (オーナーアカウント) から投稿されます。フェイルファストには
+なりません — 既存デプロイへの後方互換を維持するためです。
+
 ## Out of scope (#30)
 
 - A `@<bot> revert` command to roll back a misfired bot push. Tracked as a

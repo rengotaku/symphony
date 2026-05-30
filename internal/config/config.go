@@ -324,6 +324,17 @@ func (c *Config) ResolveWorkspaceDir(home string) string {
 	return filepath.Join(home, "Workspace")
 }
 
+// StartCommentToken returns the GitHub token used to post the "Symphony 起動"
+// start comment (#471). When bot.bot_token is set, the comment is posted by the
+// bot account (symphony-bot-rengotaku); otherwise it falls back to
+// gh_classic_token so deployments without a bot PAT continue to work.
+func (c *Config) StartCommentToken() string {
+	if t := c.GetString("bot.bot_token"); t != "" {
+		return t
+	}
+	return c.GetString("gh_classic_token")
+}
+
 // DefaultBotModels returns the built-in alias → model ID map.
 func DefaultBotModels() map[string]string {
 	return map[string]string{

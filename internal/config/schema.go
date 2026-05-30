@@ -334,6 +334,12 @@ var Schema = map[string]FieldMeta{
 		EnvVar:      "SYMPHONY_SANDBOX_BOT_PAT",
 		Description: "Fine-grained PAT used as the sandbox GH_TOKEN, overriding the installation token.",
 	},
+	"bot.bot_token": {
+		Type:        FieldTypeString,
+		Default:     "",
+		EnvVar:      "GH_BOT_TOKEN",
+		Description: "Fine-grained PAT for the bot account used to post the \"Symphony 起動\" start comment. Empty falls back to gh_classic_token (#471).",
+	},
 
 	// ─── runner section ──────────────────────────────────────────────────────
 	"runner.claude_timeout": {
