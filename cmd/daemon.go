@@ -261,10 +261,12 @@ func daemonCmd() *cobra.Command {
 			// #99 Phase 2: expose installation token over Unix socket so
 			// `symphony clone` / `symphony tree ...` can mint a fresh token
 			// without the user wiring --token / SYMPHONY_GH_TOKEN by hand.
+			// #467: stop (the root context cancel) is also passed so POST
+			// /shutdown can trigger the same graceful exit as SIGTERM.
 			// The server is best-effort — a failure to listen logs and
 			// continues so a permissions issue on the socket dir does not
 			// take down the poller.
-			socketDone, err := startTokenSocket(ctx, cmd, tokenSource)
+			socketDone, err := startTokenSocket(ctx, cmd, tokenSource, stop)
 			if err != nil {
 				slog.WarnContext(ctx, "token socket disabled", "err", err)
 			}
@@ -402,12 +404,13 @@ func startEventlogHousekeeper(ctx context.Context, cmd *cobra.Command, root stri
 }
 
 // startTokenSocket spins up the daemon-side Unix socket server that hands
-// fresh installation tokens to local CLI callers (#99). Returns a channel
-// that closes once the server goroutine exits (ctx cancellation triggers
-// a graceful shutdown). When the socket cannot be created (path errors,
-// already in use) we return an error so the caller logs once and the
-// daemon keeps running without the convenience surface.
-func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.InstallationTokenSource) (<-chan struct{}, error) {
+// fresh installation tokens to local CLI callers (#99). cancel is the root
+// context cancel so POST /shutdown triggers the same graceful exit path as
+// SIGTERM (#467). Returns a channel that closes once the server goroutine
+// exits (ctx cancellation triggers a graceful shutdown). When the socket
+// cannot be created (path errors, already in use) we return an error so the
+// caller logs once and the daemon keeps running without the convenience surface.
+func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.InstallationTokenSource, cancel context.CancelFunc) (<-chan struct{}, error) {
 	sockPath, err := daemonsock.DefaultSocketPath()
 	if err != nil {
 		return nil, fmt.Errorf("resolve socket path: %w", err)
@@ -416,6 +419,7 @@ func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.Installat
 	if err != nil {
 		return nil, err
 	}
+	srv.WithCancelFunc(cancel)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

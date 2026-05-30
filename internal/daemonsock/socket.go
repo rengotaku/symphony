@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -58,10 +59,12 @@ func DefaultSocketPath() (string, error) {
 // Server is the daemon-side socket listener. Wire it up once per daemon
 // process in cmd/daemon.go; Serve blocks until the supplied ctx is done.
 type Server struct {
-	source   TokenSource
-	listener net.Listener
-	srv      *http.Server
-	path     string
+	source       TokenSource
+	listener     net.Listener
+	srv          *http.Server
+	path         string
+	cancelFunc   context.CancelFunc
+	shutdownOnce sync.Once
 }
 
 // NewServer prepares a listener at sockPath. Any stale file at that path
@@ -92,6 +95,7 @@ func NewServer(sockPath string, src TokenSource) (*Server, error) {
 	s := &Server{source: src, listener: l, path: sockPath}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", s.handleToken)
+	mux.HandleFunc("/shutdown", s.handleShutdown)
 	s.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -102,6 +106,14 @@ func NewServer(sockPath string, src TokenSource) (*Server, error) {
 // Path returns the socket path the server is listening on. Useful for log
 // lines and end-to-end tests that need to dial back in.
 func (s *Server) Path() string { return s.path }
+
+// WithCancelFunc wires the daemon's root context cancel so POST /shutdown
+// triggers graceful shutdown of the whole daemon — the same path as
+// SIGTERM → context cancel already in place (cmd/daemon.go).
+func (s *Server) WithCancelFunc(cancel context.CancelFunc) *Server {
+	s.cancelFunc = cancel
+	return s
+}
 
 // Serve runs the HTTP server until ctx is cancelled. On cancel it issues a
 // graceful Shutdown (max 3 s) and removes the socket file so the next
@@ -129,6 +141,20 @@ func (s *Server) Serve(ctx context.Context) error {
 		_ = os.Remove(s.path)
 		return err
 	}
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Idempotent: sync.Once ensures cancel is called at most once even under
+	// concurrent requests. A no-op cancel (cancelFunc == nil) returns 202 so
+	// tests that omit WithCancelFunc still see correct HTTP semantics.
+	if s.cancelFunc != nil {
+		s.shutdownOnce.Do(s.cancelFunc)
+	}
+	w.WriteHeader(http.StatusAccepted)
 }
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {

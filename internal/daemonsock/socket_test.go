@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -126,6 +127,152 @@ func TestFetchToken_MissingSocket_DegradesToNotExist(t *testing.T) {
 	_, err := FetchToken(context.Background(), sockPath)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, os.ErrNotExist, "FetchToken must wrap os.ErrNotExist for missing socket")
+}
+
+// TestServer_ShutdownEndpoint_CancelsContext verifies that POST /shutdown
+// cancels the daemon's root context — mirroring the SIGTERM path (#467/#447).
+func TestServer_ShutdownEndpoint_CancelsContext(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "daemon.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, err := NewServer(sockPath, &stubSource{Token: "ghs_x"})
+	require.NoError(t, err)
+	srv.WithCancelFunc(cancel)
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	httpc := newUnixHTTPClient(sockPath)
+	resp, err := httpc.Post("http://unix/shutdown", "application/json", nil)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("context not cancelled within 3s after POST /shutdown")
+	}
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down in 5s")
+	}
+
+	_, statErr := os.Stat(sockPath)
+	require.Error(t, statErr)
+	assert.True(t, os.IsNotExist(statErr), "socket should be removed after shutdown")
+}
+
+// TestServer_ShutdownEndpoint_IsIdempotent ensures POST /shutdown can be
+// called concurrently without crashing and invokes cancel exactly once.
+func TestServer_ShutdownEndpoint_IsIdempotent(t *testing.T) {
+	var mu sync.Mutex
+	callCount := 0
+	fakeCancel := func() {
+		mu.Lock()
+		callCount++
+		mu.Unlock()
+	}
+
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "daemon.sock")
+
+	// Use a real context that we cancel ourselves so the server keeps running
+	// long enough for two sequential requests.
+	ctx, realCancel := context.WithCancel(context.Background())
+	defer realCancel()
+	srv, err := NewServer(sockPath, &stubSource{Token: "ghs_x"})
+	require.NoError(t, err)
+	srv.WithCancelFunc(fakeCancel)
+
+	go func() { _ = srv.Serve(ctx) }()
+
+	httpc := newUnixHTTPClient(sockPath)
+
+	resp1, err := httpc.Post("http://unix/shutdown", "", nil)
+	require.NoError(t, err)
+	_ = resp1.Body.Close()
+	assert.Equal(t, http.StatusAccepted, resp1.StatusCode)
+
+	resp2, err := httpc.Post("http://unix/shutdown", "", nil)
+	require.NoError(t, err)
+	_ = resp2.Body.Close()
+	assert.Equal(t, http.StatusAccepted, resp2.StatusCode)
+
+	mu.Lock()
+	assert.Equal(t, 1, callCount, "cancel must be called exactly once regardless of POST count")
+	mu.Unlock()
+}
+
+// TestServer_ShutdownEndpoint_RejectsGet ensures GET /shutdown returns 405.
+func TestServer_ShutdownEndpoint_RejectsGet(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "daemon.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv, err := NewServer(sockPath, &stubSource{Token: "ghs_x"})
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(ctx) }()
+
+	httpc := newUnixHTTPClient(sockPath)
+	resp, err := httpc.Get("http://unix/shutdown")
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
+}
+
+// TestServer_UnknownPath_Returns404 ensures unregistered paths return 404.
+func TestServer_UnknownPath_Returns404(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "daemon.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv, err := NewServer(sockPath, &stubSource{Token: "ghs_x"})
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(ctx) }()
+
+	httpc := newUnixHTTPClient(sockPath)
+	resp, err := httpc.Get("http://unix/nonexistent")
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+// TestRequestShutdown_SendsPost exercises the RequestShutdown client helper.
+func TestRequestShutdown_SendsPost(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "daemon.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, err := NewServer(sockPath, &stubSource{Token: "ghs_x"})
+	require.NoError(t, err)
+	srv.WithCancelFunc(cancel)
+
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	require.NoError(t, RequestShutdown(context.Background(), sockPath))
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("context not cancelled within 3s after RequestShutdown")
+	}
+}
+
+// TestRequestShutdown_MissingSocket mirrors FetchToken: wraps os.ErrNotExist.
+func TestRequestShutdown_MissingSocket(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "no-such.sock")
+	err := RequestShutdown(context.Background(), sockPath)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 // newUnixHTTPClient returns an http.Client that dials the given Unix
