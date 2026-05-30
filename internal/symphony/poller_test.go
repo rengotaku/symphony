@@ -68,13 +68,13 @@ func (r *mockRunner) Run(_ context.Context, item projects.Item, opts runner.RunO
 }
 
 func testConfig() *config.Config {
-	return &config.Config{
-		GHClassicToken:    "test",
-		PollInterval:      100 * time.Millisecond,
-		ProjectID:         "proj-id",
-		StatusFieldID:     "field-id",
-		MaxConcurrentRuns: 1,
-	}
+	c := &config.Config{}
+	c.Set("gh_classic_token", "test")
+	c.Set("poller.interval", 100*time.Millisecond)
+	c.Set("project_id", "proj-id")
+	c.Set("status_field_id", "field-id")
+	c.Set("symphony.max_concurrent_runs", 1)
+	return c
 }
 
 func openTestStore(t *testing.T) *metrics.Store {
@@ -606,12 +606,11 @@ func TestPoller_NoRateLimitState_NormalDispatch(t *testing.T) {
 // TestPoller_MaxConcurrentRuns_Default verifies that maxConcurrent() falls
 // back to 3 when MaxConcurrentRuns is zero (Config constructed without setting it).
 func TestPoller_MaxConcurrentRuns_Default(t *testing.T) {
-	cfg := &config.Config{
-		GHClassicToken: "test",
-		ProjectID:      "proj-id",
-		StatusFieldID:  "field-id",
-		// MaxConcurrentRuns intentionally left at zero value.
-	}
+	cfg := &config.Config{}
+	cfg.Set("gh_classic_token", "test")
+	cfg.Set("project_id", "proj-id")
+	cfg.Set("status_field_id", "field-id")
+	// MaxConcurrentRuns intentionally left at zero value - GetInt returns 0 by default.
 	poller := NewPoller(&mockClient{}, &mockRunner{}, NewState(), cfg)
 	assert.Equal(t, 3, poller.maxConcurrent())
 }
@@ -634,7 +633,7 @@ func TestPoller_ParallelPickup(t *testing.T) {
 	r := &blockingRunner{dispatched: dispatched, blockCh: blockCh}
 	state := NewState()
 	cfg := testConfig()
-	cfg.MaxConcurrentRuns = 3
+	cfg.Set("symphony.max_concurrent_runs", 3)
 	poller := NewPoller(client, r, state, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -680,7 +679,7 @@ func TestPoller_SameIssueNotPickedTwice(t *testing.T) {
 	r := &mockRunner{}
 	state := NewState()
 	cfg := testConfig()
-	cfg.MaxConcurrentRuns = 3
+	cfg.Set("symphony.max_concurrent_runs", 3)
 	poller := NewPoller(client, r, state, cfg)
 
 	require.NoError(t, poller.poll(context.Background()))
@@ -704,7 +703,7 @@ func TestPoller_ShutdownDrain(t *testing.T) {
 	r := &blockingRunner{dispatched: dispatched, blockCh: blockCh}
 	state := NewState()
 	cfg := testConfig()
-	cfg.MaxConcurrentRuns = 3
+	cfg.Set("symphony.max_concurrent_runs", 3)
 	poller := NewPoller(client, r, state, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())

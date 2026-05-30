@@ -47,7 +47,7 @@ type InstallationTokenMint interface {
 // fall back to worktree identity).
 type BwrapSpawnerConfig struct {
 	// Cfg is the loaded symphony config. Required: BuildWorkSandboxConfig
-	// reads Sandbox / Runner sub-trees, and ResolveModel needs cfg.BotModels.
+	// reads Sandbox / Runner sub-trees, and ResolveModel needs cfg.GetStringMap("bot.models").
 	Cfg *config.Config
 
 	// Home is the host's $HOME. Required.
@@ -182,7 +182,7 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 
 	// #278: pre-flight — verify PAT push scope before spawning a long-running
 	// pool process. Only active when SYMPHONY_SANDBOX_BOT_PAT is set.
-	if err := sandboxauth.VerifyPushScope(ctx, s.cfg.Cfg.SandboxBotPAT, key.Owner, key.Repo); err != nil {
+	if err := sandboxauth.VerifyPushScope(ctx, s.cfg.Cfg.GetString("bot.sandbox_pat"), key.Owner, key.Repo); err != nil {
 		slog.ErrorContext(ctx, "sandbox PAT scope insufficient",
 			"key", key, "required_scope", "contents:write", "error", err)
 		return nil, fmt.Errorf("sandbox PAT push scope pre-flight for %s: %w", key, err)

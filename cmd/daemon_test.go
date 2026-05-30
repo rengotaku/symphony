@@ -78,17 +78,12 @@ func TestBuildPollerForDaemon_SchedulerIsWired(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
-	daemonCfg := &config.Config{
-		Runner: config.RunnerConfig{
-			Retry: config.RunnerRetry{
-				MaxAttempts:  2,
-				WindowSecs:   86400,
-				MaxPerWindow: 4,
-			},
-		},
-	}
+	daemonCfg := &config.Config{}
+	daemonCfg.Set("runner.retry.max_attempts", 2)
+	daemonCfg.Set("runner.retry.window_secs", 86400)
+	daemonCfg.Set("runner.retry.max_per_window", 4)
 
-	sched := retry.NewScheduler(store, daemonCfg.Runner.Retry)
+	sched := retry.NewScheduler(store, daemonCfg.Runner().Retry)
 	poller := buildPollerForDaemon(
 		context.Background(), store, daemonCfg,
 		nil, nil, symphony.NewState(), nil, nil, nil, sched,
@@ -108,17 +103,12 @@ func TestBuildPollerForDaemon_RetryConfigFlowsThrough(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
-	daemonCfg := &config.Config{
-		Runner: config.RunnerConfig{
-			Retry: config.RunnerRetry{
-				MaxAttempts:  5,
-				WindowSecs:   3600,
-				MaxPerWindow: 10,
-			},
-		},
-	}
+	daemonCfg := &config.Config{}
+	daemonCfg.Set("runner.retry.max_attempts", 5)
+	daemonCfg.Set("runner.retry.window_secs", 3600)
+	daemonCfg.Set("runner.retry.max_per_window", 10)
 
-	sched := retry.NewScheduler(store, daemonCfg.Runner.Retry)
+	sched := retry.NewScheduler(store, daemonCfg.Runner().Retry)
 	poller := buildPollerForDaemon(
 		context.Background(), store, daemonCfg,
 		nil, nil, symphony.NewState(), nil, nil, nil, sched,

@@ -57,7 +57,7 @@ type ReadyRocketRunner struct {
 
 // NewReadyRocketRunner creates a ReadyRocketRunner.
 func NewReadyRocketRunner(cfg *config.Config, poster CommentPoster) *ReadyRocketRunner {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &ReadyRocketRunner{
 		cfg:    cfg,
 		hc:     hc,
@@ -84,7 +84,7 @@ func (r *ReadyRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		return fmt.Errorf("ready rocket: invalid NameWithOwner %q", item.Thread.NameWithOwner)
 	}
 
-	allowed := resolveAllowedAuthors(r.cfg.BotAllowedAuthors, owner)
+	allowed := resolveAllowedAuthors(r.cfg.GetStringSlice("bot.allowed_authors"), owner)
 
 	reactions, err := FetchIssueReactions(ctx, r.hc, owner, repo, item.Thread.Number)
 	if err != nil {

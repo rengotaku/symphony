@@ -38,19 +38,19 @@ func onceCmd() *cobra.Command {
 
 			// #76: build the GitHub App installation token source so the
 			// sandbox GH_TOKEN comes from the App, same as the daemon path.
-			hc, err := bot.NewClient(cfg.GithubApp)
+			hc, err := bot.NewClient(cfg.GitHubApp())
 			if err != nil {
 				if errors.Is(err, bot.ErrIncomplete) {
 					return fmt.Errorf("GitHub App config is incomplete (#76 made it mandatory for the coding sandbox GH_TOKEN): %w", err)
 				}
 				return fmt.Errorf("build github app client: %w", err)
 			}
-			tokenSource, err := bot.NewInstallationTokenSource(hc, cfg.GithubApp)
+			tokenSource, err := bot.NewInstallationTokenSource(hc, cfg.GitHubApp())
 			if err != nil {
 				return fmt.Errorf("build installation token source: %w", err)
 			}
 
-			client := projects.NewClient(cfg.GHClassicToken)
+			client := projects.NewClient(cfg.GetString("gh_classic_token"))
 			r, err := runner.NewRunner(cfg, rec, tokenSource)
 			if err != nil {
 				return fmt.Errorf("create runner: %w", err)

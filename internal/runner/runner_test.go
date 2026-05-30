@@ -263,26 +263,22 @@ func TestRecordRun_FieldsWrittenToStore(t *testing.T) {
 }
 
 // TestStartCommentUsesStartCommentToken verifies that the start comment is posted
-// using cfg.StartCommentToken(), not GHClassicToken directly — so when
-// GHBotToken is configured the comment comes from the bot account (#471).
+// using cfg.StartCommentToken(), not gh_classic_token directly — so when
+// bot.bot_token is configured the comment comes from the bot account (#471).
 // This test exercises the token-selection logic in isolation without
 // requiring bwrap or a live GitHub API.
 func TestStartCommentUsesStartCommentToken(t *testing.T) {
-	// When GHBotToken is set, StartCommentToken returns it.
-	cfgWithBot := &config.Config{
-		GHClassicToken: "classic-token",
-		GHBotToken:     "bot-token",
-	}
+	cfgWithBot := &config.Config{}
+	cfgWithBot.Set("gh_classic_token", "classic-token")
+	cfgWithBot.Set("bot.bot_token", "bot-token")
 	assert.Equal(t, "bot-token", cfgWithBot.StartCommentToken(),
-		"start comment must use GHBotToken when configured")
+		"start comment must use bot.bot_token when configured")
 
-	// When GHBotToken is empty, StartCommentToken falls back to GHClassicToken.
-	cfgNoBot := &config.Config{
-		GHClassicToken: "classic-token",
-		GHBotToken:     "",
-	}
+	cfgNoBot := &config.Config{}
+	cfgNoBot.Set("gh_classic_token", "classic-token")
+	cfgNoBot.Set("bot.bot_token", "")
 	assert.Equal(t, "classic-token", cfgNoBot.StartCommentToken(),
-		"start comment must fall back to GHClassicToken when GHBotToken is not set")
+		"start comment must fall back to gh_classic_token when bot.bot_token is not set")
 }
 
 // TestRecordRun_FirstRunIsRetryFalse verifies that a first run (attempt=1)

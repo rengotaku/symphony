@@ -37,9 +37,9 @@ type BotRunInput struct {
 	Streaming    bool
 
 	// ModelAlias is the optional `:<suffix>` parsed from the mention. The
-	// runner resolves it against cfg.BotModels (e.g. "opus" →
+	// runner resolves it against cfg.GetStringMap("bot.models") (e.g. "opus" →
 	// claude-opus-4-7). Empty means "no suffix supplied" — the runner
-	// falls back to cfg.BotModels["sonnet"]. #55 keeps this propagation
+	// falls back to cfg.GetStringMap("bot.models")["sonnet"]. #55 keeps this propagation
 	// unidirectional: nothing on the bot/runner side rewrites the field.
 	ModelAlias string
 
@@ -49,7 +49,7 @@ type BotRunInput struct {
 	// and PoolPhase is non-empty, the runner resolves the model via
 	// runner.ResolvePoolPhaseModel(cfg, PoolPhase) instead of falling back
 	// to the legacy Sonnet default — so a plain `@s` QA mention served by
-	// the fallback path honours cfg.ModelQA (#364 G1) the same as a
+	// the fallback path honours cfg.GetString("bot.model_qa") (#364 G1) the same as a
 	// happy-path pool turn would. Empty preserves the legacy
 	// ResolveModel(cfg, "") behavior.
 	PoolPhase string
@@ -124,7 +124,7 @@ type BotRunner struct {
 // DefaultBotTimeout is the per-turn budget for the simple wall-clock
 // path. Short-read workloads (Q&A, Backlog) stay well below the symphony
 // flow's 30 minute claude timeout. Streaming runs bypass this and use
-// cfg.Runner.ClaudeTimeout instead (the same hard cap the coding runner
+// cfg.Runner().ClaudeTimeout instead (the same hard cap the coding runner
 // uses), because they drive long Edit / Bash / `make ci` loops that
 // would otherwise be killed by 5 minutes — see Run() below for the
 // dispatch.
@@ -229,7 +229,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 	// silently inherit a 5-minute wall-clock.
 	timeout := r.timeout
 	if in.Streaming {
-		timeout = r.cfg.Runner.ClaudeTimeout
+		timeout = r.cfg.Runner().ClaudeTimeout
 	}
 
 	// #76: every bot run drives the sandbox via the GitHub App's
@@ -252,7 +252,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 	// BotName is unset so a misconfigured daemon falls back to the
 	// worktree's inherited identity rather than silently attributing to
 	// "[bot]" with no name.
-	gitAuthorName, gitAuthorEmail := botGitIdentity(r.cfg.BotName)
+	gitAuthorName, gitAuthorEmail := botGitIdentity(r.cfg.GetString("bot.name"))
 
 	res, err := r.runFn(ctx, runner.BotRunOptions{
 		Cfg:                r.cfg,

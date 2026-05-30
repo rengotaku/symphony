@@ -1,0 +1,16 @@
+[Unit]
+Description=Symphony web UI server
+After=network.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=PLACEHOLDER_USER
+WorkingDirectory=PLACEHOLDER_WORKDIR
+ExecStart=PLACEHOLDER_BINDIR/symphony web
+Restart=always
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

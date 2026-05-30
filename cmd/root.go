@@ -42,8 +42,8 @@ var rootCmd = &cobra.Command{
 		}
 		cfg = c
 		slog.SetDefault(logger.New(logOut, logger.Options{
-			AppEnv:   c.AppEnv,
-			LogLevel: c.LogLevel,
+			AppEnv:   c.GetString("app_env"),
+			LogLevel: c.GetString("log_level"),
 		}))
 		return nil
 	},

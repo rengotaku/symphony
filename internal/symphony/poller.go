@@ -99,8 +99,8 @@ func (p *Poller) recordTransition(ctx context.Context, item projects.Item, from,
 // Run starts the polling loop and blocks until ctx is cancelled.
 // It waits for any in-flight runners to finish before returning.
 func (p *Poller) Run(ctx context.Context) error {
-	slog.InfoContext(ctx, "poller started", "interval", p.cfg.PollInterval, "project", p.cfg.ProjectID)
-	ticker := time.NewTicker(p.cfg.PollInterval)
+	slog.InfoContext(ctx, "poller started", "interval", p.cfg.GetDuration("poller.interval"), "project", p.cfg.GetString("project_id"))
+	ticker := time.NewTicker(p.cfg.GetDuration("poller.interval"))
 	defer ticker.Stop()
 
 	// Poll immediately on startup.
@@ -126,7 +126,7 @@ func (p *Poller) Run(ctx context.Context) error {
 // maxConcurrent returns the configured concurrent run limit. Falls back to 3
 // when MaxConcurrentRuns is zero (e.g. Config constructed directly in tests).
 func (p *Poller) maxConcurrent() int {
-	if n := p.cfg.MaxConcurrentRuns; n > 0 {
+	if n := p.cfg.GetInt("symphony.max_concurrent_runs"); n > 0 {
 		return n
 	}
 	return 3
@@ -154,7 +154,7 @@ func (p *Poller) poll(ctx context.Context) error {
 	}
 
 	sysevFetchEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
-	items, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusReady)
+	items, err := p.client.FetchItems(ctx, p.cfg.GetString("project_id"), config.StatusReady)
 	sysevFetchEnd(err)
 	if err != nil {
 		return fmt.Errorf("fetch ready items: %w", err)
@@ -174,7 +174,7 @@ func (p *Poller) poll(ctx context.Context) error {
 		itemNum := int64(item.Number)
 		sysevUpdEnd := p.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
 			item.NameWithOwner, &itemNum, nil)
-		updErr := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusInProgress)
+		updErr := p.client.UpdateStatus(ctx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusInProgress)
 		sysevUpdEnd(updErr)
 		if updErr != nil {
 			p.state.Release(item.ID)
@@ -193,7 +193,7 @@ func (p *Poller) poll(ctx context.Context) error {
 // processFailedForRetry fetches Failed items and transitions eligible ones to Ready.
 func (p *Poller) processFailedForRetry(ctx context.Context) error {
 	sysevFailedEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
-	failedItems, err := p.client.FetchItems(ctx, p.cfg.ProjectID, config.StatusFailed)
+	failedItems, err := p.client.FetchItems(ctx, p.cfg.GetString("project_id"), config.StatusFailed)
 	sysevFailedEnd(err)
 	if err != nil {
 		return fmt.Errorf("fetch failed items: %w", err)
@@ -220,7 +220,7 @@ func (p *Poller) processFailedForRetry(ctx context.Context) error {
 		requeueNum := int64(item.Number)
 		sysevRequeueEnd := p.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
 			item.NameWithOwner, &requeueNum, nil)
-		updateErr := p.client.UpdateStatus(ctx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusReady)
+		updateErr := p.client.UpdateStatus(ctx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusReady)
 		sysevRequeueEnd(updateErr)
 		if updateErr != nil {
 			slog.ErrorContext(ctx, "failed to re-queue item", "item", item.ID, "error", updateErr)
@@ -260,7 +260,7 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 		slog.ErrorContext(ctx, "runner failed", "item", item.ID, "error", runErr)
 		sysevFailEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
 			item.NameWithOwner, &runItemNum, nil)
-		updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusFailed)
+		updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusFailed)
 		sysevFailEnd(updateErr)
 		if updateErr != nil {
 			slog.ErrorContext(ctx, "failed to update status to failed", "item", item.ID, "error", updateErr)
@@ -272,7 +272,7 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 
 	sysevReviewEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
 		item.NameWithOwner, &runItemNum, nil)
-	updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.ProjectID, item.ID, p.cfg.StatusFieldID, config.StatusInReview)
+	updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusInReview)
 	sysevReviewEnd(updateErr)
 	if updateErr != nil {
 		slog.ErrorContext(ctx, "failed to update status to in-review", "item", item.ID, "error", updateErr)
@@ -284,7 +284,7 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 
 // Once fetches Ready items and optionally processes them. With dryRun=true it only lists.
 func Once(ctx context.Context, client ProjectClient, cfg *config.Config, r Runner, dryRun bool) ([]projects.Item, error) {
-	items, err := client.FetchItems(ctx, cfg.ProjectID, config.StatusReady)
+	items, err := client.FetchItems(ctx, cfg.GetString("project_id"), config.StatusReady)
 	if err != nil {
 		return nil, fmt.Errorf("fetch ready items: %w", err)
 	}
@@ -296,17 +296,17 @@ func Once(ctx context.Context, client ProjectClient, cfg *config.Config, r Runne
 	item := items[0]
 	slog.InfoContext(ctx, "processing item", "id", item.ID, "title", item.Title, "url", item.URL)
 
-	if err := client.UpdateStatus(ctx, cfg.ProjectID, item.ID, cfg.StatusFieldID, config.StatusInProgress); err != nil {
+	if err := client.UpdateStatus(ctx, cfg.GetString("project_id"), item.ID, cfg.GetString("status_field_id"), config.StatusInProgress); err != nil {
 		return items, fmt.Errorf("update status: %w", err)
 	}
 
 	runErr := r.Run(ctx, item, runner.RunOptions{Attempt: 1, Phase: runner.PhaseImpl})
 	if runErr != nil {
-		updateErr := client.UpdateStatus(ctx, cfg.ProjectID, item.ID, cfg.StatusFieldID, config.StatusFailed)
+		updateErr := client.UpdateStatus(ctx, cfg.GetString("project_id"), item.ID, cfg.GetString("status_field_id"), config.StatusFailed)
 		return items, errors.Join(fmt.Errorf("runner: %w", runErr), updateErr)
 	}
 
-	if updateErr := client.UpdateStatus(ctx, cfg.ProjectID, item.ID, cfg.StatusFieldID, config.StatusInReview); updateErr != nil {
+	if updateErr := client.UpdateStatus(ctx, cfg.GetString("project_id"), item.ID, cfg.GetString("status_field_id"), config.StatusInReview); updateErr != nil {
 		return items, fmt.Errorf("update status to in-review: %w", updateErr)
 	}
 	return items, nil

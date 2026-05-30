@@ -118,7 +118,7 @@ type claudeRunOptions struct {
 	// JSONL transcript at sessionID already exists.
 	Resume bool
 	// Model overrides the default claudeModel constant when non-empty. Used
-	// by PhaseImpl to honour cfg.ModelImpl (#364).
+	// by PhaseImpl to honour cfg.GetString("bot.model_impl") (#364).
 	Model string
 }
 
