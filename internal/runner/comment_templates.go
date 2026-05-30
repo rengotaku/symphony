@@ -54,9 +54,9 @@ func autoRetryGuidance(cause string, rateLimitResetAt int64, atCap bool) string 
 	case "rate_limit_exceeded":
 		resetStr := "不明"
 		if rateLimitResetAt > 0 {
-			resetStr = time.Unix(rateLimitResetAt, 0).UTC().Format(time.RFC3339)
+			resetStr = time.Unix(rateLimitResetAt, 0).Local().Format(time.RFC3339)
 		}
-		base = fmt.Sprintf("API rate limit 到達。reset (UTC): %s 以降に自動再走します。", resetStr)
+		base = fmt.Sprintf("API rate limit 到達。reset: %s 以降に自動再走します。", resetStr)
 	case "heartbeat_killed":
 		base = "ストリームが停滞したため停止しました。自動で再走されます。"
 	case "context_fetch":

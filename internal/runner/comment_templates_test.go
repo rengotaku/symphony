@@ -153,13 +153,17 @@ func TestFormatRetryGuidance_unknownCauseInfraFallback(t *testing.T) {
 	}
 }
 
-// TestFormatRetryGuidance_rateLimitUTCFormat verifies that the rate limit reset
-// time is formatted in RFC3339 UTC (not local TZ).
-func TestFormatRetryGuidance_rateLimitUTCFormat(t *testing.T) {
+// TestFormatRetryGuidance_rateLimitLocalTimeFormat verifies that the rate limit reset
+// time is formatted in local time (not UTC).
+func TestFormatRetryGuidance_rateLimitLocalTimeFormat(t *testing.T) {
 	resetAt := time.Date(2026, 5, 16, 12, 34, 56, 0, time.UTC).Unix()
+	expected := time.Unix(resetAt, 0).Local().Format(time.RFC3339)
 	got := formatRetryGuidance("rate_limit_exceeded", 1, 2, resetAt)
-	if !strings.Contains(got, "2026-05-16T12:34:56Z") {
-		t.Errorf("expected RFC3339 UTC reset time in guidance, got:\n%s", got)
+	if !strings.Contains(got, expected) {
+		t.Errorf("expected local time %q in guidance, got:\n%s", expected, got)
+	}
+	if strings.Contains(got, "(UTC)") {
+		t.Errorf("expected no '(UTC)' label in guidance after local-time fix, got:\n%s", got)
 	}
 }
 
