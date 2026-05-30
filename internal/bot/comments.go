@@ -23,6 +23,7 @@ var KnownSlashCommands = map[string]bool{
 	"clarify":   true,
 	"clear":     true,
 	"codereset": true,
+	"nissue":    true,
 	"retry":     true,
 	"sync":      true,
 	"tasks":     true,
