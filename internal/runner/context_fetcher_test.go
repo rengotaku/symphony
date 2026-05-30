@@ -368,18 +368,38 @@ func TestWriteImplContext_NoMarkerReturnsErrNoTasksLinkMarker(t *testing.T) {
 	}
 }
 
+// mockSelfDeclarer is an injectable SelfDeclareRunner for tests. It records
+// the model alias used and returns a configured reply or error.
+type mockSelfDeclarer struct {
+	reply      string
+	err        error
+	calledWith string // model alias passed to Generate
+}
+
+func (m *mockSelfDeclarer) Generate(_ context.Context, _ string, modelAlias string) (string, error) {
+	m.calledWith = modelAlias
+	return m.reply, m.err
+}
+
 // TestWriteImplContext_SkipTasksFromBody verifies that when the issue body has
-// only the skip-tasks marker (#206 Phase 2), WriteImplContext embeds the body
-// (with the marker stripped) into the context file and does NOT fetch any
-// comments.
+// the skip-tasks marker, WriteImplContext embeds the body (with the marker
+// stripped) and the self-declared tasks into the context file (#485).
 func TestWriteImplContext_SkipTasksFromBody(t *testing.T) {
+	// The self-declare phase must fetch comments for Q&A detection.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("no GitHub API call should be made under skip-tasks; got %s", r.URL.Path)
+		if strings.Contains(r.URL.Path, "/issues/42/comments") {
+			// No comments → Q&A absent → sonnet path
+			_ = json.NewEncoder(w).Encode([]ghComment{})
+			return
+		}
+		t.Errorf("unexpected GitHub API call: %s", r.URL.Path)
 		http.Error(w, "unexpected endpoint: "+r.URL.Path, http.StatusBadRequest)
 	}))
 	defer srv.Close()
 
-	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+	const selfDeclaredTasksReply = "## Goal（仕様）\n- **G1**: spec\n\n## タスクリスト\n\n### Phase 1 _(→ G1)_\n- [ ] implement it\n"
+	sd := &mockSelfDeclarer{reply: selfDeclaredTasksReply}
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
 	issueBody := "Implement feature X.\n\n## Background\nFoo bar.\n\n<!-- symphony:skip-tasks -->"
 
@@ -404,8 +424,18 @@ func TestWriteImplContext_SkipTasksFromBody(t *testing.T) {
 	if strings.Contains(got, "symphony:skip-tasks") {
 		t.Errorf("WriteImplContext: marker should be stripped from rendered body in:\n%s", got)
 	}
-	if strings.Contains(got, "## Tasks") {
-		t.Errorf("WriteImplContext: must NOT include '## Tasks' header for skip-tasks path in:\n%s", got)
+	if strings.Contains(got, "## Tasks\n") {
+		t.Errorf("WriteImplContext: must NOT include tasks-link '## Tasks' header in:\n%s", got)
+	}
+	if !strings.Contains(got, "## Self-declared Tasks") {
+		t.Errorf("WriteImplContext: missing '## Self-declared Tasks' section in:\n%s", got)
+	}
+	if !strings.Contains(got, "- [ ] implement it") {
+		t.Errorf("WriteImplContext: missing self-declared task item in:\n%s", got)
+	}
+	// No Q&A → sonnet should be selected
+	if sd.calledWith != "sonnet" {
+		t.Errorf("expected model 'sonnet' (no Q&A), got %q", sd.calledWith)
 	}
 }
 
@@ -471,6 +501,301 @@ func TestWriteImplContext_TasksLinkWinsOverSkipTasks(t *testing.T) {
 	}
 	if strings.Contains(got, "# Issue Context (Impl Phase, skip-tasks)") {
 		t.Errorf("skip-tasks rendering must NOT be used when tasks-link is present; got:\n%s", got)
+	}
+}
+
+// ── B-2 ルール: isBotLogin / fetchHumanComments ─────────────────────────────
+
+func TestIsBotLogin(t *testing.T) {
+	tests := []struct {
+		login string
+		want  bool
+	}{
+		{"symphony-bot-acme", true},
+		{"symphony-bot-acme[bot]", true},
+		{"symphony-bot-", true},
+		{"alice", false},
+		{"symphony", false},
+		{"symphony_bot", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		got := isBotLogin(tt.login)
+		if got != tt.want {
+			t.Errorf("isBotLogin(%q) = %v, want %v", tt.login, got, tt.want)
+		}
+	}
+}
+
+func TestFetchHumanComments_BotOnly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c1 := ghComment{Body: "bot comment"}
+		c1.User.Login = "symphony-bot-rengotaku"
+		c2 := ghComment{Body: "another bot"}
+		c2.User.Login = "symphony-bot-acme[bot]"
+		_ = json.NewEncoder(w).Encode([]ghComment{c1, c2})
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+	got, err := f.fetchHumanComments(context.Background(), "owner", "repo", 1)
+	if err != nil {
+		t.Fatalf("fetchHumanComments: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("expected 0 human comments (all bot), got %d", len(got))
+	}
+}
+
+func TestFetchHumanComments_HumanOnly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := ghComment{Body: "human comment"}
+		c.User.Login = "alice"
+		_ = json.NewEncoder(w).Encode([]ghComment{c})
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+	got, err := f.fetchHumanComments(context.Background(), "owner", "repo", 1)
+	if err != nil {
+		t.Fatalf("fetchHumanComments: %v", err)
+	}
+	if len(got) != 1 {
+		t.Errorf("expected 1 human comment, got %d", len(got))
+	}
+}
+
+func TestFetchHumanComments_Mixed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		botC := ghComment{Body: "## Symphony 起動"}
+		botC.User.Login = "symphony-bot-rengotaku"
+		h1 := ghComment{Body: "human 1"}
+		h1.User.Login = "alice"
+		h2 := ghComment{Body: "human 2"}
+		h2.User.Login = "bob"
+		_ = json.NewEncoder(w).Encode([]ghComment{botC, h1, botC, h2})
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+	got, err := f.fetchHumanComments(context.Background(), "owner", "repo", 1)
+	if err != nil {
+		t.Fatalf("fetchHumanComments: %v", err)
+	}
+	if len(got) != 2 {
+		t.Errorf("expected 2 human comments, got %d: %v", len(got), got)
+	}
+}
+
+// ── モデル選択（opus vs sonnet）──────────────────────────────────────────────
+
+func TestWriteImplContext_SelfDeclare_OpusWhenQAExists(t *testing.T) {
+	const tasks = "- [ ] implement feature\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/issues/5/comments") {
+			c := ghComment{Body: "Q&A comment from human"}
+			c.User.Login = "alice"
+			_ = json.NewEncoder(w).Encode([]ghComment{c})
+			return
+		}
+		t.Errorf("unexpected endpoint: %s", r.URL.Path)
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	sd := &mockSelfDeclarer{reply: tasks}
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
+
+	body := "Do something.\n\n<!-- symphony:skip-tasks -->"
+	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 5, body, defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteImplContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	if sd.calledWith != "opus" {
+		t.Errorf("expected model 'opus' (Q&A present), got %q", sd.calledWith)
+	}
+}
+
+func TestWriteImplContext_SelfDeclare_SonnetWhenNoQA(t *testing.T) {
+	const tasks = "- [ ] implement feature\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/issues/6/comments") {
+			_ = json.NewEncoder(w).Encode([]ghComment{}) // no Q&A
+			return
+		}
+		t.Errorf("unexpected endpoint: %s", r.URL.Path)
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	sd := &mockSelfDeclarer{reply: tasks}
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
+
+	body := "Do something.\n\n<!-- symphony:skip-tasks -->"
+	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 6, body, defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteImplContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	if sd.calledWith != "sonnet" {
+		t.Errorf("expected model 'sonnet' (no Q&A), got %q", sd.calledWith)
+	}
+}
+
+// ── A-1〜A-4 失敗ケース ──────────────────────────────────────────────────────
+
+// A-1: issue 本文が空 → ErrEmptyIssueBody (既存テスト TestWriteImplContext_SkipTasksEmptyBody で確認済み)
+
+// A-2: モデルが空文字を返す → ErrSelfDeclareFailed
+func TestWriteImplContext_SelfDeclare_A2_EmptyResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]ghComment{})
+	}))
+	defer srv.Close()
+
+	sd := &mockSelfDeclarer{reply: ""} // empty response
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
+
+	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, body, defaultCfg())
+	if err == nil {
+		t.Fatal("expected ErrSelfDeclareFailed for empty response")
+	}
+	if !errors.Is(err, ErrSelfDeclareFailed) {
+		t.Errorf("expected errors.Is(err, ErrSelfDeclareFailed)=true, got: %v", err)
+	}
+}
+
+// A-3: モデルが API エラー → ErrSelfDeclareFailed
+func TestWriteImplContext_SelfDeclare_A3_APIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]ghComment{})
+	}))
+	defer srv.Close()
+
+	sd := &mockSelfDeclarer{err: fmt.Errorf("rate limit exceeded")}
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
+
+	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 2, body, defaultCfg())
+	if err == nil {
+		t.Fatal("expected ErrSelfDeclareFailed for API error")
+	}
+	if !errors.Is(err, ErrSelfDeclareFailed) {
+		t.Errorf("expected errors.Is(err, ErrSelfDeclareFailed)=true, got: %v", err)
+	}
+}
+
+// A-4: モデルが Tasks 0 件のレスポンス → ErrSelfDeclareFailed
+func TestWriteImplContext_SelfDeclare_A4_NoTaskItems(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]ghComment{})
+	}))
+	defer srv.Close()
+
+	// Response without any "- [ ]" checkbox
+	sd := &mockSelfDeclarer{reply: "Just some text without any task checkboxes.\n\nNo tasks here."}
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
+
+	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 3, body, defaultCfg())
+	if err == nil {
+		t.Fatal("expected ErrSelfDeclareFailed for response with 0 task items")
+	}
+	if !errors.Is(err, ErrSelfDeclareFailed) {
+		t.Errorf("expected errors.Is(err, ErrSelfDeclareFailed)=true, got: %v", err)
+	}
+}
+
+// nil selfDeclarer → ErrSelfDeclareFailed
+func TestWriteImplContext_SelfDeclare_NilRunner(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]ghComment{})
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL} // no selfDeclarer
+
+	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 4, body, defaultCfg())
+	if err == nil {
+		t.Fatal("expected ErrSelfDeclareFailed when selfDeclarer is nil")
+	}
+	if !errors.Is(err, ErrSelfDeclareFailed) {
+		t.Errorf("expected errors.Is(err, ErrSelfDeclareFailed)=true, got: %v", err)
+	}
+}
+
+// 成功パス: context.md に ## Self-declared Tasks が埋め込まれること
+func TestWriteImplContext_SelfDeclare_Success_EmbedsTasks(t *testing.T) {
+	const qaComment = "Please handle edge case X"
+	const taskReply = "## Goal（仕様）\n- **G1**: do X\n\n## タスクリスト\n\n### Phase 1 _(→ G1)_\n- [ ] step 1\n- [ ] step 2\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/issues/10/comments") {
+			c := ghComment{Body: qaComment}
+			c.User.Login = "alice"
+			_ = json.NewEncoder(w).Encode([]ghComment{c})
+			return
+		}
+		t.Errorf("unexpected endpoint: %s", r.URL.Path)
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	sd := &mockSelfDeclarer{reply: taskReply}
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
+
+	issueBody := "Build feature Y.\n\n<!-- symphony:skip-tasks -->"
+	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 10, issueBody, defaultCfg())
+	if err != nil {
+		t.Fatalf("WriteImplContext: %v", err)
+	}
+	defer func() { _ = os.Remove(path) }()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read context file: %v", err)
+	}
+	got := string(raw)
+
+	if !strings.Contains(got, "## Self-declared Tasks") {
+		t.Errorf("missing '## Self-declared Tasks' section in:\n%s", got)
+	}
+	if !strings.Contains(got, "- [ ] step 1") {
+		t.Errorf("missing task item '- [ ] step 1' in:\n%s", got)
+	}
+	// Q&A あり → opus
+	if sd.calledWith != "opus" {
+		t.Errorf("expected model 'opus' for Q&A path, got %q", sd.calledWith)
+	}
+	// 生の Q&A コメントは context.md に embed しない
+	if strings.Contains(got, qaComment) {
+		t.Errorf("raw Q&A comment must NOT be embedded in context.md; got:\n%s", got)
+	}
+}
+
+// ── hasTaskItems ─────────────────────────────────────────────────────────────
+
+func TestHasTaskItems(t *testing.T) {
+	tests := []struct {
+		text string
+		want bool
+	}{
+		{"- [ ] do something", true},
+		{"  - [ ] indented task", true},
+		{"- [x] already done", false},
+		{"no tasks here", false},
+		{"", false},
+		{"## Header\n\n- [ ] first task\n- [ ] second\n", true},
+	}
+	for _, tt := range tests {
+		got := hasTaskItems(tt.text)
+		if got != tt.want {
+			t.Errorf("hasTaskItems(%q) = %v, want %v", tt.text, got, tt.want)
+		}
 	}
 }
 
