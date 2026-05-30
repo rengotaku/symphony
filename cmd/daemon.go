@@ -264,7 +264,7 @@ func daemonCmd() *cobra.Command {
 			// The server is best-effort — a failure to listen logs and
 			// continues so a permissions issue on the socket dir does not
 			// take down the poller.
-			socketDone, err := startTokenSocket(ctx, cmd, tokenSource)
+			socketDone, err := startTokenSocket(ctx, cmd, tokenSource, stop)
 			if err != nil {
 				slog.WarnContext(ctx, "token socket disabled", "err", err)
 			}
@@ -407,7 +407,7 @@ func startEventlogHousekeeper(ctx context.Context, cmd *cobra.Command, root stri
 // a graceful shutdown). When the socket cannot be created (path errors,
 // already in use) we return an error so the caller logs once and the
 // daemon keeps running without the convenience surface.
-func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.InstallationTokenSource) (<-chan struct{}, error) {
+func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.InstallationTokenSource, cancelDaemon func()) (<-chan struct{}, error) {
 	sockPath, err := daemonsock.DefaultSocketPath()
 	if err != nil {
 		return nil, fmt.Errorf("resolve socket path: %w", err)
@@ -416,6 +416,7 @@ func startTokenSocket(ctx context.Context, cmd *cobra.Command, src bot.Installat
 	if err != nil {
 		return nil, err
 	}
+	srv.WithShutdownCancel(cancelDaemon)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
