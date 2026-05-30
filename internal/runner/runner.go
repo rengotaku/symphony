@@ -645,6 +645,11 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	if runErr != nil {
 		slog.ErrorContext(ctx, "claude failed", "id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", logPath)
 		r.postFailureComment(ctx, item, res.exitCode, res.cause, res.rateLimitWaits, res.modifiedFiles, attempt)
+		// Backfill: claude may have pushed a branch and created a PR before failing.
+		// Record it so bot_issue_prs is populated even on failed runs (#498).
+		if failedPRURL, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, worktreePath); failedPRURL != "" {
+			r.recordIssuePR(ctx, item, failedPRURL)
+		}
 		r.recordRun(ctx, item, taskType, res, attempt, startedAt, finishedAt, "", worktreePath, runErr)
 		return runErr
 	}

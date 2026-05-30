@@ -376,6 +376,117 @@ func TestReuseExistingImplWorktree_NoOpenPR(t *testing.T) {
 	assert.Empty(t, gotBranch)
 }
 
+// TestRecordIssuePR_WritesToDB verifies that recordIssuePR() persists the
+// (issue, PR) link to bot_issue_prs so the issue timeline shows the PR even
+// on failed runs (#498).
+func TestRecordIssuePR_WritesToDB(t *testing.T) {
+	store := openTestStore(t)
+	rec := metrics.NewRecorder(t.TempDir(), store)
+	r := &Runner{recorder: rec}
+
+	ctx := context.Background()
+	item := projects.Item{NameWithOwner: "owner/repo", Number: 42}
+	r.recordIssuePR(ctx, item, "https://github.com/owner/repo/pull/99")
+
+	prs, err := store.ListIssuePRs(ctx, "owner/repo#42")
+	require.NoError(t, err)
+	require.Len(t, prs, 1, "exactly one PR link must be recorded")
+	assert.Equal(t, 99, prs[0].PRNumber)
+	assert.Equal(t, "https://github.com/owner/repo/pull/99", prs[0].PRURL)
+}
+
+// TestRecordIssuePR_Idempotent verifies that calling recordIssuePR() twice
+// with the same (issue, PR) pair does not create duplicate bot_issue_prs rows
+// (#498 DoD: backfill must be safe to call multiple times).
+func TestRecordIssuePR_Idempotent(t *testing.T) {
+	store := openTestStore(t)
+	rec := metrics.NewRecorder(t.TempDir(), store)
+	r := &Runner{recorder: rec}
+
+	ctx := context.Background()
+	item := projects.Item{NameWithOwner: "owner/repo", Number: 42}
+	prURL := "https://github.com/owner/repo/pull/99"
+	r.recordIssuePR(ctx, item, prURL)
+	r.recordIssuePR(ctx, item, prURL)
+
+	prs, err := store.ListIssuePRs(ctx, "owner/repo#42")
+	require.NoError(t, err)
+	assert.Len(t, prs, 1, "duplicate recordIssuePR calls must not create extra rows")
+}
+
+// TestRecordIssuePR_NilRecorder verifies that recordIssuePR() is a no-op when
+// the recorder is nil (metrics disabled).
+func TestRecordIssuePR_NilRecorder(t *testing.T) {
+	r := &Runner{recorder: nil}
+	item := projects.Item{NameWithOwner: "owner/repo", Number: 42}
+	r.recordIssuePR(context.Background(), item, "https://github.com/owner/repo/pull/99")
+}
+
+// TestFailedRunBackfill_RecordsPR verifies the failure-path backfill (#498):
+// when claude fails but has already pushed a branch and created a PR,
+// findPRURL discovers it and recordIssuePR writes it to bot_issue_prs.
+func TestFailedRunBackfill_RecordsPR(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	// Create a real git repo with a feature branch so currentBranch() works.
+	repoDir := t.TempDir()
+	for _, cmd := range [][]string{
+		{"git", "init", repoDir},
+		{"git", "-C", repoDir, "config", "user.email", "test@example.com"},
+		{"git", "-C", repoDir, "config", "user.name", "Test"},
+		{"git", "-C", repoDir, "commit", "--allow-empty", "-m", "init"},
+		{"git", "-C", repoDir, "checkout", "-b", "feat/issue-42-abcdef"},
+	} {
+		out, err := exec.Command(cmd[0], cmd[1:]...).CombinedOutput() //nolint:gosec
+		require.NoError(t, err, "setup %s: %s", strings.Join(cmd, " "), out)
+	}
+
+	// Stub gh to return a PR URL for the feature branch.
+	stubDir := t.TempDir()
+	writeStubGh(t, stubDir, `[{"url":"https://github.com/owner/repo/pull/476"}]`)
+	t.Setenv("PATH", stubDir+":"+os.Getenv("PATH"))
+
+	store := openTestStore(t)
+	rec := metrics.NewRecorder(t.TempDir(), store)
+	r := &Runner{recorder: rec}
+
+	ctx := context.Background()
+	item := projects.Item{NameWithOwner: "owner/repo", Number: 42}
+
+	// Simulate the failure-path backfill: find any PR created before the failure.
+	failedPRURL, _ := findPRURL(ctx, nil, item.NameWithOwner, repoDir)
+	require.NotEmpty(t, failedPRURL, "stub gh must return a PR URL")
+	r.recordIssuePR(ctx, item, failedPRURL)
+
+	prs, err := store.ListIssuePRs(ctx, "owner/repo#42")
+	require.NoError(t, err)
+	require.Len(t, prs, 1, "failed-run backfill must record the PR in bot_issue_prs")
+	assert.Equal(t, 476, prs[0].PRNumber)
+}
+
+// TestFailedRunBackfill_Idempotent verifies that the failure-path backfill
+// (#498) is safe to call multiple times for the same PR without creating
+// duplicate bot_issue_prs rows.
+func TestFailedRunBackfill_Idempotent(t *testing.T) {
+	store := openTestStore(t)
+	rec := metrics.NewRecorder(t.TempDir(), store)
+	r := &Runner{recorder: rec}
+
+	ctx := context.Background()
+	item := projects.Item{NameWithOwner: "owner/repo", Number: 42}
+	prURL := "https://github.com/owner/repo/pull/476"
+
+	// Simulate two backfill calls (e.g. two failed retries for the same PR).
+	r.recordIssuePR(ctx, item, prURL)
+	r.recordIssuePR(ctx, item, prURL)
+
+	prs, err := store.ListIssuePRs(ctx, "owner/repo#42")
+	require.NoError(t, err)
+	assert.Len(t, prs, 1, "repeated backfill must not create duplicate rows")
+}
+
 // TestReuseExistingImplWorktree_SkipsArchivedWorktrees verifies that archived
 // worktree directories (those with _archive_ in the name) are not considered
 // as valid on-disk worktrees (#493).
