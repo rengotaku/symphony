@@ -230,6 +230,67 @@ var ErrBotRunNoAction = errors.New("bot claude run produced no reply and no acti
 // new process re-reads the credentials file with the latest token.
 var ErrClaudeAuth401 = errors.New("claude auth 401: token refresh race")
 
+// ErrClaudeSessionLimit signals that the claude process reported a session
+// context-length or turn-count limit in its type=result event (is_error=true,
+// subtype=error_max_turns or matching result text). Claude did no useful work
+// during this turn; the dispatcher must NOT count it toward the per-window
+// quota. See #457 and parent #445.
+var ErrClaudeSessionLimit = errors.New("claude session limit reached")
+
+// isSessionLimitResponse reports whether raw is a claude result event that
+// indicates the session hit its context-length or turn limit.
+//
+// Detection criteria (documented in PR for #457):
+//   - JSON field is_error == true AND api_error_status == 0 (not an HTTP error)
+//   - subtype == "error_max_turns"  (primary: Claude CLI's canonical signal)
+//   - OR result text contains "session" and ("maximum" OR "limit" OR "length")
+//     (fallback for CLI versions that omit the subtype field)
+//
+// api_error_status != 0 responses (401, 403, 5xx) are excluded because those
+// are HTTP-level auth/rate errors handled separately by ErrClaudeAuth401.
+func isSessionLimitResponse(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var env struct {
+		IsError        bool   `json:"is_error"`
+		Subtype        string `json:"subtype"`
+		Result         string `json:"result"`
+		APIErrorStatus int    `json:"api_error_status"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return false
+	}
+	if !env.IsError {
+		return false
+	}
+	if env.APIErrorStatus != 0 {
+		return false
+	}
+	if env.Subtype == "error_max_turns" {
+		return true
+	}
+	lower := strings.ToLower(env.Result)
+	return strings.Contains(lower, "session") &&
+		(strings.Contains(lower, "maximum") || strings.Contains(lower, "limit") || strings.Contains(lower, "length"))
+}
+
+// isClaudeErrorResult reports whether raw is a claude result JSON with
+// is_error=true. Used by runBotSimple to catch non-session-limit errors
+// that parseBotJSONResponse would otherwise surface as valid replies.
+func isClaudeErrorResult(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var env struct {
+		IsError bool `json:"is_error"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return false
+	}
+	return env.IsError
+}
+
 // RunBot executes one bot turn inside the bubblewrap sandbox and returns
 // the assistant's plain-text reply.
 //
@@ -423,6 +484,16 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 	if runErr != nil {
 		return res, fmt.Errorf("bot claude run: exit=%d: %w", exitCode, runErr)
 	}
+	// Detect is_error=true in the JSON result. parseBotJSONResponse returns
+	// env.Result as the reply even when is_error=true, so a session-limit
+	// response would reach the dispatcher as a non-empty "reply" without
+	// this guard. Session limit turns must NOT count toward the quota (#457).
+	if isSessionLimitResponse(raw) {
+		return res, fmt.Errorf("%w", ErrClaudeSessionLimit)
+	}
+	if isClaudeErrorResult(raw) {
+		return res, fmt.Errorf("bot claude run: claude reported error in output")
+	}
 	if res.Reply == "" {
 		// When the salvage hooks are configured, distinguish two empty-reply
 		// shapes so the dispatcher can decide whether to retry:
@@ -548,6 +619,9 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 		return res, fmt.Errorf("bot claude run: exit=%d: %w", exitCode, runErr)
 	}
 	if sres.isError {
+		if isSessionLimitResponse(sres.rawResponse) {
+			return res, fmt.Errorf("%w", ErrClaudeSessionLimit)
+		}
 		return res, fmt.Errorf("bot claude run: claude reported error in output")
 	}
 	if res.Reply == "" {

@@ -1049,6 +1049,16 @@ func (d *Dispatcher) dispatchViaPool(
 		return fmt.Errorf("pool dispatch %s (source=%s, stage=%s): %w", ev.Thread.String(), src, stage, dispErr)
 	}
 
+	// #457: session limit — Claude hit its context-length or turn-count cap
+	// inside the pool process. This turn did no useful work; do NOT call
+	// recordTurn so it does not consume the per-window quota. The partial
+	// AssistantText (if any) must not be posted to GitHub.
+	if res.IsSessionLimit {
+		sessionLimitErr := fmt.Errorf("pool session limit (source=%s)", src)
+		d.postFallback(ctx, ev, "pool session limit", sessionLimitErr)
+		return fmt.Errorf("pool session limit %s: %w", ev.Thread.String(), sessionLimitErr)
+	}
+
 	if res.AssistantText == "" {
 		// Pool path does not enable the per-turn record-action.sh hook
 		// (salvage is OFF for pool per #231 Decision Log #4), so an

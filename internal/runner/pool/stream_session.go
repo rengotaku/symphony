@@ -151,6 +151,9 @@ func (s *streamSession) Send(ctx context.Context, prompt string) Result {
 			if ts.apiErrorStatus == 401 {
 				res.IsAuth401 = true
 			}
+			if isPoolSessionLimit(ts.rawResult) {
+				res.IsSessionLimit = true
+			}
 		}
 		return res
 	case <-ctx.Done():
@@ -271,6 +274,34 @@ func (s *streamSession) handleEvent(raw []byte, ev streamEvent) {
 			close(ts.doneCh)
 		}
 	}
+}
+
+// isPoolSessionLimit reports whether raw is a pool stream-json result event
+// that indicates the session hit its context-length or turn limit.
+// Mirrors the detection logic in runner.isSessionLimitResponse — kept local
+// to avoid a circular import between pool and runner packages.
+func isPoolSessionLimit(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var env struct {
+		IsError        bool   `json:"is_error"`
+		Subtype        string `json:"subtype"`
+		Result         string `json:"result"`
+		APIErrorStatus int    `json:"api_error_status"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return false
+	}
+	if !env.IsError || env.APIErrorStatus != 0 {
+		return false
+	}
+	if env.Subtype == "error_max_turns" {
+		return true
+	}
+	lower := strings.ToLower(env.Result)
+	return strings.Contains(lower, "session") &&
+		(strings.Contains(lower, "maximum") || strings.Contains(lower, "limit") || strings.Contains(lower, "length"))
 }
 
 // markDead closes doneCh exactly once and fails any in-flight turn so a

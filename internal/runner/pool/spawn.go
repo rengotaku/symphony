@@ -66,6 +66,14 @@ type Result struct {
 	// can distinguish e.g. "worktree_resolve" from "runner" failures without
 	// inspecting error messages. Empty on pool-path results. See #363.
 	ErrorStage string
+
+	// IsSessionLimit is true when the pool process returned a stream-json
+	// result event with is_error=true that indicates a Claude session
+	// context-length or turn-count limit (subtype=error_max_turns or
+	// matching result text). The dispatcher uses this to skip recordTurn:
+	// Claude did no useful work and the turn must not consume the per-window
+	// quota. See #457 and parent #445.
+	IsSessionLimit bool
 }
 
 // Process is the long-running bwrap+claude handle owned by a Pool. The
