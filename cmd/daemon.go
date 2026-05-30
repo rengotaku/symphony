@@ -946,7 +946,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// suffix) is rendered into the system prompt so claude addresses itself
 	// by the right name. There is no sensible default — every deployment has
 	// a different App.
-	if cfg.GetString("bot.name") == "" {
+	if cfg.GetString("bot.bot_name") == "" {
 		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_BOT_NAME is unset; export the GitHub App's bot login (e.g. `symphony-bot-acme`, without the `[bot]` suffix) before enabling the bot")
 	}
 
@@ -1097,7 +1097,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		CostCap:            bot.CostCapFromConfig(cfg),
 		Throttles:          bot.ThrottlesByMode(cfg),
 		CostCaps:           bot.CostCapsByMode(cfg),
-		BotName:            cfg.GetString("bot.name"),
+		BotName:            cfg.GetString("bot.bot_name"),
 		TasksStateReader:   threads,
 		Events:             eventRec,
 		SyncRunner:         syncRunner,
