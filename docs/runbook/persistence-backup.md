@@ -63,7 +63,7 @@ tar -czf /path/to/backup/logs-$(date +%Y%m%d).tar.gz -C ~/.config/symphony logs/
 
 ```bash
 # 1. daemon を停止
-pkill symphony  # または systemctl stop symphony
+pkill symphony  # または systemctl stop symphony-daemon symphony-web
 
 # 2. 破損 DB を待避（削除せず保持）
 mv ~/.config/symphony/state.db ~/.config/symphony/state.db.broken
@@ -165,7 +165,7 @@ sqlite3 ~/.config/symphony/state.db "SELECT COUNT(*) FROM bot_threads;"
 
 ```bash
 # 状況確認（エラーログを確認する）
-journalctl -u symphony --since "5 minutes ago" | grep -i "migrat\|state.db"
+journalctl -u symphony-daemon --since "5 minutes ago" | grep -i "migrat\|state.db"
 
 # state.db.tmp が残っていれば削除（次回起動で再試行される）
 rm -f ~/.config/symphony/state.db.tmp
@@ -205,4 +205,52 @@ for t in bot_threads bot_repos bot_quota bot_mentions bot_project_items \
   sqlite3 ~/.config/symphony/metrics.db "DROP TABLE IF EXISTS $t;"
 done
 sqlite3 ~/.config/symphony/metrics.db "VACUUM;"
+```
+
+---
+
+## 4. 旧 `symphony.service` から新 unit 構成への移行
+
+#465 の対応で `symphony-daemon.service` / `symphony-web.service` の 2 unit が導入されました。
+既存の `symphony.service`（ユーザー手製）を使用している場合の移行手順を示します。
+
+### 移行手順
+
+```bash
+# 1. 旧 unit を停止・無効化（削除はしない）
+sudo systemctl stop symphony.service
+sudo systemctl disable symphony.service
+
+# 2. 新 unit ファイルを install/systemd/ からコピーしてプレースホルダーを書き換える
+#    詳細は install/systemd/README.md を参照
+SYMPHONY_USER=operator
+SYMPHONY_WORKDIR=/home/operator/symphony
+SYMPHONY_BINDIR=/usr/local/bin
+
+for f in symphony-daemon.service symphony-web.service; do
+  sed \
+    -e "s|PLACEHOLDER_USER|${SYMPHONY_USER}|g" \
+    -e "s|PLACEHOLDER_WORKDIR|${SYMPHONY_WORKDIR}|g" \
+    -e "s|PLACEHOLDER_BINDIR|${SYMPHONY_BINDIR}|g" \
+    "install/systemd/${f}" | sudo tee "/etc/systemd/system/${f}" > /dev/null
+done
+
+# 3. systemd にユニット変更を通知して新 unit を起動
+sudo systemctl daemon-reload
+sudo systemctl enable --now symphony-daemon.service
+sudo systemctl enable --now symphony-web.service
+
+# 4. 動作確認
+systemctl status symphony-daemon.service
+systemctl status symphony-web.service
+```
+
+### 旧 unit ファイルの削除（任意）
+
+新 unit で安定稼働を確認した後、必要であれば旧 unit ファイルを削除できます。
+
+```bash
+# ⚠️ 新 unit が正常に動いていることを確認してから実行
+sudo rm /etc/systemd/system/symphony.service
+sudo systemctl daemon-reload
 ```
