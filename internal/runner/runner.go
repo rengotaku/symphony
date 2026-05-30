@@ -228,6 +228,60 @@ func (r *Runner) destroyQAPoolBestEffort(ctx context.Context, owner, repo string
 	}
 }
 
+// reuseExistingImplWorktree checks if a prior failed impl run already opened a
+// PR for this issue. If so, it tries to find or recreate the associated
+// worktree so the retry continues on the same branch and avoids a duplicate PR
+// (#493). Returns ("", "") when no existing PR is found (normal first-run case)
+// or when reuse fails — the caller should then proceed with ArchiveQAWorktrees
+// + AddIssueWorktree as usual.
+func (r *Runner) reuseExistingImplWorktree(ctx context.Context, threadTag, repo string, item projects.Item, worktreeToken string) (path, branch string) {
+	prURL, prBranch := findOpenIssuePRs(ctx, r.ghClient, item.NameWithOwner, item.Number)
+	if prURL == "" {
+		return "", ""
+	}
+	slog.InfoContext(ctx, "runner: existing open PR found for issue; attempting worktree reuse",
+		"thread", threadTag,
+		"event", "runner.existing_pr_found",
+		"pr", prURL,
+		"branch", prBranch,
+	)
+
+	// First check whether the worktree is still on disk from the previous run.
+	workspaceDir := r.cfg.ResolveWorkspaceDir(r.home)
+	pattern := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-*", repo, item.Number))
+	matches, _ := filepath.Glob(pattern)
+	for _, p := range matches {
+		if worktree.IsArchivedWorktreePath(p) {
+			continue
+		}
+		if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr == nil {
+			slog.InfoContext(ctx, "runner: found existing impl worktree on disk",
+				"thread", threadTag,
+				"event", "runner.worktree_found_on_disk",
+				"path", p,
+			)
+			return p, prBranch
+		}
+	}
+
+	// Worktree not on disk (was archived or never created locally); recreate
+	// it from the remote branch so the retry pushes to the same PR.
+	recreated, recreatedBranch, recreateErr := worktree.RecreateIssueWorktree(ctx, repo, item.Number, worktree.AddOptions{
+		WorkspaceDir:    workspaceDir,
+		Token:           worktreeToken,
+		ForceFreshToken: r.tokenSrc.ForceFreshInstallationToken,
+	})
+	if recreateErr != nil {
+		slog.WarnContext(ctx, "runner: worktree recreate from existing PR branch failed; will create fresh worktree",
+			"thread", threadTag,
+			"branch", prBranch,
+			"error", recreateErr,
+		)
+		return "", ""
+	}
+	return recreated, recreatedBranch
+}
+
 // Run executes one item end-to-end:
 //  1. Classify issue type (skip / feat / fix / docs)
 //  2. Create worktree via `wt tree add`
@@ -295,31 +349,52 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// rename — see #220 design comment about ordering. Dirty worktrees are
 	// a hard fail (user must clean up before proceeding); clean ones are
 	// renamed to _archives/<basename>_archive_qa_<ts> (#324).
+	//
+	// #493: Before archiving, check whether a prior failed impl run already
+	// opened a PR for this issue. If so, reuse that branch's worktree to
+	// prevent a second PR from being created on retry.
+	var worktreePath, branchName string
 	if opts.Phase == PhaseImpl {
 		r.destroyQAPoolBestEffort(ctx, owner, repo, item.Number)
-		dirtyPaths, archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number)
-		if archiveErr != nil {
-			r.postPreClaudeFailureComment(ctx, item, "worktree_qa_archive", archiveErr, attempt)
-			return fmt.Errorf("archive QA worktrees: %w", archiveErr)
-		}
-		if len(dirtyPaths) > 0 {
-			slog.WarnContext(ctx, "QA worktrees were dirty; skipping archive and continuing impl",
-				"dirty_paths", dirtyPaths)
-			r.postDirtyQAWorktreeComment(ctx, item, dirtyPaths, opts.MentionURL)
+
+		worktreePath, branchName = r.reuseExistingImplWorktree(ctx, threadTag, repo, item, worktreeToken)
+		if worktreePath != "" {
+			slog.InfoContext(ctx, "worktree reused from existing PR branch",
+				"thread", threadTag,
+				"event", "runner.worktree_reused",
+				"path", worktreePath,
+				"branch", branchName,
+				"owner", owner,
+				"repo", repo,
+			)
+		} else {
+			dirtyPaths, archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number)
+			if archiveErr != nil {
+				r.postPreClaudeFailureComment(ctx, item, "worktree_qa_archive", archiveErr, attempt)
+				return fmt.Errorf("archive QA worktrees: %w", archiveErr)
+			}
+			if len(dirtyPaths) > 0 {
+				slog.WarnContext(ctx, "QA worktrees were dirty; skipping archive and continuing impl",
+					"dirty_paths", dirtyPaths)
+				r.postDirtyQAWorktreeComment(ctx, item, dirtyPaths, opts.MentionURL)
+			}
 		}
 	}
 
-	worktreePath, branchName, err := worktree.AddIssueWorktree(ctx, worktree.AddOptions{
-		IssueURL:        item.URL,
-		WorkspaceDir:    r.cfg.ResolveWorkspaceDir(r.home),
-		Token:           worktreeToken,
-		ForceFreshToken: r.tokenSrc.ForceFreshInstallationToken,
-	})
-	if err != nil {
-		r.postPreClaudeFailureComment(ctx, item, "worktree", err, attempt)
-		return err
+	if worktreePath == "" {
+		var wtErr error
+		worktreePath, branchName, wtErr = worktree.AddIssueWorktree(ctx, worktree.AddOptions{
+			IssueURL:        item.URL,
+			WorkspaceDir:    r.cfg.ResolveWorkspaceDir(r.home),
+			Token:           worktreeToken,
+			ForceFreshToken: r.tokenSrc.ForceFreshInstallationToken,
+		})
+		if wtErr != nil {
+			r.postPreClaudeFailureComment(ctx, item, "worktree", wtErr, attempt)
+			return wtErr
+		}
 	}
-	slog.InfoContext(ctx, "worktree created",
+	slog.InfoContext(ctx, "worktree ready",
 		"thread", threadTag,
 		"event", "runner.worktree_created",
 		"path", worktreePath,

@@ -786,6 +786,53 @@ func findPRURL(ctx context.Context, gh *ghclient.Client, repoNameWithOwner, work
 	return prs[0].URL, nil
 }
 
+// parseOpenIssuePRs parses the JSON produced by `gh pr list --json url,headRefName`
+// and returns the URL and branch of the first entry whose head branch starts
+// with prefix. Returns ("", "") when no match is found or the JSON is malformed.
+// Kept as a separate pure function so tests can drive it without a real gh binary.
+func parseOpenIssuePRs(out []byte, prefix string) (prURL, branch string) {
+	var prs []struct {
+		URL         string `json:"url"`
+		HeadRefName string `json:"headRefName"`
+	}
+	if err := json.Unmarshal(out, &prs); err != nil {
+		return "", ""
+	}
+	for _, pr := range prs {
+		if strings.HasPrefix(pr.HeadRefName, prefix) {
+			return pr.URL, pr.HeadRefName
+		}
+	}
+	return "", ""
+}
+
+// findOpenIssuePRs returns the URL and branch of the first open PR whose head
+// branch matches the feat/issue-<N>-* naming convention, or ("", "") when none
+// exist. Errors from gh are treated as non-fatal so the caller can fall back to
+// the normal worktree-create path (#493).
+func findOpenIssuePRs(ctx context.Context, gh *ghclient.Client, repoNameWithOwner string, issueNumber int) (prURL, branch string) {
+	args := []string{
+		"pr", "list",
+		"--repo", repoNameWithOwner,
+		"--state", "open",
+		"--json", "url,headRefName",
+		"--limit", "100",
+	}
+	var (
+		out []byte
+		err error
+	)
+	if gh != nil {
+		out, err = gh.Output(ctx, args...)
+	} else {
+		out, err = exec.CommandContext(ctx, "gh", args...).Output() //nolint:gosec // args are statically constructed in lookupOpenPRForIssue, no user input
+	}
+	if err != nil {
+		return "", ""
+	}
+	return parseOpenIssuePRs(out, fmt.Sprintf("feat/issue-%d-", issueNumber))
+}
+
 // parsePRNumberFromURL extracts the PR number from a GitHub PR URL such
 // as `https://github.com/owner/repo/pull/123`. Returns 0 when the URL is
 // empty or malformed so callers can treat "no number" the same as "no
