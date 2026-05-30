@@ -171,6 +171,10 @@ type Dispatcher struct {
 	// is silent-dropped at the parse gate, so this is only wired when the
 	// daemon supplies a runner.
 	clarifyDispatcher ClarifyDispatcher
+	// #464: optional /nissue command runner. When nil the slash command
+	// is silent-dropped at the parse gate, so this is only wired when the
+	// daemon supplies a runner.
+	nissueDispatcher NissueDispatcher
 	// #169: sysevent lifecycle recorder.
 	sysev *sysevent.Recorder
 	// #326: optional — when non-nil the /clear command resets the thread's
@@ -289,6 +293,10 @@ type DispatcherDeps struct {
 	// command (the mention is silently dropped by the KnownSlashCommands
 	// parse gate before reaching dispatch).
 	ClarifyDispatcher ClarifyDispatcher
+	// #464: optional — `/nissue` command runner. Nil disables the
+	// command (the mention is silently dropped by the KnownSlashCommands
+	// parse gate before reaching dispatch).
+	NissueDispatcher NissueDispatcher
 	// #169: optional — sysevent lifecycle recorder.
 	SysEventRecorder *sysevent.Recorder
 	// #326: optional — when non-nil enables the /clear slash command.
@@ -377,6 +385,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		syncRunner:               deps.SyncRunner,
 		tasksCommandRunner:       deps.TasksCommandRunner,
 		clarifyDispatcher:        deps.ClarifyDispatcher,
+		nissueDispatcher:         deps.NissueDispatcher,
 		sysev:                    deps.SysEventRecorder,
 		sessionClearer:           deps.SessionClearer,
 		mentions:                 deps.MentionStore,
@@ -593,6 +602,18 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			writeHC = &http.Client{Transport: &classicTokenTransport{token: tok}}
 		}
 		return d.tasksCommandRunner.HandleCommand(ctx, ev, writeHC)
+	}
+
+	// #464: /nissue — creates a new GitHub Issue from the thread context.
+	// Host-side orchestration only: no guard / cost-cap accounting (same
+	// policy as /clarify). Status-independent — works from any thread status.
+	if ev.SlashCmd == "nissue" {
+		if d.nissueDispatcher == nil {
+			err := fmt.Errorf("nissue dispatcher not configured")
+			d.postFallback(ctx, ev, "nissue dispatch", err)
+			return fmt.Errorf("nissue %s: %w", ev.Thread.String(), err)
+		}
+		return d.nissueDispatcher.Dispatch(ctx, ev)
 	}
 
 	// #195: retry slash command early-route. `/retry` flips the item status Failed → Ready.
