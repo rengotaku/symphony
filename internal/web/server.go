@@ -69,6 +69,12 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
+	configAPI, err := newConfigAPI()
+	if err != nil {
+		slog.WarnContext(ctx, "config api disabled (config path unavailable)", "err", err)
+		configAPI = nil
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		// WriteTimeout deliberately omitted from this handler chain: the
@@ -76,7 +82,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}
@@ -250,6 +256,17 @@ func daemonSocketTokenSource() TokenSource {
 		}
 		return tok, nil
 	}
+}
+
+// newConfigAPI constructs a ConfigAPI wired to the canonical config.toml path.
+func newConfigAPI() (*ConfigAPI, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home dir for config api: %w", err)
+	}
+	return &ConfigAPI{
+		ConfigPath: filepath.Join(home, ".config", "symphony", "config.toml"),
+	}, nil
 }
 
 // validateAddr rejects non-loopback bind addresses. Issue #6 "やってはいけ
