@@ -57,6 +57,8 @@ var KnownSlashCommands = map[string]bool{
 // validModelAliases is the set of suffix strings that count as valid —
 // production passes cfg.BotModelAliases(); nil means no `:<suffix>` form
 // is accepted.
+//
+//nolint:gocritic // tooManyResults: parser returns six named values intentionally — keeping positional returns avoids churning every caller (poller.go × 3, comments.go × 2, tests × 14).
 func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias, slashCmd, slashArgs, slashBody string, legacyForm bool) {
 	if len(aliases) == 0 {
 		return false, "", "", "", "", false

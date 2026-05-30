@@ -413,53 +413,53 @@ func TestParseMention_SlashBody(t *testing.T) {
 		wantBody  string
 	}{
 		{
-			name: "slash command with body",
-			body: "@symphony /tasks\nbody content here",
+			name:      "slash command with body",
+			body:      "@symphony /tasks\nbody content here",
 			wantMatch: true, wantCmd: "tasks", wantBody: "body content here",
 		},
 		{
-			name: "slash command without body",
-			body: "@symphony /tasks",
+			name:      "slash command without body",
+			body:      "@symphony /tasks",
 			wantMatch: true, wantCmd: "tasks", wantBody: "",
 		},
 		{
-			name: "slash command trailing newline only",
-			body: "@symphony /tasks\n",
+			name:      "slash command trailing newline only",
+			body:      "@symphony /tasks\n",
 			wantMatch: true, wantCmd: "tasks", wantBody: "",
 		},
 		{
-			name: "slash command with blank line body",
-			body: "@symphony /tasks\n   ",
+			name:      "slash command with blank line body",
+			body:      "@symphony /tasks\n   ",
 			wantMatch: true, wantCmd: "tasks", wantBody: "",
 		},
 		{
-			name: "bare Q&A with body",
-			body: "@symphony\nplease help me",
+			name:      "bare Q&A with body",
+			body:      "@symphony\nplease help me",
 			wantMatch: true, wantCmd: "", wantBody: "please help me",
 		},
 		{
-			name: "model alias with body",
-			body: "@symphony:opus\nmultiline\nbody",
+			name:      "model alias with body",
+			body:      "@symphony:opus\nmultiline\nbody",
 			wantMatch: true, wantCmd: "", wantBody: "multiline\nbody",
 		},
 		{
-			name: "model alias slash command with body",
-			body: "@symphony:opus /tasks\nsome background\nmore context",
+			name:      "model alias slash command with body",
+			body:      "@symphony:opus /tasks\nsome background\nmore context",
 			wantMatch: true, wantCmd: "tasks", wantBody: "some background\nmore context",
 		},
 		{
-			name: "slash command with body containing slash",
-			body: "@symphony /tasks\nThis is about `/tmp/foo` directory.",
+			name:      "slash command with body containing slash",
+			body:      "@symphony /tasks\nThis is about `/tmp/foo` directory.",
 			wantMatch: true, wantCmd: "tasks", wantBody: "This is about `/tmp/foo` directory.",
 		},
 		{
-			name: "slash command crlf body",
-			body: "@symphony /tasks\r\nbody after crlf",
+			name:      "slash command crlf body",
+			body:      "@symphony /tasks\r\nbody after crlf",
 			wantMatch: true, wantCmd: "tasks", wantBody: "body after crlf",
 		},
 		{
-			name: "unmatched — body still empty",
-			body: "@symphony /unknown\nbody content",
+			name:      "unmatched — body still empty",
+			body:      "@symphony /unknown\nbody content",
 			wantMatch: false, wantCmd: "", wantBody: "",
 		},
 	}

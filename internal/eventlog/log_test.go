@@ -97,7 +97,12 @@ func TestSysEventsRoundTrip(t *testing.T) {
 
 func TestSysEventsSinceUntil(t *testing.T) {
 	root := t.TempDir()
-	l, err := NewLog(root)
+	// Pin the persistlog clock so the on-disk file name matches the
+	// hardcoded test dates regardless of when CI runs (listDateFiles
+	// prunes by filename date, so a 2026-05-30 wall-clock would route
+	// the appends into 2026-05-30.jsonl and miss the Since/Until window).
+	fixedTime, _ := time.Parse(time.RFC3339, "2026-05-26T10:00:00Z")
+	l, err := NewLog(root, persistlog.WithClock(func() time.Time { return fixedTime }))
 	if err != nil {
 		t.Fatal(err)
 	}
