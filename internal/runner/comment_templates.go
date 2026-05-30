@@ -84,6 +84,8 @@ func mentionRetryGuidance(cause string) string {
 			"- Tasks を使わず直接実装する場合: **Backlog** に戻して issue 本文に 🚀 reaction を付けてください（🚀 fast-path）。"
 	case "empty_issue_body":
 		return "🚀 fast path で起動しましたが Issue 本文が空です。本文に実装内容を記載してから、再度 🚀 を付与してください。"
+	case "self_declare_failed":
+		return "🚀 fast path の Tasks 自己宣言フェーズに失敗しました。issue 本文または Q&A コメントを確認のうえ、Status を Ready に戻して再走してください。"
 	default:
 		return fmt.Sprintf("`%s` で再走できます。", MentionRetry)
 	}

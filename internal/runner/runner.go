@@ -345,6 +345,12 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// For QA phase: full comments + related issues/PRs.
 	// Context file is required; failure aborts the run so Claude always has full context.
 	fetcher := newContextFetcher(r.cfg.GetString("gh_classic_token"), r.rateLimitSink)
+	if opts.Phase == PhaseImpl {
+		// Wire the self-declare runner so WriteImplContext can generate the
+		// self-declared task list for the skip-tasks fast path (#485).
+		sd := newBotSelfDeclarer(r.cfg, r.home, r.logDir, worktreePath, r.tokenSrc)
+		fetcher = fetcher.withSelfDeclarer(sd)
+	}
 	var contextFile string
 	var fetchErr error
 	if opts.Phase == PhaseImpl {
@@ -359,6 +365,8 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 			stage = "tasks_marker_missing"
 		case errors.Is(fetchErr, ErrEmptyIssueBody):
 			stage = "empty_issue_body"
+		case errors.Is(fetchErr, ErrSelfDeclareFailed):
+			stage = "self_declare_failed"
 		}
 		r.postPreClaudeFailureComment(ctx, item, stage, fetchErr, attempt)
 		return fmt.Errorf("fetch issue context: %w", fetchErr)

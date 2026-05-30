@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,29 @@ var ErrNoTasksLinkMarker = errors.New("no tasks-link marker found in issue body"
 // Without a spec the impl runner has nothing to implement, so this fails fast
 // with a Manual retry policy (#206).
 var ErrEmptyIssueBody = errors.New("issue body is empty under skip-tasks marker")
+
+// ErrSelfDeclareFailed is returned by WriteImplContext when the self-declared
+// Tasks generation phase fails for any of the following reasons (#485):
+//   - A-2: the model returned an empty response
+//   - A-3: the model API returned an error (after retries)
+//   - A-4: the response contained no task-checkbox items ("- [ ]")
+//
+// A-1 (empty issue body) is a distinct condition and surfaces as ErrEmptyIssueBody.
+var ErrSelfDeclareFailed = errors.New("self-declared tasks generation failed")
+
+// SelfDeclareRunner runs an LLM call to generate the self-declared task list.
+// The prompt already contains the issue spec (and optionally Q&A comments).
+// modelAlias is "opus" or "sonnet" based on Q&A detection.
+// Returns the plain-text task list, or an error when the API call fails.
+type SelfDeclareRunner interface {
+	Generate(ctx context.Context, prompt string, modelAlias string) (string, error)
+}
+
+//go:embed self_declare_tasks_prompt.md
+var selfDeclareTasksPromptTemplate string
+
+// taskItemRe matches a GFM task-list checkbox at the start of a line.
+var taskItemRe = regexp.MustCompile(`(?m)^\s*- \[ \]`)
 
 var issueRefRe = regexp.MustCompile(`#(\d+)`)
 
@@ -74,8 +98,9 @@ type ghItem struct {
 }
 
 type contextFetcher struct {
-	client  *http.Client
-	baseURL string // overridable for tests; default "https://api.github.com"
+	client       *http.Client
+	baseURL      string // overridable for tests; default "https://api.github.com"
+	selfDeclarer SelfDeclareRunner
 }
 
 func newContextFetcher(token string, sink projects.RateLimitSink) *contextFetcher {
@@ -87,6 +112,13 @@ func newContextFetcher(token string, sink projects.RateLimitSink) *contextFetche
 		client:  &http.Client{Transport: transport},
 		baseURL: "https://api.github.com",
 	}
+}
+
+// withSelfDeclarer returns a shallow copy of f with selfDeclarer set.
+func (f *contextFetcher) withSelfDeclarer(sd SelfDeclareRunner) *contextFetcher {
+	c := *f
+	c.selfDeclarer = sd
+	return &c
 }
 
 // WriteContext fetches issue comments and referenced issues/PRs, writes them to
@@ -157,6 +189,91 @@ func (f *contextFetcher) WriteContext(ctx context.Context, owner, repo string, i
 func (f *contextFetcher) fetchComments(ctx context.Context, owner, repo string, number int) ([]ghComment, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100", f.baseURL, owner, repo, number)
 	return fetchAll[ghComment](ctx, f.client, url)
+}
+
+// fetchHumanComments fetches all comments on the issue and returns those NOT
+// posted by symphony-bot-* accounts (Decision Log #7 B-2 rule). Only the
+// parent issue's own comments are considered; referenced sub-issues are not
+// expanded.
+func (f *contextFetcher) fetchHumanComments(ctx context.Context, owner, repo string, number int) ([]ghComment, error) {
+	all, err := f.fetchComments(ctx, owner, repo, number)
+	if err != nil {
+		return nil, err
+	}
+	var human []ghComment
+	for _, c := range all {
+		if !isBotLogin(c.User.Login) {
+			human = append(human, c)
+		}
+	}
+	return human, nil
+}
+
+// isBotLogin reports whether login belongs to a symphony bot account.
+// The B-2 rule excludes comments from accounts whose login starts with
+// "symphony-bot-" (Decision Log #7).
+func isBotLogin(login string) bool {
+	return strings.HasPrefix(login, "symphony-bot-")
+}
+
+// hasTaskItems reports whether text contains at least one GFM task-list
+// checkbox ("- [ ]"). Used for A-4 detection (#485 Decision Log #5).
+func hasTaskItems(text string) bool {
+	return taskItemRe.MatchString(text)
+}
+
+// buildSelfDeclarePrompt constructs the prompt for the self-declare run.
+// When humanComments is non-empty (Q&A detected) they are appended to the
+// prompt so the model can incorporate the discussion context (Decision Log #6).
+func buildSelfDeclarePrompt(issueBody string, humanComments []ghComment) string {
+	var b strings.Builder
+	b.WriteString(selfDeclareTasksPromptTemplate)
+	b.WriteString("\n\n## Issue 本文\n\n")
+	b.WriteString(issueBody)
+	if len(humanComments) > 0 {
+		b.WriteString("\n\n## Q&A コメント\n\n")
+		for _, c := range humanComments {
+			fmt.Fprintf(&b, "**@%s** (%s)\n\n%s\n\n---\n\n", c.User.Login, c.CreatedAt, c.Body)
+		}
+	}
+	return b.String()
+}
+
+// generateSelfDeclaredTasks runs the self-declare LLM phase and returns the
+// plain-text task list to embed in context.md. Returns ErrSelfDeclareFailed
+// (wrapping a cause) for conditions A-2, A-3, A-4.
+func (f *contextFetcher) generateSelfDeclaredTasks(ctx context.Context, owner, repo string, issueNumber int, spec string) (string, error) {
+	if f.selfDeclarer == nil {
+		return "", fmt.Errorf("%w: no self-declare runner configured", ErrSelfDeclareFailed)
+	}
+
+	humanComments, err := f.fetchHumanComments(ctx, owner, repo, issueNumber)
+	if err != nil {
+		return "", fmt.Errorf("%w: fetch Q&A comments: %v", ErrSelfDeclareFailed, err)
+	}
+
+	// Decision Log #6: Q&A あり → opus、なし → sonnet
+	modelAlias := "sonnet"
+	if len(humanComments) > 0 {
+		modelAlias = "opus"
+	}
+
+	prompt := buildSelfDeclarePrompt(spec, humanComments)
+
+	result, runErr := f.selfDeclarer.Generate(ctx, prompt, modelAlias)
+	if runErr != nil {
+		// A-3: API error
+		return "", fmt.Errorf("%w: claude API error: %v", ErrSelfDeclareFailed, runErr)
+	}
+	if strings.TrimSpace(result) == "" {
+		// A-2: empty response
+		return "", fmt.Errorf("%w: claude returned empty response", ErrSelfDeclareFailed)
+	}
+	if !hasTaskItems(result) {
+		// A-4: no task checkboxes
+		return "", fmt.Errorf("%w: generated response contains no task items", ErrSelfDeclareFailed)
+	}
+	return result, nil
 }
 
 func (f *contextFetcher) fetchItem(ctx context.Context, owner, repo string, number int) (*ghItem, error) {
@@ -369,7 +486,12 @@ func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo strin
 		if strings.TrimSpace(spec) == "" {
 			return "", fmt.Errorf("%w; add the spec to the issue body and re-react", ErrEmptyIssueBody)
 		}
-		content = buildImplContextMarkdownFromBody(spec)
+		// Self-declare Tasks phase (#485): generate task list before impl starts.
+		selfDeclaredTasks, sdErr := f.generateSelfDeclaredTasks(ctx, owner, repo, issueNumber, spec)
+		if sdErr != nil {
+			return "", sdErr
+		}
+		content = buildImplContextMarkdownFromBody(spec, selfDeclaredTasks)
 	} else {
 		return "", fmt.Errorf("%w; run `@symphony:opus tasks` first or add a 🚀 reaction (#206)", ErrNoTasksLinkMarker)
 	}
@@ -392,13 +514,20 @@ func stripImplSkipTasksMarker(body string) string {
 
 // buildImplContextMarkdownFromBody assembles the markdown for impl-phase
 // context when the spec comes from the issue body itself (#206 Phase 2).
-func buildImplContextMarkdownFromBody(issueBody string) string {
+// selfDeclaredTasks is the output of the self-declare LLM phase (#485);
+// when non-empty it is embedded as a "## Self-declared Tasks" section.
+func buildImplContextMarkdownFromBody(issueBody, selfDeclaredTasks string) string {
 	var sb strings.Builder
 	sb.WriteString("# Issue Context (Impl Phase, skip-tasks)\n\n")
 	fmt.Fprintf(&sb, "_Symphony が %s に生成_\n\n", time.Now().UTC().Format("2006-01-02 15:04:05 UTC"))
 	sb.WriteString("## Issue Body\n\n")
 	sb.WriteString(issueBody)
 	sb.WriteString("\n")
+	if selfDeclaredTasks != "" {
+		sb.WriteString("\n## Self-declared Tasks\n\n")
+		sb.WriteString(selfDeclaredTasks)
+		sb.WriteString("\n")
+	}
 	return sb.String()
 }
 

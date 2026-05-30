@@ -217,6 +217,8 @@ func stageToSummary(stage string) string {
 		return "Tasks コメントが未生成のため実装をスキップしました"
 	case "empty_issue_body":
 		return "Issue 本文が空のため実装をスキップしました（🚀 fast path）"
+	case "self_declare_failed":
+		return "🚀 fast path の Tasks 自己宣言フェーズでエラーが発生しました"
 	case "prompt_render":
 		return "prompt のレンダリングに失敗しました"
 	case "proxy":
