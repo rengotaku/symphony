@@ -280,7 +280,7 @@ func TestBotRunner_Run_StreamingMintsInstallationToken(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.bot_name", "symphony-bot-acme"); return c }()
 	cfg.Set("runner.claude_timeout", 30*time.Minute)
 
 	captured := make(chan runner.BotRunOptions, 1)
@@ -316,7 +316,7 @@ func TestBotRunner_Run_SimplePathMintsInstallationToken(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.bot_name", "symphony-bot-acme"); return c }()
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -388,7 +388,7 @@ func TestBotRunner_Run_BotNameSetsGitIdentity(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.bot_name", "symphony-bot-acme"); return c }()
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -447,7 +447,7 @@ func TestBotRunner_Run_TokenMintFailureIsHardError(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.bot_name", "symphony-bot-acme"); return c }()
 	failingSrc := installationTokenSourceFunc(func(_ context.Context) (string, error) {
 		return "", errors.New("private key expired")
 	})

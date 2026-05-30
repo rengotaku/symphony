@@ -252,7 +252,7 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 	// BotName is unset so a misconfigured daemon falls back to the
 	// worktree's inherited identity rather than silently attributing to
 	// "[bot]" with no name.
-	gitAuthorName, gitAuthorEmail := botGitIdentity(r.cfg.GetString("bot.name"))
+	gitAuthorName, gitAuthorEmail := botGitIdentity(r.cfg.GetString("bot.bot_name"))
 
 	res, err := r.runFn(ctx, runner.BotRunOptions{
 		Cfg:                r.cfg,
