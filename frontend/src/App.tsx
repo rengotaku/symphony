@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Layout } from "@/components";
 import {
   ChartsPage,
+  ConfigPage,
   ContextDocPage,
   DetectionLogPage,
   HistoryRunDetailPage,
@@ -54,6 +55,7 @@ function App() {
             />
             <Route path="system-log" element={<SystemLogPage />} />
             <Route path="detection-log" element={<DetectionLogPage />} />
+            <Route path="config" element={<ConfigPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

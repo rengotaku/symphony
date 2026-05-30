@@ -1,4 +1,5 @@
 export { apiClient } from "./client";
+export * from "./config";
 export * from "./metrics";
 export * from "./runs";
 export * from "./worktrees";
