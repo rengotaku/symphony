@@ -373,6 +373,42 @@ ON CONFLICT(thread_key) DO UPDATE SET
 	return nil
 }
 
+// GetLastSilentDropNoticeAt returns the last_silent_drop_notice_at timestamp
+// for a thread, used by the silent-drop notice throttle (#481). Returns
+// (zero, false, nil) when the row does not exist, and (zero, true, nil) when
+// the column is empty (no notice has been posted yet).
+func (s *ThreadStore) GetLastSilentDropNoticeAt(ctx context.Context, key ThreadKey) (time.Time, bool, error) {
+	const q = `SELECT last_silent_drop_notice_at FROM bot_threads WHERE thread_key = ?`
+	var raw string
+	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("get last_silent_drop_notice_at: %w", err)
+	}
+	if raw == "" {
+		return time.Time{}, true, nil
+	}
+	t, perr := parseStoredTime(raw)
+	return t, true, perr
+}
+
+// SetLastSilentDropNoticeAt upserts last_silent_drop_notice_at for a thread
+// without disturbing other columns. Creates the row if it does not exist.
+func (s *ThreadStore) SetLastSilentDropNoticeAt(ctx context.Context, key ThreadKey, at time.Time) error {
+	const q = `
+INSERT INTO bot_threads (thread_key, last_silent_drop_notice_at, created_at, updated_at)
+VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+ON CONFLICT(thread_key) DO UPDATE SET
+    last_silent_drop_notice_at = excluded.last_silent_drop_notice_at,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
+	if _, err := s.db.ExecContext(ctx, q, key.String(), formatStoredTime(at)); err != nil {
+		return fmt.Errorf("set last_silent_drop_notice_at: %w", err)
+	}
+	return nil
+}
+
 // formatStoredTime renders a time as RFC3339Nano UTC, returning the empty
 // string for the zero value so the column round-trips through Get.
 func formatStoredTime(t time.Time) string {

@@ -22,6 +22,42 @@ func openTestThreadStore(t *testing.T) (store *ThreadStore, cleanup func()) {
 	return NewThreadStore(ms.StateDB()), func() { _ = ms.Close() }
 }
 
+// TestThreadStore_LastSilentDropNoticeAt_RoundTrip verifies the #481
+// migration: the new last_silent_drop_notice_at column exists on a
+// freshly-migrated DB, returns (zero, false, nil) for a missing row, and
+// round-trips a Set→Get without clobbering other thread state.
+func TestThreadStore_LastSilentDropNoticeAt_RoundTrip(t *testing.T) {
+	s, cleanup := openTestThreadStore(t)
+	defer cleanup()
+
+	key := ThreadKey{NameWithOwner: "owner/repo", Number: 12}
+	ctx := context.Background()
+
+	got, ok, err := s.GetLastSilentDropNoticeAt(ctx, key)
+	require.NoError(t, err)
+	assert.False(t, ok, "missing row must report ok=false")
+	assert.True(t, got.IsZero())
+
+	at := time.Date(2026, 5, 30, 7, 0, 0, 0, time.UTC)
+	require.NoError(t, s.SetLastSilentDropNoticeAt(ctx, key, at))
+
+	got, ok, err = s.GetLastSilentDropNoticeAt(ctx, key)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.True(t, got.Equal(at), "want %v, got %v", at, got)
+
+	// Cursor-only Upsert must not clobber the silent-drop notice timestamp
+	// (same invariant as the session/hint columns guarded elsewhere).
+	require.NoError(t, s.Upsert(ctx, ThreadState{
+		ThreadKey:    key,
+		LastPolledAt: time.Now().UTC(),
+	}))
+	got, ok, err = s.GetLastSilentDropNoticeAt(ctx, key)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.True(t, got.Equal(at), "Upsert(cursor-only) must not clear last_silent_drop_notice_at")
+}
+
 func TestThreadStore_GetMissingReturnsZero(t *testing.T) {
 	s, cleanup := openTestThreadStore(t)
 	defer cleanup()

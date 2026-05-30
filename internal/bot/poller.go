@@ -154,6 +154,13 @@ type Poller struct {
 	hintStore  HintStore
 	hintPoster CommentPoster
 	hintEvents *EventRecorder
+	// #481: silent-drop notice posting. When both are non-nil, the poller
+	// posts a per-thread 24h-throttled explanation comment whenever an
+	// allow-listed author's mention is silently dropped because the parent
+	// Issue is not in scope or cannot be resolved. Authors outside
+	// BotAllowedAuthors are never notified (see PR #75 rationale).
+	silentDropStore  SilentDropNoticeStore
+	silentDropPoster CommentPoster
 	// nowFn is time.Now in production; overridden in tests.
 	nowFn func() time.Time
 	// #232: issue close hook + per-daemon-lifetime dedup. closeHandler is
@@ -224,6 +231,19 @@ func (p *Poller) WithHintPosting(store HintStore, poster CommentPoster, events *
 	p.hintStore = store
 	p.hintPoster = poster
 	p.hintEvents = events
+	return p
+}
+
+// WithSilentDropNotice enables 24h-throttled explanation comments on
+// silent-drop sites (#481). When both dependencies are non-nil, the poller
+// posts a per-thread notice whenever an allow-listed author's mention is
+// silently dropped because the parent Issue is not in scope or cannot be
+// resolved. Authors outside BotAllowedAuthors are never notified (PR #75
+// rationale — avoid leaking bot presence to attacker-driven traffic). Pass
+// nil to disable (default — no silent-drop notices).
+func (p *Poller) WithSilentDropNotice(store SilentDropNoticeStore, poster CommentPoster) *Poller {
+	p.silentDropStore = store
+	p.silentDropPoster = poster
 	return p
 }
 
@@ -1368,6 +1388,13 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 					"author", login,
 				)
 			}
+			// #481: post a 24h-throttled UX notice so allow-listed authors
+			// can tell their mention was seen-but-not-acted-on, instead of
+			// silent confusion. The notice targets the thread the comment
+			// was posted on (Issue for Issue comments, PR for PR-direct
+			// mentions). authors outside BotAllowedAuthors took the early
+			// `continue` above and are never notified (PR #75 rationale).
+			p.maybePostSilentDropNotice(ctx, repo, num, c.IsPullRequest(), resolveSkipReason, login, c.HTMLURL)
 			continue
 		}
 		ev := MentionEvent{
@@ -1516,6 +1543,12 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		stateThread, sourceThread, kind, item, resolveSkipReason := p.resolveTopic(ctx, repo, num, true, SourceKindPRReviewLine, scope)
 		if resolveSkipReason != "" {
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, resolveSkipReason)
+			// #481: notify the PR conversation (not the review-line thread)
+			// so the dropped author sees a single, throttled explanation
+			// even when multiple review-line mentions hit the same PR. The
+			// author_not_allowed branch above already `continue`d so only
+			// allow-listed authors reach this site.
+			p.maybePostSilentDropNotice(ctx, repo, num, true, resolveSkipReason, login, c.HTMLURL)
 			continue
 		}
 		ev := MentionEvent{
@@ -1663,6 +1696,8 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 			stateThread, sourceThread, kind, item, resolveSkipReason := p.resolveTopic(ctx, repo, prNumber, true, SourceKindPRReviewBody, scope)
 			if resolveSkipReason != "" {
 				p.detection.RecordSkipReason(ctx, "issue_comment", rID, resolveSkipReason)
+				// #481: same throttled notice for review-submission mentions.
+				p.maybePostSilentDropNotice(ctx, repo, prNumber, true, resolveSkipReason, login, r.HTMLURL)
 				continue
 			}
 			ev := MentionEvent{
@@ -1797,6 +1832,30 @@ func (p *Poller) lookupPRParent(ctx context.Context, repo string, prNumber int) 
 	return parent, true
 }
 
+// maybePostSilentDropNotice posts a one-line UX explanation comment when a
+// mention was silent-dropped on a resolve failure (#481). When the store /
+// poster pair is unwired the call is a no-op so legacy callers (and tests
+// that don't care about the UX path) keep working. Reasons that don't have
+// a body template (e.g. unrelated skip reasons) silently no-op via the
+// helper itself. The thread used as the notice target is the Issue itself
+// for Issue comments and the PR conversation for any PR-side comment.
+func (p *Poller) maybePostSilentDropNotice(ctx context.Context, repo string, num int, isPR bool, resolveSkipReason, login, replyToURL string) {
+	if p.silentDropStore == nil || p.silentDropPoster == nil {
+		return
+	}
+	thread := ThreadKey{NameWithOwner: repo, Number: num}
+	posted, err := MaybePostSilentDropNotice(ctx, p.silentDropStore, p.silentDropPoster, thread, SilentDropReason(resolveSkipReason), login, p.nowFn(), replyToURL)
+	if err != nil {
+		slog.WarnContext(ctx, "bot silent-drop notice post failed",
+			"thread", thread.String(), "reason", resolveSkipReason, "is_pr", isPR, "error", err)
+		return
+	}
+	if posted {
+		slog.InfoContext(ctx, "bot silent-drop notice posted",
+			"thread", thread.String(), "reason", resolveSkipReason, "is_pr", isPR, "author", login)
+	}
+}
+
 // splitNameWithOwner splits "owner/repo" into its two halves. Returns
 // ok=false when the input is malformed.
 func splitNameWithOwner(nwo string) (owner, name string, ok bool) {
@@ -1878,7 +1937,7 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil)
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1909,7 +1968,12 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // #410 removed the FirstThingDispatcher parameter from this signature: the
 // clarify flow is now invoked via the `/clarify` slash command and no longer
 // needs a status-driven dispatch path.
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher) (started bool, done <-chan struct{}) {
+//
+// #481 added silentDropStore / silentDropPoster: when both are non-nil the
+// poller posts a 24h-throttled UX notice on silent-drop sites so allow-
+// listed authors learn their mention was seen-but-not-acted-on. Pass nil to
+// keep the legacy silent behaviour.
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster) (started bool, done <-chan struct{}) {
 	if !cfg.GetBool("bot.enabled") {
 		return false, nil
 	}
@@ -1958,6 +2022,9 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if inReviewCIDispatcher != nil {
 		p.WithInReviewCIDispatcher(inReviewCIDispatcher)
+	}
+	if silentDropStore != nil && silentDropPoster != nil {
+		p.WithSilentDropNotice(silentDropStore, silentDropPoster)
 	}
 	exited := make(chan struct{})
 	go func() {
