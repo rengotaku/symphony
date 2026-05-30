@@ -290,7 +290,6 @@ func TestParseMention_SlashUnified_BareAlias(t *testing.T) {
 		wantCmd string
 	}{
 		{"@symphony /tasks", "tasks"},
-		{"@symphony /sync", "sync"},
 		{"@symphony /codereset", "codereset"},
 		{"@symphony /retry", "retry"},
 	}
@@ -317,7 +316,6 @@ func TestParseMention_SlashUnified_ModelAlias(t *testing.T) {
 		wantCmd   string
 	}{
 		{"@symphony:opus /tasks", "opus", "tasks"},
-		{"@symphony:opus /sync", "opus", "sync"},
 		{"@symphony:opus /codereset", "opus", "codereset"},
 		{"@symphony:opus /retry", "opus", "retry"},
 		{"@symphony:sonnet /tasks", "sonnet", "tasks"},
@@ -363,6 +361,8 @@ func TestParseMention_UnknownCommand_NoMatch(t *testing.T) {
 	cases := []string{
 		"@symphony /foobar",
 		"@symphony:opus /foobar",
+		"@symphony /sync",
+		"@symphony:opus /sync",
 	}
 	for _, body := range cases {
 		t.Run(body, func(t *testing.T) {
@@ -384,9 +384,7 @@ func TestParseMention_SlashArgs_NoDashPrefix(t *testing.T) {
 		wantArgs string
 	}{
 		{"@symphony /tasks force", "tasks", "force"},
-		{"@symphony /sync approve all", "sync", "approve all"},
 		{"@symphony:opus /tasks force", "tasks", "force"},
-		{"@symphony:opus /sync approve all", "sync", "approve all"},
 		{"@symphony /tasks", "tasks", ""},
 	}
 	for _, tc := range cases {

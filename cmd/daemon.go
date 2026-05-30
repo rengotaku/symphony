@@ -1025,9 +1025,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// guards against re-runs; once a row is present we trust the live
 	// WorktreeManager wiring to keep the table accurate.
 	bot.BackfillIssueWorktrees(ctx, store, workspaceDir, daemonRepoOwnerLookup(ctx, store))
-	syncStore := bot.NewSyncProposalStore(store.StateDB())
-	syncRunner := bot.NewSyncRunner(cfg, home, syncStore, poster, tokenSource).
-		WithEventRecorder(eventRec)
 	tasksCommandRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
 
@@ -1100,7 +1097,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 		BotName:            cfg.GetString("bot.bot_name"),
 		TasksStateReader:   threads,
 		Events:             eventRec,
-		SyncRunner:         syncRunner,
 		TasksCommandRunner: tasksCommandRunner,
 		ClarifyDispatcher:  clarifyRunner,
 		SysEventRecorder:   sysRec,

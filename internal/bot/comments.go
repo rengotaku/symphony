@@ -24,7 +24,6 @@ var KnownSlashCommands = map[string]bool{
 	"clear":     true,
 	"codereset": true,
 	"retry":     true,
-	"sync":      true,
 	"tasks":     true,
 }
 
@@ -368,9 +367,8 @@ type MentionEvent struct {
 	SlashCmd string
 
 	// SlashArgs is the space-separated argument string following the
-	// slash command (e.g. "force" for `/tasks force`, "approve all"
-	// for `/sync approve all`). Empty when no args were provided.
-	// No `--` prefix is used — handlers receive raw tokens.
+	// slash command (e.g. "force" for `/tasks force`). Empty when no
+	// args were provided. No `--` prefix is used — handlers receive raw tokens.
 	SlashArgs string
 
 	// SlashBody is the free-form text on lines 2+ of the mention comment,
