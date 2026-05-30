@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -510,4 +511,142 @@ func TestPoller_RunWorkItem_DefaultKind(t *testing.T) {
 	assert.Equal(t, "issue_comment", store.startedKinds[0], "legacy event must default to 'issue_comment'")
 	require.Len(t, store.completedKinds, 1)
 	assert.Equal(t, "issue_comment", store.completedKinds[0], "legacy event must default to 'issue_comment'")
+}
+
+// TestPoller_SubmitHandle_ReactsBeforeEnqueue verifies the core #501 fix:
+// when the worker pool is fully saturated, submitHandle still fires
+// AddMentionReaction immediately — before the worker ever dequeues the event.
+// This ensures users see 👀 even when all bot.max_concurrent_runs slots are busy.
+func TestPoller_SubmitHandle_ReactsBeforeEnqueue(t *testing.T) {
+	cfg := botTestConfig()
+	cfg.Set("bot.max_concurrent_runs", 1) // single worker — easy to saturate
+
+	// workerStarted is closed once the single worker has started its first
+	// Handle, proving the pool is saturated and the second event is in queue.
+	workerStarted := make(chan struct{})
+	var workerOnce sync.Once
+	// unblockWorker releases all blocked Handles so the pool can drain.
+	unblockWorker := make(chan struct{})
+
+	sink := &funcSink{func(ctx context.Context, ev MentionEvent) error {
+		workerOnce.Do(func() { close(workerStarted) })
+		<-unblockWorker
+		return nil
+	}}
+
+	reactor := &fakeReactor{}
+
+	p := NewPoller(&fakeProjectClient{}, cfg)
+	p.sink = sink
+	p.WithReactor(reactor)
+	p.initWorkerPool()
+
+	ctx := context.Background()
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 1}
+
+	var tickWg sync.WaitGroup
+
+	// Saturate the single worker with the first event.
+	ev1 := MentionEvent{Thread: thread, Source: thread, CommentID: 101}
+	require.True(t, p.submitHandle(ctx, ev1, &tickWg))
+
+	// Wait until the worker is actually running (pool is now full).
+	select {
+	case <-workerStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Handle did not start within 2s")
+	}
+
+	// Submit the second event while the worker is still busy.
+	ev2 := MentionEvent{Thread: thread, Source: thread, CommentID: 202}
+	require.True(t, p.submitHandle(ctx, ev2, &tickWg))
+
+	// The reaction for ev2 must arrive quickly — well before the worker
+	// drains the queue. Poll with a short deadline.
+	deadline := time.After(500 * time.Millisecond)
+	for {
+		if len(reactor.snapshot()) >= 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("pre-enqueue reaction did not fire within 500ms while pool was saturated; got %d reaction(s), want 2", len(reactor.snapshot()))
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	// Both events should have triggered a reaction (ev1 when pool was free,
+	// ev2 while pool was saturated).
+	snaps := reactor.snapshot()
+	assert.Len(t, snaps, 2, "both submitHandle calls must fire AddMentionReaction")
+	commentIDs := make(map[int64]bool)
+	for _, s := range snaps {
+		commentIDs[s.CommentID] = true
+	}
+	assert.True(t, commentIDs[101], "ev1 (commentID=101) reaction must fire")
+	assert.True(t, commentIDs[202], "ev2 (commentID=202) reaction must fire even when pool is saturated")
+
+	// Release the worker so the test can drain cleanly.
+	close(unblockWorker)
+	tickWg.Wait()
+}
+
+// TestPoller_SubmitHandle_NoReactorNoPanic verifies that submitHandle
+// behaves correctly (no panic, returns true) when no reactor is wired (#501
+// backward-compat: legacy tests and configurations without a reactor).
+func TestPoller_SubmitHandle_NoReactorNoPanic(t *testing.T) {
+	cfg := botTestConfig()
+	cfg.Set("bot.max_concurrent_runs", 1)
+
+	unblock := make(chan struct{})
+	sink := &funcSink{func(_ context.Context, _ MentionEvent) error {
+		<-unblock
+		return nil
+	}}
+
+	p := NewPoller(&fakeProjectClient{}, cfg)
+	p.sink = sink
+	// No WithReactor call — reactor is nil.
+	p.initWorkerPool()
+
+	ctx := context.Background()
+	var tickWg sync.WaitGroup
+	ev := MentionEvent{Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}, CommentID: 1}
+	require.True(t, p.submitHandle(ctx, ev, &tickWg), "submitHandle must return true without a reactor")
+
+	close(unblock)
+	tickWg.Wait()
+}
+
+// TestPoller_SubmitHandle_ReactorError verifies that a reaction failure does
+// not affect submitHandle's return value or the worker pool behaviour (#501:
+// errors are swallowed, same policy as Dispatcher.tryReact).
+func TestPoller_SubmitHandle_ReactorError(t *testing.T) {
+	cfg := botTestConfig()
+	cfg.Set("bot.max_concurrent_runs", 1)
+
+	unblock := make(chan struct{})
+	sink := &funcSink{func(_ context.Context, _ MentionEvent) error {
+		<-unblock
+		return nil
+	}}
+
+	reactor := &fakeReactor{err: errors.New("reaction API 503")}
+
+	p := NewPoller(&fakeProjectClient{}, cfg)
+	p.sink = sink
+	p.WithReactor(reactor)
+	p.initWorkerPool()
+
+	ctx := context.Background()
+	var tickWg sync.WaitGroup
+	ev := MentionEvent{Thread: ThreadKey{NameWithOwner: "owner/repo", Number: 1}, CommentID: 1}
+	require.True(t, p.submitHandle(ctx, ev, &tickWg), "submitHandle must return true even when reactor errors")
+
+	close(unblock)
+	tickWg.Wait()
+
+	// The reactor was called (and returned an error), but we confirm it was
+	// called at all — proving the error path is exercised.
+	assert.Len(t, reactor.snapshot(), 1, "reactor.AddMentionReaction must be called once despite error")
 }
