@@ -14,6 +14,7 @@
 
 # --- Issue / PR 操作系 ---
 git.create-sub-issue
+git.add-issue-relationship
 git.create-issue-pr
 git.create-parent-issue
 git.fetch-issue
