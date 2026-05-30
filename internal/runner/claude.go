@@ -825,7 +825,7 @@ func findOpenIssuePRs(ctx context.Context, gh *ghclient.Client, repoNameWithOwne
 	if gh != nil {
 		out, err = gh.Output(ctx, args...)
 	} else {
-		out, err = exec.CommandContext(ctx, "gh", args...).Output() //nolint:gosec
+		out, err = exec.CommandContext(ctx, "gh", args...).Output() //nolint:gosec // args are statically constructed in lookupOpenPRForIssue, no user input
 	}
 	if err != nil {
 		return "", ""
