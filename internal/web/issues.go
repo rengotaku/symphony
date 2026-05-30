@@ -84,12 +84,15 @@ type IssueSummary struct {
 // IssueWorktreeRow is a single worktree shown on the detail page. It is a
 // subset of WorktreeRow (no status fields the detail page does not use)
 // but adds CreatedAt so the timeline header can show "X 日前".
+// RemovedAt is non-empty for soft-deleted (archived) rows; the SPA uses
+// this field to render archived rows with a distinct visual style (#500).
 type IssueWorktreeRow struct {
 	Path      string `json:"path"`
 	Branch    string `json:"branch"`
 	Head      string `json:"head"`
 	SessionID string `json:"session_id"`
 	CreatedAt string `json:"created_at"`
+	RemovedAt string `json:"removed_at"`
 }
 
 // IssueEvent is one event row on the detail page's timeline. Mirrors
@@ -230,7 +233,10 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 		}
 	}
 
-	worktrees, err := a.loadIssueWorktrees(c.Request.Context(), threadKey)
+	// ?archived=true opts in to showing soft-deleted worktrees alongside
+	// active ones, for observability when diagnosing orphan PRs (#500).
+	activeOnly := c.Query("archived") != "true"
+	worktrees, err := a.loadIssueWorktrees(c.Request.Context(), threadKey, activeOnly)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
 		return
@@ -313,21 +319,18 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	})
 }
 
-// loadIssueWorktrees returns the active (not soft-deleted) worktree rows
-// recorded for this thread (#274). The pre-#274 implementation walked
-// `git worktree list` and filtered by a hard-coded branch prefix
-// (`issue/<N>-`), which silently dropped every entry under the bot's
-// `feat/issue-<N>-<hash>` convention. The DB-backed read is authoritative:
-// rows are inserted at worktree create / recreate and soft-deleted at
-// orphan-invalidate.
+// loadIssueWorktrees returns worktree rows for the given thread. When
+// activeOnly=true (the default) only live rows are returned; activeOnly=false
+// also includes soft-deleted (archived) rows so the SPA can show them with a
+// distinct visual style when ?archived=true is supplied (#500).
 //
 // Each row is enriched with the session_id from bot_sessions (#307).
 // Worktrees that pre-date the bot_sessions migration return empty string.
-func (a *IssuesAPI) loadIssueWorktrees(ctx context.Context, threadKey string) ([]IssueWorktreeRow, error) {
+func (a *IssuesAPI) loadIssueWorktrees(ctx context.Context, threadKey string, activeOnly bool) ([]IssueWorktreeRow, error) {
 	if a.Store == nil {
 		return []IssueWorktreeRow{}, nil
 	}
-	rows, err := a.Store.ListIssueWorktrees(ctx, threadKey, true)
+	rows, err := a.Store.ListIssueWorktrees(ctx, threadKey, activeOnly)
 	if err != nil {
 		return nil, fmt.Errorf("list issue worktrees: %w", err)
 	}
@@ -343,6 +346,7 @@ func (a *IssuesAPI) loadIssueWorktrees(ctx context.Context, threadKey string) ([
 			Head:      r.Head,
 			SessionID: sessions[r.Path],
 			CreatedAt: r.CreatedAt,
+			RemovedAt: r.RemovedAt,
 		})
 	}
 	return out, nil
