@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +15,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-	_ "embed"
 
 	"symphony/internal/config"
 	"symphony/internal/projects"

@@ -37,7 +37,7 @@ func newBotSelfDeclarer(cfg *config.Config, home, logDir, worktreePath string, t
 
 // Generate invokes Claude via RunBot in non-streaming mode and returns the
 // plain-text response. modelAlias must be "opus" or "sonnet".
-func (d *botSelfDeclarer) Generate(ctx context.Context, prompt string, modelAlias string) (string, error) {
+func (d *botSelfDeclarer) Generate(ctx context.Context, prompt, modelAlias string) (string, error) {
 	installToken, err := d.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
 	if err != nil {
 		return "", fmt.Errorf("mint token: %w", err)

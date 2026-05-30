@@ -376,7 +376,7 @@ type mockSelfDeclarer struct {
 	calledWith string // model alias passed to Generate
 }
 
-func (m *mockSelfDeclarer) Generate(_ context.Context, _ string, modelAlias string) (string, error) {
+func (m *mockSelfDeclarer) Generate(_ context.Context, _, modelAlias string) (string, error) {
 	m.calledWith = modelAlias
 	return m.reply, m.err
 }
