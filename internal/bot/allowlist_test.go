@@ -202,7 +202,15 @@ func TestPoller_RepoStream_EmptyAllowlistFallsBackToRepoOwner(t *testing.T) {
 	sink := &captureSink{}
 	// Override the default test allowlist back to nil so we can exercise
 	// the empty-list fail-secure path.
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("project_id", "proj-id"); c.Set("bot.enabled", true); c.Set("bot.interval", 100 * time.Millisecond); c.Set("bot.mention_aliases", []string{"symphony"}); c.Set("bot.allowed_authors", nil); return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("project_id", "proj-id")
+		c.Set("bot.enabled", true)
+		c.Set("bot.interval", 100*time.Millisecond)
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		c.Set("bot.allowed_authors", nil)
+		return c
+	}()
 
 	p := NewPoller(pc, cfg).WithCommentPolling(repos, commenter, sink)
 	require.NoError(t, p.tick(context.Background()))

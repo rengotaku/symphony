@@ -926,7 +926,11 @@ func TestSelectSandboxGHToken_EmptyPATFallsBackToInstallationToken(t *testing.T)
 }
 
 func TestSelectSandboxGHToken_NonEmptyPATWins(t *testing.T) {
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.sandbox_pat", "github_pat_long_lived"); return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("bot.sandbox_pat", "github_pat_long_lived")
+		return c
+	}()
 	got := SelectSandboxGHToken(cfg, "ghs_installation_token")
 	if got != "github_pat_long_lived" {
 		t.Errorf("non-empty SandboxBotPAT must override the installation token; got %q", got)
@@ -934,7 +938,11 @@ func TestSelectSandboxGHToken_NonEmptyPATWins(t *testing.T) {
 }
 
 func TestSelectSandboxGHToken_NonEmptyPATWinsEvenWhenInstallationTokenEmpty(t *testing.T) {
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.sandbox_pat", "github_pat_long_lived"); return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("bot.sandbox_pat", "github_pat_long_lived")
+		return c
+	}()
 	got := SelectSandboxGHToken(cfg, "")
 	if got != "github_pat_long_lived" {
 		t.Errorf("PAT override must apply regardless of installation-token freshness; got %q", got)

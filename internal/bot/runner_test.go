@@ -88,7 +88,7 @@ func TestBotRunner_Run_StreamingUsesClaudeTimeout(t *testing.T) {
 	require.NoError(t, mkdirAll(wt))
 
 	cfg := &config.Config{}
-	cfg.Set("runner.claude_timeout", 30 * time.Minute)
+	cfg.Set("runner.claude_timeout", 30*time.Minute)
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -122,7 +122,7 @@ func TestBotRunner_Run_NonStreamingKeepsDefaultTimeout(t *testing.T) {
 	require.NoError(t, mkdirAll(wt))
 
 	cfg := &config.Config{}
-	cfg.Set("runner.claude_timeout", 30 * time.Minute)
+	cfg.Set("runner.claude_timeout", 30*time.Minute)
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -281,7 +281,7 @@ func TestBotRunner_Run_StreamingMintsInstallationToken(t *testing.T) {
 	require.NoError(t, mkdirAll(wt))
 
 	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
-	cfg.Set("runner.claude_timeout", 30 * time.Minute)
+	cfg.Set("runner.claude_timeout", 30*time.Minute)
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).

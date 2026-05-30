@@ -13,7 +13,7 @@ import (
 func TestConfigSchemaAPI_ReturnsAllKeys(t *testing.T) {
 	r := Routes(nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/config/schema", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/config/schema", http.NoBody)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -46,7 +46,7 @@ func TestConfigSchemaAPI_DynamicExtension(t *testing.T) {
 	// schema has >= the known minimum, the endpoint is dynamic.
 	r := Routes(nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/config/schema", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/config/schema", http.NoBody)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 

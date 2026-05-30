@@ -110,7 +110,13 @@ func TestThrottle_DisabledMaxTurns_AlwaysAllows(t *testing.T) {
 // TestThrottle_FromConfig_OverridesDefaults asserts ThrottleFromConfig
 // honors operator overrides from config.Config.
 func TestThrottle_FromConfig_OverridesDefaults(t *testing.T) {
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.cooldown", 90 * time.Second); c.Set("bot.max_turns_per_window", 5); c.Set("bot.turn_window", 12 * time.Hour); return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("bot.cooldown", 90*time.Second)
+		c.Set("bot.max_turns_per_window", 5)
+		c.Set("bot.turn_window", 12*time.Hour)
+		return c
+	}()
 	tt := ThrottleFromConfig(cfg)
 	assert.Equal(t, 90*time.Second, tt.Cooldown)
 	assert.Equal(t, 5, tt.MaxTurns)
@@ -133,7 +139,13 @@ func TestThrottle_FromConfig_FallsBackOnZero(t *testing.T) {
 // only configured `max_turns_per_window` continues to get the same cap
 // applied to every mode.
 func TestThrottlesByMode_FallsBackToModeAgnostic(t *testing.T) {
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.cooldown", 90 * time.Second); c.Set("bot.max_turns_per_window", 11); c.Set("bot.turn_window", 12 * time.Hour); return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("bot.cooldown", 90*time.Second)
+		c.Set("bot.max_turns_per_window", 11)
+		c.Set("bot.turn_window", 12*time.Hour)
+		return c
+	}()
 	m := ThrottlesByMode(cfg)
 	require.Contains(t, m, QuotaModeQA)
 	require.Contains(t, m, QuotaModeIssueOps)
@@ -148,7 +160,13 @@ func TestThrottlesByMode_FallsBackToModeAgnostic(t *testing.T) {
 // TestThrottlesByMode_PerModeOverridesOnly asserts that a per-mode
 // override applies to that mode only — the other two stay on the base.
 func TestThrottlesByMode_PerModeOverridesOnly(t *testing.T) {
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.max_turns_per_window", 20); c.Set("bot.turn_window", 24 * time.Hour); c.Set("bot.pr_ops_max_turns_per_window", 3) /* tight cap on PR Ops only */; return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("bot.max_turns_per_window", 20)
+		c.Set("bot.turn_window", 24*time.Hour)
+		c.Set("bot.pr_ops_max_turns_per_window", 3) /* tight cap on PR Ops only */
+		return c
+	}()
 	m := ThrottlesByMode(cfg)
 	assert.Equal(t, 20, m[QuotaModeQA].MaxTurns)
 	assert.Equal(t, 20, m[QuotaModeIssueOps].MaxTurns)

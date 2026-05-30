@@ -83,7 +83,13 @@ func (f *fakeTasksPoster) PostGetID(_ context.Context, _ ThreadKey, body string)
 }
 
 func tasksTestConfig() *config.Config {
-	return func() *config.Config { c := &config.Config{}; c.Set("gh_classic_token", "classic-token"); c.Set("bot.models", map[string]string{"opus": "claude-opus-4-7"}); c.Set("status_tasks_id", "ecacfb03"); return c }()
+	return func() *config.Config {
+		c := &config.Config{}
+		c.Set("gh_classic_token", "classic-token")
+		c.Set("bot.models", map[string]string{"opus": "claude-opus-4-7"})
+		c.Set("status_tasks_id", "ecacfb03")
+		return c
+	}()
 }
 
 func tasksTestItem() Item {

@@ -78,7 +78,16 @@ func (f *fakeProjectClient) filterIsNil() bool {
 }
 
 func botTestConfig() *config.Config {
-	return func() *config.Config { c := &config.Config{}; c.Set("project_id", "proj-id"); c.Set("bot.enabled", true); c.Set("bot.interval", 100 * time.Millisecond); c.Set("bot.mention_aliases", []string{"symphony"}); c.Set("bot.allowed_authors", []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"}); c.Set("status_discussion_id", config.StatusDiscussion); return c }()
+	return func() *config.Config {
+		c := &config.Config{}
+		c.Set("project_id", "proj-id")
+		c.Set("bot.enabled", true)
+		c.Set("bot.interval", 100*time.Millisecond)
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		c.Set("bot.allowed_authors", []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"})
+		c.Set("status_discussion_id", config.StatusDiscussion)
+		return c
+	}()
 }
 
 func TestPoller_Poll_ReturnsBacklogItems(t *testing.T) {
@@ -687,7 +696,16 @@ func TestRunSplit_FetchIntervalSeparated(t *testing.T) {
 	store := &countingProjectItemStore{}
 	client := &fakeProjectClient{}
 
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("project_id", "proj"); c.Set("bot.interval", 50 * time.Millisecond); c.Set("bot.fetch_interval", 10 * time.Millisecond); c.Set("status_discussion_id", config.StatusDiscussion); c.Set("status_ready_id", config.StatusReady); c.Set("bot.mention_aliases", []string{"symphony"}); return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("project_id", "proj")
+		c.Set("bot.interval", 50*time.Millisecond)
+		c.Set("bot.fetch_interval", 10*time.Millisecond)
+		c.Set("status_discussion_id", config.StatusDiscussion)
+		c.Set("status_ready_id", config.StatusReady)
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		return c
+	}()
 
 	p := NewPoller(client, cfg)
 	p.WithProjectItemStore(store)
@@ -715,7 +733,16 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 	store := &countingProjectItemStore{}
 	client := &fakeProjectClient{}
 
-	cfg := func() *config.Config { c := &config.Config{}; c.Set("project_id", "proj"); c.Set("bot.interval", 20 * time.Millisecond); c.Set("bot.fetch_interval", time.Duration(0)) /* unset → fallback to BotPollInterval */; c.Set("status_discussion_id", config.StatusDiscussion); c.Set("status_ready_id", config.StatusReady); c.Set("bot.mention_aliases", []string{"symphony"}); return c }()
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("project_id", "proj")
+		c.Set("bot.interval", 20*time.Millisecond)
+		c.Set("bot.fetch_interval", time.Duration(0)) /* unset → fallback to BotPollInterval */
+		c.Set("status_discussion_id", config.StatusDiscussion)
+		c.Set("status_ready_id", config.StatusReady)
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		return c
+	}()
 
 	p := NewPoller(client, cfg)
 	p.WithProjectItemStore(store)

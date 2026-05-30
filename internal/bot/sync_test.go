@@ -47,7 +47,13 @@ func (f *fakeSyncStore) ClearSyncProposal(_ context.Context, _ ThreadKey) error 
 }
 
 func syncTestConfig() *config.Config {
-	return func() *config.Config { c := &config.Config{}; c.Set("gh_classic_token", "classic-token"); c.Set("bot.models", map[string]string{"opus": "claude-opus-4-7"}); c.Set("bot.mention_aliases", []string{"symphony"}); return c }()
+	return func() *config.Config {
+		c := &config.Config{}
+		c.Set("gh_classic_token", "classic-token")
+		c.Set("bot.models", map[string]string{"opus": "claude-opus-4-7"})
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		return c
+	}()
 }
 
 func syncTestThread() ThreadKey {

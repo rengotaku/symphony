@@ -73,28 +73,28 @@ type RunnerRetry struct {
 
 // RunnerConfig holds heartbeat / timeout thresholds for claude execution.
 type RunnerConfig struct {
-	ClaudeTimeout              time.Duration
-	IdleTimeout                time.Duration
-	ToolIdleTimeout            time.Duration
-	HeartbeatCheckInterval     time.Duration
-	RateLimitMaxWait           time.Duration
-	RateLimitWarningWindow     time.Duration
-	RateLimitWarningThreshold  int
-	RateLimitResetBuffer       time.Duration
-	CIPushGrace                time.Duration
-	StopMaxAttempts            int
-	PatternExploreWindow       int
-	PatternExploreMinMatch     int
-	ContextCommentLimit        int
-	ContextCommentBodyMaxChars int
-	ContextRelatedBodyMaxChars int
-	CompactThresholdTokens     int64
-	CompactGrace               time.Duration
-	PoolCompactThresholdTokens int64
-	PoolIdleTimeoutMin         int
-	PoolMaxSize                int
-	PoolDrainTimeoutSec        int
-	PoolShutdownGraceSec       int
+	ClaudeTimeout                 time.Duration
+	IdleTimeout                   time.Duration
+	ToolIdleTimeout               time.Duration
+	HeartbeatCheckInterval        time.Duration
+	RateLimitMaxWait              time.Duration
+	RateLimitWarningWindow        time.Duration
+	RateLimitWarningThreshold     int
+	RateLimitResetBuffer          time.Duration
+	CIPushGrace                   time.Duration
+	StopMaxAttempts               int
+	PatternExploreWindow          int
+	PatternExploreMinMatch        int
+	ContextCommentLimit           int
+	ContextCommentBodyMaxChars    int
+	ContextRelatedBodyMaxChars    int
+	CompactThresholdTokens        int64
+	CompactGrace                  time.Duration
+	PoolCompactThresholdTokens    int64
+	PoolIdleTimeoutMin            int
+	PoolMaxSize                   int
+	PoolDrainTimeoutSec           int
+	PoolShutdownGraceSec          int
 	PoolCircuitBreakerThreshold   int
 	PoolCircuitBreakerRecoverySec int
 	PoolEnabled                   bool
@@ -263,28 +263,28 @@ func (c *Config) Sandbox() SandboxConfig {
 // Runner constructs a RunnerConfig from the map values.
 func (c *Config) Runner() RunnerConfig {
 	return RunnerConfig{
-		ClaudeTimeout:              c.GetDuration("runner.claude_timeout"),
-		IdleTimeout:                c.GetDuration("runner.idle_timeout"),
-		ToolIdleTimeout:            c.GetDuration("runner.tool_idle_timeout"),
-		HeartbeatCheckInterval:     c.GetDuration("runner.heartbeat_check_interval"),
-		RateLimitMaxWait:           c.GetDuration("runner.rate_limit_max_wait"),
-		RateLimitWarningWindow:     c.GetDuration("runner.rate_limit_warning_window"),
-		RateLimitWarningThreshold:  c.GetInt("runner.rate_limit_warning_threshold"),
-		RateLimitResetBuffer:       c.GetDuration("runner.rate_limit_reset_buffer"),
-		CIPushGrace:                c.GetDuration("runner.ci_push_grace"),
-		StopMaxAttempts:            c.GetInt("runner.stop_max_attempts"),
-		PatternExploreWindow:       c.GetInt("runner.pattern_explore_window"),
-		PatternExploreMinMatch:     c.GetInt("runner.pattern_explore_min_match"),
-		ContextCommentLimit:        c.GetInt("runner.context_comment_limit"),
-		ContextCommentBodyMaxChars: c.GetInt("runner.context_comment_body_max_chars"),
-		ContextRelatedBodyMaxChars: c.GetInt("runner.context_related_body_max_chars"),
-		CompactThresholdTokens:     c.GetInt64("runner.compact_threshold_tokens"),
-		CompactGrace:               c.GetDuration("runner.compact_grace"),
-		PoolCompactThresholdTokens: c.GetInt64("runner.pool_compact_threshold_tokens"),
-		PoolIdleTimeoutMin:         c.GetInt("runner.pool_idle_timeout_min"),
-		PoolMaxSize:                c.GetInt("runner.pool_max_size"),
-		PoolDrainTimeoutSec:        c.GetInt("runner.pool_drain_timeout_sec"),
-		PoolShutdownGraceSec:       c.GetInt("runner.pool_shutdown_grace_sec"),
+		ClaudeTimeout:                 c.GetDuration("runner.claude_timeout"),
+		IdleTimeout:                   c.GetDuration("runner.idle_timeout"),
+		ToolIdleTimeout:               c.GetDuration("runner.tool_idle_timeout"),
+		HeartbeatCheckInterval:        c.GetDuration("runner.heartbeat_check_interval"),
+		RateLimitMaxWait:              c.GetDuration("runner.rate_limit_max_wait"),
+		RateLimitWarningWindow:        c.GetDuration("runner.rate_limit_warning_window"),
+		RateLimitWarningThreshold:     c.GetInt("runner.rate_limit_warning_threshold"),
+		RateLimitResetBuffer:          c.GetDuration("runner.rate_limit_reset_buffer"),
+		CIPushGrace:                   c.GetDuration("runner.ci_push_grace"),
+		StopMaxAttempts:               c.GetInt("runner.stop_max_attempts"),
+		PatternExploreWindow:          c.GetInt("runner.pattern_explore_window"),
+		PatternExploreMinMatch:        c.GetInt("runner.pattern_explore_min_match"),
+		ContextCommentLimit:           c.GetInt("runner.context_comment_limit"),
+		ContextCommentBodyMaxChars:    c.GetInt("runner.context_comment_body_max_chars"),
+		ContextRelatedBodyMaxChars:    c.GetInt("runner.context_related_body_max_chars"),
+		CompactThresholdTokens:        c.GetInt64("runner.compact_threshold_tokens"),
+		CompactGrace:                  c.GetDuration("runner.compact_grace"),
+		PoolCompactThresholdTokens:    c.GetInt64("runner.pool_compact_threshold_tokens"),
+		PoolIdleTimeoutMin:            c.GetInt("runner.pool_idle_timeout_min"),
+		PoolMaxSize:                   c.GetInt("runner.pool_max_size"),
+		PoolDrainTimeoutSec:           c.GetInt("runner.pool_drain_timeout_sec"),
+		PoolShutdownGraceSec:          c.GetInt("runner.pool_shutdown_grace_sec"),
 		PoolCircuitBreakerThreshold:   c.GetInt("runner.pool_circuit_breaker_threshold"),
 		PoolCircuitBreakerRecoverySec: c.GetInt("runner.pool_circuit_breaker_recovery_sec"),
 		PoolEnabled:                   c.GetBool("runner.pool_enabled"),
