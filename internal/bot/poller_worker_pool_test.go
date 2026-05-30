@@ -564,10 +564,7 @@ func TestPoller_SubmitHandle_ReactsBeforeEnqueue(t *testing.T) {
 	// The reaction for ev2 must arrive quickly — well before the worker
 	// drains the queue. Poll with a short deadline.
 	deadline := time.After(500 * time.Millisecond)
-	for {
-		if len(reactor.snapshot()) >= 2 {
-			break
-		}
+	for len(reactor.snapshot()) < 2 {
 		select {
 		case <-deadline:
 			t.Fatalf("pre-enqueue reaction did not fire within 500ms while pool was saturated; got %d reaction(s), want 2", len(reactor.snapshot()))

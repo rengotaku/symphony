@@ -121,11 +121,11 @@ type IssueCloseHandler interface {
 // `/clarify` slash command (mention-driven), so the poller no longer needs
 // to dispatch status-triggered verification runs.
 type Poller struct {
-	client                  ProjectClient
-	cfg                     *config.Config
-	repos                   RepoCursorStore
-	comments                RepoCommenter
-	sink                    MentionSink
+	client   ProjectClient
+	cfg      *config.Config
+	repos    RepoCursorStore
+	comments RepoCommenter
+	sink     MentionSink
 	// #501: reactor fires 👀 before the event enters the worker queue so users
 	// see the ACK even when all workers are busy. Same MentionReactor as the
 	// Dispatcher uses; nil disables pre-enqueue reactions (legacy / test path).
