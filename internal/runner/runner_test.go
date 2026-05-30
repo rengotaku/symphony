@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -302,4 +303,113 @@ func TestRecordRun_FirstRunIsRetryFalse(t *testing.T) {
 	row := store.MetricsDB().QueryRow(`SELECT is_retry FROM metrics WHERE item_id = ?`, item.ID)
 	require.NoError(t, row.Scan(&isRetry))
 	assert.Equal(t, 0, isRetry)
+}
+
+// writeStubGh writes a shell script to dir/gh that echoes body as JSON and
+// returns 0. PATH must be prepended with dir so tests pick it up.
+func writeStubGh(t *testing.T, dir, body string) {
+	t.Helper()
+	script := "#!/bin/sh\nprintf '%s'\n"
+	p := filepath.Join(dir, "gh")
+	require.NoError(t, os.WriteFile(p, []byte(fmt.Sprintf(script, body)), 0o755))
+}
+
+// TestReuseExistingImplWorktree_ReusesDiskWorktree verifies that when an
+// existing open PR is found for the issue and the worktree directory still
+// exists on disk, reuseExistingImplWorktree returns the on-disk path without
+// touching ArchiveQAWorktrees or AddIssueWorktree (#493).
+func TestReuseExistingImplWorktree_ReusesDiskWorktree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 467
+	hash := "b2ea8338"
+	branch := fmt.Sprintf("feat/issue-%d-%s", issueNumber, hash)
+
+	// Create the on-disk worktree directory with a .git file so the
+	// existence check passes.
+	wtPath := filepath.Join(workspaceDir, repo, fmt.Sprintf("%s--feat-issue-%d-%s", repo, issueNumber, hash))
+	require.NoError(t, os.MkdirAll(wtPath, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(wtPath, ".git"),
+		[]byte("gitdir: /fake/main/.git/worktrees/"+hash+"\n"), 0o644))
+
+	// Stub gh to return one matching open PR.
+	stubDir := t.TempDir()
+	writeStubGh(t, stubDir, fmt.Sprintf(
+		`[{"url":"https://github.com/owner/myrepo/pull/476","headRefName":%q}]`, branch,
+	))
+	t.Setenv("PATH", stubDir+":"+os.Getenv("PATH"))
+
+	cfg := &config.Config{}
+	cfg.Set("workspace.dir", workspaceDir)
+	r := &Runner{cfg: cfg}
+
+	item := projects.Item{NameWithOwner: "owner/myrepo", Number: issueNumber}
+	gotPath, gotBranch := r.reuseExistingImplWorktree(context.Background(), "owner/myrepo#467", repo, item, "")
+
+	assert.Equal(t, wtPath, gotPath, "must reuse the on-disk worktree")
+	assert.Equal(t, branch, gotBranch)
+}
+
+// TestReuseExistingImplWorktree_NoOpenPR verifies that reuseExistingImplWorktree
+// returns ("", "") when no open PR exists for the issue, so the normal
+// ArchiveQAWorktrees + AddIssueWorktree path is taken (#493).
+func TestReuseExistingImplWorktree_NoOpenPR(t *testing.T) {
+	workspaceDir := t.TempDir()
+
+	// Stub gh to return an empty list (no open PRs).
+	stubDir := t.TempDir()
+	writeStubGh(t, stubDir, `[]`)
+	t.Setenv("PATH", stubDir+":"+os.Getenv("PATH"))
+
+	cfg := &config.Config{}
+	cfg.Set("workspace.dir", workspaceDir)
+	r := &Runner{cfg: cfg}
+
+	item := projects.Item{NameWithOwner: "owner/myrepo", Number: 42}
+	gotPath, gotBranch := r.reuseExistingImplWorktree(context.Background(), "owner/myrepo#42", "myrepo", item, "")
+
+	assert.Empty(t, gotPath, "must return empty path when no open PR exists")
+	assert.Empty(t, gotBranch)
+}
+
+// TestReuseExistingImplWorktree_SkipsArchivedWorktrees verifies that archived
+// worktree directories (those with _archive_ in the name) are not considered
+// as valid on-disk worktrees (#493).
+func TestReuseExistingImplWorktree_SkipsArchivedWorktrees(t *testing.T) {
+	workspaceDir := t.TempDir()
+	repo := "myrepo"
+	issueNumber := 467
+	hash := "b2ea8338"
+	branch := fmt.Sprintf("feat/issue-%d-%s", issueNumber, hash)
+
+	// Create an archived worktree (name contains _archive_) — must be skipped.
+	archivesDir := filepath.Join(workspaceDir, repo, "_archives")
+	archivedPath := filepath.Join(archivesDir,
+		fmt.Sprintf("%s--feat-issue-%d-%s_archive_qa_1234567890", repo, issueNumber, hash))
+	require.NoError(t, os.MkdirAll(archivedPath, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(archivedPath, ".git"), []byte("gitdir: /fake\n"), 0o644))
+
+	// Stub gh to return one matching open PR.
+	stubDir := t.TempDir()
+	writeStubGh(t, stubDir, fmt.Sprintf(
+		`[{"url":"https://github.com/owner/myrepo/pull/476","headRefName":%q}]`, branch,
+	))
+	t.Setenv("PATH", stubDir+":"+os.Getenv("PATH"))
+
+	cfg := &config.Config{}
+	cfg.Set("workspace.dir", workspaceDir)
+	// tokenSrc is required because reuseExistingImplWorktree falls through to
+	// RecreateIssueWorktree when no on-disk worktree is found.
+	r := &Runner{cfg: cfg, tokenSrc: stubTokenSrc{tok: "ghs_stub"}}
+
+	item := projects.Item{NameWithOwner: "owner/myrepo", Number: issueNumber}
+	gotPath, _ := r.reuseExistingImplWorktree(context.Background(), "owner/myrepo#467", repo, item, "")
+
+	// The archived path must not be returned; RecreateIssueWorktree will also fail
+	// (no real git repo) so ("", "") is expected.
+	assert.Empty(t, gotPath, "archived worktrees must not be reused")
 }

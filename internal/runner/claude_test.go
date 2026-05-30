@@ -480,3 +480,64 @@ func TestIsWriteTool(t *testing.T) {
 		}
 	}
 }
+
+// TestParseOpenIssuePRs_MatchingBranch verifies that parseOpenIssuePRs returns
+// the first PR whose head branch starts with the given prefix.
+func TestParseOpenIssuePRs_MatchingBranch(t *testing.T) {
+	json := []byte(`[
+		{"url":"https://github.com/owner/repo/pull/10","headRefName":"feat/issue-467-b2ea8338"},
+		{"url":"https://github.com/owner/repo/pull/11","headRefName":"feat/issue-999-aabbccdd"}
+	]`)
+	gotURL, gotBranch := parseOpenIssuePRs(json, "feat/issue-467-")
+	if gotURL != "https://github.com/owner/repo/pull/10" {
+		t.Errorf("prURL = %q, want %q", gotURL, "https://github.com/owner/repo/pull/10")
+	}
+	if gotBranch != "feat/issue-467-b2ea8338" {
+		t.Errorf("branch = %q, want %q", gotBranch, "feat/issue-467-b2ea8338")
+	}
+}
+
+// TestParseOpenIssuePRs_NoMatch verifies that ("","") is returned when no PR
+// head branch matches the prefix.
+func TestParseOpenIssuePRs_NoMatch(t *testing.T) {
+	json := []byte(`[
+		{"url":"https://github.com/owner/repo/pull/11","headRefName":"feat/issue-999-aabbccdd"}
+	]`)
+	gotURL, gotBranch := parseOpenIssuePRs(json, "feat/issue-467-")
+	if gotURL != "" || gotBranch != "" {
+		t.Errorf("got (%q, %q), want (\"\", \"\")", gotURL, gotBranch)
+	}
+}
+
+// TestParseOpenIssuePRs_EmptyList verifies that ("","") is returned when the
+// PR list is empty.
+func TestParseOpenIssuePRs_EmptyList(t *testing.T) {
+	gotURL, gotBranch := parseOpenIssuePRs([]byte(`[]`), "feat/issue-467-")
+	if gotURL != "" || gotBranch != "" {
+		t.Errorf("got (%q, %q), want (\"\", \"\")", gotURL, gotBranch)
+	}
+}
+
+// TestParseOpenIssuePRs_MalformedJSON verifies that malformed JSON returns ("","").
+func TestParseOpenIssuePRs_MalformedJSON(t *testing.T) {
+	gotURL, gotBranch := parseOpenIssuePRs([]byte(`not json`), "feat/issue-467-")
+	if gotURL != "" || gotBranch != "" {
+		t.Errorf("got (%q, %q), want (\"\", \"\")", gotURL, gotBranch)
+	}
+}
+
+// TestParseOpenIssuePRs_ReturnsFirstMatch verifies that when multiple PRs match
+// the prefix the first one is returned (so a deterministic choice is made).
+func TestParseOpenIssuePRs_ReturnsFirstMatch(t *testing.T) {
+	json := []byte(`[
+		{"url":"https://github.com/owner/repo/pull/10","headRefName":"feat/issue-467-aaaa1111"},
+		{"url":"https://github.com/owner/repo/pull/12","headRefName":"feat/issue-467-bbbb2222"}
+	]`)
+	gotURL, gotBranch := parseOpenIssuePRs(json, "feat/issue-467-")
+	if gotURL != "https://github.com/owner/repo/pull/10" {
+		t.Errorf("prURL = %q, want first match", gotURL)
+	}
+	if gotBranch != "feat/issue-467-aaaa1111" {
+		t.Errorf("branch = %q, want first match", gotBranch)
+	}
+}
