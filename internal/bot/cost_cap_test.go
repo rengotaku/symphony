@@ -67,10 +67,7 @@ func TestCostCap_DisabledWhenZero(t *testing.T) {
 
 // TestCostCap_FromConfig_OverridesDefaults guards env / toml overrides.
 func TestCostCap_FromConfig_OverridesDefaults(t *testing.T) {
-	cfg := &config.Config{
-		BotTokenCapInput:  10_000,
-		BotTokenCapOutput: 5_000,
-	}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.token_cap_input", 10_000); c.Set("bot.token_cap_output", 5_000); return c }()
 	c := CostCapFromConfig(cfg)
 	assert.Equal(t, int64(10_000), c.InputTokens)
 	assert.Equal(t, int64(5_000), c.OutputTokens)
@@ -104,10 +101,7 @@ func TestCostCap_FormatNotice_ContainsActuals(t *testing.T) {
 // existing mode-agnostic cap so operators who only set the base get
 // uniform behavior across every QuotaMode.
 func TestCostCapsByMode_FallsBackToModeAgnostic(t *testing.T) {
-	cfg := &config.Config{
-		BotTokenCapInput:  1_111,
-		BotTokenCapOutput: 222,
-	}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.token_cap_input", 1_111); c.Set("bot.token_cap_output", 222); return c }()
 	m := CostCapsByMode(cfg)
 	for _, mode := range []QuotaMode{QuotaModeQA, QuotaModeIssueOps, QuotaModePROps} {
 		assert.Equal(t, int64(1_111), m[mode].InputTokens, "mode %s must inherit base InputTokens", mode)
@@ -118,12 +112,7 @@ func TestCostCapsByMode_FallsBackToModeAgnostic(t *testing.T) {
 // TestCostCapsByMode_PerModeOverridesOnly asserts the override scope is
 // the single mode that supplied it.
 func TestCostCapsByMode_PerModeOverridesOnly(t *testing.T) {
-	cfg := &config.Config{
-		BotTokenCapInput:          500_000,
-		BotTokenCapOutput:         100_000,
-		BotPROpsTokenCapInput:     50_000,
-		BotIssueOpsTokenCapOutput: 25_000,
-	}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.token_cap_input", 500_000); c.Set("bot.token_cap_output", 100_000); c.Set("bot.pr_ops_token_cap_input", 50_000); c.Set("bot.issue_ops_token_cap_output", 25_000); return c }()
 	m := CostCapsByMode(cfg)
 	// Base survives where no override exists.
 	assert.Equal(t, int64(500_000), m[QuotaModeQA].InputTokens)

@@ -577,7 +577,7 @@ func TestDispatcher_PoolPath_FallbackPropagatesPhase(t *testing.T) {
 	require.Len(t, run.inputs, 1)
 	// sampleEvent() is not a PR-review thread → streaming=false → PhaseQA.
 	assert.Equal(t, pool.PhaseQA.String(), run.inputs[0].PoolPhase,
-		"fallback closure must surface poolKey.Phase so RunBot can apply cfg.ModelQA default")
+		"fallback closure must surface poolKey.Phase so RunBot can apply cfg model_qa default")
 	assert.Empty(t, run.inputs[0].ModelAlias, "ModelAlias stays empty for plain @s mentions")
 }
 

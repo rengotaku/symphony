@@ -108,7 +108,7 @@ func NewClarifyRunner(
 	tokenSource InstallationTokenSource,
 	worktrees WorktreeResolver,
 ) *ClarifyRunner {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &ClarifyRunner{
 		cfg:          cfg,
 		home:         home,

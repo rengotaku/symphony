@@ -76,7 +76,7 @@ func TestBotRunner_Run_FirstTurnUsesNewSession(t *testing.T) {
 }
 
 // TestBotRunner_Run_StreamingUsesClaudeTimeout asserts that Streaming=true
-// causes the dispatcher to pass cfg.Runner.ClaudeTimeout (the streaming
+// causes the dispatcher to pass cfg.Runner().ClaudeTimeout (the streaming
 // watchdog's hard cap) instead of the simple 5-minute DefaultBotTimeout.
 // The streaming path inside runner.RunBot ignores opts.Timeout for actual
 // kill decisions, but the cap is still surfaced here so a misrouted call
@@ -88,7 +88,7 @@ func TestBotRunner_Run_StreamingUsesClaudeTimeout(t *testing.T) {
 	require.NoError(t, mkdirAll(wt))
 
 	cfg := &config.Config{}
-	cfg.Runner.ClaudeTimeout = 30 * time.Minute
+	cfg.Set("runner.claude_timeout", 30 * time.Minute)
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -109,7 +109,7 @@ func TestBotRunner_Run_StreamingUsesClaudeTimeout(t *testing.T) {
 	require.NoError(t, err)
 
 	opts := <-captured
-	assert.Equal(t, 30*time.Minute, opts.Timeout, "streaming must use cfg.Runner.ClaudeTimeout")
+	assert.Equal(t, 30*time.Minute, opts.Timeout, "streaming must use cfg.Runner().ClaudeTimeout")
 	assert.True(t, opts.Streaming, "Streaming must propagate through")
 }
 
@@ -122,7 +122,7 @@ func TestBotRunner_Run_NonStreamingKeepsDefaultTimeout(t *testing.T) {
 	require.NoError(t, mkdirAll(wt))
 
 	cfg := &config.Config{}
-	cfg.Runner.ClaudeTimeout = 30 * time.Minute
+	cfg.Set("runner.claude_timeout", 30 * time.Minute)
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -280,8 +280,8 @@ func TestBotRunner_Run_StreamingMintsInstallationToken(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := &config.Config{BotName: "symphony-bot-acme"}
-	cfg.Runner.ClaudeTimeout = 30 * time.Minute
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
+	cfg.Set("runner.claude_timeout", 30 * time.Minute)
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -316,7 +316,7 @@ func TestBotRunner_Run_SimplePathMintsInstallationToken(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := &config.Config{BotName: "symphony-bot-acme"}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -388,7 +388,7 @@ func TestBotRunner_Run_BotNameSetsGitIdentity(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := &config.Config{BotName: "symphony-bot-acme"}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
 
 	captured := make(chan runner.BotRunOptions, 1)
 	br := NewBotRunner(cfg, tmp).
@@ -447,7 +447,7 @@ func TestBotRunner_Run_TokenMintFailureIsHardError(t *testing.T) {
 	wt := tmp + "/worktree"
 	require.NoError(t, mkdirAll(wt))
 
-	cfg := &config.Config{BotName: "symphony-bot-acme"}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("bot.name", "symphony-bot-acme"); return c }()
 	failingSrc := installationTokenSourceFunc(func(_ context.Context) (string, error) {
 		return "", errors.New("private key expired")
 	})

@@ -32,6 +32,9 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 
 	r.GET("/healthz", healthz)
 
+	// Config schema endpoint — always registered; no external deps.
+	(&ConfigSchemaAPI{}).register(r)
+
 	if metricsAPI != nil {
 		metricsAPI.register(r)
 	}

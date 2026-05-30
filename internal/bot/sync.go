@@ -63,7 +63,7 @@ func NewSyncRunner(
 	poster TasksCommentPoster,
 	tokenSource InstallationTokenSource,
 ) *SyncRunner {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &SyncRunner{
 		cfg:          cfg,
 		home:         home,
@@ -113,7 +113,7 @@ func (r *SyncRunner) Handle(ctx context.Context, ev MentionEvent) error {
 	// Empty args = bare /sync. Anything else that did not parse as an
 	// approval is an unknown sub-command — surface the canonical hint.
 	if !argsOK {
-		prefix := invocationPrefixFor(ev, r.cfg.BotMentionAliases)
+		prefix := invocationPrefixFor(ev, r.cfg.GetStringSlice("bot.mention_aliases"))
 		msg := fmt.Sprintf("コメントが規定形式と一致しません。`%s /sync` で提案を生成、または `%s /sync approve all` / `%s /sync approve 1,3` / `%s /sync reject all` で操作してください。",
 			prefix, prefix, prefix, prefix)
 		return r.poster.Post(ctx, ev.Thread, msg)
@@ -352,7 +352,7 @@ func (r *SyncRunner) generateProposal(ctx context.Context, ev MentionEvent, owne
 	}
 
 	// Format and post proposal comment.
-	commentBody := formatSyncProposal(ev, points, r.cfg.BotMentionAliases)
+	commentBody := formatSyncProposal(ev, points, r.cfg.GetStringSlice("bot.mention_aliases"))
 	// Prepend overwrite notice when a pending proposal is being replaced (decision 3).
 	if hasPending {
 		var notice string
@@ -445,7 +445,7 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 		return fmt.Errorf("sync: get proposal: %w", err)
 	}
 	if len(points) == 0 {
-		prefix := invocationPrefixFor(ev, r.cfg.BotMentionAliases)
+		prefix := invocationPrefixFor(ev, r.cfg.GetStringSlice("bot.mention_aliases"))
 		return r.poster.Post(ctx, ev.Thread, fmt.Sprintf("保留中の sync 提案が見つかりません。先に `%s /sync` で提案を生成してください。", prefix))
 	}
 
@@ -495,7 +495,7 @@ func (r *SyncRunner) applyApproval(ctx context.Context, ev MentionEvent, owner, 
 
 	// PATCH the issue body.
 	if patchErr := PatchIssueBody(ctx, writeHC, owner, repo, ev.Thread.Number, newBody); patchErr != nil {
-		return r.poster.Post(ctx, ev.Thread, syncPatchFailureMsg(ev, r.cfg.BotMentionAliases, patchErr))
+		return r.poster.Post(ctx, ev.Thread, syncPatchFailureMsg(ev, r.cfg.GetStringSlice("bot.mention_aliases"), patchErr))
 	}
 
 	// Upsert sync-checkpoint in the body.

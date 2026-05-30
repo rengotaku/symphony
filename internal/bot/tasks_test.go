@@ -83,11 +83,7 @@ func (f *fakeTasksPoster) PostGetID(_ context.Context, _ ThreadKey, body string)
 }
 
 func tasksTestConfig() *config.Config {
-	return &config.Config{
-		GHClassicToken: "classic-token",
-		BotModels:      map[string]string{"opus": "claude-opus-4-7"},
-		StatusTasksID:  "ecacfb03",
-	}
+	return func() *config.Config { c := &config.Config{}; c.Set("gh_classic_token", "classic-token"); c.Set("bot.models", map[string]string{"opus": "claude-opus-4-7"}); c.Set("status_tasks_id", "ecacfb03"); return c }()
 }
 
 func tasksTestItem() Item {
@@ -108,7 +104,7 @@ func tasksTestItem() Item {
 // without posting any comment or running Claude.
 func TestTasksRunner_SilentSkip_WhenAlreadyInTasks(t *testing.T) {
 	cfg := tasksTestConfig()
-	store := &fakeTasksStore{lastSeenStatus: cfg.StatusTasksID}
+	store := &fakeTasksStore{lastSeenStatus: cfg.GetString("status_tasks_id")}
 	poster := &fakeTasksPoster{}
 
 	r := &TasksRunner{
@@ -180,7 +176,7 @@ func TestTasksRunner_Generates_OnFirstEntry(t *testing.T) {
 
 	// SetTasksState called with Tasks status ID and comment ID.
 	assert.True(t, store.setStateCalled, "SetTasksState must be called after posting")
-	assert.Equal(t, cfg.StatusTasksID, store.setStateStatus)
+	assert.Equal(t, cfg.GetString("status_tasks_id"), store.setStateStatus)
 	assert.Equal(t, int64(9876), store.setStateCommentID)
 
 	// Prompt contains the issue body.

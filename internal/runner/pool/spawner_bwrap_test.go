@@ -179,25 +179,25 @@ func TestBwrapSpawner_modelForKey(t *testing.T) {
 	}{
 		{
 			name:  "PhaseQA picks ModelQA (opus default)",
-			cfg:   &config.Config{ModelQA: "claude-opus-4-7"},
+			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_qa", "claude-opus-4-7"); return c }(),
 			phase: PhaseQA,
 			want:  "claude-opus-4-7",
 		},
 		{
 			name:  "PhaseReview picks ModelReview (opus default)",
-			cfg:   &config.Config{ModelReview: "claude-opus-4-7"},
+			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_review", "claude-opus-4-7"); return c }(),
 			phase: PhaseReview,
 			want:  "claude-opus-4-7",
 		},
 		{
 			name:  "PhaseQA honours sonnet override",
-			cfg:   &config.Config{ModelQA: "claude-sonnet-4-6"},
+			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_qa", "claude-sonnet-4-6"); return c }(),
 			phase: PhaseQA,
 			want:  "claude-sonnet-4-6",
 		},
 		{
 			name:  "PhaseReview honours sonnet override",
-			cfg:   &config.Config{ModelReview: "claude-sonnet-4-6"},
+			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_review", "claude-sonnet-4-6"); return c }(),
 			phase: PhaseReview,
 			want:  "claude-sonnet-4-6",
 		},
@@ -205,7 +205,7 @@ func TestBwrapSpawner_modelForKey(t *testing.T) {
 			// Defensive: PhaseQA's cfg field is empty but PhaseReview's is
 			// set — must not bleed across phases.
 			name:  "PhaseQA does not fall back to ModelReview",
-			cfg:   &config.Config{ModelReview: "claude-sonnet-4-6"},
+			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_review", "claude-sonnet-4-6"); return c }(),
 			phase: PhaseQA,
 			want:  "claude-opus-4-7", // ResolvePoolPhaseModel's hard-coded opus fallback
 		},

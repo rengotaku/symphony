@@ -527,8 +527,8 @@ func TestRunSplit_ReactionIntervalIndependentFromFetchInterval(t *testing.T) {
 		dispatcher := &countingBacklogRocketDispatcher{}
 
 		cfg := botTestConfig()
-		cfg.BotPollInterval = fetchInterval
-		cfg.BotReactionInterval = reactionInterval
+		cfg.Set("bot.interval", fetchInterval)
+		cfg.Set("bot.reaction_interval", reactionInterval)
 
 		p := NewPoller(client, cfg).
 			WithProjectItemStore(store).
@@ -569,8 +569,8 @@ func TestRunSplit_ReactionIntervalIndependentFromFetchInterval(t *testing.T) {
 		dispatcher := &countingBacklogRocketDispatcher{}
 
 		cfg := botTestConfig()
-		cfg.BotPollInterval = reactionInterval
-		cfg.BotReactionInterval = 0 // unset → fallback to BotPollInterval
+		cfg.Set("bot.interval", reactionInterval)
+		cfg.Set("bot.reaction_interval", 0) // unset → fallback to BotPollInterval
 
 		p := NewPoller(client, cfg).
 			WithProjectItemStore(store).

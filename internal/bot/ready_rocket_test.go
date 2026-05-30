@@ -80,11 +80,7 @@ func indexFrom(s, sub string, from int) int {
 
 func newTestReadyRocketRunner(t *testing.T, env *rocketTestEnv, poster CommentPoster) *ReadyRocketRunner {
 	t.Helper()
-	cfg := &config.Config{
-		GHClassicToken:    "test-token",
-		StatusReadyID:     "ready-id",
-		BotAllowedAuthors: []string{"alice"},
-	}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("gh_classic_token", "test-token"); c.Set("status_ready_id", "ready-id"); c.Set("bot.allowed_authors", []string{"alice"}); return c }()
 	r := NewReadyRocketRunner(cfg, poster)
 	r.WithHTTPClient(env.httpClient())
 	return r

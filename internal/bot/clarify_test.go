@@ -59,10 +59,7 @@ func (f *fakePosterClarify) Post(_ context.Context, thread ThreadKey, body strin
 }
 
 func clarifyTestConfig() *config.Config {
-	return &config.Config{
-		GHClassicToken: "classic-token",
-		BotModels:      map[string]string{"sonnet": "claude-sonnet-4-6"},
-	}
+	return func() *config.Config { c := &config.Config{}; c.Set("gh_classic_token", "classic-token"); c.Set("bot.models", map[string]string{"sonnet": "claude-sonnet-4-6"}); return c }()
 }
 
 func clarifyTestMention() MentionEvent {

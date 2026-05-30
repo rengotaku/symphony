@@ -2,9 +2,8 @@ package config
 
 import (
 	"context"
+	"os"
 	"time"
-
-	"github.com/sethvargo/go-envconfig"
 )
 
 // WebConfig holds runtime configuration for the `symphony web` subcommand.
@@ -35,22 +34,67 @@ type WebConfig struct {
 //
 // Distinct from Load to keep the web subcommand free of GitHub credential
 // requirements — `symphony web` is meant to run locally with no secrets.
-func LoadWeb(ctx context.Context) (*WebConfig, error) {
-	var cfg WebConfig
-	if err := envconfig.Process(ctx, &cfg); err != nil {
-		return nil, err
+func LoadWeb(_ context.Context) (*WebConfig, error) {
+	cfg := &WebConfig{
+		Addr:            "127.0.0.1:7117",
+		ShutdownTimeout: 10 * time.Second,
+		ReadTimeout:     10 * time.Second,
+		WriteTimeout:    10 * time.Second,
+		IdleTimeout:     60 * time.Second,
 	}
 
-	tf, ok := loadTomlFile()
-	if !ok {
-		return &cfg, nil
+	// Env vars override defaults.
+	if v := os.Getenv("SYMPHONY_WEB_ADDR"); v != "" {
+		cfg.Addr = v
+	}
+	if v := os.Getenv("SYMPHONY_WEB_SHUTDOWN_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.ShutdownTimeout = d
+		}
+	}
+	if v := os.Getenv("SYMPHONY_WEB_READ_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.ReadTimeout = d
+		}
+	}
+	if v := os.Getenv("SYMPHONY_WEB_WRITE_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.WriteTimeout = d
+		}
+	}
+	if v := os.Getenv("SYMPHONY_WEB_IDLE_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.IdleTimeout = d
+		}
 	}
 
-	applyTomlString("SYMPHONY_WEB_ADDR", tf.Web.Addr, &cfg.Addr)
-	applyTomlDuration("SYMPHONY_WEB_SHUTDOWN_TIMEOUT", tf.Web.ShutdownTimeout, &cfg.ShutdownTimeout)
-	applyTomlDuration("SYMPHONY_WEB_READ_TIMEOUT", tf.Web.ReadTimeout, &cfg.ReadTimeout)
-	applyTomlDuration("SYMPHONY_WEB_WRITE_TIMEOUT", tf.Web.WriteTimeout, &cfg.WriteTimeout)
-	applyTomlDuration("SYMPHONY_WEB_IDLE_TIMEOUT", tf.Web.IdleTimeout, &cfg.IdleTimeout)
+	// TOML overrides defaults but not env vars.
+	if tomlMap, ok := loadTomlMap(); ok {
+		if webSection, ok := tomlMap["web"].(map[string]any); ok {
+			if v, ok := webSection["addr"].(string); ok && v != "" && os.Getenv("SYMPHONY_WEB_ADDR") == "" {
+				cfg.Addr = v
+			}
+			applyWebDuration(webSection, "shutdown_timeout", "SYMPHONY_WEB_SHUTDOWN_TIMEOUT", &cfg.ShutdownTimeout)
+			applyWebDuration(webSection, "read_timeout", "SYMPHONY_WEB_READ_TIMEOUT", &cfg.ReadTimeout)
+			applyWebDuration(webSection, "write_timeout", "SYMPHONY_WEB_WRITE_TIMEOUT", &cfg.WriteTimeout)
+			applyWebDuration(webSection, "idle_timeout", "SYMPHONY_WEB_IDLE_TIMEOUT", &cfg.IdleTimeout)
+		}
+	}
 
-	return &cfg, nil
+	return cfg, nil
+}
+
+func applyWebDuration(section map[string]any, key, envVar string, target *time.Duration) {
+	if os.Getenv(envVar) != "" {
+		return
+	}
+	v, ok := section[key].(string)
+	if !ok || v == "" {
+		return
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return
+	}
+	*target = d
 }

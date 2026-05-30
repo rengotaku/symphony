@@ -330,7 +330,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 
 	// Post startup comment so branch is traceable from the issue even on retry.
 	if branchName != "" {
-		if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(
+		if postErr := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(
 			ctx, owner, repo, item.Number,
 			formatStartComment(branchName),
 		); postErr != nil {
@@ -342,13 +342,13 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// For impl phase: only issue body + Tasks comment (no discussion history).
 	// For QA phase: full comments + related issues/PRs.
 	// Context file is required; failure aborts the run so Claude always has full context.
-	fetcher := newContextFetcher(r.cfg.GHClassicToken, r.rateLimitSink)
+	fetcher := newContextFetcher(r.cfg.GetString("gh_classic_token"), r.rateLimitSink)
 	var contextFile string
 	var fetchErr error
 	if opts.Phase == PhaseImpl {
-		contextFile, fetchErr = fetcher.WriteImplContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner)
+		contextFile, fetchErr = fetcher.WriteImplContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner())
 	} else {
-		contextFile, fetchErr = fetcher.WriteContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner)
+		contextFile, fetchErr = fetcher.WriteContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner())
 	}
 	if fetchErr != nil {
 		stage := "context_fetch"
@@ -460,7 +460,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 
 	// #278: pre-flight — verify PAT push scope before starting a long claude run.
 	// Only active when SYMPHONY_SANDBOX_BOT_PAT is set; no-op otherwise.
-	if err := sandboxauth.VerifyPushScope(ctx, r.cfg.SandboxBotPAT, owner, repo); err != nil {
+	if err := sandboxauth.VerifyPushScope(ctx, r.cfg.GetString("bot.sandbox_pat"), owner, repo); err != nil {
 		slog.ErrorContext(ctx, "sandbox PAT scope insufficient",
 			"owner", owner, "repo", repo, "required_scope", "contents:write", "error", err)
 		r.postPreClaudeFailureComment(ctx, item, "sandbox_pat_scope_insufficient", err, attempt)
@@ -507,11 +507,11 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// worktree, the flow runs `--resume <sid>` with a /compact preflight when
 	// the inherited context exceeds CompactThresholdTokens.
 	claudeOpts := r.resolveClaudeRunOptions(ctx, item.NameWithOwner, item.Number, worktreePath, opts.Phase)
-	if opts.Phase == PhaseImpl && r.cfg != nil && r.cfg.ModelImpl != "" {
-		claudeOpts.Model = r.cfg.ModelImpl
+	if opts.Phase == PhaseImpl && r.cfg != nil && r.cfg.GetString("bot.model_impl") != "" {
+		claudeOpts.Model = r.cfg.GetString("bot.model_impl")
 	}
 	if claudeOpts.SessionID != "" && claudeOpts.Resume {
-		if err := compactPreflight(ctx, r.cfg.Runner, r.home, worktreePath, claudeOpts.SessionID, sbCfg); err != nil {
+		if err := compactPreflight(ctx, r.cfg.Runner(), r.home, worktreePath, claudeOpts.SessionID, sbCfg); err != nil {
 			slog.WarnContext(ctx, "compact preflight failed; proceeding without compaction", "error", err)
 		}
 	}
@@ -523,7 +523,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// call and any 401 retry share the same function closure.
 	rlNotify := r.buildRateLimitNotify()
 
-	res, runErr := runClaude(ctx, r.cfg.Runner, worktreePath, prompt, logPath, debugPath, sbCfg, claudeOpts, rlNotify)
+	res, runErr := runClaude(ctx, r.cfg.Runner(), worktreePath, prompt, logPath, debugPath, sbCfg, claudeOpts, rlNotify)
 	finishedAt := time.Now()
 
 	// 401 retry loop: token refresh race recovery (#158).
@@ -552,7 +552,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		time.Sleep(5 * time.Second)
 		retryLogBase := logBase + fmt.Sprintf("_auth401retry%d", auth401Retry+1)
 		retryOpts := claudeRunOptions{SessionID: resumeSessionID, Resume: true}
-		res, runErr = runClaude(ctx, r.cfg.Runner, worktreePath, prompt,
+		res, runErr = runClaude(ctx, r.cfg.Runner(), worktreePath, prompt,
 			retryLogBase+".log", retryLogBase+"-debug.txt", sbCfg, retryOpts, rlNotify)
 		finishedAt = time.Now()
 	}
@@ -749,23 +749,23 @@ func (r *Runner) ensureFreshOAuth(ctx context.Context) error {
 		}
 		return fmt.Errorf("stat credentials: %w", err)
 	}
-	return ensureFreshOAuthToken(ctx, path, defaultOAuthRefresher(nil), r.cfg.Runner.ClaudeTimeout)
+	return ensureFreshOAuthToken(ctx, path, defaultOAuthRefresher(nil), r.cfg.GetDuration("runner.claude_timeout"))
 }
 
 // postPreClaudeFailureComment posts a comment to the issue when a pre-claude step fails.
 // Failures to post are logged as warnings and do not abort the caller.
 func (r *Runner) postPreClaudeFailureComment(ctx context.Context, item projects.Item, stage string, err error, attempt int) {
 	slog.WarnContext(ctx, "pre-claude failure", "stage", stage, "error", err)
-	maxAttempts := r.cfg.Runner.Retry.MaxAttempts
+	maxAttempts := r.cfg.GetInt("runner.retry.max_attempts")
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatPreClaudeFailureCommentWithGuidance(stage, stageToSummary(stage), attempt, maxAttempts)
-	if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
+	if postErr := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
 		slog.WarnContext(ctx, "post pre-claude failure comment failed", "stage", stage, "error", postErr)
 	}
 }
 
 func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exitCode int, cause killCause, rateLimitWaits []rateLimitWait, modifiedFiles, attempt int) {
-	maxAttempts := r.cfg.Runner.Retry.MaxAttempts
+	maxAttempts := r.cfg.GetInt("runner.retry.max_attempts")
 	var rateLimitResetAt int64
 	if cause == killCauseRateLimitExceeded {
 		for _, w := range rateLimitWaits {
@@ -776,7 +776,7 @@ func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exi
 	}
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatFailureComment(exitCode, cause, rateLimitWaits, modifiedFiles, attempt, maxAttempts, rateLimitResetAt)
-	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.ErrorContext(ctx, "post failure comment failed", "error", err)
 	}
 }
@@ -785,10 +785,10 @@ func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exi
 // successfully. The attempt N/M suffix is shown only for retried runs (attempt >= 2).
 // Posting failure is warn-only and does not affect the run's success status.
 func (r *Runner) postSuccessComment(ctx context.Context, item projects.Item, prURL string, attempt int) {
-	maxAttempts := r.cfg.Runner.Retry.MaxAttempts
+	maxAttempts := r.cfg.GetInt("runner.retry.max_attempts")
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatSuccessComment(prURL, attempt, maxAttempts)
-	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post success comment failed", "error", err)
 	}
 }
@@ -822,7 +822,7 @@ func (r *Runner) buildRateLimitNotify() func(string, time.Time) {
 func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.Item, dirtyPaths []string, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := FormatReplyTo(formatDirtyQAWorktreeComment(dirtyPaths), replyToURL)
-	if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
+	if postErr := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
 		slog.WarnContext(ctx, "post dirty QA worktree comment failed", "error", postErr)
 	}
 }
@@ -832,7 +832,7 @@ func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.I
 func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := FormatReplyTo(formatWarningComment(prURL, message), replyToURL)
-	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post warning comment failed", "error", err)
 	}
 }
@@ -842,7 +842,7 @@ func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prU
 func (r *Runner) postLinkReportComment(ctx context.Context, item projects.Item, prURL string, issueNumber int, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := FormatReplyTo(formatLinkReportComment(prURL, issueNumber), replyToURL)
-	if err := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post auto-link report comment failed", "error", err)
 	}
 }
