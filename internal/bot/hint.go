@@ -16,11 +16,10 @@ const hintThrottle = 24 * time.Hour
 // naturally; production aliases are typically "symphony".
 var hintBody = `@%s mention の文法を認識できませんでした。次のいずれかを試してください:
 - ` + "`@symphony /tasks`" + ` (タスク分解)
-- ` + "`@symphony /sync`" + `  (issue body 同期)
 - ` + "`@symphony /codereset`" + ` (worktree クリーン)
 - ` + "`@symphony /retry`" + ` (Failed → Ready リトライ)
 - ` + "`@symphony`" + ` (Q&A、モデル alias は ` + "`:opus` `:sonnet` `:haiku`" + `)
-- 引数は space-separated token (例: ` + "`/tasks force`" + `, ` + "`/sync approve all`" + `)。` + "`--`" + ` プレフィックスは使わない`
+- 引数は space-separated token (例: ` + "`/tasks force`" + `)。` + "`--`" + ` プレフィックスは使わない`
 
 // HintStore is the subset of *ThreadStore needed by the hint throttle.
 // Production wires *ThreadStore; tests inject a fake.

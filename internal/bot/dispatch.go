@@ -164,8 +164,7 @@ type Dispatcher struct {
 	// events persists timeline events for the Issues UI. Optional — nil
 	// disables persistence (slog still fires).
 	events *EventRecorder
-	// #159: optional command runners for sync and tasks.
-	syncRunner         *SyncRunner
+	// #159: optional command runner for tasks.
 	tasksCommandRunner *TasksRunner
 	// #410: optional /clarify command runner. When nil the slash command
 	// is silent-dropped at the parse gate, so this is only wired when the
@@ -286,8 +285,7 @@ type DispatcherDeps struct {
 	TasksStateReader TasksStateReader
 	// Events persists timeline events for the Issues UI (#165). Optional.
 	Events *EventRecorder
-	// #159: optional — sync and tasks command runners.
-	SyncRunner         *SyncRunner
+	// #159: optional — tasks command runner.
 	TasksCommandRunner *TasksRunner
 	// #410: optional — `/clarify` command runner. Nil disables the
 	// command (the mention is silently dropped by the KnownSlashCommands
@@ -382,7 +380,6 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		statusFlipper:            deps.StatusFlipper,
 		tasksStateReader:         deps.TasksStateReader,
 		events:                   deps.Events,
-		syncRunner:               deps.SyncRunner,
 		tasksCommandRunner:       deps.TasksCommandRunner,
 		clarifyDispatcher:        deps.ClarifyDispatcher,
 		nissueDispatcher:         deps.NissueDispatcher,
@@ -583,11 +580,6 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			return fmt.Errorf("clarify %s: %w", ev.Thread.String(), err)
 		}
 		return d.clarifyDispatcher.Dispatch(ctx, ev)
-	}
-
-	// #159: sync command — issue body sync from discussion.
-	if ev.SlashCmd == "sync" && d.syncRunner != nil {
-		return d.syncRunner.Handle(ctx, ev)
 	}
 
 	// #159: tasks command — explicit task generation (not auto-fired).
