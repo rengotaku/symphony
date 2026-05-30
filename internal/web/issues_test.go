@@ -584,3 +584,74 @@ func TestIssuesAPI_Detail_WorktreeSessionID(t *testing.T) {
 	wtB := byPath["/wt/b"]
 	assert.Equal(t, "", wtB.SessionID, "worktree /wt/b has no bot_sessions row; should be empty string")
 }
+
+// TestIssuesAPI_Detail_ArchivedWorktrees_WithParam verifies that ?archived=true
+// causes the response to include soft-deleted (removed_at != "") worktrees, and
+// that those rows carry a non-empty removed_at so the SPA can distinguish them.
+func TestIssuesAPI_Detail_ArchivedWorktrees_WithParam(t *testing.T) {
+	key := "owner/repo#13"
+	store := &fakeIssuesStore{
+		threads: map[string]metrics.ThreadSummary{
+			key: {ThreadKey: key},
+		},
+		events: map[string][]metrics.BotEvent{},
+		worktrees: map[string][]metrics.IssueWorktreeRow{
+			key: {
+				{ThreadKey: key, Path: "/wt/active", Branch: "feat/issue-13-aaa", Head: "aaa1111", RemovedAt: ""},
+				{ThreadKey: key, Path: "/wt/archived", Branch: "feat/issue-13-bbb", Head: "bbb2222", RemovedAt: "2026-05-01T00:00:00Z"},
+			},
+		},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/13?archived=true", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	var detail IssueDetail
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	require.Len(t, detail.Worktrees, 2, "archived=true should return both active and archived rows")
+
+	byPath := map[string]IssueWorktreeRow{}
+	for _, wt := range detail.Worktrees {
+		byPath[wt.Path] = wt
+	}
+
+	active := byPath["/wt/active"]
+	assert.Equal(t, "", active.RemovedAt, "active row should have empty removed_at")
+
+	archived := byPath["/wt/archived"]
+	assert.Equal(t, "2026-05-01T00:00:00Z", archived.RemovedAt, "archived row should have non-empty removed_at")
+}
+
+// TestIssuesAPI_Detail_ArchivedWorktrees_WithoutParam verifies that without
+// ?archived=true the default behavior is preserved — only active worktrees are
+// returned, matching the pre-#500 contract.
+func TestIssuesAPI_Detail_ArchivedWorktrees_WithoutParam(t *testing.T) {
+	key := "owner/repo#14"
+	store := &fakeIssuesStore{
+		threads: map[string]metrics.ThreadSummary{
+			key: {ThreadKey: key},
+		},
+		events: map[string][]metrics.BotEvent{},
+		worktrees: map[string][]metrics.IssueWorktreeRow{
+			key: {
+				{ThreadKey: key, Path: "/wt/active", Branch: "feat/issue-14-aaa", Head: "aaa1111", RemovedAt: ""},
+				{ThreadKey: key, Path: "/wt/archived", Branch: "feat/issue-14-bbb", Head: "bbb2222", RemovedAt: "2026-05-01T00:00:00Z"},
+			},
+		},
+	}
+	h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/14", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+	var detail IssueDetail
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+	require.Len(t, detail.Worktrees, 1, "without archived=true only active rows should be returned")
+	assert.Equal(t, "/wt/active", detail.Worktrees[0].Path)
+	assert.Equal(t, "", detail.Worktrees[0].RemovedAt)
+}
