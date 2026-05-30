@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS bot_threads (
     last_seen_status TEXT NOT NULL DEFAULT '',
     tasks_comment_id INTEGER NOT NULL DEFAULT 0,
     impl_session_id TEXT NOT NULL DEFAULT '',
+    last_silent_drop_notice_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -306,6 +307,11 @@ var botThreadsAlters = []string{
 	// EventRecorder.Record (one UPDATE per event) and backfilled once at
 	// daemon startup from the jsonl LastBotEventAt scan.
 	`ALTER TABLE bot_threads ADD COLUMN last_event_at TEXT NOT NULL DEFAULT ''`,
+	// #481: silent-drop notice throttle. Records the last time the bot
+	// posted a "メンションは認識したが scope 外のため対応しません" notice on
+	// this thread, so subsequent silent drops within the throttle window
+	// do not re-spam the same comment.
+	`ALTER TABLE bot_threads ADD COLUMN last_silent_drop_notice_at TEXT NOT NULL DEFAULT ''`,
 }
 
 // Row は metrics テーブルへの挿入データ。
