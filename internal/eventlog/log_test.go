@@ -97,10 +97,9 @@ func TestSysEventsRoundTrip(t *testing.T) {
 
 func TestSysEventsSinceUntil(t *testing.T) {
 	root := t.TempDir()
-	// Pin the clock so all records land in 2026-05-26.jsonl, within the
-	// date-prune window of the Since/Until query below. Without pinning,
-	// records would be written to today's file and listDateFiles would
-	// skip it.
+	// Pin the writer's clock so all rows land in 2026-05-26.jsonl rather
+	// than today's file, which would be excluded by listDateFiles's
+	// filename-level pruning against the Since/Until window below.
 	fixedTime, _ := time.Parse(time.RFC3339, "2026-05-26T10:00:00Z")
 	l, err := NewLog(root, persistlog.WithClock(func() time.Time { return fixedTime }))
 	if err != nil {
