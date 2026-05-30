@@ -77,7 +77,7 @@ func TestParseMention_RetryVariants(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			matched, model, slashCmd, _, lf := ParseMention(tc.body, aliases, models)
+			matched, model, slashCmd, _, _, lf := ParseMention(tc.body, aliases, models)
 			assert.Equal(t, tc.wantMatch, matched, "matched")
 			assert.Equal(t, tc.wantModel, model, "modelAlias")
 			assert.Equal(t, tc.wantSlashCmd, slashCmd, "slashCmd")
@@ -435,13 +435,13 @@ func TestParseMention_RetryForceCarriesArgs(t *testing.T) {
 	aliases := []string{"s"}
 	models := []string{"opus", "sonnet"}
 
-	matched, _, slashCmd, slashArgs, _ := ParseMention("@s:opus /retry force", aliases, models)
+	matched, _, slashCmd, slashArgs, _, _ := ParseMention("@s:opus /retry force", aliases, models)
 	assert.True(t, matched)
 	assert.Equal(t, "retry", slashCmd)
 	assert.Equal(t, "force", slashArgs)
 
 	// Bare alias variant also accepted.
-	matched, _, slashCmd, slashArgs, _ = ParseMention("@s /retry force", aliases, models)
+	matched, _, slashCmd, slashArgs, _, _ = ParseMention("@s /retry force", aliases, models)
 	assert.True(t, matched)
 	assert.Equal(t, "retry", slashCmd)
 	assert.Equal(t, "force", slashArgs)

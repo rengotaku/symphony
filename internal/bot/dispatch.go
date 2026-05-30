@@ -527,6 +527,26 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		d.tryReact(ctx, ev)
 	}
 
+	// #463: slash body — when body text follows the slash command on lines
+	// 2+, run it as a standalone Q&A turn first (body-先行). On success the
+	// slash command handler continues normally; on failure we fire
+	// bot.slash_body.failed and return without executing the slash command
+	// (fail-fast).
+	if ev.SlashCmd != "" && ev.SlashBody != "" {
+		if err := d.runSlashBodyQA(ctx, ev); err != nil {
+			slog.WarnContext(ctx, "bot dispatch: slash body Q&A failed, skipping slash command",
+				"thread", ev.Thread.String(),
+				"slash_cmd", ev.SlashCmd,
+				"error", err,
+			)
+			d.events.Record(ctx, ev.Thread, "bot.slash_body.failed",
+				WithEventActor("user:"+ev.AuthorLogin),
+				WithEventCommentID(ev.CommentID),
+			)
+			return nil
+		}
+	}
+
 	// #326: /clear resets the thread's Claude session so the next mention
 	// starts a blank conversation. Host-side only — no sandbox, no claude,
 	// no guard/cost-cap machinery (same rationale as /codereset).
@@ -829,6 +849,76 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		WithEventCommentID(ev.CommentID),
 		WithEventBody(out.Reply),
 	)
+	return nil
+}
+
+// runSlashBodyQA runs ev.SlashBody as a standalone Q&A turn before the
+// slash command handler executes (#463 body-先行). It resolves the
+// worktree and session, builds a prompt from the body text, calls
+// d.runner.Run, and posts the reply.
+//
+// On success the caller proceeds to the slash command handler.
+// On any error the caller fires bot.slash_body.failed and skips the
+// slash command (fail-fast).
+func (d *Dispatcher) runSlashBodyQA(ctx context.Context, ev MentionEvent) error {
+	var installToken string
+	if d.tokenSource != nil {
+		tok, err := d.tokenSource.InstallationTokenWithMinTTL(ctx, botWorktreeTokenMinTTL)
+		if err != nil {
+			return fmt.Errorf("slash body token mint: %w", err)
+		}
+		installToken = tok
+	}
+
+	worktreePath, err := d.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID, installToken)
+	if err != nil {
+		return fmt.Errorf("slash body worktree resolve: %w", err)
+	}
+
+	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread, worktreePath)
+	if err != nil {
+		return fmt.Errorf("slash body session acquire: %w", err)
+	}
+
+	// Build a synthetic mention event with Body = SlashBody so BuildPrompt
+	// renders the body text as the user's message for this Q&A turn.
+	bodyEv := ev
+	bodyEv.Body = ev.SlashBody
+	bodyEv.SlashCmd = ""
+	bodyEv.SlashArgs = ""
+	bodyEv.SlashBody = ""
+
+	prompt := BuildPrompt(IssueContext{
+		Thread:  ev.Thread,
+		Trigger: bodyEv,
+	})
+
+	streaming := ev.ItemStatusOptionID == config.StatusInReview
+
+	runnerTarget := int64(ev.Thread.Number)
+	sysevEnd := d.sysev.Start(ctx, "runner.Run", sysevent.ScopeIssue,
+		ev.Thread.NameWithOwner, &runnerTarget, nil)
+	out, err := d.runner.Run(ctx, BotRunInput{
+		Thread:       ev.Thread,
+		WorktreePath: worktreePath,
+		SessionID:    sessionID,
+		IsResume:     isResume,
+		Prompt:       prompt,
+		Streaming:    streaming,
+		ModelAlias:   ev.ModelAlias,
+	})
+	sysevEnd(err)
+	if err != nil {
+		return fmt.Errorf("slash body runner: %w", err)
+	}
+
+	if out.Reply != "" {
+		source := ev.ResolvedSource()
+		if postErr := d.postReply(ctx, bodyEv, source, out.Reply); postErr != nil {
+			return fmt.Errorf("slash body post reply: %w", postErr)
+		}
+	}
+
 	return nil
 }
 

@@ -57,11 +57,14 @@ var KnownSlashCommands = map[string]bool{
 // validModelAliases is the set of suffix strings that count as valid —
 // production passes cfg.BotModelAliases(); nil means no `:<suffix>` form
 // is accepted.
-func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias, slashCmd, slashArgs string, legacyForm bool) {
+//
+//nolint:gocritic // tooManyResults: parser returns six named values intentionally — keeping positional returns avoids churning every caller (poller.go × 3, comments.go × 2, tests × 14).
+func ParseMention(s string, aliases, validModelAliases []string) (matched bool, modelAlias, slashCmd, slashArgs, slashBody string, legacyForm bool) {
 	if len(aliases) == 0 {
-		return false, "", "", "", false
+		return false, "", "", "", "", false
 	}
-	firstLine, _, _ := strings.Cut(s, "\n")
+	firstLine, bodyRest, _ := strings.Cut(s, "\n")
+	slashBody = strings.TrimSpace(bodyRest)
 	firstLine = strings.TrimSpace(firstLine)
 	firstLine = strings.TrimRight(firstLine, "\r")
 
@@ -74,7 +77,7 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 
 		// Case 1: bare alias exactly → Q&A
 		if firstLine == bare {
-			return true, "", "", "", false
+			return true, "", "", "", slashBody, false
 		}
 
 		// Case 2: @alias /command [args] — bare alias + slash command
@@ -83,14 +86,14 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 			rest := firstLine[len(slashPfx):]
 			if rest == "" {
 				// "@alias /" alone — empty command; reject
-				return false, "", "", "", false
+				return false, "", "", "", "", false
 			}
 			cmd, args, _ := strings.Cut(rest, " ")
 			if KnownSlashCommands[cmd] {
-				return true, "", cmd, args, false
+				return true, "", cmd, args, slashBody, false
 			}
 			// Unknown slash command — silent-drop (no legacyForm)
-			return false, "", "", "", false
+			return false, "", "", "", "", false
 		}
 
 		// Case 3: @alias:<model> or @alias:<model> /command [args]
@@ -101,13 +104,13 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 		suffix := firstLine[len(colonPfx):]
 		if suffix == "" {
 			// "@alias:" with no model — reject
-			return false, "", "", "", false
+			return false, "", "", "", "", false
 		}
 
 		for _, m := range validModelAliases {
 			// Exact model match: @alias:model → Q&A with model
 			if suffix == m {
-				return true, m, "", "", false
+				return true, m, "", "", slashBody, false
 			}
 			// @alias:model followed by space
 			if !strings.HasPrefix(suffix, m+" ") {
@@ -118,22 +121,22 @@ func ParseMention(s string, aliases, validModelAliases []string) (matched bool, 
 				// @alias:model /command [args] — new unified form
 				rest2 := rest[1:] // strip leading slash
 				if rest2 == "" {
-					return false, "", "", "", false
+					return false, "", "", "", "", false
 				}
 				cmd, args, _ := strings.Cut(rest2, " ")
 				if KnownSlashCommands[cmd] {
-					return true, m, cmd, args, false
+					return true, m, cmd, args, slashBody, false
 				}
-				return false, "", "", "", false
+				return false, "", "", "", "", false
 			}
 			// @alias:model command (non-slash) — legacy form (#195)
-			return false, m, "", "", true
+			return false, m, "", "", "", true
 		}
 		// Unknown model suffix — reject (not legacyForm; user may have
 		// typo'd the model name)
-		return false, "", "", "", false
+		return false, "", "", "", "", false
 	}
-	return false, "", "", "", false
+	return false, "", "", "", "", false
 }
 
 // hasAliasPrefix reports whether the first line of s starts with
@@ -201,7 +204,7 @@ func HandleMentionUnrecognized(ctx context.Context, rec *EventRecorder, thread T
 // — i.e. behaviorally identical to pre-#55 ContainsMention, where
 // `@symphony:opus` would have failed the exact-match check anyway.
 func ContainsMention(s string, aliases []string) bool {
-	matched, _, _, _, _ := ParseMention(s, aliases, nil)
+	matched, _, _, _, _, _ := ParseMention(s, aliases, nil)
 	return matched
 }
 
@@ -370,6 +373,14 @@ type MentionEvent struct {
 	// No `--` prefix is used — handlers receive raw tokens.
 	SlashArgs string
 
+	// SlashBody is the free-form text on lines 2+ of the mention comment,
+	// captured by ParseMention per #463. When non-empty and SlashCmd is
+	// also non-empty, the dispatcher runs the body as a standalone Q&A
+	// turn before executing the slash command (fail-fast: slash command is
+	// skipped if the body Q&A fails). Empty for Q&A mentions (no SlashCmd)
+	// and for slash commands with no trailing body.
+	SlashBody string
+
 	// LegacyForm is true when ParseMention detected the old
 	// `@alias:model command` (non-slash) form that was valid before
 	// #195. The event is never dispatched (matched=false), but the
@@ -463,7 +474,7 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 		if c.IsBot() {
 			continue
 		}
-		matched, modelAlias, slashCmd, slashArgs, legacyForm := ParseMention(c.Body, aliases, validModelAliases)
+		matched, modelAlias, slashCmd, slashArgs, slashBody, legacyForm := ParseMention(c.Body, aliases, validModelAliases)
 		if !matched {
 			continue
 		}
@@ -486,6 +497,7 @@ func ExtractMentions(thread ThreadKey, comments []Comment, minCommentID int64, a
 			ModelAlias:  modelAlias,
 			SlashCmd:    slashCmd,
 			SlashArgs:   slashArgs,
+			SlashBody:   slashBody,
 			LegacyForm:  legacyForm,
 		})
 	}

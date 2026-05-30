@@ -215,7 +215,7 @@ func TestParseMention_ModelAliasSuffix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy := ParseMention(tc.body, aliases, validModels)
+			gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, _, gotLegacy := ParseMention(tc.body, aliases, validModels)
 			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
 			assert.Equal(t, tc.wantSuffix, gotSuffix, "suffix mismatch for %q", tc.body)
 			assert.Equal(t, "", gotSlashCmd, "model-alias suffix form must not populate slashCmd")
@@ -230,14 +230,14 @@ func TestParseMention_ModelAliasSuffix(t *testing.T) {
 // but every `:<suffix>` form is rejected.
 func TestParseMention_NoValidModels(t *testing.T) {
 	aliases := []string{"symphony"}
-	gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy := ParseMention("@symphony", aliases, nil)
+	gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, _, gotLegacy := ParseMention("@symphony", aliases, nil)
 	assert.True(t, gotMatch)
 	assert.Equal(t, "", gotSuffix)
 	assert.Equal(t, "", gotSlashCmd)
 	assert.Equal(t, "", gotSlashArgs)
 	assert.False(t, gotLegacy)
 
-	gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy = ParseMention("@symphony:opus", aliases, nil)
+	gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, _, gotLegacy = ParseMention("@symphony:opus", aliases, nil)
 	assert.False(t, gotMatch, "no validModels → :<suffix> form rejected")
 	assert.Equal(t, "", gotSuffix)
 	assert.Equal(t, "", gotSlashCmd)
@@ -270,7 +270,7 @@ func TestParseMention_SlashCommand(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, gotLegacy := ParseMention(tc.body, aliases, nil)
+			gotMatch, gotSuffix, gotSlashCmd, gotSlashArgs, _, gotLegacy := ParseMention(tc.body, aliases, nil)
 			assert.Equal(t, tc.wantMatch, gotMatch, "matched mismatch for %q", tc.body)
 			assert.Equal(t, "", gotSuffix, "slash-command form must not populate model alias")
 			assert.Equal(t, tc.wantCmd, gotSlashCmd, "slash command mismatch for %q", tc.body)
@@ -296,7 +296,7 @@ func TestParseMention_SlashUnified_BareAlias(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.body, func(t *testing.T) {
-			matched, model, cmd, args, lf := ParseMention(tc.body, aliases, validModels)
+			matched, model, cmd, args, _, lf := ParseMention(tc.body, aliases, validModels)
 			assert.True(t, matched, "must match for %q", tc.body)
 			assert.Equal(t, "", model, "no model alias for %q", tc.body)
 			assert.Equal(t, tc.wantCmd, cmd, "slashCmd for %q", tc.body)
@@ -324,7 +324,7 @@ func TestParseMention_SlashUnified_ModelAlias(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.body, func(t *testing.T) {
-			matched, model, cmd, args, lf := ParseMention(tc.body, aliases, validModels)
+			matched, model, cmd, args, _, lf := ParseMention(tc.body, aliases, validModels)
 			assert.True(t, matched, "must match for %q", tc.body)
 			assert.Equal(t, tc.wantModel, model)
 			assert.Equal(t, tc.wantCmd, cmd)
@@ -348,7 +348,7 @@ func TestParseMention_LegacyForm_Rejected(t *testing.T) {
 	}
 	for _, body := range cases {
 		t.Run(body, func(t *testing.T) {
-			matched, _, _, _, legacyForm := ParseMention(body, aliases, validModels)
+			matched, _, _, _, _, legacyForm := ParseMention(body, aliases, validModels)
 			assert.False(t, matched, "legacy form must not match: %q", body)
 			assert.True(t, legacyForm, "legacy form must be detected: %q", body)
 		})
@@ -366,7 +366,7 @@ func TestParseMention_UnknownCommand_NoMatch(t *testing.T) {
 	}
 	for _, body := range cases {
 		t.Run(body, func(t *testing.T) {
-			matched, _, _, _, lf := ParseMention(body, aliases, validModels)
+			matched, _, _, _, _, lf := ParseMention(body, aliases, validModels)
 			assert.False(t, matched, "unknown command must not match: %q", body)
 			assert.False(t, lf, "unknown slash command must not set legacyForm: %q", body)
 		})
@@ -391,12 +391,105 @@ func TestParseMention_SlashArgs_NoDashPrefix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.body, func(t *testing.T) {
-			matched, _, cmd, args, _ := ParseMention(tc.body, aliases, validModels)
+			matched, _, cmd, args, _, _ := ParseMention(tc.body, aliases, validModels)
 			assert.True(t, matched, "must match for %q", tc.body)
 			assert.Equal(t, tc.wantCmd, cmd)
 			assert.Equal(t, tc.wantArgs, args)
 		})
 	}
+}
+
+// TestParseMention_SlashBody verifies #463: lines 2+ are captured in
+// slashBody for matched mentions. Unmatched mentions always return "".
+// The body is returned for all match forms (Q&A and slash commands).
+func TestParseMention_SlashBody(t *testing.T) {
+	aliases := []string{"symphony"}
+	validModels := []string{"opus"}
+	cases := []struct {
+		name      string
+		body      string
+		wantMatch bool
+		wantCmd   string
+		wantBody  string
+	}{
+		{
+			name:      "slash command with body",
+			body:      "@symphony /tasks\nbody content here",
+			wantMatch: true, wantCmd: "tasks", wantBody: "body content here",
+		},
+		{
+			name:      "slash command without body",
+			body:      "@symphony /tasks",
+			wantMatch: true, wantCmd: "tasks", wantBody: "",
+		},
+		{
+			name:      "slash command trailing newline only",
+			body:      "@symphony /tasks\n",
+			wantMatch: true, wantCmd: "tasks", wantBody: "",
+		},
+		{
+			name:      "slash command with blank line body",
+			body:      "@symphony /tasks\n   ",
+			wantMatch: true, wantCmd: "tasks", wantBody: "",
+		},
+		{
+			name:      "bare Q&A with body",
+			body:      "@symphony\nplease help me",
+			wantMatch: true, wantCmd: "", wantBody: "please help me",
+		},
+		{
+			name:      "model alias with body",
+			body:      "@symphony:opus\nmultiline\nbody",
+			wantMatch: true, wantCmd: "", wantBody: "multiline\nbody",
+		},
+		{
+			name:      "model alias slash command with body",
+			body:      "@symphony:opus /tasks\nsome background\nmore context",
+			wantMatch: true, wantCmd: "tasks", wantBody: "some background\nmore context",
+		},
+		{
+			name:      "slash command with body containing slash",
+			body:      "@symphony /tasks\nThis is about `/tmp/foo` directory.",
+			wantMatch: true, wantCmd: "tasks", wantBody: "This is about `/tmp/foo` directory.",
+		},
+		{
+			name:      "slash command crlf body",
+			body:      "@symphony /tasks\r\nbody after crlf",
+			wantMatch: true, wantCmd: "tasks", wantBody: "body after crlf",
+		},
+		{
+			name:      "unmatched — body still empty",
+			body:      "@symphony /unknown\nbody content",
+			wantMatch: false, wantCmd: "", wantBody: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matched, _, cmd, _, slashBody, _ := ParseMention(tc.body, aliases, validModels)
+			assert.Equal(t, tc.wantMatch, matched, "matched")
+			assert.Equal(t, tc.wantCmd, cmd, "slashCmd")
+			assert.Equal(t, tc.wantBody, slashBody, "slashBody")
+		})
+	}
+}
+
+// TestExtractMentions_SlashBody verifies that ExtractMentions propagates
+// SlashBody from ParseMention into the resulting MentionEvent.
+func TestExtractMentions_SlashBody(t *testing.T) {
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
+	aliases := []string{"symphony"}
+	comments := []Comment{
+		{ID: 10, Body: "@symphony /tasks\nbody text", User: &CommentUser{Login: "alice"}},
+		{ID: 11, Body: "@symphony /tasks", User: &CommentUser{Login: "alice"}},
+		{ID: 12, Body: "@symphony\nq&a body", User: &CommentUser{Login: "alice"}},
+	}
+
+	events := ExtractMentions(thread, comments, 0, aliases, nil, []string{"alice"})
+
+	require.Len(t, events, 3)
+	assert.Equal(t, "body text", events[0].SlashBody, "slash command with body")
+	assert.Equal(t, "", events[1].SlashBody, "slash command without body")
+	assert.Equal(t, "q&a body", events[2].SlashBody, "Q&A mention with body")
 }
 
 // TestParseMention_HintEvent_LegacyForm verifies #195: the old
@@ -413,7 +506,7 @@ func TestParseMention_HintEvent_LegacyForm(t *testing.T) {
 	rec := NewEventRecorder(ms)
 
 	body := "@symphony:opus tasks"
-	_, _, _, _, legacyForm := ParseMention(body, aliases, validModels)
+	_, _, _, _, _, legacyForm := ParseMention(body, aliases, validModels)
 	require.True(t, legacyForm, "precondition: legacyForm must be true for legacy input")
 
 	c := Comment{ID: 42, Body: body, User: &CommentUser{Login: "alice"}}
@@ -444,7 +537,7 @@ func TestParseMention_HintEvent_Typo(t *testing.T) {
 	rec := NewEventRecorder(ms)
 
 	body := "@symphony tasks"
-	_, _, _, _, legacyForm := ParseMention(body, aliases, nil)
+	_, _, _, _, _, legacyForm := ParseMention(body, aliases, nil)
 	require.False(t, legacyForm, "precondition: legacyForm must be false for typo input")
 
 	c := Comment{ID: 43, Body: body, User: &CommentUser{Login: "bob"}}
