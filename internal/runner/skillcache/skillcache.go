@@ -33,6 +33,12 @@ import (
 // hostSkillsDir.
 const AllowlistFile = "skills.allowlist"
 
+// RepoSkillsSubdir is the subdirectory under repoSandboxDir where in-repo
+// skill overrides live. When sandbox/skills/<name>/ exists in the installed
+// sandbox, Sync uses it instead of ~/.claude/skills/<name>/, so symphony can
+// version-control skill content alongside the daemon config.
+const RepoSkillsSubdir = "skills"
+
 // ManifestFile records what Sync() last copied. Operators / tests use this to
 // verify that the cache is up to date relative to the allowlist; it is not
 // consumed by sandbox.go (which only cares that the cache dir exists).
@@ -74,23 +80,18 @@ func Sync(repoSandboxDir, hostSkillsDir, cacheDir string) (Report, error) {
 	report.Allowed = allowed
 
 	for _, name := range allowed {
-		src := filepath.Join(hostSkillsDir, name)
+		// In-repo skill (repoSandboxDir/skills/<name>/) takes precedence over
+		// the host skill (~/.claude/skills/<name>/). This lets symphony version-
+		// control skill content so "git diff" captures all bot behaviour changes.
+		repoSrc := filepath.Join(repoSandboxDir, RepoSkillsSubdir, name)
+		hostSrc := filepath.Join(hostSkillsDir, name)
+		src, fromRepo := pickSkillSrc(repoSrc, hostSrc)
+
 		dst := filepath.Join(cacheDir, name)
-		info, statErr := os.Stat(src)
-		if os.IsNotExist(statErr) {
+		if src == "" {
 			report.Missing = append(report.Missing, name)
 			if err := os.RemoveAll(dst); err != nil {
 				return report, fmt.Errorf("evict missing %s: %w", dst, err)
-			}
-			continue
-		}
-		if statErr != nil {
-			return report, fmt.Errorf("stat %s: %w", src, statErr)
-		}
-		if !info.IsDir() {
-			report.Missing = append(report.Missing, name)
-			if err := os.RemoveAll(dst); err != nil {
-				return report, fmt.Errorf("evict non-dir %s: %w", dst, err)
 			}
 			continue
 		}
@@ -104,6 +105,9 @@ func Sync(repoSandboxDir, hostSkillsDir, cacheDir string) (Report, error) {
 			return report, fmt.Errorf("copy %s: %w", name, err)
 		}
 		report.Copied = append(report.Copied, name)
+		if fromRepo {
+			report.FromRepo = append(report.FromRepo, name)
+		}
 	}
 
 	// Prune cache entries no longer in the allowlist so a removed skill
@@ -123,10 +127,24 @@ func Sync(repoSandboxDir, hostSkillsDir, cacheDir string) (Report, error) {
 // Report describes the outcome of a Sync() call. The daemon serializes a
 // summary into its startup log; tests assert on the slices.
 type Report struct {
-	Allowed []string // every name listed in the allowlist (sorted)
-	Copied  []string // names that were successfully copied this run
-	Missing []string // names in the allowlist with no host skill dir
-	Pruned  []string // names removed from the cache (no longer allowlisted)
+	Allowed  []string // every name listed in the allowlist (sorted)
+	Copied   []string // names that were successfully copied this run
+	Missing  []string // names in the allowlist with no skill dir (repo or host)
+	Pruned   []string // names removed from the cache (no longer allowlisted)
+	FromRepo []string // subset of Copied that came from repoSandboxDir/skills/
+}
+
+// pickSkillSrc returns the source directory to use for a skill and whether it
+// came from the in-repo skills directory. repoSrc is checked first; hostSrc
+// is used as a fallback. Returns ("", false) when neither exists as a dir.
+func pickSkillSrc(repoSrc, hostSrc string) (src string, fromRepo bool) {
+	if info, err := os.Stat(repoSrc); err == nil && info.IsDir() {
+		return repoSrc, true
+	}
+	if info, err := os.Stat(hostSrc); err == nil && info.IsDir() {
+		return hostSrc, false
+	}
+	return "", false
 }
 
 func readAllowlist(path string) ([]string, error) {
@@ -263,6 +281,12 @@ func writeManifest(cacheDir string, r Report) error {
 	sb.WriteString("[allowed]\n")
 	for _, n := range r.Allowed {
 		sb.WriteString(n + "\n")
+	}
+	if len(r.FromRepo) > 0 {
+		sb.WriteString("\n[from_repo]\n")
+		for _, n := range r.FromRepo {
+			sb.WriteString(n + "\n")
+		}
 	}
 	if len(r.Missing) > 0 {
 		sb.WriteString("\n[missing_on_host]\n")

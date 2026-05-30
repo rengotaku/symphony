@@ -208,6 +208,90 @@ func TestSync_EvictsFileMaskedSkillFromCache(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "masked cache dir must be evicted when host entry is a file")
 }
 
+// TestSync_RepoSkillOverridesHostSkill verifies that when a skill directory
+// exists at repoSandboxDir/skills/<name>/, it is used instead of the host
+// skill at hostSkillsDir/<name>/. This is the fix for the bug where
+// git.create-parent-issue referenced ~/code/my-boilerplate/ (host-specific
+// path) instead of the repo's .github/ISSUE_TEMPLATE/ — by shipping the
+// corrected SKILL.md inside sandbox/skills/, symphony takes ownership of the
+// skill content and removes the dependency on external host paths.
+func TestSync_RepoSkillOverridesHostSkill(t *testing.T) {
+	repo := t.TempDir()
+	host := t.TempDir()
+	cache := t.TempDir()
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(repo, AllowlistFile),
+		[]byte("myskill\n"),
+		0o644,
+	))
+	// Host skill has the old, broken content (references ~/code/my-boilerplate/).
+	mkSkill(t, host, "myskill", map[string]string{"SKILL.md": "host version - ~/code/my-boilerplate/..."})
+	// In-repo skill has the fixed content (references .github/ISSUE_TEMPLATE/).
+	mkSkill(t, filepath.Join(repo, RepoSkillsSubdir), "myskill", map[string]string{"SKILL.md": "repo version - .github/ISSUE_TEMPLATE/..."})
+
+	report, err := Sync(repo, host, cache)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"myskill"}, report.Copied)
+	assert.Equal(t, []string{"myskill"}, report.FromRepo, "in-repo skill must be listed in Report.FromRepo")
+
+	got, err := os.ReadFile(filepath.Join(cache, "myskill", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Equal(t, "repo version - .github/ISSUE_TEMPLATE/...", string(got),
+		"in-repo skill must win over host skill")
+}
+
+// TestSync_RepoSkillUsedWithoutHostSkill ensures a skill defined only in the
+// repo (no corresponding entry in ~/.claude/skills/) is still materialized.
+func TestSync_RepoSkillUsedWithoutHostSkill(t *testing.T) {
+	repo := t.TempDir()
+	host := t.TempDir()
+	cache := t.TempDir()
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(repo, AllowlistFile),
+		[]byte("repoonly\n"),
+		0o644,
+	))
+	// No host skill; only in-repo skill.
+	mkSkill(t, filepath.Join(repo, RepoSkillsSubdir), "repoonly", map[string]string{"SKILL.md": "repo only content"})
+
+	report, err := Sync(repo, host, cache)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"repoonly"}, report.Copied)
+	assert.Equal(t, []string{"repoonly"}, report.FromRepo)
+	assert.Empty(t, report.Missing)
+
+	got, err := os.ReadFile(filepath.Join(cache, "repoonly", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Equal(t, "repo only content", string(got))
+}
+
+// TestSync_HostSkillUsedWhenNoRepoOverride verifies backward compatibility:
+// when no in-repo skill exists for a name, the host skill is used as before.
+func TestSync_HostSkillUsedWhenNoRepoOverride(t *testing.T) {
+	repo := t.TempDir()
+	host := t.TempDir()
+	cache := t.TempDir()
+
+	require.NoError(t, os.WriteFile(
+		filepath.Join(repo, AllowlistFile),
+		[]byte("hostonly\n"),
+		0o644,
+	))
+	mkSkill(t, host, "hostonly", map[string]string{"SKILL.md": "host only content"})
+	// No in-repo skill for "hostonly".
+
+	report, err := Sync(repo, host, cache)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"hostonly"}, report.Copied)
+	assert.Empty(t, report.FromRepo, "host skill must not appear in FromRepo")
+
+	got, err := os.ReadFile(filepath.Join(cache, "hostonly", "SKILL.md"))
+	require.NoError(t, err)
+	assert.Equal(t, "host only content", string(got))
+}
+
 func sortedCopy(in []string) []string {
 	out := append([]string(nil), in...)
 	sort.Strings(out)
