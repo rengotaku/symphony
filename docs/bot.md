@@ -357,42 +357,50 @@ the cooldown is a "shut the bot up briefly after the last reply"
 knob, and the flow runner is driven by explicit Project moves rather
 than chatter, so the same gate would mostly fire spuriously there.
 
-### Mention received feedback (#46, updated #109)
+### Mention received feedback (#46, updated #109, #475)
 
-When a mention is accepted for dispatch, the bot immediately adds a 👀
-(`eyes`) reaction to the mention comment so the user knows the bot
-received the mention before the Q&A reply arrives. The reaction covers
-all three surfaces: Issue conversation, PR conversation, and PR
-review-line.
+When a mention arrives, the bot immediately adds a 👀 (`eyes`) reaction
+to the mention comment at `Handle()` entry — before any guard checks
+(quota / cooldown / turn-cap) run — so every incoming mention gets
+visible feedback regardless of the outcome. The reaction covers all
+three surfaces: Issue conversation, PR conversation, and PR review-line.
+
+The 👀 reaction is **fail-stop**: if the POST fails (5xx, missing
+`reactions:write` scope, ...), the dispatcher returns early and marks
+the mention as failed (`markMentionFailed`) rather than proceeding
+without feedback.
 
 > **History**: #46 introduced the 👀 reaction for PR surfaces only,
 > reasoning that Issue replies arrive quickly enough to serve as their
 > own feedback signal. In practice (#96), users found Issue mentions
 > also appeared unacknowledged during the run, so #109 extended the
-> 👀 reaction to Issue conversation threads as well.
+> 👀 reaction to Issue conversation threads as well. #475 moved the
+> 👀 add from the post-guard dispatch path to `Handle()` entry and
+> made it fail-stop; the cooldown reaction spec was settled in #491.
 
-### Cooldown skip feedback (#87)
+### Cooldown skip feedback (#87, spec updated #491)
 
 A mention arriving inside the short-burst cooldown window is silently
 dropped — the dispatcher does NOT post a reply comment (the silent-drop
 is intentional; bursty re-mentions like `@s ...` immediately after a
-reply should not pile up extra noise). Without any feedback the user
-can't tell whether the bot saw the mention at all, so on every cooldown
-skip the dispatcher adds a 😕 (`confused`) reaction to the mention
-comment. The reaction lands on Issue threads, PR conversation, and PR
-review-line surfaces alike — cooldown silent-drops happen on all
-surfaces and Project Status does NOT transition on a gated skip, so
-every surface needs a visible signal.
+reply should not pile up extra noise). Since 👀 is added at `Handle()`
+entry before guards run, the user will see **both 👀 and 😕** on the
+mention comment: 👀 indicates the bot received the mention, 😕 indicates
+it was throttled and will not generate a reply. The simultaneous display
+of 👀 + 😕 is intentional (#491, candidate B) — each reaction serves a
+distinct purpose and both apply on a cooldown drop.
 
-The reaction is best-effort: a failure to POST the reaction (5xx,
+The 😕 reaction is **best-effort**: a failure to POST the reaction (5xx,
 missing `reactions:write` scope, ...) is logged at WARN and the silent
-drop still takes effect. GitHub's Reactions API is idempotent on
-`(user, content, comment_id)` so a 3-burst inside the same cooldown
-window will POST 3 times safely (the second and third return HTTP 200
-instead of 201, both treated as success). `ThrottleSkipTurnCap` and
-`cost-cap skip` paths already post a one-off warning comment, so they
-intentionally skip the cooldown reaction — only the silent-drop path
-needs it.
+drop still takes effect. Unlike the entry-point 👀, a 😕 failure does
+not trigger fail-stop — the drop is already committed and the only cost
+is the user missing the throttle signal, not unexpected processing.
+GitHub's Reactions API is idempotent on `(user, content, comment_id)`
+so a 3-burst inside the same cooldown window will POST 3 times safely
+(the second and third return HTTP 200 instead of 201, both treated as
+success). `ThrottleSkipTurnCap` and `cost-cap skip` paths already post
+a one-off warning comment, so they intentionally skip the cooldown
+reaction — only the silent-drop path needs it.
 
 ### Per-mode buckets (#60)
 
@@ -738,15 +746,17 @@ QA quota の消費にはカウントされない。
 
 ## GitHub reactions 凡例 (#250)
 
-The bot communicates state changes through GitHub reaction emojis. Each
-reaction is best-effort — a 5xx or missing scope is logged at WARN and
-the underlying drop / accept still takes effect — so absence of a
-reaction is not authoritative.
+The bot communicates state changes through GitHub reaction emojis.
+Reactions are either **fail-stop** (👀 at `Handle()` entry — a POST
+failure aborts the mention) or **best-effort** (😕 and all other
+reactions — a 5xx or missing scope is logged at WARN and the underlying
+drop / accept still takes effect). Absence of a best-effort reaction is
+not authoritative.
 
 | Reaction | Posted by | Trigger | Meaning |
 |----------|-----------|---------|---------|
-| 👀 (`eyes`) | bot | Mention accepted for dispatch (`AddMentionReaction` in `internal/bot/commenter.go`). Covers Issue conversation, PR conversation, PR review-line. | "拾われた / 処理中" — the bot received the mention and started a turn. Wait for the reply. |
-| 😕 (`confused`) | bot | Mention silently dropped (`AddCooldownReaction` in `internal/bot/commenter.go`). Three causes share this signal: (1) `[bot] cooldown` short-burst window (#87), (2) in-process per-thread mutex already held by a concurrent mention (#93), (3) `/retry` rejected on `infra`-class failures or unknown causes. | "聞こえたけど、いまは応答しない" — the bot saw the mention but is not replying. Wait for the cooldown to elapse, or fix the underlying cause and move the item to **Ready** manually. |
+| 👀 (`eyes`) | bot | Mention received at `Handle()` entry, before guard checks (`AddMentionReaction` in `internal/bot/commenter.go`). Covers Issue conversation, PR conversation, PR review-line. **Fail-stop**: POST failure aborts the mention. | "拾われた / 処理中" — the bot received the mention. On cooldown drop, 😕 is also added alongside this 👀. |
+| 😕 (`confused`) | bot | Mention silently dropped (`AddCooldownReaction` in `internal/bot/commenter.go`). Three causes share this signal: (1) `[bot] cooldown` short-burst window (#87), (2) in-process per-thread mutex already held by a concurrent mention (#93), (3) `/retry` rejected on `infra`-class failures or unknown causes. For causes (1) and (2), 👀 is already present — the comment shows **👀 + 😕** together (#491). **Best-effort**: POST failure is logged at WARN; the drop proceeds regardless. | "聞こえたけど、いまは応答しない" — the bot saw the mention but is not replying. Wait for the cooldown to elapse, or fix the underlying cause and move the item to **Ready** manually. |
 | 🚀 (`rocket`) | **human** | Read by `HasAllowedRocketReaction` in `internal/bot/skip_tasks.go` on the **issue body** to opt the item into the Backlog Phase 1 fast-path (#206). | "この issue を進めて" — opt-in marker. Only reactions from `SYMPHONY_BOT_ALLOWED_AUTHORS` count. The bot never posts 🚀 itself. |
 
 Reactions the bot does **not** post: `+1`, `-1`, `laugh`, `hooray`,
