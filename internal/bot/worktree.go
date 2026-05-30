@@ -132,7 +132,7 @@ func defaultCommandsReset(ctx context.Context, worktreePath, token string) error
 // or the filesystem.
 type WorktreeManager struct {
 	store            WorktreeStore
-	workspaceDir     string // <home>/Workspace by default, overridable via cfg.WorkspaceDir
+	workspaceDir     string // <home>/Workspace by default, overridable via cfg.GetString("workspace.dir")
 	addWorktree      WorktreeAdder
 	ensureMain       EnsureMainFunc
 	recreateWorktree WorktreeRecreator

@@ -63,7 +63,7 @@ func newInReviewCITestServer(prState, ciStatus, ciConclusion string) *httptest.S
 
 func newCITestRunner(t *testing.T, srv *httptest.Server, sink MentionSink, prs map[string][]int) *InReviewCIRunner {
 	t.Helper()
-	cfg := &config.Config{GHClassicToken: "test-token"}
+	cfg := func() *config.Config { c := &config.Config{}; c.Set("gh_classic_token", "test-token"); return c }()
 	r := NewInReviewCIRunner(cfg, sink, &staticIssuePRLister{prs: prs})
 	r.hc = &http.Client{Transport: &rewriteBaseTransport{base: srv.URL}}
 	return r

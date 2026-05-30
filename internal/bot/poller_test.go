@@ -78,18 +78,16 @@ func (f *fakeProjectClient) filterIsNil() bool {
 }
 
 func botTestConfig() *config.Config {
-	return &config.Config{
-		ProjectID:         "proj-id",
-		BotEnabled:        true,
-		BotPollInterval:   100 * time.Millisecond,
-		BotMentionAliases: []string{"symphony"},
-		// Tests use a fixed set of synthetic logins. List them all so the
-		// #75 allowlist filter does not silent-drop pre-existing fixtures
-		// (which would mask regressions unrelated to authorisation).
-		// Allowlist-specific tests construct their own config to override.
-		BotAllowedAuthors:  []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"},
-		StatusDiscussionID: config.StatusDiscussion,
-	}
+	return func() *config.Config {
+		c := &config.Config{}
+		c.Set("project_id", "proj-id")
+		c.Set("bot.enabled", true)
+		c.Set("bot.interval", 100*time.Millisecond)
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		c.Set("bot.allowed_authors", []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"})
+		c.Set("status_discussion_id", config.StatusDiscussion)
+		return c
+	}()
 }
 
 func TestPoller_Poll_ReturnsBacklogItems(t *testing.T) {
@@ -208,7 +206,7 @@ func TestPoller_Poll_PropagatesFetchError(t *testing.T) {
 	assert.ErrorIs(t, err, want)
 }
 
-// TestStart_DisabledDoesNotPoll verifies that with cfg.BotEnabled=false the
+// TestStart_DisabledDoesNotPoll verifies that with cfg.Set("bot.enabled", false the)
 // daemon-side helper does not start a poller and reports "not started".
 // This is the runtime gate referenced by parent #12 ("default off").
 func TestStart_DisabledDoesNotPoll(t *testing.T) {
@@ -218,7 +216,7 @@ func TestStart_DisabledDoesNotPoll(t *testing.T) {
 		},
 	}
 	cfg := botTestConfig()
-	cfg.BotEnabled = false
+	cfg.Set("bot.enabled", false)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -233,7 +231,7 @@ func TestStart_DisabledDoesNotPoll(t *testing.T) {
 	assert.True(t, client.filterIsNil(), "FetchItems must not be called when bot is disabled")
 }
 
-// TestStart_EnabledRunsPoll verifies that with cfg.BotEnabled=true Start
+// TestStart_EnabledRunsPoll verifies that with cfg.Set("bot.enabled", true Start)
 // returns true and the poller invokes the project client at least once.
 func TestStart_EnabledRunsPoll(t *testing.T) {
 	client := &fakeProjectClient{
@@ -243,7 +241,7 @@ func TestStart_EnabledRunsPoll(t *testing.T) {
 		polled: make(chan struct{}),
 	}
 	cfg := botTestConfig()
-	cfg.BotPollInterval = time.Hour // only the immediate startup poll matters
+	cfg.Set("bot.interval", time.Hour) // only the immediate startup poll matters
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -379,7 +377,7 @@ func TestDiscussionToTasksAutoFireRemoved(t *testing.T) {
 	}
 	client := &fakeProjectClient{all: []projects.Item{tasksItem}}
 	cfg := botTestConfig()
-	cfg.StatusTasksID = config.StatusTasks
+	cfg.Set("status_tasks_id", config.StatusTasks)
 
 	// Wire a tasks dispatcher (to check it's NOT called for auto-fire).
 	fakeTasksDisp := &fakeTasksDispatcherSpy{}
@@ -422,7 +420,7 @@ func TestReadyFlipTriggersDaemon(t *testing.T) {
 	}
 	client := &fakeProjectClient{all: []projects.Item{readyItem}}
 	cfg := botTestConfig()
-	cfg.StatusReadyID = config.StatusReady
+	cfg.Set("status_ready_id", config.StatusReady)
 
 	dispatcher := &fakeReadyFlipDispatcher{}
 	p := NewPoller(client, cfg).WithReadyFlipDispatcher(dispatcher)
@@ -447,7 +445,7 @@ func TestReadyFlipIsNonBlocking(t *testing.T) {
 	}
 	client := &fakeProjectClient{all: []projects.Item{readyItem}}
 	cfg := botTestConfig()
-	cfg.StatusReadyID = config.StatusReady
+	cfg.Set("status_ready_id", config.StatusReady)
 
 	dispatched := make(chan struct{})
 	unblock := make(chan struct{})
@@ -497,7 +495,7 @@ func TestReadyFlipInFlightDedup(t *testing.T) {
 	}
 	client := &fakeProjectClient{all: []projects.Item{readyItem}}
 	cfg := botTestConfig()
-	cfg.StatusReadyID = config.StatusReady
+	cfg.Set("status_ready_id", config.StatusReady)
 
 	unblock := make(chan struct{})
 	dispatcher := &fakeBlockingReadyFlipDispatcher{
@@ -542,7 +540,7 @@ func TestBacklogAndReadyFlipBothDispatched(t *testing.T) {
 	}
 	client := &fakeProjectClient{all: []projects.Item{backlogItem, readyItem}}
 	cfg := botTestConfig()
-	cfg.StatusReadyID = config.StatusReady
+	cfg.Set("status_ready_id", config.StatusReady)
 
 	var mu sync.Mutex
 	var callOrder []string
@@ -698,14 +696,16 @@ func TestRunSplit_FetchIntervalSeparated(t *testing.T) {
 	store := &countingProjectItemStore{}
 	client := &fakeProjectClient{}
 
-	cfg := &config.Config{
-		ProjectID:          "proj",
-		BotPollInterval:    50 * time.Millisecond,
-		BotFetchInterval:   10 * time.Millisecond,
-		StatusDiscussionID: config.StatusDiscussion,
-		StatusReadyID:      config.StatusReady,
-		BotMentionAliases:  []string{"symphony"},
-	}
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("project_id", "proj")
+		c.Set("bot.interval", 50*time.Millisecond)
+		c.Set("bot.fetch_interval", 10*time.Millisecond)
+		c.Set("status_discussion_id", config.StatusDiscussion)
+		c.Set("status_ready_id", config.StatusReady)
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		return c
+	}()
 
 	p := NewPoller(client, cfg)
 	p.WithProjectItemStore(store)
@@ -714,7 +714,7 @@ func TestRunSplit_FetchIntervalSeparated(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 130*time.Millisecond)
 	defer cancel()
 
-	p.runSplit(ctx, cfg.BotFetchInterval, cfg.BotPollInterval)
+	p.runSplit(ctx, cfg.GetDuration("bot.fetch_interval"), cfg.GetDuration("bot.interval"))
 
 	// With fetch_interval=10ms and poll_interval=50ms over ~130ms:
 	// - fetch_items fires ~13 times (initial + ~12 ticks)
@@ -733,14 +733,16 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 	store := &countingProjectItemStore{}
 	client := &fakeProjectClient{}
 
-	cfg := &config.Config{
-		ProjectID:          "proj",
-		BotPollInterval:    20 * time.Millisecond,
-		BotFetchInterval:   0, // unset → fallback to BotPollInterval
-		StatusDiscussionID: config.StatusDiscussion,
-		StatusReadyID:      config.StatusReady,
-		BotMentionAliases:  []string{"symphony"},
-	}
+	cfg := func() *config.Config {
+		c := &config.Config{}
+		c.Set("project_id", "proj")
+		c.Set("bot.interval", 20*time.Millisecond)
+		c.Set("bot.fetch_interval", time.Duration(0)) /* unset → fallback to BotPollInterval */
+		c.Set("status_discussion_id", config.StatusDiscussion)
+		c.Set("status_ready_id", config.StatusReady)
+		c.Set("bot.mention_aliases", []string{"symphony"})
+		return c
+	}()
 
 	p := NewPoller(client, cfg)
 	p.WithProjectItemStore(store)
@@ -749,7 +751,7 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
 	defer cancel()
 
-	p.runSplit(ctx, cfg.BotPollInterval, cfg.BotPollInterval)
+	p.runSplit(ctx, cfg.GetDuration("bot.interval"), cfg.GetDuration("bot.interval"))
 
 	// Both goroutines use 20ms interval over ~70ms → each fires ~3-4 times.
 	// The counts should be close; assert both fired at least once.
@@ -803,7 +805,7 @@ func TestPoller_DetectionRecorderEnabled(t *testing.T) {
 // because the parameter did not exist.
 func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 	cfg := botTestConfig()
-	cfg.BotEnabled = false // return immediately; we only need compile+param correctness
+	cfg.Set("bot.enabled", false) // return immediately; we only need compile+param correctness
 	rec := detectionevent.NewRecorder(nil)
 
 	started, _ := StartWithProjectItems(

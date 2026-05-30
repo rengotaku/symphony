@@ -100,7 +100,7 @@ func NewTasksRunner(
 	poster TasksCommentPoster,
 	tokenSource InstallationTokenSource,
 ) *TasksRunner {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &TasksRunner{
 		cfg:          cfg,
 		home:         home,
@@ -148,7 +148,7 @@ func (r *TasksRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	// Silent skip: item was already in Tasks on the previous tick.
-	if lastSeenStatus == r.cfg.StatusTasksID {
+	if lastSeenStatus == r.cfg.GetString("status_tasks_id") {
 		slog.InfoContext(ctx, "tasks: already in Tasks on previous tick, skipping",
 			"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.tasks.skip")
 		r.events.Record(ctx, item.Thread, "bot.tasks.skip", WithEventActor("system"))
@@ -324,7 +324,7 @@ func (r *TasksRunner) runBreakdown(ctx context.Context, item Item, input runner.
 		return fmt.Errorf("post tasks comment: %w", postErr)
 	}
 
-	if storeErr := r.store.SetTasksState(ctx, item.Thread, r.cfg.StatusTasksID, commentID); storeErr != nil {
+	if storeErr := r.store.SetTasksState(ctx, item.Thread, r.cfg.GetString("status_tasks_id"), commentID); storeErr != nil {
 		slog.WarnContext(ctx, "tasks: failed to store tasks state",
 			"item", item.ProjectItemID, "comment_id", commentID, "error", storeErr)
 	}

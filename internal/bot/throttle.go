@@ -20,14 +20,14 @@ func ThrottleFromConfig(cfg *config.Config) Throttle {
 	if cfg == nil {
 		return t
 	}
-	if cfg.BotCooldown > 0 {
-		t.Cooldown = cfg.BotCooldown
+	if cfg.GetDuration("bot.cooldown") > 0 {
+		t.Cooldown = cfg.GetDuration("bot.cooldown")
 	}
-	if cfg.BotMaxTurnsPerWindow > 0 {
-		t.MaxTurns = cfg.BotMaxTurnsPerWindow
+	if cfg.GetInt("bot.max_turns_per_window") > 0 {
+		t.MaxTurns = cfg.GetInt("bot.max_turns_per_window")
 	}
-	if cfg.BotTurnWindow > 0 {
-		t.WindowWidth = cfg.BotTurnWindow
+	if cfg.GetDuration("bot.turn_window") > 0 {
+		t.WindowWidth = cfg.GetDuration("bot.turn_window")
 	}
 	return t
 }
@@ -54,9 +54,9 @@ func ThrottlesByMode(cfg *config.Config) map[QuotaMode]Throttle {
 		mode QuotaMode
 		max  int
 	}{
-		{QuotaModeQA, cfg.BotQAMaxTurnsPerWindow},
-		{QuotaModeIssueOps, cfg.BotIssueOpsMaxTurnsPerWindow},
-		{QuotaModePROps, cfg.BotPROpsMaxTurnsPerWindow},
+		{QuotaModeQA, cfg.GetInt("bot.qa_max_turns_per_window")},
+		{QuotaModeIssueOps, cfg.GetInt("bot.issue_ops_max_turns_per_window")},
+		{QuotaModePROps, cfg.GetInt("bot.pr_ops_max_turns_per_window")},
 	} {
 		if p.max > 0 {
 			t := out[p.mode]

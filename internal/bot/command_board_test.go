@@ -13,11 +13,11 @@ import (
 
 // commandBoardTestConfig is a botTestConfig() flavored to include
 // StatusCommandBoardID so the poller picks Commands items into scope. Mirrors
-// the production defaults: cfg.StatusCommandBoardID is set via the env tag
+// the production defaults: cfg.GetString("status_command_board_id") is set via the env tag
 // (Load()), so tests that bypass Load() must populate it explicitly.
 func commandBoardTestConfig() *config.Config {
 	cfg := botTestConfig()
-	cfg.StatusCommandBoardID = config.StatusCommands
+	cfg.Set("status_command_board_id", config.StatusCommands)
 	return cfg
 }
 

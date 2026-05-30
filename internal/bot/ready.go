@@ -52,7 +52,7 @@ func NewReadyFlipRunner(
 	poster TasksCommentPoster,
 	tokenSource InstallationTokenSource,
 ) *ReadyFlipRunner {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &ReadyFlipRunner{
 		cfg:          cfg,
 		home:         home,
@@ -95,7 +95,7 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	// Re-entry guard: already dispatched for this Ready transition.
-	if lastSeen == r.cfg.StatusReadyID {
+	if lastSeen == r.cfg.GetString("status_ready_id") {
 		slog.InfoContext(ctx, "ready flip: already dispatched, skipping",
 			"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.ready_flip.skip")
 		r.events.Record(ctx, item.Thread, "bot.ready_flip.skip", WithEventActor("system"))
@@ -103,7 +103,7 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	// Update last_seen_status to Ready immediately to prevent re-fire.
-	if setErr := r.store.SetLastSeenStatus(ctx, item.Thread, r.cfg.StatusReadyID); setErr != nil {
+	if setErr := r.store.SetLastSeenStatus(ctx, item.Thread, r.cfg.GetString("status_ready_id")); setErr != nil {
 		slog.WarnContext(ctx, "ready flip: set last seen status failed",
 			"item", item.ProjectItemID, "error", setErr)
 	}
@@ -131,8 +131,8 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 
 	if tasksCommentID == 0 {
 		alias := "symphony"
-		if len(r.cfg.BotMentionAliases) > 0 {
-			alias = strings.TrimPrefix(r.cfg.BotMentionAliases[0], "@")
+		if len(r.cfg.GetStringSlice("bot.mention_aliases")) > 0 {
+			alias = strings.TrimPrefix(r.cfg.GetStringSlice("bot.mention_aliases")[0], "@")
 		}
 		msg := fmt.Sprintf("Tasks コメントが見つかりません。先に `@%s:opus tasks` を実行してください。", alias)
 		if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {

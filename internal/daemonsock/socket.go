@@ -58,10 +58,11 @@ func DefaultSocketPath() (string, error) {
 // Server is the daemon-side socket listener. Wire it up once per daemon
 // process in cmd/daemon.go; Serve blocks until the supplied ctx is done.
 type Server struct {
-	source   TokenSource
-	listener net.Listener
-	srv      *http.Server
-	path     string
+	source       TokenSource
+	listener     net.Listener
+	srv          *http.Server
+	path         string
+	cancelDaemon func() // set via WithShutdownCancel; nil means no-op
 }
 
 // NewServer prepares a listener at sockPath. Any stale file at that path
@@ -92,11 +93,21 @@ func NewServer(sockPath string, src TokenSource) (*Server, error) {
 	s := &Server{source: src, listener: l, path: sockPath}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", s.handleToken)
+	mux.HandleFunc("/shutdown", s.handleShutdown)
 	s.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	return s, nil
+}
+
+// WithShutdownCancel wires the daemon root-context cancel into the server.
+// When POST /shutdown is received, fn is called once so the daemon exits
+// through its normal SIGTERM graceful-shutdown path. context.CancelFunc is
+// already idempotent, so multiple POST /shutdown calls are safe.
+func (s *Server) WithShutdownCancel(fn func()) *Server {
+	s.cancelDaemon = fn
+	return s
 }
 
 // Path returns the socket path the server is listening on. Useful for log
@@ -128,6 +139,22 @@ func (s *Server) Serve(ctx context.Context) error {
 	case err := <-errCh:
 		_ = os.Remove(s.path)
 		return err
+	}
+}
+
+// handleShutdown implements POST /shutdown. It returns 202 Accepted
+// immediately and then cancels the daemon root context so the process exits
+// through the existing SIGTERM graceful-shutdown path (DB close, socket
+// unlink, goroutine drain). Calling it a second time while shutdown is
+// already in progress is safe — context.CancelFunc is idempotent.
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+	if s.cancelDaemon != nil {
+		s.cancelDaemon()
 	}
 }
 

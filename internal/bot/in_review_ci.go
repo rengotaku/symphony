@@ -44,7 +44,7 @@ type InReviewCIRunner struct {
 func NewInReviewCIRunner(cfg *config.Config, sink MentionSink, issuePRLister IssuePRLister) *InReviewCIRunner {
 	return &InReviewCIRunner{
 		cfg:           cfg,
-		hc:            &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}},
+		hc:            &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}},
 		sink:          sink,
 		issuePRLister: issuePRLister,
 	}

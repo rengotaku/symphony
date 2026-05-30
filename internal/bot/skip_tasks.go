@@ -154,7 +154,7 @@ type BacklogRocketRunner struct {
 // authenticated for REST (classic token); poster posts the empty-body warning
 // comment via the App installation token.
 func NewBacklogRocketRunner(cfg *config.Config, poster CommentPoster, updater BacklogRocketProjectUpdater) *BacklogRocketRunner {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GHClassicToken}}
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &BacklogRocketRunner{
 		cfg:     cfg,
 		hc:      hc,
@@ -189,7 +189,7 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		return fmt.Errorf("backlog rocket: invalid NameWithOwner %q", item.Thread.NameWithOwner)
 	}
 
-	allowed := resolveAllowedAuthors(r.cfg.BotAllowedAuthors, owner)
+	allowed := resolveAllowedAuthors(r.cfg.GetStringSlice("bot.allowed_authors"), owner)
 
 	// #300 / #334: fetch body and reactions in parallel. Body is always waited
 	// on — the #334 Marker Eraser needs it regardless of 🚀 presence, so the
@@ -319,7 +319,7 @@ func (r *BacklogRocketRunner) doFlipAndRecord(ctx context.Context, item Item, em
 			"item", item.ProjectItemID, "thread", item.Thread.String())
 		return nil
 	}
-	if err := r.updater.FlipStatus(ctx, item.ProjectItemID, r.cfg.StatusReadyID); err != nil {
+	if err := r.updater.FlipStatus(ctx, item.ProjectItemID, r.cfg.GetString("status_ready_id")); err != nil {
 		return fmt.Errorf("backlog rocket: flip status to Ready: %w", err)
 	}
 
