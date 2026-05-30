@@ -64,9 +64,9 @@ func newCloseHandlerForTest(t *testing.T, srv *httptest.Server) *botIssueCloseHa
 // shape (e.g. adds a method to bot.StatusFlipper) fails the build of
 // `cmd` rather than silently downgrading to "retry path disabled".
 var (
-	_ bot.RetryStore          = (*metrics.Store)(nil)
-	_ bot.RetryScheduler      = (*retry.Scheduler)(nil)
-	_ bot.StatusFlipper       = (*projectStatusFlipper)(nil)
+	_ bot.RetryStore           = (*metrics.Store)(nil)
+	_ bot.RetryScheduler       = (*retry.Scheduler)(nil)
+	_ bot.StatusFlipper        = (*projectStatusFlipper)(nil)
 	_ issueWorktreeSoftDeleter = (*metrics.Store)(nil)
 )
 
