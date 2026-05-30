@@ -197,6 +197,15 @@ type Config struct {
 	// zero (the default), internal/bot falls back to DefaultBotTimeout (5m).
 	// Set via SYMPHONY_BOT_TIMEOUT env or [bot] timeout in config.toml.
 	BotTimeout time.Duration `env:"SYMPHONY_BOT_TIMEOUT"`
+	// GHBotToken is the Fine-grained PAT for the bot account (symphony-bot-rengotaku)
+	// used to post the "Symphony 起動" start comment so it appears authored by the
+	// bot rather than the repository owner (#471). When empty, the start comment
+	// falls back to GHClassicToken (existing behaviour). Other comment paths
+	// (failure, success, etc.) are unaffected and continue to use GHClassicToken.
+	//
+	// Recommended PAT scope: Issues (read & write) on the target repository.
+	// Set via GH_BOT_TOKEN env or [bot] bot_token in config.toml.
+	GHBotToken string `env:"GH_BOT_TOKEN"`
 	// SandboxBotPAT is the Fine-grained PAT used as the sandbox `GH_TOKEN`
 	// (#264). When set, it overrides the GitHub App installation token for
 	// the sandbox's `GH_TOKEN` env in both coding and bot flows so long
@@ -503,6 +512,7 @@ type tomlFile struct {
 		Name                      string            `toml:"bot_name"`
 		Timeout                   string            `toml:"timeout"`
 		SandboxPAT                string            `toml:"sandbox_pat"`
+		BotToken                  string            `toml:"bot_token"`
 	} `toml:"bot"`
 	Web struct {
 		Addr            string `toml:"addr"`
@@ -659,11 +669,23 @@ func Load(ctx context.Context) (*Config, error) {
 	applyTomlString("SYMPHONY_BOT_NAME", tf.Bot.Name, &cfg.BotName)
 	applyTomlDuration("SYMPHONY_BOT_TIMEOUT", tf.Bot.Timeout, &cfg.BotTimeout)
 	applyTomlString("SYMPHONY_SANDBOX_BOT_PAT", tf.Bot.SandboxPAT, &cfg.SandboxBotPAT)
+	applyTomlString("GH_BOT_TOKEN", tf.Bot.BotToken, &cfg.GHBotToken)
 	applyTomlString("SYMPHONY_WORKSPACE_DIR", tf.Workspace.Dir, &cfg.WorkspaceDir)
 	applyTomlString("SYMPHONY_METRICS_ADDR", tf.Metrics.Addr, &cfg.MetricsAddr)
 	applyTomlInt("SYMPHONY_MAX_CONCURRENT_RUNS", tf.Symphony.MaxConcurrentRuns, &cfg.MaxConcurrentRuns)
 
 	return &cfg, nil
+}
+
+// StartCommentToken returns the GitHub token used to post the "Symphony 起動"
+// start comment (#471). When GHBotToken is set, the comment is posted by the
+// bot account (symphony-bot-rengotaku); otherwise it falls back to
+// GHClassicToken so deployments without a bot PAT continue to work.
+func (c *Config) StartCommentToken() string {
+	if c.GHBotToken != "" {
+		return c.GHBotToken
+	}
+	return c.GHClassicToken
 }
 
 // ResolveWorkspaceDir returns the configured WorkspaceDir or, when unset,

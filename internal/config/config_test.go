@@ -461,6 +461,88 @@ bot_name = "from-toml-bot"
 	assert.Equal(t, "from-env-bot", cfg.BotName, "env should override toml")
 }
 
+// TestLoad_GHBotToken_Default verifies that GHBotToken is empty when
+// GH_BOT_TOKEN is not set — missing bot token falls back to GHClassicToken
+// at call time via StartCommentToken(), so existing deployments see no
+// behavior change.
+func TestLoad_GHBotToken_Default(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+	require.NoError(t, os.Unsetenv("GH_BOT_TOKEN"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Empty(t, cfg.GHBotToken, "must be empty by default — start comment falls back to GHClassicToken")
+}
+
+func TestLoad_GHBotToken_FromEnv(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GH_CLASSIC_TOKEN", "classic-tok")
+	t.Setenv("GH_BOT_TOKEN", "github_pat_bot_fromenv")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "github_pat_bot_fromenv", cfg.GHBotToken)
+}
+
+func TestLoad_GHBotToken_FromToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\nbot_token = \"github_pat_bot_fromtoml\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "classic-tok")
+	require.NoError(t, os.Unsetenv("GH_BOT_TOKEN"))
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "github_pat_bot_fromtoml", cfg.GHBotToken)
+}
+
+func TestLoad_GHBotToken_EnvOverridesToml(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := "[bot]\nbot_token = \"github_pat_bot_fromtoml\"\n"
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "classic-tok")
+	t.Setenv("GH_BOT_TOKEN", "github_pat_bot_fromenv")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, "github_pat_bot_fromenv", cfg.GHBotToken, "env should override toml")
+}
+
+// TestStartCommentToken_FallsBackToClassicToken verifies the fallback contract:
+// when GHBotToken is empty (not configured), StartCommentToken returns GHClassicToken
+// so deployments that have not yet set up a bot PAT continue to post the start
+// comment as before.
+func TestStartCommentToken_FallsBackToClassicToken(t *testing.T) {
+	cfg := &Config{
+		GHClassicToken: "classic-token",
+		GHBotToken:     "",
+	}
+
+	assert.Equal(t, "classic-token", cfg.StartCommentToken(),
+		"StartCommentToken must fall back to GHClassicToken when GHBotToken is empty")
+}
+
+// TestStartCommentToken_UsesBotToken verifies that when GHBotToken is set, it is
+// used instead of GHClassicToken so the start comment is posted by the bot account.
+func TestStartCommentToken_UsesBotToken(t *testing.T) {
+	cfg := &Config{
+		GHClassicToken: "classic-token",
+		GHBotToken:     "bot-pat-token",
+	}
+
+	assert.Equal(t, "bot-pat-token", cfg.StartCommentToken(),
+		"StartCommentToken must return GHBotToken when set")
+}
+
 // TestLoad_BotAllowedAuthors_Default asserts there is no built-in
 // allowlist value — the resolution-time fallback to repo owner is the
 // fail-secure default (#75) and lives in internal/bot, not in config.

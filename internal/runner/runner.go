@@ -329,8 +329,10 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	)
 
 	// Post startup comment so branch is traceable from the issue even on retry.
+	// Uses GHBotToken when configured so the comment is authored by the bot
+	// account (symphony-bot-rengotaku) rather than the repo owner (#471).
 	if branchName != "" {
-		if postErr := newIssueCommenter(r.cfg.GHClassicToken, r.rateLimitSink).postComment(
+		if postErr := newIssueCommenter(r.cfg.StartCommentToken(), r.rateLimitSink).postComment(
 			ctx, owner, repo, item.Number,
 			formatStartComment(branchName),
 		); postErr != nil {
