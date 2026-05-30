@@ -121,11 +121,15 @@ type IssueCloseHandler interface {
 // `/clarify` slash command (mention-driven), so the poller no longer needs
 // to dispatch status-triggered verification runs.
 type Poller struct {
-	client                  ProjectClient
-	cfg                     *config.Config
-	repos                   RepoCursorStore
-	comments                RepoCommenter
-	sink                    MentionSink
+	client   ProjectClient
+	cfg      *config.Config
+	repos    RepoCursorStore
+	comments RepoCommenter
+	sink     MentionSink
+	// #501: reactor fires 👀 before the event enters the worker queue so users
+	// see the ACK even when all workers are busy. Same MentionReactor as the
+	// Dispatcher uses; nil disables pre-enqueue reactions (legacy / test path).
+	reactor                 MentionReactor
 	prResolver              PRResolver
 	prReviewComments        PRReviewCommenter
 	prReviewBodyFetcher     PRReviewBodyFetcher
@@ -255,6 +259,15 @@ func (p *Poller) WithCommentPolling(repos RepoCursorStore, comments RepoCommente
 	if sink != nil {
 		p.sink = sink
 	}
+	return p
+}
+
+// WithReactor wires a MentionReactor for pre-enqueue 👀 reactions (#501).
+// When non-nil, submitHandle fires AddMentionReaction in a goroutine before
+// placing the event in the worker queue so users see the ACK even when all
+// workers are busy. Pass nil to disable (default — legacy / test path).
+func (p *Poller) WithReactor(reactor MentionReactor) *Poller {
+	p.reactor = reactor
 	return p
 }
 
@@ -849,6 +862,26 @@ func (p *Poller) botTimeout() time.Duration {
 func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync.WaitGroup) bool {
 	tickWg.Add(1)
 	p.inFlightWg.Add(1)
+	// #501: fire 👀 immediately — before the event enters the queue — so the
+	// user sees the ACK even when all workers are busy. The goroutine races
+	// against Handle's own tryReact, but GitHub's Reactions API is idempotent
+	// on (user, content, comment_id) so the duplicate POST is harmless. The
+	// reaction HTTP POST always completes before a response comment can arrive
+	// because Handle must dequeue, tryReact, then finish a full Claude run
+	// before posting — making GitHub arrival-order reversal impossible in
+	// practice. Failures are swallowed (warn log only) — same policy as
+	// Dispatcher.tryReact.
+	if p.reactor != nil {
+		r, evCopy := p.reactor, ev
+		go func() {
+			if err := r.AddMentionReaction(ctx, evCopy); err != nil {
+				slog.WarnContext(ctx, "bot poller: pre-enqueue reaction failed",
+					"thread", evCopy.Thread.String(),
+					"comment_id", evCopy.CommentID,
+					"error", err)
+			}
+		}()
+	}
 	select {
 	case p.workQueue <- workItem{ctx: ctx, ev: ev, tickWg: tickWg}:
 		return true
@@ -1937,7 +1970,7 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil)
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1973,7 +2006,11 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // poller posts a 24h-throttled UX notice on silent-drop sites so allow-
 // listed authors learn their mention was seen-but-not-acted-on. Pass nil to
 // keep the legacy silent behaviour.
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster) (started bool, done <-chan struct{}) {
+//
+// #501 added reactor: when non-nil submitHandle fires AddMentionReaction
+// before enqueueing so users see 👀 immediately even when all workers are busy.
+// Pass nil to disable (legacy behaviour — reaction only fires inside Handle).
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor) (started bool, done <-chan struct{}) {
 	if !cfg.GetBool("bot.enabled") {
 		return false, nil
 	}
@@ -2025,6 +2062,9 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if silentDropStore != nil && silentDropPoster != nil {
 		p.WithSilentDropNotice(silentDropStore, silentDropPoster)
+	}
+	if reactor != nil {
+		p.WithReactor(reactor)
 	}
 	exited := make(chan struct{})
 	go func() {
