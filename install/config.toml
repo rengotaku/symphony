@@ -187,7 +187,7 @@ mise_trusted_config_paths = [
 # sandbox_pat = "github_pat_..."  # #264 escape hatch: 長期 Fine-grained PAT。
 #                                 # サンドボックス内 GH_TOKEN を切り替える
 #
-# モデル選択 (#55):
+# モデル選択 (#55, #554):
 #   コメント先頭行が `@symphony:<alias>` の場合、ここで定義した alias →
 #   モデル ID のマップに従って `claude -p --model` が決まる。alias を
 #   未指定 (`@symphony` のみ) の場合は `sonnet` がデフォルト。設定で
@@ -199,6 +199,18 @@ mise_trusted_config_paths = [
 # [bot.models]
 # opus = "claude-opus-4-7"
 # sonnet = "claude-sonnet-4-6"
+#
+# pool phase モデル選択 (#554):
+#   bot.model_qa / bot.model_review / bot.model_impl は bot.models の alias
+#   キーを指定する（生のモデル ID は不可）。デフォルト値:
+#   - model_qa     = "opus"
+#   - model_review = "opus"
+#   - model_impl   = "sonnet"
+#   モデルを更新する場合は bot.models の値を 1 箇所変更するだけで全 phase が追従する。
+#   env で上書き可: SYMPHONY_MODEL_QA / SYMPHONY_MODEL_REVIEW / SYMPHONY_MODEL_IMPL
+# model_qa = "opus"
+# model_review = "opus"
+# model_impl = "sonnet"
 
 # [web] は `symphony web` サブコマンドの HTTP サーバ設定 (#6)。
 # GitHub 認証は不要で、ローカル UI 配信専用。env でも上書き可:

@@ -166,48 +166,71 @@ func (e *errWorktreeResolver) Resolve(_ context.Context, _ Key) (string, error) 
 	return "", e.err
 }
 
+// makeCfgWithAliases builds a config with bot.models and per-phase alias keys.
+func makeCfgWithAliases(qaAlias, reviewAlias string, models map[string]string) *config.Config {
+	c := &config.Config{}
+	c.Set("bot.models", models)
+	if qaAlias != "" {
+		c.Set("bot.model_qa", qaAlias)
+	}
+	if reviewAlias != "" {
+		c.Set("bot.model_review", reviewAlias)
+	}
+	return c
+}
+
 // TestBwrapSpawner_modelForKey verifies the #364 phase → cfg-field wiring
-// that Spawn() applies when launching a pool process. Each case asserts the
-// model Spawn() will pass to `claude -p --model`, exercising the routing
-// without going through bwrap or the worktree resolver.
+// that Spawn() applies when launching a pool process. Aliases are resolved
+// through bot.models (#554).
 func TestBwrapSpawner_modelForKey(t *testing.T) {
+	stdModels := map[string]string{
+		"opus":   "claude-opus-4-7",
+		"sonnet": "claude-sonnet-4-6",
+	}
+
 	cases := []struct {
-		name  string
-		cfg   *config.Config
-		phase Phase
-		want  string
+		name    string
+		cfg     *config.Config
+		phase   Phase
+		want    string
+		wantErr bool
 	}{
 		{
-			name:  "PhaseQA picks ModelQA (opus default)",
-			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_qa", "claude-opus-4-7"); return c }(),
+			name:  "PhaseQA alias=opus resolves to opus model ID",
+			cfg:   makeCfgWithAliases("opus", "", stdModels),
 			phase: PhaseQA,
 			want:  "claude-opus-4-7",
 		},
 		{
-			name:  "PhaseReview picks ModelReview (opus default)",
-			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_review", "claude-opus-4-7"); return c }(),
+			name:  "PhaseReview alias=opus resolves to opus model ID",
+			cfg:   makeCfgWithAliases("", "opus", stdModels),
 			phase: PhaseReview,
 			want:  "claude-opus-4-7",
 		},
 		{
-			name:  "PhaseQA honours sonnet override",
-			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_qa", "claude-sonnet-4-6"); return c }(),
+			name:  "PhaseQA alias=sonnet resolves to sonnet model ID",
+			cfg:   makeCfgWithAliases("sonnet", "", stdModels),
 			phase: PhaseQA,
 			want:  "claude-sonnet-4-6",
 		},
 		{
-			name:  "PhaseReview honours sonnet override",
-			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_review", "claude-sonnet-4-6"); return c }(),
+			name:  "PhaseReview alias=sonnet resolves to sonnet model ID",
+			cfg:   makeCfgWithAliases("", "sonnet", stdModels),
 			phase: PhaseReview,
 			want:  "claude-sonnet-4-6",
 		},
 		{
-			// Defensive: PhaseQA's cfg field is empty but PhaseReview's is
-			// set — must not bleed across phases.
-			name:  "PhaseQA does not fall back to ModelReview",
-			cfg:   func() *config.Config { c := &config.Config{}; c.Set("bot.model_review", "claude-sonnet-4-6"); return c }(),
-			phase: PhaseQA,
-			want:  "claude-opus-4-7", // ResolvePoolPhaseModel's hard-coded opus fallback
+			// Defensive: PhaseQA's alias is absent — must not bleed from PhaseReview.
+			name:    "PhaseQA with no alias set → error",
+			cfg:     makeCfgWithAliases("", "opus", stdModels),
+			phase:   PhaseQA,
+			wantErr: true,
+		},
+		{
+			name:    "unknown alias → error",
+			cfg:     makeCfgWithAliases("unknown_alias", "", stdModels),
+			phase:   PhaseQA,
+			wantErr: true,
 		},
 	}
 	for _, tc := range cases {
@@ -220,7 +243,12 @@ func TestBwrapSpawner_modelForKey(t *testing.T) {
 			}
 			s, err := NewBwrapSpawner(c)
 			require.NoError(t, err)
-			got := s.modelForKey(Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: tc.phase})
+			got, merr := s.modelForKey(Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: tc.phase})
+			if tc.wantErr {
+				require.Error(t, merr)
+				return
+			}
+			require.NoError(t, merr)
 			assert.Equal(t, tc.want, got)
 		})
 	}

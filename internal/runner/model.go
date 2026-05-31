@@ -1,6 +1,10 @@
 package runner
 
-import "symphony/internal/config"
+import (
+	"fmt"
+
+	"symphony/internal/config"
+)
 
 const (
 	claudeModelOpus   = "claude-opus-4-7"
@@ -29,19 +33,31 @@ func ResolveModel(cfg *config.Config, alias string) string {
 	return claudeModelSonnet
 }
 
-// ResolvePoolPhaseModel returns the Claude model ID for the given pool phase.
-func ResolvePoolPhaseModel(cfg *config.Config, phaseAlias string) string {
+// ResolvePoolPhaseModel returns the Claude model ID for the given pool phase
+// by reading the alias from bot.model_{phase} and resolving it through bot.models.
+// Returns an error when the alias is absent from bot.models — callers must not
+// silently fall back to a hard-coded model ID.
+func ResolvePoolPhaseModel(cfg *config.Config, phase string) (string, error) {
+	var alias string
 	if cfg != nil {
-		switch phaseAlias {
+		switch phase {
 		case "qa":
-			if v := cfg.GetString("bot.model_qa"); v != "" {
-				return v
-			}
+			alias = cfg.GetString("bot.model_qa")
 		case "review":
-			if v := cfg.GetString("bot.model_review"); v != "" {
-				return v
+			alias = cfg.GetString("bot.model_review")
+		case "impl":
+			alias = cfg.GetString("bot.model_impl")
+		}
+	}
+	if alias == "" {
+		return "", fmt.Errorf("bot.model_%s is not set", phase)
+	}
+	if cfg != nil {
+		if models := cfg.GetStringMap("bot.models"); models != nil {
+			if id, ok := models[alias]; ok && id != "" {
+				return id, nil
 			}
 		}
 	}
-	return claudeModelOpus
+	return "", fmt.Errorf("bot.model_%s=%q is not present in bot.models", phase, alias)
 }
