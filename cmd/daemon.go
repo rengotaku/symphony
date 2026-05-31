@@ -209,9 +209,8 @@ func daemonCmd() *cobra.Command {
 			// opened a Claude session in this worktree, the flow runner
 			// resumes it (with a /compact preflight if the inherited
 			// context is over budget). The lookup is driven by the same
-			// SQLite the bot uses, so we always wire it — even when
-			// SYMPHONY_BOT_ENABLED=false, an operator may have toggled
-			// the bot temporarily and previous rows still describe
+			// SQLite the bot uses; previous rows may outlive any worktree
+			// that was created before a daemon restart and still describe
 			// real sessions on disk.
 			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.StateDB())))
 			r = r.WithImplSessionStore(newFlowImplSessionStore(bot.NewThreadStore(store.StateDB())))
@@ -251,15 +250,13 @@ func daemonCmd() *cobra.Command {
 			)
 			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 
-			// #533: Wire 🚀 rollback and failed-reset handlers when bot is enabled.
+			// #533: Wire 🚀 rollback and failed-reset handlers.
 			// The poster uses the same authenticated hc as the bot subsystem.
-			if cfg.GetBool("bot.enabled") {
-				botPoster := bot.NewIssueResponseClient(hc)
-				r = r.WithReadyRollbackHandler(bot.NewReadyRollbackRunner(botPoster, eventRec))
-				poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
-			}
+			botPoster := bot.NewIssueResponseClient(hc)
+			r = r.WithReadyRollbackHandler(bot.NewReadyRollbackRunner(botPoster, eventRec))
+			poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
 
-			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec)
+			botDone, err := startBot(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec)
 			if err != nil {
 				return err
 			}
@@ -980,26 +977,14 @@ func startPoolManagerIfEnabled(
 	return mgr, breaker, shutdown, nil
 }
 
-// startBotIfEnabled spins up the bot poller in parallel with the main poller.
+// startBot spins up the bot poller in parallel with the main poller.
 // Returns the goroutine's completion channel so the daemon can wait for it
-// during shutdown. Returns (nil, nil) when the bot is disabled.
+// during shutdown.
 //
 // hc and tokenSource are built once at the daemon level (#76: the same
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
-func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler, rec *metrics.Recorder) (<-chan struct{}, error) {
-	if !cfg.GetBool("bot.enabled") {
-		return nil, nil
-	}
-
-	// #29: the bot identity (GitHub App's bot login, without the `[bot]`
-	// suffix) is rendered into the system prompt so claude addresses itself
-	// by the right name. There is no sensible default — every deployment has
-	// a different App.
-	if cfg.GetString("bot.bot_name") == "" {
-		return nil, errors.New("SYMPHONY_BOT_ENABLED=true but SYMPHONY_BOT_NAME is unset; export the GitHub App's bot login (e.g. `symphony-bot-acme`, without the `[bot]` suffix) before enabling the bot")
-	}
-
+func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler, rec *metrics.Recorder) (<-chan struct{}, error) {
 	// Projects v2 GraphQL is not exposed to GitHub Apps with the granular
 	// permissions we need; even with Organization Projects=Read the API
 	// returns "Resource not accessible by integration" for user-owned

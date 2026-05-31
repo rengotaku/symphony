@@ -85,12 +85,6 @@ func (f *fakeProjectClient) filterSnapshot() []string {
 	return append([]string(nil), f.lastFilter...)
 }
 
-func (f *fakeProjectClient) filterIsNil() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.lastFilter == nil
-}
-
 // fetchCountSnapshot returns how many times FetchItems was called (#549).
 func (f *fakeProjectClient) fetchCountSnapshot() int {
 	f.mu.Lock()
@@ -102,7 +96,6 @@ func botTestConfig() *config.Config {
 	return func() *config.Config {
 		c := &config.Config{}
 		c.Set("project_id", "proj-id")
-		c.Set("bot.enabled", true)
 		c.Set("bot.interval", 100*time.Millisecond)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		c.Set("bot.allowed_authors", []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"})
@@ -227,34 +220,9 @@ func TestPoller_Poll_PropagatesFetchError(t *testing.T) {
 	assert.ErrorIs(t, err, want)
 }
 
-// TestStart_DisabledDoesNotPoll verifies that with cfg.Set("bot.enabled", false the)
-// daemon-side helper does not start a poller and reports "not started".
-// This is the runtime gate referenced by parent #12 ("default off").
-func TestStart_DisabledDoesNotPoll(t *testing.T) {
-	client := &fakeProjectClient{
-		all: []projects.Item{
-			{ID: "a", URL: "https://github.com/o/r/issues/1", NameWithOwner: "o/r", Number: 1, StatusOptionID: config.StatusBacklog},
-		},
-	}
-	cfg := botTestConfig()
-	cfg.Set("bot.enabled", false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	started, _ := Start(ctx, client, cfg)
-
-	assert.False(t, started, "Start must report not-started when BotEnabled=false")
-	// Give any (incorrectly) launched goroutine a moment to call FetchItems
-	// so we can detect it; without a sleep this test would always pass even
-	// if the gate broke.
-	time.Sleep(50 * time.Millisecond)
-	assert.True(t, client.filterIsNil(), "FetchItems must not be called when bot is disabled")
-}
-
-// TestStart_EnabledRunsPoll verifies that with cfg.Set("bot.enabled", true Start)
-// returns true and the poller invokes the project client at least once.
-func TestStart_EnabledRunsPoll(t *testing.T) {
+// TestStart_RunsPoll verifies that Start returns true and the poller invokes
+// the project client at least once (bot is always on after #553).
+func TestStart_RunsPoll(t *testing.T) {
 	client := &fakeProjectClient{
 		all: []projects.Item{
 			{ID: "a", URL: "https://github.com/o/r/issues/1", NameWithOwner: "o/r", Number: 1, StatusOptionID: config.StatusBacklog},
@@ -783,12 +751,15 @@ func TestPoller_DetectionRecorderEnabled(t *testing.T) {
 // because the parameter did not exist.
 func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 	cfg := botTestConfig()
-	cfg.Set("bot.enabled", false) // return immediately; we only need compile+param correctness
 	rec := detectionevent.NewRecorder(nil)
+	client := &fakeProjectClient{}
 
-	started, _ := StartWithProjectItems(
-		context.Background(),
-		nil, cfg,
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel immediately so the goroutine exits without touching client
+
+	started, done := StartWithProjectItems(
+		ctx,
+		client, cfg,
 		nil, nil, nil, nil, nil,
 		nil,
 		nil, nil, nil,
@@ -800,5 +771,8 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 		nil, // reactor (#501)
 		nil, // prBodyChecker (#520)
 	)
-	assert.False(t, started, "BotEnabled=false → not started")
+	assert.True(t, started, "bot always starts after #553")
+	if done != nil {
+		<-done
+	}
 }

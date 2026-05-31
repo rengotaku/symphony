@@ -55,7 +55,7 @@ func TestConfigAPI_GetConfig_OK(t *testing.T) {
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&result))
 
 	// Schema defaults must be present.
-	assert.Contains(t, result, "bot.enabled")
+	assert.NotContains(t, result, "bot.enabled")
 	assert.Contains(t, result, "runner.claude_timeout")
 	assert.Contains(t, result, "poller.interval")
 }
@@ -64,8 +64,9 @@ func TestConfigAPI_GetConfig_OK(t *testing.T) {
 // valid config → backup created, new config.toml written, pending marker exists,
 // response is 200 {"status":"ok","restarting":true}, exit is called.
 func TestConfigAPI_PostConfig_ValidatePass(t *testing.T) {
-	// gh_classic_token is required; cover it via env so the body needn't include it.
+	// required fields covered via env so the body needn't include them.
 	t.Setenv("GH_CLASSIC_TOKEN", "ghp_test-token")
+	t.Setenv("SYMPHONY_BOT_NAME", "test-bot")
 
 	api, dir, exitCh := newTestConfigAPI(t)
 	configPath := filepath.Join(dir, "config.toml")
@@ -74,12 +75,12 @@ func TestConfigAPI_PostConfig_ValidatePass(t *testing.T) {
 
 	// Write an existing config so there is something to back up.
 	require.NoError(t, os.WriteFile(configPath, []byte(`[bot]
-enabled = false
+interval = "60s"
 `), 0o644))
 
 	// POST a minimal valid body (unknown keys would be rejected, so use known ones).
 	input := map[string]any{
-		"bot.enabled":      true,
+		"bot.interval":     "2m",
 		"gh_classic_token": "ghp_test-token",
 	}
 	body, err := json.Marshal(input)
@@ -155,9 +156,9 @@ func TestConfigAPI_PostConfig_ValidateFail(t *testing.T) {
 func TestConfigAPI_PostConfig_ValidateFail_WrongType(t *testing.T) {
 	api, _, _ := newTestConfigAPI(t)
 
-	// bot.enabled is bool; sending a string must be rejected.
+	// bot.max_concurrent_runs is int; sending a string must be rejected.
 	input := map[string]any{
-		"bot.enabled": "not-a-bool",
+		"bot.max_concurrent_runs": "not-an-int",
 	}
 	body, err := json.Marshal(input)
 	require.NoError(t, err)
@@ -176,8 +177,9 @@ func TestConfigAPI_PostConfig_ValidateFail_WrongType(t *testing.T) {
 // fails (e.g. backupPath is an existing directory), the handler returns 500
 // and config.toml is left untouched.
 func TestConfigAPI_PostConfig_BackupFail(t *testing.T) {
-	// gh_classic_token covered by env.
+	// required fields covered by env.
 	t.Setenv("GH_CLASSIC_TOKEN", "ghp_test-token")
+	t.Setenv("SYMPHONY_BOT_NAME", "test-bot")
 
 	api, dir, _ := newTestConfigAPI(t)
 	configPath := filepath.Join(dir, "config.toml")
@@ -190,7 +192,7 @@ func TestConfigAPI_PostConfig_BackupFail(t *testing.T) {
 	require.NoError(t, os.Mkdir(backupPath, 0o755))
 
 	input := map[string]any{
-		"bot.enabled": false,
+		"bot.interval": "60s",
 	}
 	body, err := json.Marshal(input)
 	require.NoError(t, err)

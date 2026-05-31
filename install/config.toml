@@ -93,7 +93,7 @@ mise_trusted_config_paths = [
 # private_key_path = "~/.config/symphony/github-app.pem"
 
 # [bot] は GitHub bot 機能（mention 検知 → Claude 継続セッション返信）の
-# on/off と poll 間隔を制御する。デフォルト off。サンドボックスの GH_TOKEN は
+# poll 間隔等を制御する。bot は常時 ON (#553)。サンドボックスの GH_TOKEN は
 # 既定では GitHub App installation token (#76)。`SYMPHONY_SANDBOX_BOT_PAT`
 # (#264) を設定すると、サンドボックス内の GH_TOKEN はその Fine-grained PAT
 # に切り替わる（daemon 側 worktree clone は引き続き installation token を
@@ -103,7 +103,6 @@ mise_trusted_config_paths = [
 # by you / Contents R&W / Pull requests R&W / Issues R&W / Actions R&W /
 # Discussions 除外 / 1 年期限を推奨。
 # env でも上書き可:
-#   SYMPHONY_BOT_ENABLED              (true/false)
 #   SYMPHONY_BOT_POLL_INTERVAL        (例: 60s, 2m)
 #   SYMPHONY_BOT_COOLDOWN             (例: 60s)
 #   SYMPHONY_BOT_MAX_TURNS_PER_WINDOW (例: 20)
@@ -112,7 +111,7 @@ mise_trusted_config_paths = [
 #   SYMPHONY_BOT_TOKEN_CAP_OUTPUT     (例: 100000)
 #   SYMPHONY_BOT_MENTION_ALIASES        (CSV、例: "symphony,s" / default: "symphony")
 #   SYMPHONY_BOT_ALLOWED_AUTHORS        (CSV、例: "alice,bob" / default: 未設定なら repo owner のみ — fail-secure)
-#   SYMPHONY_BOT_NAME                   (GitHub App の bot login。`[bot]` 接尾辞は付けない。例: "symphony-bot-acme")
+#   SYMPHONY_BOT_NAME                   (GitHub App の bot login。必須。`[bot]` 接尾辞は付けない。例: "symphony-bot-acme")
 #   SYMPHONY_BOT_PROJECT_STATUS_PROCESSING (Project v2 Status の Processing option ID, 必須)
 #
 # トリガールールと opt-in (#29):
@@ -126,12 +125,10 @@ mise_trusted_config_paths = [
 #     「空 = 全許可」は意図的に採用しない（第三者によるプロンプトインジェクション対策）。
 #   - bot_name: GitHub App の bot login（`-rengotaku[bot]` のような `[bot]` 接尾辞は
 #     付けない）。Q&A プロンプトのシステムロールに埋め込まれ、Claude が自分の名前として
-#     認識する。env で必ず指定すること（未設定で SYMPHONY_BOT_ENABLED=true にすると
-#     daemon は起動失敗する）。
+#     認識する。env で必ず指定すること（未設定だと daemon は起動失敗する）。
 #   - project_status_processing: Project v2 の Status field に手動で Processing option を
 #     追加し、その option ID を export する。bot は mention 検知 → Processing 遷移 →
 #     Q&A 応答 → 元 Status に復元、という流れで同一スレッドへの並列起動を排他する。
-#     未設定で SYMPHONY_BOT_ENABLED=true にすると daemon は起動失敗する。
 #     option ID は 8 桁前後の hex 文字列（例: "ad82d645"）。取得方法は GraphQL の
 #     `node(id: $projectId) { ... on ProjectV2 { field(name:"Status") { ... on
 #     ProjectV2SingleSelectField { options { id name } } } } }` を叩く。
@@ -173,7 +170,6 @@ mise_trusted_config_paths = [
 #   - SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT       / pr_ops_token_cap_output
 #   cooldown と turn_window は thread の属性なので全 mode 共通のまま。
 # [bot]
-# enabled = false
 # interval = "60s"
 # cooldown = "60s"
 # max_turns_per_window = 20

@@ -24,7 +24,7 @@ func TestConfigSchemaAPI_ReturnsAllKeys(t *testing.T) {
 
 	// Spot-check a few canonical keys.
 	assert.Contains(t, schema, "poller.interval")
-	assert.Contains(t, schema, "bot.enabled")
+	assert.NotContains(t, schema, "bot.enabled")
 	assert.Contains(t, schema, "gh_classic_token")
 	assert.Contains(t, schema, "runner.claude_timeout")
 
