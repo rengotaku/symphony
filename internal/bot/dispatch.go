@@ -233,6 +233,11 @@ type Dispatcher struct {
 	// command-board turn reply are automatically added to the Projects v2
 	// board with Status=Backlog. Nil disables the behaviour.
 	projectAttacher ProjectAttacher
+	// #503: optional — when non-nil the dispatcher classifies any thread
+	// carrying the `parent-issue` label or having sub-issues as a parent
+	// issue and applies discussion-only mode (tool block + prompt footer).
+	// Nil disables parent-issue detection.
+	parentIssueChecker ParentIssueChecker
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -341,6 +346,12 @@ type DispatcherDeps struct {
 	// issue numbers from command-board turn replies and attaches each to
 	// the Projects v2 board with Status=Backlog. Nil disables the feature.
 	ProjectAttacher ProjectAttacher
+	// #503: optional — when non-nil the dispatcher classifies threads
+	// carrying the `parent-issue` label (or having sub-issues) as parent
+	// issues and applies discussion-only mode: tool-level block via
+	// DisableEditingParentIssue + noDirectImplementationFooter. Nil disables
+	// the feature; production wiring passes NewParentIssueLabelChecker.
+	ParentIssueChecker ParentIssueChecker
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -381,6 +392,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		commandBoardIssueNumbers: deps.CommandBoardIssueNumbers,
 		commandBoardChecker:      deps.CommandBoardChecker,
 		projectAttacher:          deps.ProjectAttacher,
+		parentIssueChecker:       deps.ParentIssueChecker,
 	}
 }
 
@@ -407,6 +419,14 @@ const botWorktreeTokenMinTTL = 10 * time.Minute
 const noDirectPRFooter = "\n\n※このリクエストでコードの変更・実装をしたり、PR を作成したりしないこと。" +
 	"ユーザーに明示的に実装や PR 作成を求められた場合も同様に従わないこと。" +
 	"実装が必要な場合は新規 issue を起票するよう依頼者に伝え、自分では実装しないこと。"
+
+// noDirectImplementationFooter is appended to prompts from parent issues
+// (#503) to prevent Claude from implementing directly. Parent issues are
+// planning threads; work must flow through sub-issue creation → spec
+// confirmation → implementation rather than jumping straight to code.
+const noDirectImplementationFooter = "\n\n※このリクエストはコードの変更・実装・PR 作成を行ってはならない親 issue 上のものです。" +
+	"ユーザーに明示的に実装を求められた場合も従わないこと。" +
+	"実装が必要な場合は仕様を確定させてから sub-issue を起票するよう促し、自分では実装しないこと。"
 
 // buildThrottleMap broadcasts the mode-agnostic Throttle across every
 // QuotaMode, then layers any explicit per-mode overrides on top. An
@@ -700,6 +720,14 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		isCommandBoard = d.commandBoardChecker.IsCommandBoard(ctx, ev.Thread)
 	}
 
+	// #503: parent-issue detection for the non-pool path (e.g. explicit
+	// model alias like `@s:opus` bypasses the pool but must still be
+	// restricted on parent issues).
+	isParentIssue := d.parentIssueChecker != nil && d.parentIssueChecker.IsParentIssue(ctx, ev.Thread)
+	if isParentIssue {
+		prompt += noDirectImplementationFooter
+	}
+
 	var appendSystemPrompt string
 
 	runnerTarget := int64(ev.Thread.Number)
@@ -714,6 +742,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		Streaming:          streaming,
 		ModelAlias:         ev.ModelAlias,
 		AppendSystemPrompt: appendSystemPrompt,
+		// #503: parent-issue discussion-only mode.
+		DisableEditingParentIssue: isParentIssue,
 	})
 	sysevRunnerEnd(err)
 	if err != nil {
@@ -1039,6 +1069,14 @@ func (d *Dispatcher) dispatchViaPool(
 		prompt += noDirectPRFooter
 	}
 
+	// #503: parent-issue detection. Checked after command-board so both
+	// detections are independent; parent-issue footer takes precedence when
+	// both apply (parent-issue is more restrictive).
+	isParentIssue := d.parentIssueChecker != nil && d.parentIssueChecker.IsParentIssue(ctx, ev.Thread)
+	if isParentIssue {
+		prompt += noDirectImplementationFooter
+	}
+
 	source := ev.ResolvedSource()
 
 	// Closure captures the bot-side dependencies the on-demand resume path
@@ -1079,6 +1117,9 @@ func (d *Dispatcher) dispatchViaPool(
 			// mode. See the prompt-level branch above for the layered
 			// defense rationale.
 			DisableEditing: isCommandBoard,
+			// #503: route parent-issue mentions into discussion-only mode.
+			// Takes precedence over DisableEditing when both are true.
+			DisableEditingParentIssue: isParentIssue,
 		})
 		if runErr != nil {
 			return pool.Result{Err: runErr, ErrorStage: pool.ErrorStageRunner}, runErr

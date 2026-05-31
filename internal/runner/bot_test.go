@@ -170,22 +170,23 @@ func TestWriteBotContextFile_RoundTrip(t *testing.T) {
 	cleanup()
 }
 
-// TestAppendDisallowedToolsArg_DisabledByDefault verifies that without the
-// DisableEditing flag, claude args are not modified — preserving the legacy
-// full-tool behaviour for every non-command-board mention.
-func TestAppendDisallowedToolsArg_DisabledByDefault(t *testing.T) {
+// TestAppendDisallowedToolsArg_EmptyToolsIsNoop verifies that an empty tools
+// slice leaves args unchanged — preserving full-tool behaviour for every
+// non-restricted mention.
+func TestAppendDisallowedToolsArg_EmptyToolsIsNoop(t *testing.T) {
 	args := []string{"claude", "-p"}
-	got := appendDisallowedToolsArg(args, false)
-	assert.Equal(t, args, got, "disable=false must be a no-op")
+	got := appendDisallowedToolsArg(args, nil)
+	assert.Equal(t, args, got, "nil tools must be a no-op")
+	got = appendDisallowedToolsArg(args, []string{})
+	assert.Equal(t, args, got, "empty tools must be a no-op")
 }
 
-// TestAppendDisallowedToolsArg_EnabledBlocksEditAndPRWrites verifies #346: when
-// DisableEditing is true, --disallowed-tools is appended with the full
-// command-board denial list (file edits + PR-write Bash patterns). The list is
-// joined with commas as the claude CLI expects.
-func TestAppendDisallowedToolsArg_EnabledBlocksEditAndPRWrites(t *testing.T) {
+// TestAppendDisallowedToolsArg_CommandBoardBlocksEditAndPRWrites verifies #346:
+// commandBoardDisallowedTools blocks file edits, shell-escape, and PR-write
+// Bash patterns. The list is joined with commas as the claude CLI expects.
+func TestAppendDisallowedToolsArg_CommandBoardBlocksEditAndPRWrites(t *testing.T) {
 	args := []string{"claude", "-p"}
-	got := appendDisallowedToolsArg(args, true)
+	got := appendDisallowedToolsArg(args, commandBoardDisallowedTools)
 
 	require.Len(t, got, len(args)+2, "must add exactly --disallowed-tools <value>")
 	assert.Equal(t, "--disallowed-tools", got[len(args)])
@@ -193,10 +194,13 @@ func TestAppendDisallowedToolsArg_EnabledBlocksEditAndPRWrites(t *testing.T) {
 	value := got[len(args)+1]
 	// File edit tools must be blocked.
 	for _, tool := range []string{"Edit", "Write", "NotebookEdit"} {
-		assert.Contains(t, value, tool, "%s must be denied for command-board mentions", tool)
+		assert.Contains(t, value, tool, "%s must be denied", tool)
 	}
-	// PR-write Bash patterns must be blocked. These are what would let the
-	// bot turn a worktree into a commit/PR despite the prompt-level footer.
+	// Shell-escape patterns must be blocked (#503 G4).
+	for _, pattern := range []string{"Bash(bash:*)", "Bash(sh:*)", "Bash(zsh:*)", "Bash(env:*)"} {
+		assert.Contains(t, value, pattern, "%s shell-escape must be denied", pattern)
+	}
+	// PR-write Bash patterns must be blocked.
 	for _, pattern := range []string{
 		"Bash(git commit:*)",
 		"Bash(git push:*)",
@@ -205,12 +209,35 @@ func TestAppendDisallowedToolsArg_EnabledBlocksEditAndPRWrites(t *testing.T) {
 		"Bash(gh pr merge:*)",
 		"Bash(gh pr close:*)",
 	} {
-		assert.Contains(t, value, pattern, "%s must be denied for command-board mentions", pattern)
+		assert.Contains(t, value, pattern, "%s must be denied", pattern)
 	}
-	// Read-only patterns must NOT appear in the denial list — verifying by
-	// absence keeps a future refactor from over-blocking issue triage.
+	// Read-only patterns must NOT appear in the denial list.
 	assert.NotContains(t, value, "Bash(gh issue", "gh issue subcommands must stay allowed")
 	assert.NotContains(t, value, "Read", "read-only file access must stay allowed")
+}
+
+// TestDisallowedToolsFor_ParentIssueTakesPrecedence verifies #503: when both
+// DisableEditingParentIssue and DisableEditing are true, parent-issue tools win.
+func TestDisallowedToolsFor_ParentIssueTakesPrecedence(t *testing.T) {
+	opts := BotRunOptions{DisableEditing: true, DisableEditingParentIssue: true}
+	got := disallowedToolsFor(opts)
+	assert.Equal(t, parentIssueDisallowedTools, got,
+		"parent-issue tools must take precedence over command-board tools")
+}
+
+// TestDisallowedToolsFor_CommandBoardOnly verifies command-board tools are
+// returned when only DisableEditing is true.
+func TestDisallowedToolsFor_CommandBoardOnly(t *testing.T) {
+	opts := BotRunOptions{DisableEditing: true}
+	got := disallowedToolsFor(opts)
+	assert.Equal(t, commandBoardDisallowedTools, got)
+}
+
+// TestDisallowedToolsFor_NeitherFlagReturnsNil verifies that without either
+// flag, disallowedToolsFor returns nil (no-op for appendDisallowedToolsArg).
+func TestDisallowedToolsFor_NeitherFlagReturnsNil(t *testing.T) {
+	opts := BotRunOptions{}
+	assert.Nil(t, disallowedToolsFor(opts))
 }
 
 // TestBuildAppendSystemPrompt_AlwaysIncludesNoPlanModeGuard guards #435 案2:
