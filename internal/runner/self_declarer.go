@@ -54,7 +54,15 @@ func (d *botSelfDeclarer) Generate(ctx context.Context, prompt, modelAlias strin
 	}
 
 	sessionID := uuid.NewString()
-	logPath := filepath.Join(workDir, fmt.Sprintf("self-declare-%d.log", time.Now().Unix()))
+	ts := time.Now().Unix()
+	logPath := filepath.Join(workDir, fmt.Sprintf("self-declare-%d.log", ts))
+	// #527: buildBwrapArgs (sandbox.go) rejects an empty EventsLogPath since
+	// #201 made it mandatory across every claude spawn path. The file must
+	// also exist on disk before bwrap runs so `--bind` can target it.
+	eventsLogPath := filepath.Join(workDir, fmt.Sprintf("self-declare-%d-events.jsonl", ts))
+	if err := os.WriteFile(eventsLogPath, nil, 0o600); err != nil {
+		return "", fmt.Errorf("create events log: %w", err)
+	}
 
 	runFn := d.runFn
 	if runFn == nil {
@@ -70,6 +78,7 @@ func (d *botSelfDeclarer) Generate(ctx context.Context, prompt, modelAlias strin
 		Resume:            false,
 		Prompt:            prompt,
 		LogPath:           logPath,
+		EventsLogPath:     eventsLogPath,
 		Timeout:           5 * time.Minute,
 		InstallationToken: installToken,
 		ModelAlias:        modelAlias,
