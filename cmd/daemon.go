@@ -681,17 +681,27 @@ func (a *runnerPoolDestroyer) DestroyQAPool(ctx context.Context, owner, repo str
 	return nil
 }
 
+// issueWorktreeSoftDeleter enumerates and soft-deletes bot_issue_worktrees
+// rows for a given thread. Satisfied by *metrics.Store.
+type issueWorktreeSoftDeleter interface {
+	ListIssueWorktrees(ctx context.Context, threadKey string, activeOnly bool) ([]metrics.IssueWorktreeRow, error)
+	MarkIssueWorktreeRemoved(ctx context.Context, threadKey, path string) error
+}
+
 // botIssueCloseHandler adapts *pool.Manager + workspace dir onto
 // bot.IssueCloseHandler. On issue close: (1) tear down both qa and review
-// pools for the issue, (2) archive any review worktree on disk, (3) best-effort
-// context doc update via claude --resume or static fallback. All ops are
-// idempotent so an out-of-order retry from the poller cannot harm clean state.
+// pools for the issue, (2) archive any review worktree on disk, (3) soft-delete
+// the bot_issue_worktrees DB rows so the UI reflects the change immediately
+// (without waiting for the next orphan-detection sweep), (4) best-effort context
+// doc update via claude --resume or static fallback. All ops are idempotent so
+// an out-of-order retry from the poller cannot harm clean state.
 type botIssueCloseHandler struct {
 	mgr          *pool.Manager
 	workspaceDir string
 	home         string
 	hc           contextdoc.HTTPDoer
 	poster       *bot.IssueResponseClient
+	issueLinks   issueWorktreeSoftDeleter
 }
 
 func (h *botIssueCloseHandler) HandleIssueClose(ctx context.Context, owner, repo string, issueNumber int) {
@@ -717,6 +727,37 @@ func (h *botIssueCloseHandler) HandleIssueClose(ctx context.Context, owner, repo
 			"thread", thread,
 			"error", err,
 		)
+	}
+
+	// Immediately soft-delete the bot_issue_worktrees rows so the UI reflects
+	// the close without waiting for the next orphan-detection sweep (#499).
+	// MarkIssueWorktreeRemoved is idempotent: rows already removed are silently
+	// skipped, so a double-fire from the orphan detector causes no harm.
+	if h.issueLinks != nil {
+		rows, listErr := h.issueLinks.ListIssueWorktrees(ctx, thread, true)
+		if listErr != nil {
+			slog.WarnContext(ctx, "issue close: list worktrees failed",
+				"event", "daemon.issue_close.list_worktrees_failed",
+				"thread", thread,
+				"error", listErr,
+			)
+		} else {
+			for _, row := range rows {
+				if markErr := h.issueLinks.MarkIssueWorktreeRemoved(ctx, thread, row.Path); markErr != nil {
+					slog.WarnContext(ctx, "issue close: mark worktree removed failed",
+						"event", "daemon.issue_close.mark_worktree_removed_failed",
+						"thread", thread,
+						"path", row.Path,
+						"error", markErr,
+					)
+				}
+			}
+			slog.InfoContext(ctx, "issue close: worktrees soft-deleted",
+				"event", "daemon.issue_close.worktrees_soft_deleted",
+				"thread", thread,
+				"count", len(rows),
+			)
+		}
 	}
 
 	if h.home != "" && h.hc != nil && h.poster != nil {
@@ -1209,6 +1250,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 			home:         home,
 			hc:           hc,
 			poster:       poster,
+			issueLinks:   store,
 		}
 	}
 	// #328: context doc sweeper. Generates context docs for items that

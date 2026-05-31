@@ -19,6 +19,7 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/contextdoc"
 	"symphony/internal/metrics"
+	"symphony/internal/runner/pool"
 	"symphony/internal/runner/retry"
 	"symphony/internal/symphony"
 )
@@ -63,9 +64,10 @@ func newCloseHandlerForTest(t *testing.T, srv *httptest.Server) *botIssueCloseHa
 // shape (e.g. adds a method to bot.StatusFlipper) fails the build of
 // `cmd` rather than silently downgrading to "retry path disabled".
 var (
-	_ bot.RetryStore     = (*metrics.Store)(nil)
-	_ bot.RetryScheduler = (*retry.Scheduler)(nil)
-	_ bot.StatusFlipper  = (*projectStatusFlipper)(nil)
+	_ bot.RetryStore           = (*metrics.Store)(nil)
+	_ bot.RetryScheduler       = (*retry.Scheduler)(nil)
+	_ bot.StatusFlipper        = (*projectStatusFlipper)(nil)
+	_ issueWorktreeSoftDeleter = (*metrics.Store)(nil)
 )
 
 // TestBuildPollerForDaemon_SchedulerIsWired verifies that buildPollerForDaemon
@@ -333,6 +335,117 @@ func TestUpdateContextDoc_TopLevelClose_MarkTopLevelClosedRuns(t *testing.T) {
 	require.NoError(t, err, "index file must still exist after top-level close")
 	assert.Contains(t, string(data), "_state: closed_",
 		"MarkTopLevelClosed must update index state to closed")
+}
+
+// newPoolManagerForTest returns a minimal *pool.Manager with no pools. Safe to
+// use in tests that exercise HandleIssueClose but never enqueue work: both
+// DestroyAllForIssue and QAInfoForIssue are no-ops when the pool map is empty.
+func newPoolManagerForTest(t *testing.T) *pool.Manager {
+	t.Helper()
+	mgr := pool.NewManager(pool.ManagerConfig{}, nil)
+	t.Cleanup(func() { _ = mgr.Close(context.Background()) })
+	return mgr
+}
+
+// TestHandleIssueClose_SoftDeletesActiveWorktrees verifies that HandleIssueClose
+// immediately stamps removed_at on every active bot_issue_worktrees row for the
+// closed issue (#499). Without this, the UI shows live worktrees until the next
+// orphan-detection sweep.
+func TestHandleIssueClose_SoftDeletesActiveWorktrees(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	const threadKey = "o/r#42"
+	paths := []string{"/wt/o/r--feat-issue-42-abc", "/wt/o/r--feat-issue-42-def"}
+	for _, p := range paths {
+		require.NoError(t, store.RecordIssueWorktree(ctx, threadKey, p, "feat/issue-42-x", ""))
+	}
+
+	h := &botIssueCloseHandler{
+		mgr:          newPoolManagerForTest(t),
+		workspaceDir: t.TempDir(),
+		issueLinks:   store,
+	}
+	h.HandleIssueClose(ctx, "o", "r", 42)
+
+	active, err := store.ListIssueWorktrees(ctx, threadKey, true)
+	require.NoError(t, err)
+	assert.Empty(t, active, "no active worktrees must remain immediately after issue close")
+
+	all, err := store.ListIssueWorktrees(ctx, threadKey, false)
+	require.NoError(t, err)
+	assert.Len(t, all, 2, "rows must be soft-deleted (still in DB with removed_at set)")
+	for _, row := range all {
+		assert.NotEmpty(t, row.RemovedAt, "removed_at must be set on every row after close")
+	}
+}
+
+// TestHandleIssueClose_ZeroWorktrees_NoError verifies that HandleIssueClose
+// with no recorded worktrees completes without error (archive 0-件ケース).
+func TestHandleIssueClose_ZeroWorktrees_NoError(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	h := &botIssueCloseHandler{
+		mgr:          newPoolManagerForTest(t),
+		workspaceDir: t.TempDir(),
+		issueLinks:   store,
+	}
+	// Must not panic or error when there are no worktree rows.
+	h.HandleIssueClose(ctx, "o", "r", 99)
+
+	active, err := store.ListIssueWorktrees(ctx, "o/r#99", true)
+	require.NoError(t, err)
+	assert.Empty(t, active)
+}
+
+// TestHandleIssueClose_AlreadyRemovedWorktree_Idempotent verifies that calling
+// HandleIssueClose when a row is already soft-deleted does not error or reset
+// the removed_at timestamp (orphan detection双方向のidempotency確認).
+func TestHandleIssueClose_AlreadyRemovedWorktree_Idempotent(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	const threadKey = "o/r#77"
+	const path = "/wt/o/r--feat-issue-77-zzz"
+	require.NoError(t, store.RecordIssueWorktree(ctx, threadKey, path, "feat/issue-77-z", ""))
+	// Pre-soft-delete the row (simulating orphan-detection firing first).
+	require.NoError(t, store.MarkIssueWorktreeRemoved(ctx, threadKey, path))
+
+	h := &botIssueCloseHandler{
+		mgr:          newPoolManagerForTest(t),
+		workspaceDir: t.TempDir(),
+		issueLinks:   store,
+	}
+	// Must not error even though the row is already removed.
+	h.HandleIssueClose(ctx, "o", "r", 77)
+
+	all, err := store.ListIssueWorktrees(ctx, threadKey, false)
+	require.NoError(t, err)
+	assert.Len(t, all, 1)
+	assert.NotEmpty(t, all[0].RemovedAt, "removed_at must remain set")
+}
+
+// TestHandleIssueClose_IssueLinksNil_NoPanic verifies that HandleIssueClose
+// gracefully skips the soft-delete step when issueLinks is nil (e.g. in
+// configurations where the metrics store is unavailable).
+func TestHandleIssueClose_IssueLinksNil_NoPanic(t *testing.T) {
+	h := &botIssueCloseHandler{
+		mgr:          newPoolManagerForTest(t),
+		workspaceDir: t.TempDir(),
+		issueLinks:   nil,
+	}
+	// Must not panic with a nil issueLinks.
+	h.HandleIssueClose(context.Background(), "o", "r", 55)
 }
 
 // TestValidateLoopbackAddr_RejectsNonLoopback covers the addrs the daemon
