@@ -56,6 +56,17 @@ systemctl status symphony-web.service
 | `StartLimitBurst=5` | 60 秒以内に 5 回まで起動試行を許容 | rollback 判定 2 回 + マージン 3 回 |
 | `StartLimitIntervalSec=60s` | 上記バーストカウントのリセット間隔 | |
 
+`StartLimitBurst` / `StartLimitIntervalSec` は **circuit breaker** として機能します。60 秒以内に 5 回起動が失敗すると systemd は auto-restart を諦めて unit を `failed` 状態にします。`systemctl status symphony-daemon.service` で `Active: failed` と表示されることで問題の発生に気付けます。
+
+`failed` 状態からの復旧は原因修正後に以下を実行してください。
+
+```bash
+sudo systemctl reset-failed symphony-daemon.service
+sudo systemctl start symphony-daemon.service
+```
+
+詳細は [`docs/deployment/systemd.md`](../../docs/deployment/systemd.md) を参照してください。
+
 ## 動作確認
 
 ```bash

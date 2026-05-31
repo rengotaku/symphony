@@ -15,6 +15,10 @@ Symphony は長時間起動する bwrap+claude プロセスをプールして me
 
 詳細は [`observability/README.md`](observability/README.md) を参照してください。
 
+## デプロイメント
+
+systemd を使った常駐方法（ユーザーモード / システムモード）、circuit breaker 設定、`failed` 状態からの復旧手順については [`docs/deployment/systemd.md`](docs/deployment/systemd.md) を参照してください。
+
 ## 永続化レイヤ
 
 Symphony は SQLite 2 ファイル（`state.db` / `metrics.db`）と jsonl イベントログのハイブリッド構成を採用しています。
