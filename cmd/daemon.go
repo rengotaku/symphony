@@ -1130,22 +1130,22 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 
 	sessionMgr := bot.NewSessionManager(threads)
 	deps := bot.DispatcherDeps{
-		Sessions:           bot.NewSessionResolver(sessionMgr, threads),
-		SessionClearer:     sessionMgr,
-		Worktrees:          worktreeResolver,
-		Runner:             newBotRunner(cfg, home, tokenSource, rec),
-		Poster:             poster,
-		Reactor:            poster,
-		Guard:              threads,
-		TokenSource:        tokenSource,
-		Throttle:           bot.ThrottleFromConfig(cfg),
-		CostCap:            bot.CostCapFromConfig(cfg),
-		Throttles:          bot.ThrottlesByMode(cfg),
-		CostCaps:           bot.CostCapsByMode(cfg),
-		BotName:            cfg.GetString("bot.bot_name"),
+		Sessions:          bot.NewSessionResolver(sessionMgr, threads),
+		SessionClearer:    sessionMgr,
+		Worktrees:         worktreeResolver,
+		Runner:            newBotRunner(cfg, home, tokenSource, rec),
+		Poster:            poster,
+		Reactor:           poster,
+		Guard:             threads,
+		TokenSource:       tokenSource,
+		Throttle:          bot.ThrottleFromConfig(cfg),
+		CostCap:           bot.CostCapFromConfig(cfg),
+		Throttles:         bot.ThrottlesByMode(cfg),
+		CostCaps:          bot.CostCapsByMode(cfg),
+		BotName:           cfg.GetString("bot.bot_name"),
 		Events:            eventRec,
 		ClarifyDispatcher: clarifyRunner,
-		SysEventRecorder:   sysRec,
+		SysEventRecorder:  sysRec,
 		// #236: per-mention dedup state shared with #221's on-demand
 		// fallback. The same *sql.DB underlies bot_threads / bot_quota /
 		// bot_mentions so all three live inside one process.

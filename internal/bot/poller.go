@@ -1215,7 +1215,6 @@ func (p *Poller) processInReviewCIItems(ctx context.Context, items []Item) {
 	}
 }
 
-
 func (p *Poller) commentPollingEnabled() bool {
 	return p.repos != nil && p.comments != nil && p.sink != nil
 }
