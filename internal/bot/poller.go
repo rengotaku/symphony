@@ -135,7 +135,6 @@ type Poller struct {
 	prReviewBodyFetcher     PRReviewBodyFetcher
 	issuePRLister           IssuePRLister  // #311: Issue thread → linked PR lookup
 	prParentCache           map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
-	tasksDispatcher         TasksDispatcher
 	readyFlipDispatcher     ReadyFlipDispatcher
 	backlogRocketDispatcher BacklogRocketDispatcher
 	readyRocketDispatcher   ReadyRocketDispatcher
@@ -299,14 +298,6 @@ func (p *Poller) WithPRReviewBodyMentions(fetcher PRReviewBodyFetcher) *Poller {
 // are fetched).
 func (p *Poller) WithIssuePRLookup(lister IssuePRLister) *Poller {
 	p.issuePRLister = lister
-	return p
-}
-
-// WithTasksDispatcher wires the Tasks breakdown runner (#145). When non-nil
-// the poller dispatches a breakdown run for every item in Tasks status and
-// records observed statuses for non-Tasks items to support re-entry detection.
-func (p *Poller) WithTasksDispatcher(d TasksDispatcher) *Poller {
-	p.tasksDispatcher = d
 	return p
 }
 
@@ -714,10 +705,7 @@ func (p *Poller) tickReadyFlip(ctx context.Context) {
 	p.processReadyFlipItems(ctx, items)
 }
 
-// tickCommentPolling is the comment-polling goroutine (#316). It also
-// drives recordNonTasksStatus because both consume the same set of items
-// (everything in scope) and re-running the SELECT just to split them
-// would be pure overhead.
+// tickCommentPolling is the comment-polling goroutine (#316).
 func (p *Poller) tickCommentPolling(ctx context.Context) {
 	p.resetTickState()
 	statuses := p.allConfiguredStatusIDs()
@@ -726,7 +714,6 @@ func (p *Poller) tickCommentPolling(ctx context.Context) {
 		slog.WarnContext(ctx, "bot poll: comment_polling DB select failed", "error", err)
 		return
 	}
-	p.recordNonTasksStatus(ctx, items)
 	if !p.commentPollingEnabled() {
 		for _, it := range items {
 			slog.DebugContext(ctx, "bot item", "thread", it.Thread.String(), "status", it.StatusOptionID, "url", it.URL)
@@ -954,10 +941,7 @@ func (p *Poller) tick(ctx context.Context) error {
 	// cannot block the next tick's lightweight operations.
 	p.processReadyFlipItems(ctx, items)
 
-	// For backward compat: record non-Tasks status if tasksDispatcher is wired.
-	// Tasks auto-fire is intentionally NOT triggered (removed in #159).
 	commentItems := items
-	p.recordNonTasksStatus(ctx, commentItems)
 
 	if !p.commentPollingEnabled() {
 		for _, it := range commentItems {
@@ -1231,20 +1215,6 @@ func (p *Poller) processInReviewCIItems(ctx context.Context, items []Item) {
 	}
 }
 
-// recordNonTasksStatus calls RecordStatus for every item NOT in Tasks status
-// so the Tasks runner can detect Discussion → Tasks re-entry on the next tick.
-// Errors are logged at warn level to avoid blocking comment polling.
-func (p *Poller) recordNonTasksStatus(ctx context.Context, items []Item) {
-	if p.tasksDispatcher == nil {
-		return
-	}
-	for _, it := range items {
-		if err := p.tasksDispatcher.RecordStatus(ctx, it); err != nil {
-			slog.WarnContext(ctx, "bot poller: tasks record status failed",
-				"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
-		}
-	}
-}
 
 func (p *Poller) commentPollingEnabled() bool {
 	return p.repos != nil && p.comments != nil && p.sink != nil
@@ -1944,24 +1914,16 @@ func StartWithCommentsAndPR(ctx context.Context, client ProjectClient, cfg *conf
 // First thing dispatcher parameter was removed in #410 — clarify is now
 // driven by the `/clarify` slash command instead of a status trigger.
 func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter) (started bool, done <-chan struct{}) {
-	return StartWithTasksDispatcher(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, nil)
+	return StartWithPRReviewBody(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, nil)
 }
 
-// StartWithTasksDispatcher is the full-featured variant of StartFull that also
-// wires the Tasks breakdown dispatcher (#145). When tasksDispatcher is non-nil
-// the poller generates task breakdowns for items in Tasks status and records
-// observed statuses for non-Tasks items to enable re-entry detection.
-func StartWithTasksDispatcher(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBody(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, nil)
-}
-
-// StartWithPRReviewBody is the full-featured variant of StartWithTasksDispatcher
-// that also wires the /pulls/{n}/reviews polling path (#137). When
-// reviewBodyFetcher is non-nil the poller detects @-mentions in PR review
-// submission bodies and dispatches them as SourceKindPRReviewBody events.
-// Pass nil to keep the pre-#137 behaviour.
-func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, nil, nil, nil, nil, nil)
+// StartWithPRReviewBody is the full-featured variant of StartFull that also
+// wires the /pulls/{n}/reviews polling path (#137). When reviewBodyFetcher is
+// non-nil the poller detects @-mentions in PR review submission bodies and
+// dispatches them as SourceKindPRReviewBody events. Pass nil to keep the
+// pre-#137 behaviour.
+func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, nil, nil, nil, nil, nil)
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
@@ -1969,8 +1931,8 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // that also wires the Ready flip daemon dispatcher (#159), Backlog 🚀 reaction
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
-func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, tasksDispatcher, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -2010,7 +1972,7 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // #501 added reactor: when non-nil submitHandle fires AddMentionReaction
 // before enqueueing so users see 👀 immediately even when all workers are busy.
 // Pass nil to disable (legacy behaviour — reaction only fires inside Handle).
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, tasksDispatcher TasksDispatcher, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor) (started bool, done <-chan struct{}) {
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor) (started bool, done <-chan struct{}) {
 	if !cfg.GetBool("bot.enabled") {
 		return false, nil
 	}
@@ -2032,9 +1994,6 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if issuePRLister != nil {
 		p.WithIssuePRLookup(issuePRLister)
-	}
-	if tasksDispatcher != nil {
-		p.WithTasksDispatcher(tasksDispatcher)
 	}
 	if readyFlipDispatcher != nil {
 		p.WithReadyFlipDispatcher(readyFlipDispatcher)

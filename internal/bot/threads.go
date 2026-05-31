@@ -239,18 +239,19 @@ ON CONFLICT(thread_key, worktree_path) DO UPDATE SET
 	return nil
 }
 
-// GetTasksState returns the last_seen_status and tasks_comment_id for a thread.
-// Returns ("", 0, nil) when the row does not exist.
-func (s *ThreadStore) GetTasksState(ctx context.Context, key ThreadKey) (lastSeenStatus string, tasksCommentID int64, err error) {
-	const q = `SELECT last_seen_status, tasks_comment_id FROM bot_threads WHERE thread_key = ?`
-	err = s.db.QueryRowContext(ctx, q, key.String()).Scan(&lastSeenStatus, &tasksCommentID)
+// GetLastSeenStatus returns the last_seen_status for a thread.
+// Returns ("", nil) when the row does not exist.
+func (s *ThreadStore) GetLastSeenStatus(ctx context.Context, key ThreadKey) (string, error) {
+	const q = `SELECT last_seen_status FROM bot_threads WHERE thread_key = ?`
+	var status string
+	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, nil
+		return "", nil
 	}
 	if err != nil {
-		return "", 0, fmt.Errorf("get tasks state: %w", err)
+		return "", fmt.Errorf("get last_seen_status: %w", err)
 	}
-	return lastSeenStatus, tasksCommentID, nil
+	return status, nil
 }
 
 // SetLastSeenStatus upserts last_seen_status for a thread without disturbing
@@ -268,39 +269,6 @@ ON CONFLICT(thread_key) DO UPDATE SET
 		return fmt.Errorf("set last_seen_status: %w", err)
 	}
 	return nil
-}
-
-// SetTasksState upserts both last_seen_status and tasks_comment_id for a thread.
-// Creates the row if it does not exist. Called by the Tasks runner after generating
-// a Tasks comment (#145).
-func (s *ThreadStore) SetTasksState(ctx context.Context, key ThreadKey, lastSeenStatus string, tasksCommentID int64) error {
-	const q = `
-INSERT INTO bot_threads (thread_key, last_seen_status, tasks_comment_id, created_at, updated_at)
-VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-ON CONFLICT(thread_key) DO UPDATE SET
-    last_seen_status = excluded.last_seen_status,
-    tasks_comment_id = excluded.tasks_comment_id,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
-	if _, err := s.db.ExecContext(ctx, q, key.String(), lastSeenStatus, tasksCommentID); err != nil {
-		return fmt.Errorf("set tasks state: %w", err)
-	}
-	return nil
-}
-
-// GetTasksCommentID returns the tasks_comment_id for a thread, or 0 when no
-// Tasks comment has been generated yet. Used by the dispatcher to inject the
-// Tasks comment URL as --append-system-prompt (#145).
-func (s *ThreadStore) GetTasksCommentID(ctx context.Context, key ThreadKey) (int64, error) {
-	const q = `SELECT tasks_comment_id FROM bot_threads WHERE thread_key = ?`
-	var id int64
-	err := s.db.QueryRowContext(ctx, q, key.String()).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("get tasks comment id: %w", err)
-	}
-	return id, nil
 }
 
 // UpsertImplSession persists the impl-phase Claude session UUID for a thread.

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -157,15 +156,9 @@ type Dispatcher struct {
 	retryStore     RetryStore
 	retryScheduler RetryScheduler
 	statusFlipper  StatusFlipper
-	// #145: optional — when non-nil the dispatcher injects the Tasks comment
-	// URL as --append-system-prompt so In Progress runs have the task
-	// breakdown in their system context.
-	tasksStateReader TasksStateReader
 	// events persists timeline events for the Issues UI. Optional — nil
 	// disables persistence (slog still fires).
 	events *EventRecorder
-	// #159: optional command runner for tasks.
-	tasksCommandRunner *TasksRunner
 	// #410: optional /clarify command runner. When nil the slash command
 	// is silent-dropped at the parse gate, so this is only wired when the
 	// daemon supplies a runner.
@@ -280,13 +273,8 @@ type DispatcherDeps struct {
 	RetryStore     RetryStore
 	RetryScheduler RetryScheduler
 	StatusFlipper  StatusFlipper
-	// #145: optional — when non-nil the dispatcher injects the Tasks comment
-	// URL as --append-system-prompt on In Progress turns.
-	TasksStateReader TasksStateReader
 	// Events persists timeline events for the Issues UI (#165). Optional.
 	Events *EventRecorder
-	// #159: optional — tasks command runner.
-	TasksCommandRunner *TasksRunner
 	// #410: optional — `/clarify` command runner. Nil disables the
 	// command (the mention is silently dropped by the KnownSlashCommands
 	// parse gate before reaching dispatch).
@@ -378,10 +366,8 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		retryStore:               deps.RetryStore,
 		retryScheduler:           deps.RetryScheduler,
 		statusFlipper:            deps.StatusFlipper,
-		tasksStateReader:         deps.TasksStateReader,
-		events:                   deps.Events,
-		tasksCommandRunner:       deps.TasksCommandRunner,
-		clarifyDispatcher:        deps.ClarifyDispatcher,
+		events:            deps.Events,
+		clarifyDispatcher: deps.ClarifyDispatcher,
 		nissueDispatcher:         deps.NissueDispatcher,
 		sysev:                    deps.SysEventRecorder,
 		sessionClearer:           deps.SessionClearer,
@@ -582,20 +568,6 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		return d.clarifyDispatcher.Dispatch(ctx, ev)
 	}
 
-	// #159: tasks command — explicit task generation (not auto-fired).
-	if ev.SlashCmd == "tasks" && d.tasksCommandRunner != nil {
-		var writeHC *http.Client
-		if d.tokenSource != nil {
-			tok, mintErr := d.tokenSource.InstallationTokenWithMinTTL(ctx, botWorktreeTokenMinTTL)
-			if mintErr != nil {
-				d.postFallback(ctx, ev, "installation token mint", mintErr)
-				return fmt.Errorf("tasks command token mint %s: %w", ev.Thread.String(), mintErr)
-			}
-			writeHC = &http.Client{Transport: &classicTokenTransport{token: tok}}
-		}
-		return d.tasksCommandRunner.HandleCommand(ctx, ev, writeHC)
-	}
-
 	// #464: /nissue — creates a new GitHub Issue from the thread context.
 	// Host-side orchestration only: no guard / cost-cap accounting (same
 	// policy as /clarify). Status-independent — works from any thread status.
@@ -728,22 +700,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		isCommandBoard = d.commandBoardChecker.IsCommandBoard(ctx, ev.Thread)
 	}
 
-	// #145: inject Tasks comment URL as --append-system-prompt when a Tasks
-	// comment has been generated for this thread, so In Progress Claude runs
-	// have the task breakdown in their system context without having to search
-	// for it. Best-effort: lookup failure is logged but does not abort the run.
 	var appendSystemPrompt string
-	if d.tasksStateReader != nil {
-		if tasksCommentID, lookupErr := d.tasksStateReader.GetTasksCommentID(ctx, ev.Thread); lookupErr != nil {
-			slog.WarnContext(ctx, "bot dispatch: tasks comment id lookup failed",
-				"thread", ev.Thread.String(), "error", lookupErr)
-		} else if tasksCommentID > 0 {
-			appendSystemPrompt = fmt.Sprintf(
-				"Tasks comment: https://github.com/%s/issues/%d#issuecomment-%d",
-				ev.Thread.NameWithOwner, ev.Thread.Number, tasksCommentID,
-			)
-		}
-	}
 
 	runnerTarget := int64(ev.Thread.Number)
 	sysevRunnerEnd := d.sysev.Start(ctx, "runner.Run", sysevent.ScopeIssue,
