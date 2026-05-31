@@ -1076,9 +1076,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// guards against re-runs; once a row is present we trust the live
 	// WorktreeManager wiring to keep the table accurate.
 	bot.BackfillIssueWorktrees(ctx, store, workspaceDir, daemonRepoOwnerLookup(ctx, store))
-	tasksCommandRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
-		WithEventRecorder(eventRec)
-
 	// #223: Prometheus recorder shared between the pool layer (warm /
 	// destroy / restart / hit / miss / breaker events) and the
 	// dispatcher (mention latency / turn duration / token usage). The
@@ -1133,24 +1130,22 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 
 	sessionMgr := bot.NewSessionManager(threads)
 	deps := bot.DispatcherDeps{
-		Sessions:           bot.NewSessionResolver(sessionMgr, threads),
-		SessionClearer:     sessionMgr,
-		Worktrees:          worktreeResolver,
-		Runner:             newBotRunner(cfg, home, tokenSource, rec),
-		Poster:             poster,
-		Reactor:            poster,
-		Guard:              threads,
-		TokenSource:        tokenSource,
-		Throttle:           bot.ThrottleFromConfig(cfg),
-		CostCap:            bot.CostCapFromConfig(cfg),
-		Throttles:          bot.ThrottlesByMode(cfg),
-		CostCaps:           bot.CostCapsByMode(cfg),
-		BotName:            cfg.GetString("bot.bot_name"),
-		TasksStateReader:   threads,
-		Events:             eventRec,
-		TasksCommandRunner: tasksCommandRunner,
-		ClarifyDispatcher:  clarifyRunner,
-		SysEventRecorder:   sysRec,
+		Sessions:          bot.NewSessionResolver(sessionMgr, threads),
+		SessionClearer:    sessionMgr,
+		Worktrees:         worktreeResolver,
+		Runner:            newBotRunner(cfg, home, tokenSource, rec),
+		Poster:            poster,
+		Reactor:           poster,
+		Guard:             threads,
+		TokenSource:       tokenSource,
+		Throttle:          bot.ThrottleFromConfig(cfg),
+		CostCap:           bot.CostCapFromConfig(cfg),
+		Throttles:         bot.ThrottlesByMode(cfg),
+		CostCaps:          bot.CostCapsByMode(cfg),
+		BotName:           cfg.GetString("bot.bot_name"),
+		Events:            eventRec,
+		ClarifyDispatcher: clarifyRunner,
+		SysEventRecorder:  sysRec,
 		// #236: per-mention dedup state shared with #221's on-demand
 		// fallback. The same *sql.DB underlies bot_threads / bot_quota /
 		// bot_mentions so all three live inside one process.
@@ -1212,10 +1207,6 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// opt-in via WithPRDirectMentions so legacy tests stay on the #31 path.
 	prResolver := bot.NewPRParentResolver(botProjects)
 
-	// #145: Tasks breakdown runner kept for backward compat (still used by poller
-	// for RecordStatus) but no longer auto-fired (#159 removes Discussion→Tasks auto-fire).
-	tasksRunner := bot.NewTasksRunner(cfg, home, threads, store, poster, tokenSource).
-		WithEventRecorder(eventRec)
 	// #159: Ready flip daemon runner. Dispatched when an item enters Ready status.
 	readyFlipRunner := bot.NewReadyFlipRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
@@ -1261,7 +1252,7 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 	// injects ci.pass when CI is failing so Claude fixes the build automatically.
 	inReviewCIRunner := bot.NewInReviewCIRunner(cfg, sink, &issuePRListerAdapter{store})
 
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, tasksRunner, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec, detectionRec, inReviewCIRunner, threads, poster, poster)
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec, detectionRec, inReviewCIRunner, threads, poster, poster)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.

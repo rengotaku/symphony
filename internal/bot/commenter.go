@@ -135,9 +135,7 @@ type ghCommentID struct {
 }
 
 // PostGetID creates a new comment on the given thread and returns the GitHub
-// comment ID assigned to it. Used by the Tasks runner (#145) to store the
-// comment ID in bot_threads.tasks_comment_id so the dispatcher can later
-// inject the comment URL as --append-system-prompt for In Progress turns.
+// comment ID assigned to it.
 func (c *IssueResponseClient) PostGetID(ctx context.Context, thread ThreadKey, body string) (int64, error) {
 	body = sanitizeAndLogLeak(ctx, body, "PostGetID", thread)
 

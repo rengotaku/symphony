@@ -23,6 +23,24 @@ type ReadyFlipDispatcher interface {
 	Dispatch(ctx context.Context, item Item) error
 }
 
+// ReadyFlipStore is the DB interface ReadyFlipRunner needs for thread-level state.
+type ReadyFlipStore interface {
+	GetLastSeenStatus(ctx context.Context, key ThreadKey) (string, error)
+	SetLastSeenStatus(ctx context.Context, key ThreadKey, status string) error
+}
+
+// ReadyFlipMetrics records one metrics row per Ready flip run.
+type ReadyFlipMetrics interface {
+	Insert(ctx context.Context, row metrics.Row) error
+}
+
+// ReadyFlipCommentPoster extends CommentPoster with PostGetID so the runner
+// can post the result comment and retrieve its GitHub ID.
+type ReadyFlipCommentPoster interface {
+	CommentPoster
+	PostGetID(ctx context.Context, thread ThreadKey, body string) (int64, error)
+}
+
 // ReadyFlipRunner implements ReadyFlipDispatcher. It:
 //  1. Checks if the item was already in Ready (re-entry guard via SetLastSeenStatus).
 //  2. Fetches the issue body to find the Tasks comment URL.
@@ -33,9 +51,9 @@ type ReadyFlipRunner struct {
 	home         string
 	logDir       string
 	hc           *http.Client
-	store        TasksStore
-	metricsStore TasksMetrics
-	poster       TasksCommentPoster
+	store        ReadyFlipStore
+	metricsStore ReadyFlipMetrics
+	poster       ReadyFlipCommentPoster
 	tokenSource  InstallationTokenSource
 
 	newSessionID func() string
@@ -47,9 +65,9 @@ type ReadyFlipRunner struct {
 func NewReadyFlipRunner(
 	cfg *config.Config,
 	home string,
-	store TasksStore,
-	metricsStore TasksMetrics,
-	poster TasksCommentPoster,
+	store ReadyFlipStore,
+	metricsStore ReadyFlipMetrics,
+	poster ReadyFlipCommentPoster,
 	tokenSource InstallationTokenSource,
 ) *ReadyFlipRunner {
 	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
@@ -89,9 +107,9 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 		return fmt.Errorf("ready flip: invalid NameWithOwner %q", item.Thread.NameWithOwner)
 	}
 
-	lastSeen, tasksCommentID, err := r.store.GetTasksState(ctx, item.Thread)
+	lastSeen, err := r.store.GetLastSeenStatus(ctx, item.Thread)
 	if err != nil {
-		return fmt.Errorf("ready flip: get tasks state: %w", err)
+		return fmt.Errorf("ready flip: get last seen status: %w", err)
 	}
 
 	// Re-entry guard: already dispatched for this Ready transition.
@@ -109,9 +127,10 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	// Fetch issue body to detect skip-tasks marker (#206) and tasks-link marker.
+	var tasksCommentID int64
 	issueBody, fetchErr := FetchIssueBody(ctx, r.hc, owner, repo, item.Thread.Number)
 	if fetchErr != nil {
-		slog.WarnContext(ctx, "ready flip: issue fetch failed, using stored tasks_comment_id",
+		slog.WarnContext(ctx, "ready flip: issue fetch failed",
 			"item", item.ProjectItemID, "error", fetchErr)
 	} else {
 		// #206: skip-tasks fast path defers impl to symphony.Poller (which reads
@@ -188,7 +207,6 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 		"item", item.ProjectItemID,
 		"thread", item.Thread.String(),
 		"event", "bot.ready_flip.start",
-		"tasks_comment_id", tasksCommentID,
 	)
 	r.events.Record(ctx, item.Thread, "bot.ready_flip.start", WithEventActor("bot"))
 

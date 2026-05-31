@@ -289,7 +289,6 @@ func TestParseMention_SlashUnified_BareAlias(t *testing.T) {
 		body    string
 		wantCmd string
 	}{
-		{"@symphony /tasks", "tasks"},
 		{"@symphony /codereset", "codereset"},
 		{"@symphony /retry", "retry"},
 	}
@@ -315,10 +314,8 @@ func TestParseMention_SlashUnified_ModelAlias(t *testing.T) {
 		wantModel string
 		wantCmd   string
 	}{
-		{"@symphony:opus /tasks", "opus", "tasks"},
 		{"@symphony:opus /codereset", "opus", "codereset"},
 		{"@symphony:opus /retry", "opus", "retry"},
-		{"@symphony:sonnet /tasks", "sonnet", "tasks"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.body, func(t *testing.T) {
@@ -363,6 +360,8 @@ func TestParseMention_UnknownCommand_NoMatch(t *testing.T) {
 		"@symphony:opus /foobar",
 		"@symphony /sync",
 		"@symphony:opus /sync",
+		"@symphony /tasks",
+		"@symphony:opus /tasks",
 	}
 	for _, body := range cases {
 		t.Run(body, func(t *testing.T) {
@@ -383,9 +382,9 @@ func TestParseMention_SlashArgs_NoDashPrefix(t *testing.T) {
 		wantCmd  string
 		wantArgs string
 	}{
-		{"@symphony /tasks force", "tasks", "force"},
-		{"@symphony:opus /tasks force", "tasks", "force"},
-		{"@symphony /tasks", "tasks", ""},
+		{"@symphony /retry force", "retry", "force"},
+		{"@symphony:opus /retry force", "retry", "force"},
+		{"@symphony /retry", "retry", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.body, func(t *testing.T) {
@@ -412,23 +411,23 @@ func TestParseMention_SlashBody(t *testing.T) {
 	}{
 		{
 			name:      "slash command with body",
-			body:      "@symphony /tasks\nbody content here",
-			wantMatch: true, wantCmd: "tasks", wantBody: "body content here",
+			body:      "@symphony /retry\nbody content here",
+			wantMatch: true, wantCmd: "retry", wantBody: "body content here",
 		},
 		{
 			name:      "slash command without body",
-			body:      "@symphony /tasks",
-			wantMatch: true, wantCmd: "tasks", wantBody: "",
+			body:      "@symphony /retry",
+			wantMatch: true, wantCmd: "retry", wantBody: "",
 		},
 		{
 			name:      "slash command trailing newline only",
-			body:      "@symphony /tasks\n",
-			wantMatch: true, wantCmd: "tasks", wantBody: "",
+			body:      "@symphony /retry\n",
+			wantMatch: true, wantCmd: "retry", wantBody: "",
 		},
 		{
 			name:      "slash command with blank line body",
-			body:      "@symphony /tasks\n   ",
-			wantMatch: true, wantCmd: "tasks", wantBody: "",
+			body:      "@symphony /retry\n   ",
+			wantMatch: true, wantCmd: "retry", wantBody: "",
 		},
 		{
 			name:      "bare Q&A with body",
@@ -442,18 +441,28 @@ func TestParseMention_SlashBody(t *testing.T) {
 		},
 		{
 			name:      "model alias slash command with body",
-			body:      "@symphony:opus /tasks\nsome background\nmore context",
-			wantMatch: true, wantCmd: "tasks", wantBody: "some background\nmore context",
+			body:      "@symphony:opus /retry\nsome background\nmore context",
+			wantMatch: true, wantCmd: "retry", wantBody: "some background\nmore context",
 		},
 		{
 			name:      "slash command with body containing slash",
-			body:      "@symphony /tasks\nThis is about `/tmp/foo` directory.",
-			wantMatch: true, wantCmd: "tasks", wantBody: "This is about `/tmp/foo` directory.",
+			body:      "@symphony /retry\nThis is about `/tmp/foo` directory.",
+			wantMatch: true, wantCmd: "retry", wantBody: "This is about `/tmp/foo` directory.",
 		},
 		{
 			name:      "slash command crlf body",
-			body:      "@symphony /tasks\r\nbody after crlf",
-			wantMatch: true, wantCmd: "tasks", wantBody: "body after crlf",
+			body:      "@symphony /retry\r\nbody after crlf",
+			wantMatch: true, wantCmd: "retry", wantBody: "body after crlf",
+		},
+		{
+			name:      "tasks slash command — silently dropped (removed in #484)",
+			body:      "@symphony /tasks\nbody content here",
+			wantMatch: false, wantCmd: "", wantBody: "",
+		},
+		{
+			name:      "tasks with model alias — silently dropped (removed in #484)",
+			body:      "@symphony:opus /tasks\nsome background",
+			wantMatch: false, wantCmd: "", wantBody: "",
 		},
 		{
 			name:      "unmatched — body still empty",
@@ -477,8 +486,8 @@ func TestExtractMentions_SlashBody(t *testing.T) {
 	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 7}
 	aliases := []string{"symphony"}
 	comments := []Comment{
-		{ID: 10, Body: "@symphony /tasks\nbody text", User: &CommentUser{Login: "alice"}},
-		{ID: 11, Body: "@symphony /tasks", User: &CommentUser{Login: "alice"}},
+		{ID: 10, Body: "@symphony /retry\nbody text", User: &CommentUser{Login: "alice"}},
+		{ID: 11, Body: "@symphony /retry", User: &CommentUser{Login: "alice"}},
 		{ID: 12, Body: "@symphony\nq&a body", User: &CommentUser{Login: "alice"}},
 	}
 

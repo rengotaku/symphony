@@ -25,7 +25,6 @@ var KnownSlashCommands = map[string]bool{
 	"codereset": true,
 	"nissue":    true,
 	"retry":     true,
-	"tasks":     true,
 }
 
 // ParseMention is the structured form of the #29 first-line-only trigger
