@@ -48,7 +48,7 @@ describe("ConfigPage", () => {
     await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
     expect(screen.getByText("gh_classic_token")).toBeInTheDocument();
     expect(screen.getByText("log_level")).toBeInTheDocument();
-    expect(screen.getByText("bot.enabled")).toBeInTheDocument();
+    expect(screen.queryByText("bot.enabled")).not.toBeInTheDocument();
     expect(screen.getByText("runner.claude_timeout")).toBeInTheDocument();
   });
 
@@ -57,13 +57,6 @@ describe("ConfigPage", () => {
     const input = await screen.findByLabelText("gh_classic_token");
     expect(input).toHaveAttribute("type", "text");
     expect(input).toHaveValue("ghp_test123");
-  });
-
-  it("renders bool field as checkbox", async () => {
-    renderPage();
-    const checkbox = await screen.findByLabelText("bot.enabled");
-    expect(checkbox).toHaveAttribute("type", "checkbox");
-    expect(checkbox).not.toBeChecked();
   });
 
   it("renders duration field as text input with nanoseconds converted to Go string", async () => {
@@ -313,7 +306,7 @@ describe("ConfigPage", () => {
     const body = capturedBody as Record<string, unknown>;
     expect(body["gh_classic_token"]).toBe("ghp_test123");
     expect(body["log_level"]).toBe("info");
-    expect(body["bot.enabled"]).toBe(false);
+    expect(body["bot.enabled"]).toBeUndefined();
     // duration should be sent as string
     expect(typeof body["runner.claude_timeout"]).toBe("string");
     expect(body["runner.claude_timeout"]).toBe("30m");

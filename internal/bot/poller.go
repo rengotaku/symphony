@@ -2153,10 +2153,8 @@ func (p *Poller) resetTickState() {
 	p.refreshedScope = nil
 }
 
-// Start launches the bot poller in a goroutine when cfg.GetBool("bot.enabled") is true.
-// Returns (true, done) when started, where done is closed once Run exits;
-// returns (false, nil) when the bot is disabled, leaving the existing
-// Projects-driven flow untouched.
+// Start launches the bot poller in a goroutine unconditionally.
+// Returns (true, done) where done is closed once Run exits.
 //
 // Daemons should select on done to detect early bot termination so log
 // signals are not lost.
@@ -2248,9 +2246,6 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // before enqueueing so users see 👀 immediately even when all workers are busy.
 // Pass nil to disable (legacy behaviour — reaction only fires inside Handle).
 func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor, prBodyChecker PRBodyCheckerDispatcher) (started bool, done <-chan struct{}) {
-	if !cfg.GetBool("bot.enabled") {
-		return false, nil
-	}
 	p := NewPoller(client, cfg)
 	if sysevRec != nil {
 		p.WithSysEventRecorder(sysevRec)

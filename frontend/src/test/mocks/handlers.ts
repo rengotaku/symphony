@@ -291,11 +291,11 @@ export const mockConfigSchema = {
     env_var: "LOG_LEVEL",
     description: "Log level.",
   },
-  "bot.enabled": {
-    type: "bool",
-    default: false,
-    env_var: "SYMPHONY_BOT_ENABLED",
-    description: "Gates the bot feature.",
+  "bot.interval": {
+    type: "duration",
+    default: 60000000000,
+    env_var: "SYMPHONY_BOT_POLL_INTERVAL",
+    description: "How often the bot poller fetches project items.",
   },
   "runner.claude_timeout": {
     type: "duration",
@@ -312,7 +312,6 @@ export const mockConfigSchema = {
 export const mockConfigValues = {
   gh_classic_token: "ghp_test123",
   log_level: "info",
-  "bot.enabled": false,
   "runner.claude_timeout": 1800000000000,
   "sandbox.cache_dirs": [],
 };

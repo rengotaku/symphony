@@ -205,7 +205,6 @@ func TestPoller_RepoStream_EmptyAllowlistFallsBackToRepoOwner(t *testing.T) {
 	cfg := func() *config.Config {
 		c := &config.Config{}
 		c.Set("project_id", "proj-id")
-		c.Set("bot.enabled", true)
 		c.Set("bot.interval", 100*time.Millisecond)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		c.Set("bot.allowed_authors", nil)

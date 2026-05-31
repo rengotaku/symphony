@@ -183,12 +183,6 @@ var Schema = map[string]FieldMeta{
 	},
 
 	// ─── bot section ─────────────────────────────────────────────────────────
-	"bot.enabled": {
-		Type:        FieldTypeBool,
-		Default:     false,
-		EnvVar:      "SYMPHONY_BOT_ENABLED",
-		Description: "Gates the GitHub bot feature.",
-	},
 	"bot.interval": {
 		Type:        FieldTypeDuration,
 		Default:     60 * time.Second,
@@ -318,7 +312,7 @@ var Schema = map[string]FieldMeta{
 	},
 	"bot.bot_name": {
 		Type:        FieldTypeString,
-		Default:     "",
+		Required:    true,
 		EnvVar:      "SYMPHONY_BOT_NAME",
 		Description: "GitHub App bot login (without '[bot]' suffix).",
 	},

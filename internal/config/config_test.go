@@ -10,6 +10,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMain(m *testing.M) {
+	// bot.bot_name is required; set a default so tests that do not specifically
+	// test this field can call Load() without failing.
+	if os.Getenv("SYMPHONY_BOT_NAME") == "" {
+		os.Setenv("SYMPHONY_BOT_NAME", "test-bot") //nolint:errcheck // TestMain runs once; error here would be caught immediately
+	}
+	os.Exit(m.Run())
+}
+
 func TestLoad_Defaults(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "test-token")
@@ -321,85 +330,46 @@ func TestLoad_GithubAppOptional(t *testing.T) {
 	assert.Empty(t, cfg.GetString("github_app.private_key_path"))
 }
 
-func TestLoad_BotDefaults(t *testing.T) {
+func TestLoad_BotInterval_Default(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENABLED"))
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_POLL_INTERVAL"))
 
 	cfg, err := Load(context.Background())
 
 	require.NoError(t, err)
-	assert.False(t, cfg.GetBool("bot.enabled"), "bot must be off by default to preserve existing behavior")
 	assert.Equal(t, 60*time.Second, cfg.GetDuration("bot.interval"))
 }
 
-func TestLoad_BotFromEnv(t *testing.T) {
+func TestLoad_BotInterval_FromEnv(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_BOT_ENABLED", "true")
 	t.Setenv("SYMPHONY_BOT_POLL_INTERVAL", "2m")
 
 	cfg, err := Load(context.Background())
 
 	require.NoError(t, err)
-	assert.True(t, cfg.GetBool("bot.enabled"))
 	assert.Equal(t, 2*time.Minute, cfg.GetDuration("bot.interval"))
 }
 
-func TestLoad_BotFromTomlFile(t *testing.T) {
-	tmp := t.TempDir()
-	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
-	tomlBody := `
-[bot]
-enabled = true
-interval = "90s"
-`
-	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
-	t.Setenv("HOME", tmp)
+func TestLoad_BotName_Required(t *testing.T) {
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_ENABLED"))
-	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_POLL_INTERVAL"))
+	t.Setenv("SYMPHONY_BOT_NAME", "") // empty string triggers required-field check
 
-	cfg, err := Load(context.Background())
+	_, err := Load(context.Background())
 
-	require.NoError(t, err)
-	assert.True(t, cfg.GetBool("bot.enabled"))
-	assert.Equal(t, 90*time.Second, cfg.GetDuration("bot.interval"))
-}
-
-func TestLoad_BotEnvOverridesToml(t *testing.T) {
-	tmp := t.TempDir()
-	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
-	tomlBody := `
-[bot]
-enabled = true
-interval = "5m"
-`
-	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
-	t.Setenv("HOME", tmp)
-	t.Setenv("GH_CLASSIC_TOKEN", "tok")
-	t.Setenv("SYMPHONY_BOT_ENABLED", "false")
-	t.Setenv("SYMPHONY_BOT_POLL_INTERVAL", "15s")
-
-	cfg, err := Load(context.Background())
-
-	require.NoError(t, err)
-	assert.False(t, cfg.GetBool("bot.enabled"), "env should override toml")
-	assert.Equal(t, 15*time.Second, cfg.GetDuration("bot.interval"), "env should override toml")
+	assert.ErrorContains(t, err, "SYMPHONY_BOT_NAME")
 }
 
 func TestLoad_BotMentionAliases_Defaults(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
-	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_NAME"))
 
 	cfg, err := Load(context.Background())
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"symphony"}, cfg.GetStringSlice("bot.mention_aliases"))
-	assert.Empty(t, cfg.GetString("bot.bot_name"), "no default — daemon validates when bot is enabled")
 }
 
 func TestLoad_BotMentionAliases_FromEnvCSV(t *testing.T) {
@@ -427,7 +397,14 @@ bot_name = "symphony-bot-rengotaku"
 	t.Setenv("HOME", tmp)
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_MENTION_ALIASES"))
+	// Unset SYMPHONY_BOT_NAME so the TOML value is the source; restore after test.
+	prev, wasSet := os.LookupEnv("SYMPHONY_BOT_NAME")
 	require.NoError(t, os.Unsetenv("SYMPHONY_BOT_NAME"))
+	t.Cleanup(func() {
+		if wasSet {
+			os.Setenv("SYMPHONY_BOT_NAME", prev) //nolint:errcheck // cleanup; failure here is non-fatal
+		}
+	})
 
 	cfg, err := Load(context.Background())
 
