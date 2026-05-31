@@ -189,6 +189,11 @@ type Poller struct {
 	inReviewCIDispatcher InReviewCIDispatcher
 	inReviewCIMu         sync.Mutex
 	inReviewCIInFlight   map[string]bool
+	// #520: PR body checker. prBodyChecker validates open In Review PR bodies and
+	// repairs insufficient ones by running claude -p in the existing worktree.
+	prBodyChecker         PRBodyCheckerDispatcher
+	prBodyCheckerMu       sync.Mutex
+	prBodyCheckerInFlight map[string]bool
 	// #316: persistence-backed item store. When wired the GitHub item poller
 	// goroutine writes fetched items to bot_project_items on every successful
 	// Poll, and each downstream goroutine (BacklogRocket /
@@ -339,6 +344,14 @@ func (p *Poller) WithReadyRocketDispatcher(d ReadyRocketDispatcher) *Poller {
 // ci.pass when CI is failing.
 func (p *Poller) WithInReviewCIDispatcher(d InReviewCIDispatcher) *Poller {
 	p.inReviewCIDispatcher = d
+	return p
+}
+
+// WithPRBodyChecker wires the PR body checker (#520). When non-nil the poller
+// validates each In Review PR body on every reaction tick and triggers a
+// worktree-local claude -p repair when the body is insufficient.
+func (p *Poller) WithPRBodyChecker(d PRBodyCheckerDispatcher) *Poller {
+	p.prBodyChecker = d
 	return p
 }
 
@@ -609,6 +622,7 @@ func (p *Poller) runSplit(ctx context.Context, fetchInterval, reactionInterval t
 	spawnReaction("ready_rocket", p.tickReadyRocket)
 	spawnReaction("ready_flip", p.tickReadyFlip)
 	spawnReaction("in_review_ci", p.tickInReviewCI)
+	spawnReaction("pr_body_check", p.tickPRBodyCheck)
 	spawnReaction("comment_polling", p.tickCommentPolling)
 
 	wg.Wait()
@@ -1216,6 +1230,63 @@ func (p *Poller) processInReviewCIItems(ctx context.Context, items []Item) {
 			}()
 			if err := p.inReviewCIDispatcher.Dispatch(context.Background(), item); err != nil {
 				slog.WarnContext(context.Background(), "bot poller: in_review_ci dispatch failed",
+					"thread", item.Thread.String(), "item", item.ProjectItemID, "error", err)
+			}
+		}()
+	}
+}
+
+// tickPRBodyCheck is the PR body checker goroutine (#520). It reads In Review
+// items from the DB and dispatches the body check asynchronously.
+func (p *Poller) tickPRBodyCheck(ctx context.Context) {
+	if p.prBodyChecker == nil || p.projectItems == nil {
+		return
+	}
+	items, err := p.projectItems.SelectByStatus(ctx, config.StatusInReview)
+	if err != nil {
+		slog.WarnContext(ctx, "bot poll: pr_body_check DB select failed", "error", err)
+		return
+	}
+	p.processPRBodyCheckItems(ctx, items)
+}
+
+// processPRBodyCheckItems dispatches the PR body checker for each In Review
+// item asynchronously. An in-flight set prevents the same item from being
+// dispatched again while its goroutine is still running.
+func (p *Poller) processPRBodyCheckItems(ctx context.Context, items []Item) {
+	if p.prBodyChecker == nil {
+		return
+	}
+	for _, it := range items {
+		if it.StatusOptionID != config.StatusInReview {
+			continue
+		}
+		p.prBodyCheckerMu.Lock()
+		if p.prBodyCheckerInFlight == nil {
+			p.prBodyCheckerInFlight = make(map[string]bool)
+		}
+		if p.prBodyCheckerInFlight[it.ProjectItemID] {
+			p.prBodyCheckerMu.Unlock()
+			slog.DebugContext(ctx, "bot poller: pr_body_check already in-flight, skipping",
+				"thread", it.Thread.String(), "item", it.ProjectItemID)
+			continue
+		}
+		p.prBodyCheckerInFlight[it.ProjectItemID] = true
+		p.prBodyCheckerMu.Unlock()
+
+		slog.DebugContext(ctx, "bot poller: dispatching pr_body_check (async)",
+			"thread", it.Thread.String(), "item", it.ProjectItemID)
+		item := it
+		p.inFlightWg.Add(1)
+		go func() {
+			defer p.inFlightWg.Done()
+			defer func() {
+				p.prBodyCheckerMu.Lock()
+				delete(p.prBodyCheckerInFlight, item.ProjectItemID)
+				p.prBodyCheckerMu.Unlock()
+			}()
+			if err := p.prBodyChecker.Dispatch(context.Background(), item); err != nil {
+				slog.WarnContext(context.Background(), "bot poller: pr_body_check dispatch failed",
 					"thread", item.Thread.String(), "item", item.ProjectItemID, "error", err)
 			}
 		}()
@@ -1938,7 +2009,7 @@ func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *confi
 // dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
 func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
@@ -1978,7 +2049,7 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // #501 added reactor: when non-nil submitHandle fires AddMentionReaction
 // before enqueueing so users see 👀 immediately even when all workers are busy.
 // Pass nil to disable (legacy behaviour — reaction only fires inside Handle).
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor) (started bool, done <-chan struct{}) {
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor, prBodyChecker PRBodyCheckerDispatcher) (started bool, done <-chan struct{}) {
 	if !cfg.GetBool("bot.enabled") {
 		return false, nil
 	}
@@ -2024,6 +2095,9 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if inReviewCIDispatcher != nil {
 		p.WithInReviewCIDispatcher(inReviewCIDispatcher)
+	}
+	if prBodyChecker != nil {
+		p.WithPRBodyChecker(prBodyChecker)
 	}
 	if silentDropStore != nil && silentDropPoster != nil {
 		p.WithSilentDropNotice(silentDropStore, silentDropPoster)

@@ -777,6 +777,7 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 		nil,      // inReviewCIDispatcher
 		nil, nil, // silentDropStore, silentDropPoster (#481)
 		nil, // reactor (#501)
+		nil, // prBodyChecker (#520)
 	)
 	assert.False(t, started, "BotEnabled=false → not started")
 }
