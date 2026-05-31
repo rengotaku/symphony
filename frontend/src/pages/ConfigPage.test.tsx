@@ -7,7 +7,11 @@ import userEvent from "@testing-library/user-event";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { createTestQueryClient } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
-import { mockConfigValues, mockConfigStatus } from "@/test/mocks/handlers";
+import {
+  mockConfigValues,
+  mockConfigStatus,
+  mockConfigSchema,
+} from "@/test/mocks/handlers";
 import { ConfigPage } from "./ConfigPage";
 
 const API_BASE = "http://localhost:8080";
@@ -334,5 +338,143 @@ describe("ConfigPage", () => {
     // log_level has default "info" → placeholder should be "info"
     const logInput = screen.getByLabelText("log_level");
     expect(logInput).toHaveAttribute("placeholder", "info");
+  });
+});
+
+describe("DefaultChip", () => {
+  it("shows default chip for bool field", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // bot.enabled has default: false
+    expect(screen.getByText("default: false")).toBeInTheDocument();
+  });
+
+  it("shows default chip for duration field as human-readable Go string", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // runner.claude_timeout default: 1800000000000 ns = 30m
+    expect(screen.getByText("default: 30m")).toBeInTheDocument();
+  });
+
+  it("shows default chip for int field", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // runner.max_concurrent_runs has default: 3
+    expect(screen.getByText("default: 3")).toBeInTheDocument();
+  });
+
+  it("shows default chip for []string field with default", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // bot.mention_aliases has default: ["symphony"]
+    expect(screen.getByText("default: [symphony]")).toBeInTheDocument();
+  });
+
+  it("shows default chip for string field with default", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // log_level has default: "info"
+    expect(screen.getByText("default: info")).toBeInTheDocument();
+  });
+
+  it("shows default chip for map[string]string field", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // bot.models: { opus: "claude-opus-4-7", sonnet: "claude-sonnet-4-6" }
+    // formatted: "{opus: claude-opus-4-7, sonnet: claude-sonnet-4-6}" (49 chars, no truncation)
+    expect(
+      screen.getByText("default: {opus: claude-opus-4-7, sonnet: claude-sonnet-4-6}")
+    ).toBeInTheDocument();
+  });
+
+  it("does not show chip for field with no default", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // gh_classic_token has no default — its label should not contain "default:"
+    const ghLabel = document.querySelector(`label[for="gh_classic_token"]`);
+    expect(ghLabel?.textContent).not.toMatch(/default:/);
+  });
+
+  it("does not show chip for []string field with no default", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    // sandbox.cache_dirs has no default
+    const container = screen.getByLabelText("sandbox.cache_dirs");
+    // Walk up to the field wrapper and check no chip
+    const wrapper = container.closest(".space-y-1");
+    expect(wrapper?.textContent).not.toMatch(/default:/);
+  });
+
+  it("truncates long map default and shows full value in title attribute", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/config/schema`, () =>
+        HttpResponse.json({
+          ...mockConfigSchema,
+          "bot.models": {
+            type: "map[string]string",
+            default: {
+              opus: "claude-opus-4-7-very-long-name",
+              sonnet: "claude-sonnet-4-6-very-long-name",
+              haiku: "claude-haiku-4-5-very-long-name",
+            },
+            description: "Model mapping.",
+          },
+        })
+      )
+    );
+    server.use(
+      http.get(`${API_BASE}/api/config`, () =>
+        HttpResponse.json({
+          ...mockConfigValues,
+          "bot.models": {
+            opus: "claude-opus-4-7-very-long-name",
+            sonnet: "claude-sonnet-4-6-very-long-name",
+            haiku: "claude-haiku-4-5-very-long-name",
+          },
+        })
+      )
+    );
+
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    // The chip text should be truncated (ends with …)
+    const chip = screen.getByTitle(/opus: claude-opus-4-7-very-long-name/);
+    expect(chip).toBeInTheDocument();
+    // The visible text should end with "…"
+    expect(chip.textContent).toMatch(/…$/);
+  });
+
+  it("shows both required * and default chip on the same field", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/config/schema`, () =>
+        HttpResponse.json({
+          ...mockConfigSchema,
+          "test.req_with_default": {
+            type: "string",
+            required: true,
+            default: "mydefault",
+            description: "Field with both required and default.",
+          },
+        })
+      )
+    );
+    server.use(
+      http.get(`${API_BASE}/api/config`, () =>
+        HttpResponse.json({ ...mockConfigValues, "test.req_with_default": "mydefault" })
+      )
+    );
+
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    // The label should have the required * inside it
+    const label = document.querySelector(`label[for="test.req_with_default"]`);
+    expect(label).not.toBeNull();
+    expect(label?.querySelector(".text-red-500")?.textContent).toBe("*");
+
+    // The default chip is a sibling of the label in the flex container
+    const chipContainer = label?.closest(".flex.items-center");
+    expect(chipContainer?.textContent).toContain("default: mydefault");
   });
 });
