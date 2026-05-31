@@ -4,11 +4,13 @@ package config
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -113,7 +115,25 @@ type RunnerConfig struct {
 // struct fields. Adding a new TOML key + schema entry is all that is needed
 // for it to appear in GET /api/config/schema without any code change here.
 type Config struct {
-	raw map[string]any
+	raw     map[string]any
+	devMode bool
+}
+
+// detectDevMode returns true when running under go test or SYMPHONY_ENV=dev.
+func detectDevMode() bool {
+	return testing.Testing() || os.Getenv("SYMPHONY_ENV") == "dev"
+}
+
+// checkRegistered panics (dev mode) or warns (prod mode) when key is not in
+// Schema. Must be called after nil guards and before raw map lookup.
+func (c *Config) checkRegistered(key string) {
+	if _, ok := Schema[key]; ok {
+		return
+	}
+	if c.devMode {
+		panic(fmt.Sprintf("config: %q — key not registered in Schema", key))
+	}
+	slog.Warn("config: unregistered key referenced", "key", key)
 }
 
 // ── typed accessors ──────────────────────────────────────────────────────────
@@ -124,6 +144,7 @@ func (c *Config) GetString(key string) string {
 	if c == nil || c.raw == nil {
 		return ""
 	}
+	c.checkRegistered(key)
 	v, _ := c.raw[key].(string)
 	return v
 }
@@ -134,6 +155,7 @@ func (c *Config) GetDuration(key string) time.Duration {
 	if c == nil || c.raw == nil {
 		return 0
 	}
+	c.checkRegistered(key)
 	v, _ := c.raw[key].(time.Duration)
 	return v
 }
@@ -144,6 +166,7 @@ func (c *Config) GetInt(key string) int {
 	if c == nil || c.raw == nil {
 		return 0
 	}
+	c.checkRegistered(key)
 	switch v := c.raw[key].(type) {
 	case int:
 		return v
@@ -159,6 +182,7 @@ func (c *Config) GetInt64(key string) int64 {
 	if c == nil || c.raw == nil {
 		return 0
 	}
+	c.checkRegistered(key)
 	switch v := c.raw[key].(type) {
 	case int64:
 		return v
@@ -174,6 +198,7 @@ func (c *Config) GetBool(key string) bool {
 	if c == nil || c.raw == nil {
 		return false
 	}
+	c.checkRegistered(key)
 	v, _ := c.raw[key].(bool)
 	return v
 }
@@ -184,6 +209,7 @@ func (c *Config) GetStringSlice(key string) []string {
 	if c == nil || c.raw == nil {
 		return nil
 	}
+	c.checkRegistered(key)
 	v, _ := c.raw[key].([]string)
 	return v
 }
@@ -194,6 +220,7 @@ func (c *Config) GetIntSlice(key string) []int {
 	if c == nil || c.raw == nil {
 		return nil
 	}
+	c.checkRegistered(key)
 	v, _ := c.raw[key].([]int)
 	return v
 }
@@ -204,6 +231,7 @@ func (c *Config) GetStringMap(key string) map[string]string {
 	if c == nil || c.raw == nil {
 		return nil
 	}
+	c.checkRegistered(key)
 	switch t := c.raw[key].(type) {
 	case map[string]string:
 		return t
@@ -375,7 +403,7 @@ func LoadRaw(ctx context.Context) (*Config, error) {
 // loadCore implements steps 1–4 of the loading pipeline: defaults, TOML,
 // env vars, bot.models merge. Does not validate required fields.
 func loadCore(_ context.Context) (*Config, error) {
-	c := &Config{raw: make(map[string]any)}
+	c := &Config{raw: make(map[string]any), devMode: detectDevMode()}
 
 	// Step 1: apply schema defaults.
 	for key, meta := range Schema {
