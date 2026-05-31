@@ -154,34 +154,25 @@ func daemonCmd() *cobra.Command {
 				slog.InfoContext(ctx, "daemon: marked abandoned sys_events (sqlite) from previous run", "count", n)
 			}
 
-			// #423: record daemon startup so System Log shows when the daemon
-			// (re)started. Called after the abandoned-event sweep so the marker
-			// appears after any orphan cleanup in the log timeline.
-			sysRec.RecordStartup(ctx, Version)
-
-			// #76: the GitHub App installation token now powers the
-			// sandbox GH_TOKEN for both coding and bot flows. Build the
-			// shared http.Client + token source once so a misconfigured
-			// daemon cannot reach either path.
+			// #76 / #525: validate GitHub App config BEFORE recording startup.
+			// If validation fails the daemon exits here without calling
+			// RecordStartup(), preventing System Log flooding when systemd
+			// Restart=on-failure triggers a crashloop on misconfigured credentials.
 			//
-			// #289: hcForTokenSource is used only to build tokenSource.
-			// All GitHub API calls use hc (NewTokenedClient) so a bad
-			// cached token in the ghinstallation transport cannot cause
+			// #289: hcForTokenSource is constructed inside validateGitHubAppConfig
+			// only to build tokenSource. All GitHub API calls use hc (NewTokenedClient)
+			// so a bad cached token in the ghinstallation transport cannot cause
 			// 401 fixation across the shared hc.
-			hcForTokenSource, err := bot.NewClient(cfg.GitHubApp())
+			hc, tokenSource, err := validateGitHubAppConfig(cfg.GitHubApp())
 			if err != nil {
-				if errors.Is(err, bot.ErrIncomplete) {
-					return fmt.Errorf("GitHub App config is incomplete (#76 made it mandatory for the coding sandbox GH_TOKEN): %w", err)
-				}
-				return fmt.Errorf("build github app client: %w", err)
+				return err
 			}
-			tokenSource, err := bot.NewInstallationTokenSource(hcForTokenSource, cfg.GitHubApp())
-			if err != nil {
-				return fmt.Errorf("build installation token source: %w", err)
-			}
-			// Replace the shared-cache client with a fresh-token client so every
-			// GitHub API call independently checks TTL before attaching Authorization.
-			hc := bot.NewTokenedClient(tokenSource)
+
+			// #423: record daemon startup so System Log shows when the daemon
+			// (re)started. Called after the abandoned-event sweep AND after config
+			// validation (#525) so startup events are not recorded for crashlooping
+			// daemons with invalid credentials.
+			sysRec.RecordStartup(ctx, Version)
 
 			// #111: prior runs may have left `bot_threads` rows whose
 			// session_id points at a Claude JSONL that no longer exists at
@@ -1309,6 +1300,29 @@ func newBotRunner(cfg *config.Config, home string, ts bot.InstallationTokenSourc
 		r = r.WithTimeout(cfg.GetDuration("bot.timeout"))
 	}
 	return r
+}
+
+// validateGitHubAppConfig builds the shared *http.Client and
+// InstallationTokenSource from the GitHub App config. Returns an error
+// (possibly wrapping bot.ErrIncomplete) when the config is invalid so the
+// daemon can exit BEFORE calling RecordStartup(), preventing System Log
+// flooding during crashloops (#525).
+//
+// On success, hc is the tokened client ready for all GitHub API calls and
+// tokenSource is the raw source for paths that need to mint sandbox tokens.
+func validateGitHubAppConfig(app config.GithubAppConfig) (*http.Client, bot.InstallationTokenSource, error) {
+	hcForTokenSource, err := bot.NewClient(app)
+	if err != nil {
+		if errors.Is(err, bot.ErrIncomplete) {
+			return nil, nil, fmt.Errorf("GitHub App config is incomplete (#76 made it mandatory for the coding sandbox GH_TOKEN): %w", err)
+		}
+		return nil, nil, fmt.Errorf("build github app client: %w", err)
+	}
+	tokenSource, err := bot.NewInstallationTokenSource(hcForTokenSource, app)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build installation token source: %w", err)
+	}
+	return bot.NewTokenedClient(tokenSource), tokenSource, nil
 }
 
 // daemonRepoOwnerLookup snapshots bot_threads at startup into a
