@@ -1697,8 +1697,14 @@ func (w *worktreeResolver) Resolve(ctx context.Context, key ThreadKey, status, t
 // message that must not be posted to GitHub. These strings are internal
 // diagnostics; surfacing them as assistant replies leaks implementation
 // details to users (#280 / #276).
+//
+// Only the leading text (after trimming whitespace) is matched. This prevents
+// false positives when a legitimate analysis reply quotes the error string
+// inside a code fence or mid-paragraph (#541).
 func isRawAPIError(text string) bool {
-	// Matches "Failed to authenticate. API Error: 401 ..." and similar
-	// patterns emitted by claude CLI when the OAuth token is invalid.
-	return strings.Contains(text, "Failed to authenticate. API Error:")
+	// Claude CLI emits bare "Failed to authenticate. API Error: ..." as the
+	// entire output when authentication fails. A proper analysis reply will
+	// have headings, prose, or code fences before any quoted error text, so
+	// anchoring to the start reliably distinguishes the two cases.
+	return strings.HasPrefix(strings.TrimSpace(text), "Failed to authenticate. API Error:")
 }
