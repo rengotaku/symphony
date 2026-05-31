@@ -43,7 +43,7 @@ const walCheckpointTimeout = 30 * time.Second
 // — #378 split them physically) so a stale daemon (older binary opening a
 // newer-migrated DB) can detect the mismatch at startup.
 // Increment this constant whenever a new migration batch is added.
-const BinarySchemaVersion = 14
+const BinarySchemaVersion = 15
 
 // metricsSchema is the CREATE statements for the tables that live in
 // `metrics.db` — i.e. the rolled-up run / API-call history that the web
@@ -260,6 +260,14 @@ CREATE TABLE IF NOT EXISTS detection_events (
 CREATE INDEX IF NOT EXISTS idx_detection_events_detected ON detection_events(detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_detection_events_thread ON detection_events(thread_key, detected_at DESC);
 CREATE INDEX IF NOT EXISTS idx_detection_events_kind ON detection_events(kind, detected_at DESC);
+
+CREATE TABLE IF NOT EXISTS pr_body_repair_attempts (
+    repo_with_owner   TEXT NOT NULL,
+    pr_number         INTEGER NOT NULL,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    last_attempted_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_with_owner, pr_number)
+);
 `
 
 // metricsAlters migrates existing metrics tables. SQLite's "duplicate column
@@ -1749,4 +1757,33 @@ func detectionEventsWhere(f DetectionEventsFilter) (where string, args []any) {
 		return "", args
 	}
 	return " WHERE " + strings.Join(clauses, " AND "), args
+}
+
+// GetPRBodyRepairAttempts returns the number of times the PR body checker has
+// attempted to repair the given PR. Returns 0 when no row exists yet.
+func (s *Store) GetPRBodyRepairAttempts(ctx context.Context, repoWithOwner string, prNumber int) (int, error) {
+	const q = `SELECT attempts FROM pr_body_repair_attempts WHERE repo_with_owner = ? AND pr_number = ?`
+	var n int
+	err := s.stateDB.QueryRowContext(ctx, q, repoWithOwner, prNumber).Scan(&n)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get pr_body_repair_attempts: %w", err)
+	}
+	return n, nil
+}
+
+// IncrementPRBodyRepairAttempts upserts a repair-attempt row for the given PR
+// and returns the new attempt count.
+func (s *Store) IncrementPRBodyRepairAttempts(ctx context.Context, repoWithOwner string, prNumber int) (int, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	const q = `INSERT INTO pr_body_repair_attempts (repo_with_owner, pr_number, attempts, last_attempted_at)
+               VALUES (?, ?, 1, ?)
+               ON CONFLICT (repo_with_owner, pr_number)
+               DO UPDATE SET attempts = attempts + 1, last_attempted_at = ?`
+	if _, err := s.stateDB.ExecContext(ctx, q, repoWithOwner, prNumber, now, now); err != nil {
+		return 0, fmt.Errorf("increment pr_body_repair_attempts: %w", err)
+	}
+	return s.GetPRBodyRepairAttempts(ctx, repoWithOwner, prNumber)
 }

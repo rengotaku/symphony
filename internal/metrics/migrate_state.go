@@ -31,6 +31,7 @@ var stateTables = []string{
 	"bot_sessions",
 	"bot_project_items",
 	"detection_events",
+	"pr_body_repair_attempts",
 }
 
 // migrationBatchSize bounds how many rows the migration moves per
