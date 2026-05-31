@@ -132,7 +132,7 @@ suffix is **orthogonal** to `:<model>` — both may appear in the same mention:
 Unknown commands are **silently rejected** rather than falling back to
 Q&A — a typo'd command surfaces as silence so the author notices and
 corrects it. Arguments are space-separated tokens with **no `--` prefix**
-(e.g. `/tasks force`, not `/tasks --force`). See
+(e.g. `/codereset reset-hard`, not `/codereset --reset-hard`). See
 [`docs/bot-mentions.md`](bot-mentions.md) for the full grammar.
 
 The currently supported commands are:
