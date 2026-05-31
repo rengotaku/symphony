@@ -129,12 +129,22 @@ type Poller struct {
 	// #501: reactor fires 👀 before the event enters the worker queue so users
 	// see the ACK even when all workers are busy. Same MentionReactor as the
 	// Dispatcher uses; nil disables pre-enqueue reactions (legacy / test path).
-	reactor                 MentionReactor
-	prResolver              PRResolver
-	prReviewComments        PRReviewCommenter
-	prReviewBodyFetcher     PRReviewBodyFetcher
-	issuePRLister           IssuePRLister  // #311: Issue thread → linked PR lookup
-	prParentCache           map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
+	reactor             MentionReactor
+	prResolver          PRResolver
+	prReviewComments    PRReviewCommenter
+	prReviewBodyFetcher PRReviewBodyFetcher
+	issuePRLister       IssuePRLister  // #311: Issue thread → linked PR lookup
+	prParentCache       map[string]int // "owner/repo#PR" → parent Issue number; per-tick memo
+	// #549: per-tick lazy cache of a FRESH-from-GitHub scope map, built the
+	// first time a comment resolves to scope_missing within a single
+	// runCommentPolling invocation. It guards against the #316 race where a
+	// just-added Issue's mention is polled before tickFetchItems writes the
+	// item to bot_project_items. refreshedScopeOnce ensures the extra
+	// FetchItems costs ≤1 call per tick; refreshedScope holds the result
+	// (nil when the fetch failed or returned nothing). Both are reset by
+	// resetTickState.
+	refreshedScopeOnce      bool
+	refreshedScope          map[ThreadKey]Item
 	readyFlipDispatcher     ReadyFlipDispatcher
 	backlogRocketDispatcher BacklogRocketDispatcher
 	readyRocketDispatcher   ReadyRocketDispatcher
@@ -455,16 +465,9 @@ func (p *Poller) WithContextDocSweeper(s *ContextDocSweeper) *Poller {
 // is invoked on demand from any status, so status-based polling is no
 // longer needed.
 func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
-	filter := nonEmpty(
-		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
-		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
-	)
-	sysevEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
-	raw, err := p.client.FetchItems(ctx, p.cfg.GetString("project_id"), filter...)
-	sysevEnd(err)
+	raw, err := p.fetchRawItems(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fetch items: %w", err)
+		return nil, err
 	}
 
 	out := make([]Item, 0, len(raw))
@@ -482,18 +485,95 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 			p.dispatchIssueCloseAsync(ctx, it.NameWithOwner, it.Number)
 			continue
 		}
-		out = append(out, Item{
-			ProjectItemID:  it.ID,
-			URL:            it.URL,
-			Title:          it.Title,
-			StatusOptionID: it.StatusOptionID,
-			Thread: ThreadKey{
-				NameWithOwner: it.NameWithOwner,
-				Number:        it.Number,
-			},
-		})
+		out = append(out, projectItemToBotItem(it))
 	}
 	return out, nil
+}
+
+// fetchRawItems runs the FetchItems GraphQL call with the configured
+// in-scope status filter and the sysevent heartbeat. Extracted so both
+// Poll and the #549 on-demand scope refresh share one fetch path and one
+// filter definition.
+func (p *Poller) fetchRawItems(ctx context.Context) ([]projects.Item, error) {
+	filter := nonEmpty(
+		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
+		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
+		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
+	)
+	sysevEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
+	raw, err := p.client.FetchItems(ctx, p.cfg.GetString("project_id"), filter...)
+	sysevEnd(err)
+	if err != nil {
+		return nil, fmt.Errorf("fetch items: %w", err)
+	}
+	return raw, nil
+}
+
+// projectItemToBotItem converts a projects.Item into the poller's internal
+// Item. Shared by Poll and the #549 on-demand refresh so both produce
+// identically-shaped items.
+func projectItemToBotItem(it projects.Item) Item {
+	return Item{
+		ProjectItemID:  it.ID,
+		URL:            it.URL,
+		Title:          it.Title,
+		StatusOptionID: it.StatusOptionID,
+		Thread: ThreadKey{
+			NameWithOwner: it.NameWithOwner,
+			Number:        it.Number,
+		},
+	}
+}
+
+// refreshScopeFromGitHub does an on-demand FRESH fetch from GitHub Projects
+// (#549) and returns the in-scope items it found. It is the recovery path
+// for the #316 race: a just-created Issue's @-mention can be polled by the
+// comment goroutine before tickFetchItems has written the item into
+// bot_project_items, so the DB-derived scope is missing it and the mention
+// would be silent-dropped + the cursor advanced past it (permanent loss).
+//
+// Unlike Poll, this skips the #232 CLOSED-dispatch side effect — it is a
+// pure read used only to re-check scope membership. CLOSED handling stays
+// owned by tickFetchItems/Poll so we never double-fire DestroyAllForIssue.
+//
+// The freshly-fetched items are also persisted to bot_project_items so the
+// next tick's DB snapshot is consistent (guarded for a nil store).
+func (p *Poller) refreshScopeFromGitHub(ctx context.Context) []Item {
+	raw, err := p.fetchRawItems(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "bot: #549 on-demand scope refresh FetchItems failed", "error", err)
+		return nil
+	}
+	out := make([]Item, 0, len(raw))
+	for _, it := range raw {
+		if it.NameWithOwner == "" || it.Number == 0 || it.State == "CLOSED" {
+			continue
+		}
+		out = append(out, projectItemToBotItem(it))
+	}
+	if p.projectItems != nil {
+		if err := p.projectItems.Upsert(ctx, out); err != nil {
+			slog.WarnContext(ctx, "bot: #549 on-demand scope refresh upsert failed", "error", err)
+		}
+	}
+	return out
+}
+
+// refreshedScopeForTick returns the FRESH-from-GitHub scope map, fetching
+// it at most once per runCommentPolling invocation (#549). Subsequent
+// scope_missing comments in the same tick reuse the cached map so the extra
+// GitHub cost is bounded to ≤1 FetchItems call per tick. The map is nil
+// when the fetch failed or returned nothing — callers treat that as "still
+// not in scope".
+func (p *Poller) refreshedScopeForTick(ctx context.Context) map[ThreadKey]Item {
+	if !p.refreshedScopeOnce {
+		p.refreshedScopeOnce = true
+		items := p.refreshScopeFromGitHub(ctx)
+		if len(items) > 0 {
+			p.refreshedScope, _ = buildScope(items)
+		}
+	}
+	return p.refreshedScope
 }
 
 // Run enters the polling loop and blocks until ctx is cancelled. It
@@ -836,6 +916,23 @@ func (p *Poller) runWorkItem(work workItem) {
 			"comment_id", work.ev.CommentID,
 			"error", err)
 	}
+}
+
+// scopeMissingGraceWindow returns the recency window within which a still-
+// scope_missing Issue comment is held for retry rather than silent-dropped
+// (#549). It is 2× the fetch interval so a freshly-added Issue has at least
+// one full tickFetchItems cycle to land in bot_project_items before its
+// mention is given up on. The fetch interval mirrors how runSplit computes
+// it: bot.fetch_interval, falling back to bot.interval, falling back to 60s.
+func (p *Poller) scopeMissingGraceWindow() time.Duration {
+	interval := p.cfg.GetDuration("bot.fetch_interval")
+	if interval <= 0 {
+		interval = p.cfg.GetDuration("bot.interval")
+	}
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	return 2 * interval
 }
 
 // botTimeout returns the per-Handle timeout used during shutdown. It reuses
@@ -1391,6 +1488,20 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		}
 	}
 
+	// #549 race recovery state, accumulated across this repo's comment loop:
+	//   - dispatchedMaxID is the highest comment ID for which we took an
+	//     action this tick (submitted a mention, posted a hint, or posted a
+	//     silent-drop notice). The watermark must not be held below it.
+	//   - holdID is the smallest Issue comment ID that is STILL scope_missing
+	//     after a fresh GitHub re-fetch AND is recent (within the grace
+	//     window). We want to retry it on a later tick by keeping the
+	//     watermark below it.
+	// holdID == 0 means "no comment to hold".
+	dispatchedMaxID := cursor.LastSeenCommentID
+	var holdID int64
+	graceWindow := p.scopeMissingGraceWindow()
+	now := p.nowFn()
+
 	for _, c := range res.Comments {
 		if c.ID <= cursor.LastSeenCommentID {
 			continue
@@ -1427,6 +1538,11 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 						slog.WarnContext(ctx, "bot hint post failed", "thread", hintThread.String(), "error", hErr)
 					} else if posted {
 						slog.InfoContext(ctx, "bot hint comment posted", "thread", hintThread.String(), "author", login)
+						// #549: a hint landed for this comment — the cursor
+						// must advance past it so we don't re-post the hint.
+						if c.ID > dispatchedMaxID {
+							dispatchedMaxID = c.ID
+						}
 					}
 				}
 			}
@@ -1450,14 +1566,68 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		// stays keyed on the work item, while Source carries the actual
 		// PR thread so the reply lands where the user is talking.
 		stateThread, sourceThread, kind, item, resolveSkipReason := p.resolveTopic(ctx, repo, num, c.IsPullRequest(), SourceKindPRConversation, scope)
+		// #549: the DB-derived scope can lag GitHub because tickFetchItems
+		// and tickCommentPolling run on independent tickers (#316). When an
+		// Issue comment is scope_missing against that snapshot, do a fresh
+		// re-fetch from GitHub (lazily, ≤1 per tick) and re-resolve against
+		// it. If the Issue is in scope NOW we dispatch it in this same tick
+		// exactly as a non-scope_missing comment, with no silent-drop notice.
+		if resolveSkipReason == "scope_missing" && !c.IsPullRequest() {
+			if refreshed := p.refreshedScopeForTick(ctx); refreshed != nil {
+				st2, src2, kind2, item2, skip2 := p.resolveTopic(ctx, repo, num, false, SourceKindPRConversation, refreshed)
+				if skip2 == "" {
+					slog.InfoContext(ctx, "bot: #549 scope recovered via fresh fetch, dispatching",
+						"repo", repo, "issue_number", num, "comment_id", c.ID, "author", login)
+					stateThread, sourceThread, kind, item, resolveSkipReason = st2, src2, kind2, item2, ""
+				}
+			}
+		}
 		if resolveSkipReason != "" {
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, resolveSkipReason)
+			// #549: hold a still-scope_missing Issue comment for retry on a
+			// later tick instead of losing it, but only when it is recent
+			// (within the grace window). The race this protects against is
+			// transient: a just-created Issue lands in bot_project_items a
+			// tick or two later, after which the held comment resolves
+			// normally. Older still-missing comments are genuinely out of
+			// scope, so they keep the #270 behaviour (notice + advance).
+			//
+			// Holding means setting the new watermark below the held
+			// comment's ID, which forces every comment with a higher ID to
+			// be reprocessed next tick. Reprocessing through the primary
+			// dispatch path is NOT guaranteed idempotent (the IsResponded
+			// gate only covers the #221 pool fallback, not Dispatcher.Handle
+			// itself), so we only hold when nothing newer was acted on this
+			// tick — i.e. the held comment is the newest thing we touched.
+			// That is exactly the #549 race case (the mention is the latest
+			// comment). When a newer comment was dispatched we fall back to
+			// the #270 behaviour to avoid double-dispatching it next tick.
+			recent := !c.CreatedAt.IsZero() && now.Sub(c.CreatedAt) <= graceWindow
+			if resolveSkipReason == "scope_missing" && !c.IsPullRequest() && recent && c.ID > dispatchedMaxID {
+				if holdID == 0 || c.ID < holdID {
+					holdID = c.ID
+				}
+				slog.WarnContext(ctx, "bot: #549 Issue mention scope missing but recent, holding for retry",
+					"repo", repo,
+					"issue_number", num,
+					"comment_id", c.ID,
+					"cursor_was", cursor.LastSeenCommentID,
+					"html_url", c.HTMLURL,
+					"author", login,
+				)
+				// Do NOT post a silent-drop notice for a held comment — it
+				// will be retried; a notice now would be premature.
+				continue
+			}
 			// #270: surface scope-missing drops so a mention that was
 			// fetched but skipped (because the parent Issue's Project
 			// item is not currently in scope — typically a GraphQL
 			// eventual-consistency hiccup) is greppable in operator
-			// logs. The cursor still advances per A決定 in #270, so
-			// the recovery is manual re-post by the author.
+			// logs. For Issue comments the #549 retry above already
+			// handled the recent-and-recoverable case; reaching here
+			// means the comment is genuinely out of scope (or too old to
+			// retry) so the cursor advances and recovery is a manual
+			// re-post by the author.
 			if !c.IsPullRequest() {
 				slog.WarnContext(ctx, "bot: Issue mention scope missing, dropped",
 					"repo", repo,
@@ -1475,6 +1645,9 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			// mentions). authors outside BotAllowedAuthors took the early
 			// `continue` above and are never notified (PR #75 rationale).
 			p.maybePostSilentDropNotice(ctx, repo, num, c.IsPullRequest(), resolveSkipReason, login, c.HTMLURL)
+			if c.ID > dispatchedMaxID {
+				dispatchedMaxID = c.ID
+			}
 			continue
 		}
 		ev := MentionEvent{
@@ -1499,13 +1672,33 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 			p.detection.RecordSkipReason(ctx, "issue_comment", cID, "shutdown")
 			break // ctx cancelled; remaining events will be retried next tick
 		}
+		if c.ID > dispatchedMaxID {
+			dispatchedMaxID = c.ID
+		}
+	}
+
+	// #549: when a recent Issue comment is still scope_missing after the
+	// fresh fetch, hold the watermark below it so it is reprocessed next
+	// tick (by which point tickFetchItems has very likely written the item
+	// to bot_project_items). holdID is only set when nothing newer was
+	// acted on this tick, so lowering the watermark cannot cause a
+	// double-dispatch of a newer comment. Without a hold the watermark
+	// advances to maxID exactly as before (#270 behaviour).
+	newWatermark := maxID
+	if holdID > 0 && holdID-1 < newWatermark {
+		newWatermark = holdID - 1
+		if newWatermark < cursor.LastSeenCommentID {
+			newWatermark = cursor.LastSeenCommentID
+		}
+		slog.InfoContext(ctx, "bot: #549 holding cursor below scope-missing comment for retry",
+			"repo", repo, "hold_comment_id", holdID, "new_watermark", newWatermark, "max_id", maxID)
 	}
 
 	// Build the cursor state now (before returning the closure) so the closure
 	// captures fixed values. Repo field is preserved from the Get result.
 	newCursor := RepoCursor{
 		Repo:              cursor.Repo,
-		LastSeenCommentID: maxID,
+		LastSeenCommentID: newWatermark,
 		LastPolledAt:      pollStartedAt,
 		LastETag:          cursor.LastETag,
 	}
@@ -1953,6 +2146,11 @@ func splitNameWithOwner(nwo string) (owner, name string, ok bool) {
 // closingIssuesReferences changed).
 func (p *Poller) resetTickState() {
 	p.prParentCache = make(map[string]int)
+	// #549: drop the previous tick's fresh-scope cache so the on-demand
+	// re-fetch happens at most once per tick and reflects the latest
+	// Projects state.
+	p.refreshedScopeOnce = false
+	p.refreshedScope = nil
 }
 
 // Start launches the bot poller in a goroutine when cfg.GetBool("bot.enabled") is true.

@@ -23,7 +23,7 @@ type SilentDropReason string
 const (
 	// SilentDropReasonScopeMissingIssue — the Issue comment's parent project
 	// item is not currently in scope (Backlog / In Review / Failed / Ready /
-	// FirstThing / Tasks / Discussion / CommandBoard). Recovery: move the
+	// Tasks / Discussion / CommandBoard). Recovery: move the
 	// Issue back into one of those statuses and repost.
 	SilentDropReasonScopeMissingIssue SilentDropReason = "scope_missing"
 	// SilentDropReasonScopeMissingPR — a PR comment whose parent Issue is
@@ -41,10 +41,10 @@ const (
 // bodies are written in Japanese to match the rest of the bot's UX (#195
 // hint, /clarify, dispatch error messages, etc).
 var silentDropNoticeBodies = map[SilentDropReason]string{
-	SilentDropReasonScopeMissingIssue: `@%s メンションは受け取りましたが、この Issue は現在の作業 scope（Backlog / In Review / Failed / Ready / FirstThing / Tasks / Discussion / CommandBoard）に含まれていないため対応しません。
+	SilentDropReasonScopeMissingIssue: `@%s メンションは受け取りましたが、この Issue は現在の作業 scope（Backlog / In Review / Failed / Ready / Tasks / Discussion / CommandBoard）に含まれていないため対応しません。
 
 Issue を該当ステータスに戻してから再度メンションしてください。`,
-	SilentDropReasonScopeMissingPR: `@%s メンションは受け取りましたが、この PR の親 Issue が現在の作業 scope（Backlog / In Review / Failed / Ready / FirstThing / Tasks / Discussion / CommandBoard）に含まれていないため対応しません。
+	SilentDropReasonScopeMissingPR: `@%s メンションは受け取りましたが、この PR の親 Issue が現在の作業 scope（Backlog / In Review / Failed / Ready / Tasks / Discussion / CommandBoard）に含まれていないため対応しません。
 
 親 Issue を Open かつ該当ステータスに戻してから再度メンションしてください。`,
 	SilentDropReasonExternalPRParentUnknown: `@%s メンションは受け取りましたが、この PR に紐づく親 Issue を解決できなかったため対応しません。

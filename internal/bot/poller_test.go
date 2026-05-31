@@ -29,10 +29,18 @@ type fakeProjectClient struct {
 	lastFilter []string
 	polled     chan struct{}
 	err        error
+	// #549: fetchCount records how many times FetchItems was invoked so
+	// tests can assert the on-demand scope refresh fetches at most once per
+	// tick. nextAll, when non-nil, is swapped into `all` after the FIRST
+	// FetchItems call so a test can simulate an item appearing in GitHub
+	// Projects between the DB snapshot and the fresh re-fetch.
+	fetchCount int
+	nextAll    []projects.Item
 }
 
 func (f *fakeProjectClient) FetchItems(_ context.Context, _ string, filterOptionIDs ...string) ([]projects.Item, error) {
 	f.mu.Lock()
+	f.fetchCount++
 	f.lastFilter = append([]string(nil), filterOptionIDs...)
 	if f.polled != nil {
 		select {
@@ -47,6 +55,12 @@ func (f *fakeProjectClient) FetchItems(_ context.Context, _ string, filterOption
 		return nil, err
 	}
 	all := f.all
+	// #549: after the first fetch, switch to nextAll so the second fetch
+	// (the on-demand refresh) sees the item that "just appeared".
+	if f.nextAll != nil {
+		f.all = f.nextAll
+		f.nextAll = nil
+	}
 	f.mu.Unlock()
 
 	if len(filterOptionIDs) == 0 {
@@ -75,6 +89,13 @@ func (f *fakeProjectClient) filterIsNil() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.lastFilter == nil
+}
+
+// fetchCountSnapshot returns how many times FetchItems was called (#549).
+func (f *fakeProjectClient) fetchCountSnapshot() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fetchCount
 }
 
 func botTestConfig() *config.Config {
