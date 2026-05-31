@@ -88,3 +88,41 @@ func TestErrClaudeSessionLimit_WrapsWithErrorsIs(t *testing.T) {
 	wrapped := fmt.Errorf("runner context: %w", ErrClaudeSessionLimit)
 	assert.True(t, errors.Is(wrapped, ErrClaudeSessionLimit), "errors.Is must find the wrapped sentinel")
 }
+
+// --- is_error=false text-only session limit cases (#515) ---
+
+// TestIsSessionLimitResponse_TextOnly_ContextWindowFull asserts that an
+// is_error=false result whose text indicates a full context window is detected.
+func TestIsSessionLimitResponse_TextOnly_ContextWindowFull(t *testing.T) {
+	raw := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"The context window is full. I cannot continue this conversation.","usage":{"input_tokens":200000,"output_tokens":1}}`)
+	assert.True(t, isSessionLimitResponse(raw), "is_error=false context window full must be detected")
+}
+
+// TestIsSessionLimitResponse_TextOnly_MaximumContextLength asserts detection
+// of the "maximum context length" phrase in a text-only response.
+func TestIsSessionLimitResponse_TextOnly_MaximumContextLength(t *testing.T) {
+	raw := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"This conversation has reached the maximum context length.","usage":{"input_tokens":200000,"output_tokens":1}}`)
+	assert.True(t, isSessionLimitResponse(raw), "is_error=false maximum context length must be detected")
+}
+
+// TestIsSessionLimitResponse_TextOnly_SessionLimitReached asserts detection
+// when the result text says "session limit reached".
+func TestIsSessionLimitResponse_TextOnly_SessionLimitReached(t *testing.T) {
+	raw := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"The session limit has been reached. Please start a new conversation.","usage":{"input_tokens":200000,"output_tokens":1}}`)
+	assert.True(t, isSessionLimitResponse(raw), "is_error=false session limit reached must be detected")
+}
+
+// TestIsSessionLimitResponse_TextOnly_Japanese asserts detection of Japanese
+// session limit phrases in is_error=false responses.
+func TestIsSessionLimitResponse_TextOnly_Japanese(t *testing.T) {
+	raw := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"コンテキスト長の上限に達しました。新しい会話を開始してください。","usage":{"input_tokens":200000,"output_tokens":1}}`)
+	assert.True(t, isSessionLimitResponse(raw), "is_error=false Japanese context limit must be detected")
+}
+
+// TestIsSessionLimitResponse_TextOnly_NegativeWillNotExceed asserts that a
+// normal sentence mentioning "session limit" without "reached/exceeded" is NOT
+// detected — the key false-positive guard from the issue DoD.
+func TestIsSessionLimitResponse_TextOnly_NegativeWillNotExceed(t *testing.T) {
+	raw := []byte(`{"type":"result","subtype":"success","is_error":false,"result":"I will not exceed the session limit you set.","usage":{"input_tokens":100,"output_tokens":20}}`)
+	assert.False(t, isSessionLimitResponse(raw), "'I will not exceed the session limit' must NOT be detected")
+}

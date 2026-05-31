@@ -351,6 +351,148 @@ func TestStreamSession_NonAuth_IsAuth401False(t *testing.T) {
 	}
 }
 
+// --- is_error=false text-only session limit detection (#515) ---
+
+// TestStreamSession_TextOnlySessionLimit_ContextWindow asserts that when Claude
+// emits is_error=false but the accumulated assistant text contains a context
+// window limit phrase, Result.IsSessionLimit is set to true so dispatchViaPool
+// skips recordTurn.
+func TestStreamSession_TextOnlySessionLimit_ContextWindow(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-text-limit")
+	fc.enqueue(fakeReply{
+		assistantText: "The context window is full. I cannot continue this conversation.",
+		isError:       false,
+	})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err != nil {
+		t.Fatalf("Send: unexpected err for text-only session limit: %v", res.Err)
+	}
+	if !res.IsSessionLimit {
+		t.Errorf("IsSessionLimit = false, want true for context-window-full assistant text")
+	}
+}
+
+// TestStreamSession_TextOnlySessionLimit_MaxContextLength asserts detection of
+// the "maximum context length" phrase pattern.
+func TestStreamSession_TextOnlySessionLimit_MaxContextLength(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-max-ctx")
+	fc.enqueue(fakeReply{
+		assistantText: "This conversation has reached the maximum context length.",
+		isError:       false,
+	})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err != nil {
+		t.Fatalf("Send: unexpected err: %v", res.Err)
+	}
+	if !res.IsSessionLimit {
+		t.Errorf("IsSessionLimit = false, want true for maximum context length text")
+	}
+}
+
+// TestStreamSession_TextOnlySessionLimit_Japanese asserts detection of Japanese
+// session limit phrases in accumulated assistant text.
+func TestStreamSession_TextOnlySessionLimit_Japanese(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-ja-limit")
+	fc.enqueue(fakeReply{
+		assistantText: "コンテキスト長の上限に達しました。新しい会話を開始してください。",
+		isError:       false,
+	})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err != nil {
+		t.Fatalf("Send: unexpected err: %v", res.Err)
+	}
+	if !res.IsSessionLimit {
+		t.Errorf("IsSessionLimit = false, want true for Japanese context limit text")
+	}
+}
+
+// TestStreamSession_TextOnly_NormalReply_NotSessionLimit asserts that a normal
+// is_error=false assistant reply does NOT set IsSessionLimit.
+func TestStreamSession_TextOnly_NormalReply_NotSessionLimit(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-normal")
+	fc.enqueue(fakeReply{
+		assistantText: "Here is a helpful response to your question.",
+		isError:       false,
+	})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err != nil {
+		t.Fatalf("Send: unexpected err: %v", res.Err)
+	}
+	if res.IsSessionLimit {
+		t.Errorf("IsSessionLimit = true for normal reply, want false")
+	}
+}
+
+// TestStreamSession_TextOnly_WillNotExceedSessionLimit_NotSessionLimit is the
+// key negative guard from the issue DoD: "I will not exceed the session limit"
+// must NOT be detected as a session limit.
+func TestStreamSession_TextOnly_WillNotExceedSessionLimit_NotSessionLimit(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-negative")
+	fc.enqueue(fakeReply{
+		assistantText: "I will not exceed the session limit you set.",
+		isError:       false,
+	})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err != nil {
+		t.Fatalf("Send: unexpected err: %v", res.Err)
+	}
+	if res.IsSessionLimit {
+		t.Errorf("IsSessionLimit = true for 'will not exceed' phrase, want false")
+	}
+}
+
+// TestStreamSession_IsError_NonSessionLimit_IsSessionLimitFalse is a
+// regression guard: is_error=true results that are NOT session limits must not
+// set IsSessionLimit. The is_error=true session-limit detection path relies on
+// the result event's "subtype"/"result" fields that the fake does not emit, so
+// that path is exercised at the sessionlimit.IsResultSessionLimit unit-test
+// level rather than here.
+func TestStreamSession_IsError_NonSessionLimit_IsSessionLimitFalse(t *testing.T) {
+	fc, stdin, stdout := newFakeClaude("sess-error-non-limit")
+	fc.enqueue(fakeReply{
+		assistantText:  "An unexpected error occurred.",
+		isError:        true,
+		apiErrorStatus: 0,
+	})
+	defer fc.die()
+
+	s := newStreamSession(stdin, stdout)
+	defer func() { _ = s.Close() }()
+
+	res := s.Send(context.Background(), "hi")
+	if res.Err == nil {
+		t.Fatalf("Send: expected error on is_error=true result, got nil")
+	}
+	if res.IsSessionLimit {
+		t.Errorf("IsSessionLimit = true for generic is_error=true, want false")
+	}
+}
+
 func TestStreamSession_LargeAssistantConcat(t *testing.T) {
 	fc, stdin, stdout := newFakeClaude("sess-big")
 	// fakeClaude only emits one assistant event per turn, so verify that

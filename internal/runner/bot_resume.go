@@ -198,10 +198,12 @@ func runBotResumeStreaming(ctx context.Context, opts BotRunOptions, logFile *os.
 	if runErr != nil {
 		return res, fmt.Errorf("bot resume run: exit=%d: %w", exitCode, runErr)
 	}
+	// Session limit detection runs before the generic is_error check so that
+	// is_error=false text-only responses (#515) are caught here too.
+	if isSessionLimitResponse(sres.rawResponse) {
+		return res, fmt.Errorf("%w", ErrClaudeSessionLimit)
+	}
 	if sres.isError {
-		if isSessionLimitResponse(sres.rawResponse) {
-			return res, fmt.Errorf("%w", ErrClaudeSessionLimit)
-		}
 		return res, fmt.Errorf("bot resume run: claude reported error in output")
 	}
 	if res.Reply == "" {
