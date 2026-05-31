@@ -140,6 +140,11 @@ type BotRunOptions struct {
 	// explicitly asks for it. Read-only tools (Read/Grep/Glob, gh issue
 	// create/comment for issue triage) remain available.
 	DisableEditing bool
+
+	// DisableEditingParentIssue routes a parent-issue mention (#503) into
+	// discussion-only mode via parentIssueDisallowedTools. Takes precedence
+	// over DisableEditing when both are true.
+	DisableEditingParentIssue bool
 }
 
 // noExitPlanModeSystemPrompt is injected as --append-system-prompt on every
@@ -160,28 +165,65 @@ func BuildAppendSystemPrompt(base string) string {
 }
 
 // commandBoardDisallowedTools is the --disallowed-tools list applied when
-// BotRunOptions.DisableEditing is true (#346). The list blocks file edits and
-// the Bash patterns that turn a worktree into a commit / PR, while leaving
-// read-only Bash and issue-triage gh subcommands available.
+// BotRunOptions.DisableEditing is true (#346 / #503 G4). The list blocks file
+// edits, shell-escape patterns, and Bash patterns that turn a worktree into a
+// commit / PR, while leaving read-only Bash and issue-triage gh subcommands
+// available.
 var commandBoardDisallowedTools = []string{
 	"Edit",
 	"Write",
 	"NotebookEdit",
+	// shell escape — `bash -c 'git push'` and friends (#503 G4)
+	"Bash(bash:*)",
+	"Bash(sh:*)",
+	"Bash(zsh:*)",
+	"Bash(env:*)",
+	// git writes
 	"Bash(git commit:*)",
 	"Bash(git push:*)",
+	"Bash(git tag:*)",
+	"Bash(git rebase:*)",
+	"Bash(git merge:*)",
+	// PR writes
 	"Bash(gh pr create:*)",
 	"Bash(gh pr edit:*)",
 	"Bash(gh pr merge:*)",
 	"Bash(gh pr close:*)",
+	"Bash(gh pr ready:*)",
+	"Bash(gh pr review:*)",
+	// release / actions / API bypass (#503 G4)
+	"Bash(gh release:*)",
+	"Bash(gh workflow run:*)",
+	"Bash(gh api:*)",
+}
+
+// parentIssueDisallowedTools is the --disallowed-tools list applied when
+// BotRunOptions.DisableEditingParentIssue is true (#503). Identical to
+// commandBoardDisallowedTools — both modes block the same write surface —
+// kept as a named constant so each mode's intent is self-documenting and the
+// lists can diverge independently in the future.
+var parentIssueDisallowedTools = commandBoardDisallowedTools
+
+// disallowedToolsFor selects the --disallowed-tools list for a given run.
+// Parent-issue mode (#503) takes precedence over command-board (#346) when
+// both flags happen to be set.
+func disallowedToolsFor(opts BotRunOptions) []string {
+	if opts.DisableEditingParentIssue {
+		return parentIssueDisallowedTools
+	}
+	if opts.DisableEditing {
+		return commandBoardDisallowedTools
+	}
+	return nil
 }
 
 // appendDisallowedToolsArg returns args with --disallowed-tools appended when
-// disable is true. The list is joined with commas as the claude CLI expects.
-func appendDisallowedToolsArg(args []string, disable bool) []string {
-	if !disable {
+// tools is non-empty. The list is joined with commas as the claude CLI expects.
+func appendDisallowedToolsArg(args []string, tools []string) []string {
+	if len(tools) == 0 {
 		return args
 	}
-	return append(args, "--disallowed-tools", strings.Join(commandBoardDisallowedTools, ","))
+	return append(args, "--disallowed-tools", strings.Join(tools, ","))
 }
 
 // BotRunResult holds what the bot pipeline needs back from a Q&A run.
@@ -435,7 +477,7 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
 	}
 	bwrapArgs = append(bwrapArgs, "--append-system-prompt", BuildAppendSystemPrompt(opts.AppendSystemPrompt))
-	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
+	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, disallowedToolsFor(opts))
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -550,7 +592,7 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 		bwrapArgs = append(bwrapArgs, "--session-id", opts.SessionID)
 	}
 	bwrapArgs = append(bwrapArgs, "--append-system-prompt", BuildAppendSystemPrompt(opts.AppendSystemPrompt))
-	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
+	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, disallowedToolsFor(opts))
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

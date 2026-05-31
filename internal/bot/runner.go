@@ -73,6 +73,11 @@ type BotRunInput struct {
 	// (cfg.BotCommandBoardIssueNumbers) so the bot cannot make code
 	// changes or create PRs even when the user explicitly asks for it.
 	DisableEditing bool
+
+	// DisableEditingParentIssue routes a parent-issue mention (#503) into
+	// discussion-only mode using parentIssueDisallowedTools. Takes
+	// precedence over DisableEditing when both are true.
+	DisableEditingParentIssue bool
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
@@ -273,9 +278,10 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		InstallationToken:  installToken,
 		GitAuthorName:      gitAuthorName,
 		GitAuthorEmail:     gitAuthorEmail,
-		AppendSystemPrompt: in.AppendSystemPrompt,
-		ResumeFallback:     in.ResumeFallback,
-		DisableEditing:     in.DisableEditing,
+		AppendSystemPrompt:        in.AppendSystemPrompt,
+		ResumeFallback:            in.ResumeFallback,
+		DisableEditing:            in.DisableEditing,
+		DisableEditingParentIssue: in.DisableEditingParentIssue,
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,

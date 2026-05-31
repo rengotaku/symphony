@@ -113,7 +113,7 @@ func runBotResumeStreaming(ctx context.Context, opts BotRunOptions, logFile *os.
 			opts.SessionID)
 	}
 	bwrapArgs = append(bwrapArgs, "--append-system-prompt", BuildAppendSystemPrompt(opts.AppendSystemPrompt))
-	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, opts.DisableEditing)
+	bwrapArgs = appendDisallowedToolsArg(bwrapArgs, disallowedToolsFor(opts))
 
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
