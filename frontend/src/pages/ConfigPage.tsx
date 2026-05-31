@@ -101,6 +101,67 @@ function isValidGoDuration(s: string): boolean {
   return GO_DURATION_RE.test(s);
 }
 
+const DEFAULT_CHIP_MAX_LEN = 60;
+
+function formatDefaultValue(
+  type: string,
+  value: unknown
+): { text: string; full: string } | null {
+  if (value === undefined || value === null) return null;
+
+  let full: string;
+  switch (type) {
+    case "bool":
+      if (typeof value !== "boolean") return null;
+      full = String(value);
+      break;
+    case "int":
+    case "int64":
+      if (typeof value !== "number") return null;
+      full = String(value);
+      break;
+    case "duration":
+      if (typeof value !== "number" || value <= 0) return null;
+      full = nanosecondsToGoString(value);
+      break;
+    case "string":
+      if (typeof value !== "string" || value === "") return null;
+      full = value;
+      break;
+    case "[]string":
+      if (!Array.isArray(value) || value.length === 0) return null;
+      full = `[${(value as string[]).join(", ")}]`;
+      break;
+    case "map[string]string": {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+      const pairs = Object.entries(value as Record<string, string>);
+      if (pairs.length === 0) return null;
+      full = `{${pairs.map(([k, v]) => `${k}: ${v}`).join(", ")}}`;
+      break;
+    }
+    default:
+      return null;
+  }
+
+  const text =
+    full.length > DEFAULT_CHIP_MAX_LEN ? full.slice(0, DEFAULT_CHIP_MAX_LEN) + "…" : full;
+  return { text, full };
+}
+
+function DefaultChip({ type, value }: { type: string; value: unknown }) {
+  const fmt = formatDefaultValue(type, value);
+  if (!fmt) return null;
+  return (
+    <span
+      className="ml-1 inline-flex items-center rounded border bg-muted px-1 py-0.5 text-[10px] text-muted-foreground"
+      title={fmt.full !== fmt.text ? fmt.full : undefined}
+    >
+      {"default: "}
+      {fmt.text}
+    </span>
+  );
+}
+
 function initFormData(schema: ConfigSchemaResponse, values: ConfigValues): FormData {
   const data: FormData = {};
   for (const [key, meta] of Object.entries(schema)) {
@@ -525,7 +586,10 @@ function FieldInput({
 
   return (
     <div className="space-y-1">
-      <div className="flex items-center gap-2">{labelEl}</div>
+      <div className="flex items-center gap-2">
+        {labelEl}
+        <DefaultChip type={meta.type} value={meta.default} />
+      </div>
       {meta.description && (
         <p className="text-xs text-muted-foreground">{meta.description}</p>
       )}

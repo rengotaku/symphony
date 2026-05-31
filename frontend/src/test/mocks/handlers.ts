@@ -307,6 +307,21 @@ export const mockConfigSchema = {
     type: "[]string",
     description: "Cache dirs.",
   },
+  "runner.max_concurrent_runs": {
+    type: "int",
+    default: 3,
+    description: "Max concurrent runs.",
+  },
+  "bot.models": {
+    type: "map[string]string",
+    default: { opus: "claude-opus-4-7", sonnet: "claude-sonnet-4-6" },
+    description: "Model mapping.",
+  },
+  "bot.mention_aliases": {
+    type: "[]string",
+    default: ["symphony"],
+    description: "Mention aliases.",
+  },
 };
 
 export const mockConfigValues = {
@@ -314,6 +329,9 @@ export const mockConfigValues = {
   log_level: "info",
   "runner.claude_timeout": 1800000000000,
   "sandbox.cache_dirs": [],
+  "runner.max_concurrent_runs": 3,
+  "bot.models": { opus: "claude-opus-4-7", sonnet: "claude-sonnet-4-6" },
+  "bot.mention_aliases": ["symphony"],
 };
 
 export const mockConfigStatus = {
