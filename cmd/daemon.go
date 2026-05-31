@@ -260,6 +260,14 @@ func daemonCmd() *cobra.Command {
 			)
 			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 
+			// #533: Wire 🚀 rollback and failed-reset handlers when bot is enabled.
+			// The poster uses the same authenticated hc as the bot subsystem.
+			if cfg.GetBool("bot.enabled") {
+				botPoster := bot.NewIssueResponseClient(hc)
+				r = r.WithReadyRollbackHandler(bot.NewReadyRollbackRunner(botPoster, eventRec))
+				poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
+			}
+
 			botDone, err := startBotIfEnabled(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec)
 			if err != nil {
 				return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -92,14 +93,15 @@ func TestHasAllowedRocketReaction(t *testing.T) {
 // rocketTestEnv encapsulates a fake GitHub backend and tracks observed calls
 // so each test can assert on the side effects of BacklogRocketRunner.Dispatch.
 type rocketTestEnv struct {
-	mu             sync.Mutex
-	reactions      []ghReaction
-	body           string
-	patchedBodies  []string
-	getCalls       int
-	patchCalls     int
-	reactionsCalls int
-	srv            *httptest.Server
+	mu               sync.Mutex
+	reactions        []ghReaction
+	body             string
+	patchedBodies    []string
+	getCalls         int
+	patchCalls       int
+	reactionsCalls   int
+	deletedReactions []int64 // reaction IDs deleted via DELETE /reactions/:id
+	srv              *httptest.Server
 }
 
 func newRocketTestEnv(t *testing.T, reactions []ghReaction, body string) *rocketTestEnv {
@@ -113,6 +115,15 @@ func newRocketTestEnv(t *testing.T, reactions []ghReaction, body string) *rocket
 			env.reactionsCalls++
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(env.reactions)
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/reactions/"):
+			// Parse reaction ID from path: /repos/{o}/{r}/issues/{n}/reactions/{id}
+			parts := strings.Split(r.URL.Path, "/")
+			var id int64
+			if len(parts) > 0 {
+				_, _ = fmt.Sscan(parts[len(parts)-1], &id)
+			}
+			env.deletedReactions = append(env.deletedReactions, id)
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/issues/"):
 			env.getCalls++
 			w.Header().Set("Content-Type", "application/json")
@@ -626,3 +637,229 @@ func TestBacklogRocketRunner_RecordReactions_SkipReasons(t *testing.T) {
 	assert.Empty(t, byID["3"].SkipReason, "first allowed rocket: no skip reason (dispatch trigger)")
 	assert.Equal(t, "duplicate_rocket", byID["4"].SkipReason, "second allowed rocket")
 }
+
+// ---- ReadyRollbackRunner tests ----
+
+func newTestRollbackRunner(t *testing.T, poster CommentPoster, events *EventRecorder) *ReadyRollbackRunner {
+	t.Helper()
+	return NewReadyRollbackRunner(poster, events)
+}
+
+// TestReadyRollbackRunner_Rollback_HappyPath verifies that a first rollback
+// posts the guide comment and records the bot.ready_rollback.applied event.
+func TestReadyRollbackRunner_Rollback_HappyPath(t *testing.T) {
+	poster := &fakePoster{}
+	events := newInMemoryEvents(t)
+	r := newTestRollbackRunner(t, poster, events)
+	ctx := context.Background()
+
+	performed, err := r.Rollback(ctx, "o/repo", 7)
+	require.NoError(t, err)
+	assert.True(t, performed, "rollback must be performed on first call")
+
+	require.Len(t, poster.posts, 1, "one guide comment must be posted")
+	assert.Contains(t, poster.posts[0], "🚀 reaction", "comment must mention 🚀 reaction")
+	assert.Contains(t, poster.posts[0], "Backlog", "comment must mention Backlog")
+	assert.NotContains(t, poster.posts[0], "tasks", "comment must not mention tasks")
+
+	thread := ThreadKey{NameWithOwner: "o/repo", Number: 7}
+	hasEv, err := events.HasEventOfType(ctx, thread, "bot.ready_rollback.applied")
+	require.NoError(t, err)
+	assert.True(t, hasEv, "bot.ready_rollback.applied event must be recorded")
+}
+
+// TestReadyRollbackRunner_Rollback_Idempotent verifies that a second rollback
+// for the same thread is skipped when bot.ready_rollback.applied is already recorded.
+func TestReadyRollbackRunner_Rollback_Idempotent(t *testing.T) {
+	poster := &fakePoster{}
+	events := newInMemoryEvents(t)
+	r := newTestRollbackRunner(t, poster, events)
+	ctx := context.Background()
+	thread := ThreadKey{NameWithOwner: "o/repo", Number: 7}
+
+	// Record the guard event as if rollback already ran.
+	events.Record(ctx, thread, "bot.ready_rollback.applied", WithEventActor("bot"))
+
+	performed, err := r.Rollback(ctx, "o/repo", 7)
+	require.NoError(t, err)
+	assert.False(t, performed, "second rollback must be skipped (idempotency)")
+	assert.Empty(t, poster.posts, "no comment on idempotency skip")
+}
+
+// TestReadyRollbackRunner_Rollback_PostFailure verifies that a poster error
+// propagates as an error and performed=false (rollback not done).
+func TestReadyRollbackRunner_Rollback_PostFailure(t *testing.T) {
+	poster := &fakePoster{err: errors.New("network error")}
+	events := newInMemoryEvents(t)
+	r := newTestRollbackRunner(t, poster, events)
+	ctx := context.Background()
+
+	performed, err := r.Rollback(ctx, "o/repo", 7)
+	require.Error(t, err)
+	assert.False(t, performed)
+}
+
+// ---- FailedResetRunner tests ----
+
+// newTestFailedResetEnv creates an httptest server that acts as a fake GitHub
+// API for FailedResetRunner tests.
+func newTestFailedResetEnv(t *testing.T, body string, reactions []ghReaction) *rocketTestEnv {
+	t.Helper()
+	return newRocketTestEnv(t, reactions, body)
+}
+
+func newTestFailedResetRunner(t *testing.T, env *rocketTestEnv, poster CommentPoster, events *EventRecorder) *FailedResetRunner {
+	t.Helper()
+	cfg := &config.Config{}
+	cfg.Set("gh_classic_token", "test-token")
+	cfg.Set("bot.allowed_authors", []string{"alice"})
+	r := NewFailedResetRunner(cfg, poster, events)
+	r.WithHTTPClient(env.httpClient())
+	return r
+}
+
+// TestFailedResetRunner_ResetOnFailed_HappyPath verifies that a 🚀 fast-path
+// run (has skip-tasks marker) deletes the reaction, removes the marker, records
+// the reset event, and posts a notification comment.
+func TestFailedResetRunner_ResetOnFailed_HappyPath(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newTestFailedResetEnv(t, body, []ghReaction{
+		{ID: 42, Content: "rocket", User: &commentUser{Login: "alice"}},
+	})
+	poster := &fakePoster{}
+	events := newInMemoryEvents(t)
+	r := newTestFailedResetRunner(t, env, poster, events)
+	ctx := context.Background()
+
+	err := r.ResetOnFailed(ctx, "o/repo", 7)
+	require.NoError(t, err)
+
+	// Reaction deleted
+	require.Len(t, env.deletedReactions, 1, "🚀 reaction must be deleted")
+	assert.Equal(t, int64(42), env.deletedReactions[0])
+
+	// Marker removed
+	require.Equal(t, 1, env.patchCalls, "body must be PATCHed to remove marker")
+	assert.NotContains(t, env.patchedBodies[0], SkipTasksMarker, "patched body must not contain marker")
+
+	// Reset event recorded
+	thread := ThreadKey{NameWithOwner: "o/repo", Number: 7}
+	hasEv, err2 := events.HasEventOfType(ctx, thread, "bot.backlog_rocket.reset")
+	require.NoError(t, err2)
+	assert.True(t, hasEv, "bot.backlog_rocket.reset event must be recorded")
+
+	// Notification comment posted
+	require.Len(t, poster.posts, 1, "notification comment must be posted")
+	assert.Contains(t, poster.posts[0], "🚀 reaction", "comment must mention 🚀")
+	assert.Contains(t, poster.posts[0], "付け直して", "comment must guide the user to re-apply")
+	assert.NotContains(t, poster.posts[0], "tasks", "comment must not mention tasks")
+}
+
+// TestFailedResetRunner_ResetOnFailed_SkipsWhenNoMarker verifies that a
+// tasks-link run (no skip-tasks marker) is skipped entirely.
+func TestFailedResetRunner_ResetOnFailed_SkipsWhenNoMarker(t *testing.T) {
+	body := "# Spec\n\nDo the thing. (no marker)"
+	env := newTestFailedResetEnv(t, body, []ghReaction{
+		{ID: 99, Content: "rocket", User: &commentUser{Login: "alice"}},
+	})
+	poster := &fakePoster{}
+	events := newInMemoryEvents(t)
+	r := newTestFailedResetRunner(t, env, poster, events)
+
+	err := r.ResetOnFailed(context.Background(), "o/repo", 7)
+	require.NoError(t, err)
+
+	assert.Empty(t, env.deletedReactions, "no reaction deleted when no marker")
+	assert.Equal(t, 0, env.patchCalls, "no PATCH when no marker")
+	assert.Empty(t, poster.posts, "no comment when no marker")
+}
+
+// TestFailedResetRunner_ResetOnFailed_NoReaction verifies that when no allowed
+// 🚀 reaction is present, the marker is still removed and reset event is recorded.
+func TestFailedResetRunner_ResetOnFailed_NoReaction(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newTestFailedResetEnv(t, body, []ghReaction{
+		{ID: 1, Content: "heart", User: &commentUser{Login: "alice"}},
+	})
+	poster := &fakePoster{}
+	events := newInMemoryEvents(t)
+	r := newTestFailedResetRunner(t, env, poster, events)
+	ctx := context.Background()
+
+	err := r.ResetOnFailed(ctx, "o/repo", 7)
+	require.NoError(t, err)
+
+	assert.Empty(t, env.deletedReactions, "no reaction deleted when no 🚀 found")
+	assert.Equal(t, 1, env.patchCalls, "marker is still removed even without reaction")
+
+	thread := ThreadKey{NameWithOwner: "o/repo", Number: 7}
+	hasEv, _ := events.HasEventOfType(ctx, thread, "bot.backlog_rocket.reset")
+	assert.True(t, hasEv, "reset event still recorded")
+	assert.Len(t, poster.posts, 1, "notification still posted")
+}
+
+// TestBacklogRocketRunner_Dispatch_AllowsReDispatchAfterReset verifies that the
+// bot poller pre-check allows re-dispatch when bot.backlog_rocket.reset exists.
+// This tests the scenario: apply 🚀 → flip to Ready → run fails → reset →
+// move back to Backlog → apply 🚀 again → dispatch fires.
+func TestBacklogRocketRunner_Dispatch_AllowsReDispatchAfterReset(t *testing.T) {
+	// Scenario: reset happened (marker removed, flip+reset events in DB).
+	// User re-applied 🚀 and moved to Backlog. BacklogRocketRunner must dispatch.
+	body := "# Spec\n\nRedo the thing." // no marker (removed during reset)
+	env := newRocketTestEnv(t, []ghReaction{
+		{Content: "rocket", User: &commentUser{Login: "alice"}},
+	}, body)
+	poster := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+	r := newTestRocketRunner(t, env, poster, updater)
+
+	events := newInMemoryEvents(t)
+	r.WithEventRecorder(events)
+	ctx := context.Background()
+	thread := rocketTestItem().Thread
+
+	// Simulate prior dispatch and reset.
+	events.Record(ctx, thread, "bot.backlog_rocket.marker_added", WithEventActor("bot"))
+	events.Record(ctx, thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
+	events.Record(ctx, thread, "bot.backlog_rocket.reset", WithEventActor("bot"))
+
+	// With reset event, Dispatch must run and produce the normal fast-path effects.
+	err := r.Dispatch(ctx, rocketTestItem())
+	require.NoError(t, err)
+
+	require.Equal(t, 1, env.patchCalls, "marker must be re-added after reset")
+	require.Len(t, updater.flips, 1, "status must be flipped to Ready after reset")
+	require.Len(t, poster.posts, 1, "ack comment must be posted")
+	assert.Contains(t, poster.posts[0], "受理")
+}
+
+// TestDeleteIssueReaction_HappyPath verifies the API call shape.
+func TestDeleteIssueReaction_HappyPath(t *testing.T) {
+	var called bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodDelete, r.Method)
+		assert.Equal(t, "/repos/o/r/issues/7/reactions/42", r.URL.Path)
+		called = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	hc := &http.Client{Transport: &rewriteToServer{target: srv.URL}}
+	err := DeleteIssueReaction(context.Background(), hc, "o", "r", 7, 42)
+	require.NoError(t, err)
+	assert.True(t, called)
+}
+
+// TestDeleteIssueReaction_Non2xx verifies non-204 propagates as an error.
+func TestDeleteIssueReaction_Non2xx(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+	hc := &http.Client{Transport: &rewriteToServer{target: srv.URL}}
+	err := DeleteIssueReaction(context.Background(), hc, "o", "r", 7, 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "401")
+}
+
+// Ensure fmt is used (avoids unused import error when fmt.Sscan is only in handler).
+var _ = fmt.Sscan

@@ -3,6 +3,7 @@ package symphony
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -778,4 +779,144 @@ func TestPoller_MaxConcurrentRuns_One_BackwardCompat(t *testing.T) {
 	}
 
 	close(blockCh)
+}
+
+// ---- Rollback and FailedReset integration tests (#533) ----
+
+// fakeFailedResetHandler records ResetOnFailed calls.
+type fakeFailedResetHandler struct {
+	mu    sync.Mutex
+	calls []string // "nameWithOwner#number"
+	err   error
+}
+
+func (f *fakeFailedResetHandler) ResetOnFailed(_ context.Context, nameWithOwner string, issueNumber int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fmt.Sprintf("%s#%d", nameWithOwner, issueNumber))
+	return f.err
+}
+
+// blockingAfterFirstRunner runs once (returning runErr or nil), then blocks
+// on blockCh for subsequent calls. This prevents re-dispatch during the
+// short test window while still allowing the first run to complete.
+type blockingAfterFirstRunner struct {
+	runErr  error
+	blockCh chan struct{}
+	ran     bool
+	mu      sync.Mutex
+}
+
+func newBlockingAfterFirstRunner(runErr error) *blockingAfterFirstRunner {
+	return &blockingAfterFirstRunner{runErr: runErr, blockCh: make(chan struct{})}
+}
+
+func (r *blockingAfterFirstRunner) Run(ctx context.Context, _ projects.Item, _ runner.RunOptions) error {
+	r.mu.Lock()
+	first := !r.ran
+	r.ran = true
+	r.mu.Unlock()
+	if first {
+		return r.runErr
+	}
+	// Subsequent calls block until context is cancelled.
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestPoller_runItem_RolledBackToBacklog verifies that when the runner returns
+// ErrRolledBackToBacklog, the poller flips the item to Backlog (not Failed)
+// and does NOT call the failed reset handler.
+func TestPoller_runItem_RolledBackToBacklog(t *testing.T) {
+	item := projects.Item{
+		ID:             "item1",
+		NameWithOwner:  "owner/repo",
+		Number:         42,
+		Title:          "feat: no marker",
+		StatusOptionID: config.StatusReady,
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := newBlockingAfterFirstRunner(runner.ErrRolledBackToBacklog)
+	resetHandler := &fakeFailedResetHandler{}
+
+	state := NewState()
+	cfg := testConfig()
+	poller := NewPoller(client, r, state, cfg).
+		WithFailedResetHandler(resetHandler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = poller.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	assert.Empty(t, resetHandler.calls, "FailedResetHandler must NOT be called for rollback")
+	// First two updates: InProgress (setup) then Backlog (rollback).
+	require.GreaterOrEqual(t, len(client.updateHistory), 2)
+	assert.Equal(t, config.StatusInProgress, client.updateHistory[0].optionID)
+	assert.Equal(t, config.StatusBacklog, client.updateHistory[1].optionID)
+}
+
+// TestPoller_runItem_FailedCallsResetHandler verifies that when the runner
+// returns a non-rollback error, the item is set to Failed AND the
+// FailedResetHandler is called.
+func TestPoller_runItem_FailedCallsResetHandler(t *testing.T) {
+	item := projects.Item{
+		ID:             "item1",
+		NameWithOwner:  "owner/repo",
+		Number:         42,
+		Title:          "feat: claude fails",
+		StatusOptionID: config.StatusReady,
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := newBlockingAfterFirstRunner(errors.New("claude crashed"))
+	resetHandler := &fakeFailedResetHandler{}
+
+	state := NewState()
+	cfg := testConfig()
+	poller := NewPoller(client, r, state, cfg).
+		WithFailedResetHandler(resetHandler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = poller.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	assert.Len(t, resetHandler.calls, 1, "FailedResetHandler must be called once")
+	assert.Contains(t, resetHandler.calls[0], "owner/repo#42")
+	require.GreaterOrEqual(t, len(client.updateHistory), 2)
+	assert.Equal(t, config.StatusInProgress, client.updateHistory[0].optionID)
+	assert.Equal(t, config.StatusFailed, client.updateHistory[1].optionID)
+}
+
+// TestPoller_runItem_SuccessDoesNotCallResetHandler verifies that a successful
+// run does NOT call the FailedResetHandler.
+func TestPoller_runItem_SuccessDoesNotCallResetHandler(t *testing.T) {
+	item := projects.Item{
+		ID:             "item1",
+		NameWithOwner:  "owner/repo",
+		Number:         42,
+		Title:          "feat: success",
+		StatusOptionID: config.StatusReady,
+	}
+	client := &mockClient{items: []projects.Item{item}}
+	r := newBlockingAfterFirstRunner(nil) // nil = success
+	resetHandler := &fakeFailedResetHandler{}
+
+	state := NewState()
+	cfg := testConfig()
+	poller := NewPoller(client, r, state, cfg).
+		WithFailedResetHandler(resetHandler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = poller.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	assert.Empty(t, resetHandler.calls, "FailedResetHandler must NOT be called on success")
+	require.GreaterOrEqual(t, len(client.updateHistory), 2)
+	assert.Equal(t, config.StatusInProgress, client.updateHistory[0].optionID)
+	assert.Equal(t, config.StatusInReview, client.updateHistory[1].optionID)
 }

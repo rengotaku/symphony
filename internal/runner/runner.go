@@ -25,6 +25,20 @@ import (
 	"symphony/internal/worktree"
 )
 
+// ErrRolledBackToBacklog is returned by Run when ErrNoTasksLinkMarker was
+// detected and the rollback handler successfully rolled the item back to Backlog.
+// The symphony poller checks for this error to flip to Backlog (not Failed).
+var ErrRolledBackToBacklog = errors.New("item rolled back to Backlog: no skip-tasks marker found")
+
+// ReadyRollbackHandler handles the case where a Ready item has no skip-tasks
+// or tasks-link marker. It posts a guide comment and records a rollback event.
+type ReadyRollbackHandler interface {
+	// Rollback performs the rollback. Returns (true, nil) when rollback was
+	// performed, (false, nil) when idempotency guard prevents it, (false, err)
+	// on failure.
+	Rollback(ctx context.Context, nameWithOwner string, issueNumber int) (performed bool, err error)
+}
+
 // codingInstallTokenMinTTL is the freshness floor for GH_TOKEN injected into
 // the coding sandbox: a token minted just before launch must still be valid
 // for at least this long, otherwise we force-mint a fresh one. The value
@@ -129,6 +143,10 @@ type Runner struct {
 	// github_api_calls table. nil disables recording (gh still works via
 	// plain exec).
 	ghClient *ghclient.Client
+	// rollbackHandler handles Ready items that have no skip-tasks or tasks-link
+	// marker. When non-nil it is called before the standard pre-claude failure
+	// path so the item can be rolled back to Backlog instead of failing.
+	rollbackHandler ReadyRollbackHandler
 }
 
 // NewRunner creates a Runner.
@@ -205,6 +223,14 @@ func (r *Runner) WithRateLimitSink(sink projects.RateLimitSink) *Runner {
 // no recording occurs.
 func (r *Runner) WithGhClient(c *ghclient.Client) *Runner {
 	r.ghClient = c
+	return r
+}
+
+// WithReadyRollbackHandler wires the handler that rolls a Ready item back to
+// Backlog when no skip-tasks or tasks-link marker is found. When nil (the
+// default), the standard pre-claude failure comment is posted instead.
+func (r *Runner) WithReadyRollbackHandler(h ReadyRollbackHandler) *Runner {
+	r.rollbackHandler = h
 	return r
 }
 
@@ -437,6 +463,14 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		stage := "context_fetch"
 		switch {
 		case errors.Is(fetchErr, ErrNoTasksLinkMarker):
+			if r.rollbackHandler != nil {
+				performed, rbErr := r.rollbackHandler.Rollback(ctx, item.NameWithOwner, item.Number)
+				if rbErr != nil {
+					slog.WarnContext(ctx, "runner: ready rollback failed", "item", item.ID, "error", rbErr)
+				} else if performed {
+					return ErrRolledBackToBacklog
+				}
+			}
 			stage = "tasks_marker_missing"
 		case errors.Is(fetchErr, ErrEmptyIssueBody):
 			stage = "empty_issue_body"
