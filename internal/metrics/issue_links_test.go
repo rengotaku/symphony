@@ -69,6 +69,92 @@ func TestStore_IssuePR_MultiplePRs(t *testing.T) {
 	}
 }
 
+// TestStore_ListLatestIssuePRsByThreadKeys covers the bulk lookup used by the
+// Issues list endpoint: multiple thread keys in one query, each returning the
+// highest-pr_number row, with absent keys yielding no entry in the map.
+func TestStore_ListLatestIssuePRsByThreadKeys(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	// Seed: o/r#1 has PRs 10 and 20; o/r#2 has PR 5; o/r#3 has none.
+	for _, args := range [][3]interface{}{
+		{"o/r#1", 10, "https://github.com/o/r/pull/10"},
+		{"o/r#1", 20, "https://github.com/o/r/pull/20"},
+		{"o/r#2", 5, "https://github.com/o/r/pull/5"},
+	} {
+		if err := s.RecordIssuePR(ctx, args[0].(string), args[1].(int), args[2].(string)); err != nil {
+			t.Fatalf("RecordIssuePR: %v", err)
+		}
+	}
+
+	got, err := s.ListLatestIssuePRsByThreadKeys(ctx, []string{"o/r#1", "o/r#2", "o/r#3"})
+	if err != nil {
+		t.Fatalf("ListLatestIssuePRsByThreadKeys: %v", err)
+	}
+
+	// o/r#1: highest pr is 20
+	pr1, ok := got["o/r#1"]
+	if !ok {
+		t.Fatal("o/r#1 missing from result")
+	}
+	if pr1.PRNumber != 20 {
+		t.Errorf("o/r#1 pr_number = %d; want 20", pr1.PRNumber)
+	}
+	if pr1.PRURL != "https://github.com/o/r/pull/20" {
+		t.Errorf("o/r#1 pr_url = %q; want https://github.com/o/r/pull/20", pr1.PRURL)
+	}
+
+	// o/r#2: only PR is 5
+	pr2, ok := got["o/r#2"]
+	if !ok {
+		t.Fatal("o/r#2 missing from result")
+	}
+	if pr2.PRNumber != 5 {
+		t.Errorf("o/r#2 pr_number = %d; want 5", pr2.PRNumber)
+	}
+
+	// o/r#3: no rows → absent from map
+	if _, ok := got["o/r#3"]; ok {
+		t.Error("o/r#3 should not appear in result (no PRs)")
+	}
+
+	// Empty input returns empty map without DB round-trip.
+	empty, err := s.ListLatestIssuePRsByThreadKeys(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListLatestIssuePRsByThreadKeys(nil): %v", err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("nil input: len=%d; want 0", len(empty))
+	}
+}
+
+// TestStore_ListLatestIssuePRsByThreadKeys_LegacyEmptyURL verifies that rows
+// with an empty pr_url are still returned (the web layer applies the
+// buildPRURL fallback).
+func TestStore_ListLatestIssuePRsByThreadKeys_LegacyEmptyURL(t *testing.T) {
+	ctx := context.Background()
+	s := openMemoryStore(t)
+
+	if err := s.RecordIssuePR(ctx, "o/r#7", 99, ""); err != nil {
+		t.Fatalf("RecordIssuePR: %v", err)
+	}
+
+	got, err := s.ListLatestIssuePRsByThreadKeys(ctx, []string{"o/r#7"})
+	if err != nil {
+		t.Fatalf("ListLatestIssuePRsByThreadKeys: %v", err)
+	}
+	pr, ok := got["o/r#7"]
+	if !ok {
+		t.Fatal("o/r#7 missing from result")
+	}
+	if pr.PRNumber != 99 {
+		t.Errorf("pr_number = %d; want 99", pr.PRNumber)
+	}
+	if pr.PRURL != "" {
+		t.Errorf("pr_url = %q; want empty (legacy row, fallback applied in web layer)", pr.PRURL)
+	}
+}
+
 // TestStore_IssuePR_Validation rejects empty thread_key and non-positive pr_number.
 func TestStore_IssuePR_Validation(t *testing.T) {
 	ctx := context.Background()

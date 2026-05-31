@@ -86,6 +86,22 @@ func (f *fakeIssuesStore) ListIssuePRs(_ context.Context, key string) ([]metrics
 	return f.prs[key], nil
 }
 
+func (f *fakeIssuesStore) ListLatestIssuePRsByThreadKeys(_ context.Context, keys []string) (map[string]metrics.IssuePR, error) {
+	out := map[string]metrics.IssuePR{}
+	for _, key := range keys {
+		var best metrics.IssuePR
+		for _, p := range f.prs[key] {
+			if p.PRNumber > best.PRNumber {
+				best = p
+			}
+		}
+		if best.PRNumber > 0 {
+			out[key] = best
+		}
+	}
+	return out, nil
+}
+
 func (f *fakeIssuesStore) ListIssueWorktrees(_ context.Context, key string, activeOnly bool) ([]metrics.IssueWorktreeRow, error) {
 	if f.wtErr != nil {
 		return nil, f.wtErr
@@ -276,13 +292,20 @@ func TestIssuesAPI_Detail_RejectsInvalidNumber(t *testing.T) {
 }
 
 // TestIssuesAPI_List_ExposePRNumber verifies that pr_number and the
-// backend-assembled pr_url are included in the list response, so the
-// SPA never has to construct the URL itself.
+// backend-assembled pr_url are sourced from bot_issue_prs (not
+// bot_threads.pr_number which is never reliably written), so the SPA
+// always sees the correct value after a PR is created.
 func TestIssuesAPI_List_ExposePRNumber(t *testing.T) {
 	store := &fakeIssuesStore{
 		summaries: []metrics.ThreadSummary{
-			{ThreadKey: "owner/repo#7", PRNumber: 42},
-			{ThreadKey: "owner/repo#8", PRNumber: 0},
+			{ThreadKey: "owner/repo#7"},
+			{ThreadKey: "owner/repo#8"},
+		},
+		prs: map[string][]metrics.IssuePR{
+			"owner/repo#7": {
+				{ThreadKey: "owner/repo#7", PRNumber: 42, PRURL: "https://github.com/owner/repo/pull/42"},
+			},
+			// owner/repo#8 has no PR row
 		},
 	}
 	h := newIssuesHandler(t, &IssuesAPI{Store: store})
@@ -308,39 +331,78 @@ func TestIssuesAPI_List_ExposePRNumber(t *testing.T) {
 }
 
 // TestIssuesAPI_Detail_ExposePRNumber verifies that pr_number and pr_url
-// are included in the detail response for both the PR-created and
-// PR-not-yet-created cases.
+// are sourced from bot_issue_prs (not bot_threads.pr_number which is never
+// reliably written) for both the PR-created and PR-not-yet-created cases.
 func TestIssuesAPI_Detail_ExposePRNumber(t *testing.T) {
-	cases := []struct {
-		name     string
-		prNumber int
-		wantURL  string
-	}{
-		{"pr created", 99, "https://github.com/owner/repo/pull/99"},
-		{"no pr yet", 0, ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			key := "owner/repo#5"
-			store := &fakeIssuesStore{
-				threads: map[string]metrics.ThreadSummary{
-					key: {ThreadKey: key, PRNumber: tc.prNumber},
-				},
-				events: map[string][]metrics.BotEvent{},
-			}
-			h := newIssuesHandler(t, &IssuesAPI{Store: store})
+	key := "owner/repo#5"
 
-			req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/5", http.NoBody)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+	t.Run("pr created", func(t *testing.T) {
+		store := &fakeIssuesStore{
+			threads: map[string]metrics.ThreadSummary{
+				key: {ThreadKey: key},
+			},
+			events: map[string][]metrics.BotEvent{},
+			prs: map[string][]metrics.IssuePR{
+				key: {{ThreadKey: key, PRNumber: 99, PRURL: "https://github.com/owner/repo/pull/99"}},
+			},
+		}
+		h := newIssuesHandler(t, &IssuesAPI{Store: store})
 
-			require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
-			var detail IssueDetail
-			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
-			assert.Equal(t, tc.prNumber, detail.Summary.PRNumber)
-			assert.Equal(t, tc.wantURL, detail.Summary.PRURL)
-		})
-	}
+		req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/5", http.NoBody)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+		var detail IssueDetail
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+		assert.Equal(t, 99, detail.Summary.PRNumber)
+		assert.Equal(t, "https://github.com/owner/repo/pull/99", detail.Summary.PRURL)
+	})
+
+	t.Run("no pr yet", func(t *testing.T) {
+		store := &fakeIssuesStore{
+			threads: map[string]metrics.ThreadSummary{
+				key: {ThreadKey: key},
+			},
+			events: map[string][]metrics.BotEvent{},
+		}
+		h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/5", http.NoBody)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+		var detail IssueDetail
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+		assert.Equal(t, 0, detail.Summary.PRNumber)
+		assert.Equal(t, "", detail.Summary.PRURL)
+	})
+
+	t.Run("pr created but bot_threads.pr_number is 0", func(t *testing.T) {
+		// bot_threads.pr_number is always 0 in practice; summary must still show
+		// the correct value from bot_issue_prs.
+		store := &fakeIssuesStore{
+			threads: map[string]metrics.ThreadSummary{
+				key: {ThreadKey: key}, // PRNumber intentionally 0
+			},
+			events: map[string][]metrics.BotEvent{},
+			prs: map[string][]metrics.IssuePR{
+				key: {{ThreadKey: key, PRNumber: 529, PRURL: "https://github.com/owner/repo/pull/529"}},
+			},
+		}
+		h := newIssuesHandler(t, &IssuesAPI{Store: store})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/issues/owner/repo/5", http.NoBody)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
+		var detail IssueDetail
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+		assert.Equal(t, 529, detail.Summary.PRNumber)
+		assert.Equal(t, "https://github.com/owner/repo/pull/529", detail.Summary.PRURL)
+	})
 }
 
 // TestIssuesAPI_List_Pagination_Meta verifies that the list response includes

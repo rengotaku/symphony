@@ -23,6 +23,7 @@ type issuesStore interface {
 	ListBotEvents(ctx context.Context, threadKey string, limit int) ([]metrics.BotEvent, error)
 	ItemIDForIssueURL(ctx context.Context, issueURL string) (string, error)
 	ListIssuePRs(ctx context.Context, threadKey string) ([]metrics.IssuePR, error)
+	ListLatestIssuePRsByThreadKeys(ctx context.Context, threadKeys []string) (map[string]metrics.IssuePR, error)
 	ListIssueWorktrees(ctx context.Context, threadKey string, activeOnly bool) ([]metrics.IssueWorktreeRow, error)
 	ListBotSessionsByThread(ctx context.Context, threadKey string) (map[string]string, error)
 }
@@ -176,6 +177,27 @@ func (a *IssuesAPI) list(c *gin.Context) {
 		}
 		out = append(out, row)
 	}
+	if len(out) > 0 {
+		threadKeys := make([]string, len(out))
+		for i := range out {
+			threadKeys[i] = out[i].ThreadKey
+		}
+		latestPRs, prErr := a.Store.ListLatestIssuePRsByThreadKeys(c.Request.Context(), threadKeys)
+		if prErr != nil {
+			writeError(c, http.StatusInternalServerError, "LIST_FAILED", prErr.Error())
+			return
+		}
+		for i := range out {
+			if pr, ok := latestPRs[out[i].ThreadKey]; ok {
+				out[i].PRNumber = pr.PRNumber
+				url := pr.PRURL
+				if url == "" {
+					url = buildPRURL(out[i].Owner, out[i].Repo, pr.PRNumber)
+				}
+				out[i].PRURL = url
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"data": out,
 		"meta": gin.H{"total": total, "page": page, "limit": limit},
@@ -246,6 +268,10 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
 		return
+	}
+	if len(prs) > 0 {
+		summary.PRNumber = prs[0].PRNumber
+		summary.PRURL = prs[0].PRURL
 	}
 
 	if !hadThread && len(worktrees) == 0 && len(prs) == 0 {
@@ -415,8 +441,6 @@ func toIssueSummary(s metrics.ThreadSummary) (IssueSummary, bool) {
 		ImplOutputTokens:  s.ImplOutputTokens,
 		LastActionAt:      s.LastActionAt,
 		ItemID:            s.ItemID,
-		PRNumber:          s.PRNumber,
-		PRURL:             buildPRURL(owner, repo, s.PRNumber),
 	}, true
 }
 
