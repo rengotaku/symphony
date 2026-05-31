@@ -219,7 +219,7 @@ func disallowedToolsFor(opts BotRunOptions) []string {
 
 // appendDisallowedToolsArg returns args with --disallowed-tools appended when
 // tools is non-empty. The list is joined with commas as the claude CLI expects.
-func appendDisallowedToolsArg(args []string, tools []string) []string {
+func appendDisallowedToolsArg(args, tools []string) []string {
 	if len(tools) == 0 {
 		return args
 	}

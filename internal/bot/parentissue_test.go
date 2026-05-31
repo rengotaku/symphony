@@ -27,11 +27,11 @@ func TestNewParentIssueLabelChecker_NilOnEmptyArgs(t *testing.T) {
 func TestParentIssueChecker_LabelPresent(t *testing.T) {
 	var subIssuesHit atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/repos/o/r/issues/42/labels":
+		switch r.URL.Path {
+		case "/repos/o/r/issues/42/labels":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[{"name":"bug"},{"name":"parent-issue"}]`))
-		case r.URL.Path == "/repos/o/r/issues/42/sub_issues":
+		case "/repos/o/r/issues/42/sub_issues":
 			subIssuesHit.Store(true)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[]`))
@@ -53,11 +53,11 @@ func TestParentIssueChecker_LabelPresent(t *testing.T) {
 // without the label is still classified as a parent issue when sub-issues exist.
 func TestParentIssueChecker_LabelAbsentSubIssuePresent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/repos/o/r/issues/42/labels":
+		switch r.URL.Path {
+		case "/repos/o/r/issues/42/labels":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[{"name":"bug"}]`))
-		case r.URL.Path == "/repos/o/r/issues/42/sub_issues":
+		case "/repos/o/r/issues/42/sub_issues":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[{"number":43,"title":"child"}]`))
 		default:
@@ -77,11 +77,11 @@ func TestParentIssueChecker_LabelAbsentSubIssuePresent(t *testing.T) {
 // an ordinary issue without the label and without sub-issues is not a parent.
 func TestParentIssueChecker_NeitherLabelNorSubIssue(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/repos/o/r/issues/42/labels":
+		switch r.URL.Path {
+		case "/repos/o/r/issues/42/labels":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[{"name":"bug"}]`))
-		case r.URL.Path == "/repos/o/r/issues/42/sub_issues":
+		case "/repos/o/r/issues/42/sub_issues":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[]`))
 		default:
@@ -102,11 +102,11 @@ func TestParentIssueChecker_NeitherLabelNorSubIssue(t *testing.T) {
 // not as an error.
 func TestParentIssueChecker_SubIssueEndpoint404(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/repos/o/r/issues/42/labels":
+		switch r.URL.Path {
+		case "/repos/o/r/issues/42/labels":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[]`))
-		case r.URL.Path == "/repos/o/r/issues/42/sub_issues":
+		case "/repos/o/r/issues/42/sub_issues":
 			http.NotFound(w, r)
 		default:
 			http.NotFound(w, r)
@@ -129,8 +129,8 @@ func TestParentIssueChecker_CachesResult(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		switch {
-		case r.URL.Path == "/repos/o/r/issues/42/labels":
+		switch r.URL.Path {
+		case "/repos/o/r/issues/42/labels":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`[{"name":"parent-issue"}]`))
 		default:
