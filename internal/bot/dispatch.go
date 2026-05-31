@@ -757,6 +757,13 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 				d.postFallback(ctx, ev, "claude run (auth 401 retry)", err)
 				return fmt.Errorf("claude run 401 retry %s: %w", ev.Thread.String(), err)
 			}
+		case errors.Is(err, runner.ErrClaudeSessionLimit):
+			// #516: wrap ErrPoolSessionLimit so InReviewCIRunner.updateBackoff
+			// can detect session limits via errors.Is on the error returned by
+			// Dispatcher.Handle, without importing runner internals.
+			slErr := fmt.Errorf("%w: %w", ErrPoolSessionLimit, err)
+			d.postFallback(ctx, ev, "pool session limit", slErr)
+			return fmt.Errorf("claude run %s: %w", ev.Thread.String(), slErr)
 		case !errors.Is(err, runner.ErrBotRunNoAction):
 			// #50 salvage: distinguish "claude exited cleanly but did
 			// nothing visible" from a hard failure. The former is the only
@@ -1154,8 +1161,10 @@ func (d *Dispatcher) dispatchViaPool(
 	// inside the pool process. This turn did no useful work; do NOT call
 	// recordTurn so it does not consume the per-window quota. The partial
 	// AssistantText (if any) must not be posted to GitHub.
+	// #516: wrap ErrPoolSessionLimit so InReviewCIRunner.updateBackoff can
+	// detect session limits via errors.Is without importing runner internals.
 	if res.IsSessionLimit {
-		sessionLimitErr := fmt.Errorf("pool session limit (source=%s)", src)
+		sessionLimitErr := fmt.Errorf("%w: pool process hit session limit (source=%s)", ErrPoolSessionLimit, src)
 		d.postFallback(ctx, ev, "pool session limit", sessionLimitErr)
 		return fmt.Errorf("pool session limit %s: %w", ev.Thread.String(), sessionLimitErr)
 	}
