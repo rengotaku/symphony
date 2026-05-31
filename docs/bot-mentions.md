@@ -70,8 +70,7 @@ same 24h throttle.
 Arguments follow the command token after a single space:
 
 ```
-@symphony /tasks force
-@symphony /sync approve all
+@symphony /codereset reset-hard
 ```
 
 - Arguments are **space-separated tokens**.
