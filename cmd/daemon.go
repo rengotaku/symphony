@@ -1258,7 +1258,10 @@ func startBotIfEnabled(ctx context.Context, cmd *cobra.Command, store *metrics.S
 
 	// #350: In Review CI dispatcher. Checks CI status for In Review PRs and
 	// injects ci.pass when CI is failing so Claude fixes the build automatically.
-	inReviewCIRunner := bot.NewInReviewCIRunner(cfg, sink, &issuePRListerAdapter{store})
+	// #516: WithQuotaReader wires warning_posted_at gate + back-off resumption
+	// using the same ThreadStore that drives the dispatcher's checkGuards.
+	inReviewCIRunner := bot.NewInReviewCIRunner(cfg, sink, &issuePRListerAdapter{store}).
+		WithQuotaReader(threads)
 
 	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec, detectionRec, inReviewCIRunner, threads, poster, poster)
 	if !started {

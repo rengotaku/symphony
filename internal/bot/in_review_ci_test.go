@@ -3,10 +3,13 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -300,4 +303,258 @@ func TestInReviewCIRunner_NilRecorderIsNoOp(t *testing.T) {
 		_ = r.Dispatch(context.Background(), item)
 	})
 	require.Len(t, sink.events, 1)
+}
+
+// ── #516 back-off tests ──────────────────────────────────────────────────────
+
+// fakeQuotaReader is a test double for InReviewCIQuotaReader.
+type fakeQuotaReader struct {
+	state QuotaState
+	err   error
+}
+
+func (f *fakeQuotaReader) GetQuota(_ context.Context, _ QuotaKey) (QuotaState, bool, error) {
+	return f.state, !f.state.WarningPostedAt.IsZero(), f.err
+}
+
+// sequentialSink returns the provided errors in order; nil once the slice is
+// exhausted. Used to simulate N session-limit errors followed by success.
+type sequentialSink struct {
+	errs []error
+	call int
+}
+
+func (s *sequentialSink) Handle(_ context.Context, _ MentionEvent) error {
+	i := s.call
+	s.call++
+	if i < len(s.errs) {
+		return s.errs[i]
+	}
+	return nil
+}
+
+// TestInReviewCIRunner_SkipsWhenWarningPostedAt verifies that a thread whose
+// warning_posted_at is set receives no synthetic ci.pass injection (#516 G1).
+func TestInReviewCIRunner_SkipsWhenWarningPostedAt(t *testing.T) {
+	srv := newInReviewCITestServer("open", "completed", "failure")
+	defer srv.Close()
+
+	sink := &fakeSink{}
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	r := newCITestRunner(t, srv, sink, map[string][]int{thread.String(): {1}})
+	r.WithQuotaReader(&fakeQuotaReader{
+		state: QuotaState{WarningPostedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+	})
+
+	item := Item{
+		ProjectItemID:  "item-1",
+		StatusOptionID: config.StatusInReview,
+		Thread:         thread,
+	}
+
+	err := r.Dispatch(context.Background(), item)
+	require.NoError(t, err)
+	assert.Empty(t, sink.events, "warning_posted_at set: no injection expected")
+}
+
+// TestInReviewCIRunner_InjectsWhenWarningPostedAtCleared verifies that once
+// warning_posted_at is zero (window rolled / reset) injection resumes (#516 G3).
+func TestInReviewCIRunner_InjectsWhenWarningPostedAtCleared(t *testing.T) {
+	srv := newInReviewCITestServer("open", "completed", "failure")
+	defer srv.Close()
+
+	sink := &fakeSink{}
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	r := newCITestRunner(t, srv, sink, map[string][]int{thread.String(): {1}})
+	r.WithQuotaReader(&fakeQuotaReader{
+		state: QuotaState{WarningPostedAt: time.Time{}}, // cleared
+	})
+
+	item := Item{
+		ProjectItemID:  "item-1",
+		StatusOptionID: config.StatusInReview,
+		Thread:         thread,
+		Title:          "test issue",
+	}
+
+	err := r.Dispatch(context.Background(), item)
+	require.NoError(t, err)
+	assert.Len(t, sink.events, 1, "warning_posted_at cleared: injection expected")
+}
+
+// TestInReviewCIRunner_BackoffAfterConsecutiveSessionLimits verifies that after
+// inReviewCISessionLimitBackoffThreshold consecutive session-limit errors the
+// runner stops calling sink.Handle (#516 G2).
+func TestInReviewCIRunner_BackoffAfterConsecutiveSessionLimits(t *testing.T) {
+	srv := newInReviewCITestServer("open", "completed", "failure")
+	defer srv.Close()
+
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+
+	// Build a sink that returns ErrPoolSessionLimit on every call.
+	slSink := &sequentialSink{}
+	for i := 0; i < inReviewCISessionLimitBackoffThreshold; i++ {
+		slSink.errs = append(slSink.errs, ErrPoolSessionLimit)
+	}
+
+	fakeNow := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	r := newCITestRunner(t, srv, slSink, map[string][]int{thread.String(): {1}})
+	r.now = func() time.Time { return fakeNow }
+
+	item := Item{
+		ProjectItemID:  "item-1",
+		StatusOptionID: config.StatusInReview,
+		Thread:         thread,
+		Title:          "test issue",
+	}
+
+	// First (N-1) calls: session limit propagated, back-off not yet triggered.
+	for i := 0; i < inReviewCISessionLimitBackoffThreshold-1; i++ {
+		err := r.Dispatch(context.Background(), item)
+		assert.ErrorIs(t, err, ErrPoolSessionLimit, "call %d: session limit should propagate", i+1)
+	}
+
+	// Nth call: triggers back-off.
+	err := r.Dispatch(context.Background(), item)
+	assert.ErrorIs(t, err, ErrPoolSessionLimit, "Nth call: session limit triggers back-off")
+
+	// (N+1)th call: back-off is active — skip with no error, sink not called.
+	goodSink := &fakeSink{}
+	r.sink = goodSink
+	err = r.Dispatch(context.Background(), item)
+	require.NoError(t, err, "back-off active: Dispatch must return nil")
+	assert.Empty(t, goodSink.events, "back-off active: sink.Handle must not be called")
+}
+
+// TestInReviewCIRunner_BackoffResumesAfterDuration verifies that injection
+// resumes automatically once the back-off deadline passes (#516 G3).
+func TestInReviewCIRunner_BackoffResumesAfterDuration(t *testing.T) {
+	srv := newInReviewCITestServer("open", "completed", "failure")
+	defer srv.Close()
+
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+
+	slSink := &sequentialSink{}
+	for i := 0; i < inReviewCISessionLimitBackoffThreshold; i++ {
+		slSink.errs = append(slSink.errs, ErrPoolSessionLimit)
+	}
+
+	fakeNow := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	r := newCITestRunner(t, srv, slSink, map[string][]int{thread.String(): {1}})
+	r.now = func() time.Time { return fakeNow }
+
+	item := Item{
+		ProjectItemID:  "item-1",
+		StatusOptionID: config.StatusInReview,
+		Thread:         thread,
+		Title:          "test issue",
+	}
+
+	// Trigger back-off.
+	for i := 0; i < inReviewCISessionLimitBackoffThreshold; i++ {
+		_ = r.Dispatch(context.Background(), item)
+	}
+
+	// Advance time past the back-off duration.
+	fakeNow = fakeNow.Add(inReviewCISessionLimitBackoffDuration + time.Second)
+
+	// Swap to a good sink; injection should resume.
+	goodSink := &fakeSink{}
+	r.sink = goodSink
+
+	err := r.Dispatch(context.Background(), item)
+	require.NoError(t, err, "after back-off expires, Dispatch must not error")
+	assert.Len(t, goodSink.events, 1, "after back-off expires, injection must resume")
+}
+
+// TestInReviewCIRunner_SuccessResetsBackoffCounter verifies that a successful
+// injection resets the consecutive counter, preventing early back-off on the
+// next run of session limits (#516 G4 regression).
+func TestInReviewCIRunner_SuccessResetsBackoffCounter(t *testing.T) {
+	srv := newInReviewCITestServer("open", "completed", "failure")
+	defer srv.Close()
+
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+
+	// Sequence: (N-1) session limits, 1 success, then (N-1) session limits again.
+	// Back-off must NOT fire after the second run of (N-1) limits because the
+	// success reset the counter.
+	errs := make([]error, 0, 2*(inReviewCISessionLimitBackoffThreshold-1)+1)
+	for i := 0; i < inReviewCISessionLimitBackoffThreshold-1; i++ {
+		errs = append(errs, ErrPoolSessionLimit)
+	}
+	errs = append(errs, nil) // success — resets counter
+	for i := 0; i < inReviewCISessionLimitBackoffThreshold-1; i++ {
+		errs = append(errs, ErrPoolSessionLimit)
+	}
+	sink := &sequentialSink{errs: errs}
+
+	fakeNow := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	r := newCITestRunner(t, srv, sink, map[string][]int{thread.String(): {1}})
+	r.now = func() time.Time { return fakeNow }
+
+	item := Item{
+		ProjectItemID:  "item-1",
+		StatusOptionID: config.StatusInReview,
+		Thread:         thread,
+		Title:          "test issue",
+	}
+
+	totalCalls := 2*(inReviewCISessionLimitBackoffThreshold-1) + 1
+	for i := 0; i < totalCalls; i++ {
+		_ = r.Dispatch(context.Background(), item)
+	}
+
+	// After the second batch of (N-1) session limits the counter is N-1, not N,
+	// so back-off should NOT be active. Swapping the sink and calling once more
+	// must produce an injection.
+	goodSink := &fakeSink{}
+	r.sink = goodSink
+	err := r.Dispatch(context.Background(), item)
+	require.NoError(t, err, "counter below threshold: back-off must not be active")
+	assert.Len(t, goodSink.events, 1, "counter below threshold: injection must proceed")
+}
+
+// TestInReviewCIRunner_NormalOperationNoBackoff is the regression test: a
+// normal CI-fail → ci.pass → success flow must not trigger any back-off (#516 G4).
+func TestInReviewCIRunner_NormalOperationNoBackoff(t *testing.T) {
+	srv := newInReviewCITestServer("open", "completed", "failure")
+	defer srv.Close()
+
+	sink := &fakeSink{}
+	thread := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
+	r := newCITestRunner(t, srv, sink, map[string][]int{thread.String(): {1}})
+
+	item := Item{
+		ProjectItemID:  "item-1",
+		StatusOptionID: config.StatusInReview,
+		Thread:         thread,
+		Title:          "test issue",
+	}
+
+	// Multiple successful dispatches must never trigger back-off.
+	for i := 0; i < inReviewCISessionLimitBackoffThreshold+2; i++ {
+		err := r.Dispatch(context.Background(), item)
+		require.NoError(t, err, "normal operation call %d must not error", i+1)
+	}
+
+	assert.Equal(t, inReviewCISessionLimitBackoffThreshold+2, len(sink.events),
+		"all dispatches must inject when CI is failing and no session limits occur")
+
+	// Verify back-off is NOT active.
+	r.backoffMu.Lock()
+	bs := r.backoffs[thread.String()]
+	r.backoffMu.Unlock()
+	assert.Zero(t, bs.consecutive, "consecutive counter must be zero after normal operation")
+	assert.True(t, bs.until.IsZero(), "back-off deadline must be zero after normal operation")
+}
+
+// TestErrPoolSessionLimit_ErrorsIs verifies that ErrPoolSessionLimit can be
+// unwrapped via errors.Is when wrapped with fmt.Errorf("#516 sentinel").
+func TestErrPoolSessionLimit_ErrorsIs(t *testing.T) {
+	wrapped := fmt.Errorf("outer: %w", ErrPoolSessionLimit)
+	assert.True(t, errors.Is(wrapped, ErrPoolSessionLimit), "errors.Is must find ErrPoolSessionLimit in wrapped chain")
+
+	doubleWrapped := fmt.Errorf("pool session limit owner/repo#42: %w", wrapped)
+	assert.True(t, errors.Is(doubleWrapped, ErrPoolSessionLimit), "errors.Is must find sentinel in doubly-wrapped chain")
 }
