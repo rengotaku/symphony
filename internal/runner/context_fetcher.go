@@ -493,7 +493,7 @@ func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo strin
 		}
 		content = buildImplContextMarkdownFromBody(spec, selfDeclaredTasks)
 	} else {
-		return "", fmt.Errorf("%w; run `@symphony:opus tasks` first or add a 🚀 reaction (#206)", ErrNoTasksLinkMarker)
+		return "", fmt.Errorf("%w; add a 🚀 reaction to the issue body (#206)", ErrNoTasksLinkMarker)
 	}
 
 	repoSlug := strings.ReplaceAll(fmt.Sprintf("%s-%s", owner, repo), "/", "-")

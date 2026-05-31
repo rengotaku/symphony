@@ -31,17 +31,26 @@ type EventLogger interface {
 	RecordStatusTransition(ctx context.Context, nameWithOwner string, number int, from, to string)
 }
 
+// FailedResetHandler is called when an item transitions to Failed status.
+// It removes the 🚀 reaction and skip-tasks marker when the item was started
+// via the 🚀 fast-path, enabling the user to retry by re-applying the reaction.
+// nil is a valid no-op (used when metrics or bot is disabled).
+type FailedResetHandler interface {
+	ResetOnFailed(ctx context.Context, nameWithOwner string, issueNumber int) error
+}
+
 // Poller polls GitHub Projects v2 and dispatches ready items to the runner.
 type Poller struct {
-	client         ProjectClient
-	runner         Runner
-	state          *State
-	cfg            *config.Config
-	wg             sync.WaitGroup
-	scheduler      *retry.Scheduler // nil means retry polling is disabled
-	events         EventLogger      // nil means do not persist transitions
-	rateLimitState *ratelimit.State // nil means no rate-limit suppression
-	sysev          *sysevent.Recorder
+	client             ProjectClient
+	runner             Runner
+	state              *State
+	cfg                *config.Config
+	wg                 sync.WaitGroup
+	scheduler          *retry.Scheduler // nil means retry polling is disabled
+	events             EventLogger      // nil means do not persist transitions
+	rateLimitState     *ratelimit.State // nil means no rate-limit suppression
+	sysev              *sysevent.Recorder
+	failedResetHandler FailedResetHandler // nil means no reaction reset on failure
 }
 
 func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config) *Poller {
@@ -79,6 +88,14 @@ func (p *Poller) WithRateLimitState(s *ratelimit.State) *Poller {
 // WithSysEventRecorder wires the sysevent recorder for poller lifecycle events.
 func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
 	p.sysev = r
+	return p
+}
+
+// WithFailedResetHandler wires the handler that resets the 🚀 reaction and
+// skip-tasks marker when an item transitions to Failed. When nil (the default),
+// no reset is performed.
+func (p *Poller) WithFailedResetHandler(h FailedResetHandler) *Poller {
+	p.failedResetHandler = h
 	return p
 }
 
@@ -257,6 +274,20 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 
 	runItemNum := int64(item.Number)
 	if runErr != nil {
+		if errors.Is(runErr, runner.ErrRolledBackToBacklog) {
+			slog.InfoContext(ctx, "poller: item rolled back to Backlog (no skip-tasks marker)",
+				"item", item.ID, "thread", item.NameWithOwner)
+			sysevBacklogEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
+				item.NameWithOwner, &runItemNum, nil)
+			updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusBacklog)
+			sysevBacklogEnd(updateErr)
+			if updateErr != nil {
+				slog.ErrorContext(ctx, "poller: failed to flip item back to Backlog", "item", item.ID, "error", updateErr)
+				return
+			}
+			p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusBacklog)
+			return
+		}
 		slog.ErrorContext(ctx, "runner failed", "item", item.ID, "error", runErr)
 		sysevFailEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
 			item.NameWithOwner, &runItemNum, nil)
@@ -267,6 +298,12 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 			return
 		}
 		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusFailed)
+		if p.failedResetHandler != nil {
+			if resetErr := p.failedResetHandler.ResetOnFailed(shutdownCtx, item.NameWithOwner, item.Number); resetErr != nil {
+				slog.WarnContext(shutdownCtx, "poller: failed reset handler error",
+					"item", item.ID, "thread", item.NameWithOwner, "error", resetErr)
+			}
+		}
 		return
 	}
 

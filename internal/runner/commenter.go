@@ -214,7 +214,7 @@ func stageToSummary(stage string) string {
 	case "context_fetch":
 		return "Issue コンテキスト取得に失敗しました"
 	case "tasks_marker_missing":
-		return "Tasks コメントが未生成のため実装をスキップしました"
+		return "🚀 reaction なしで Ready に遷移したため Backlog に戻しました"
 	case "empty_issue_body":
 		return "Issue 本文が空のため実装をスキップしました（🚀 fast path）"
 	case "self_declare_failed":

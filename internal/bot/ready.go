@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -149,11 +148,7 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 	}
 
 	if tasksCommentID == 0 {
-		alias := "symphony"
-		if len(r.cfg.GetStringSlice("bot.mention_aliases")) > 0 {
-			alias = strings.TrimPrefix(r.cfg.GetStringSlice("bot.mention_aliases")[0], "@")
-		}
-		msg := fmt.Sprintf("Tasks コメントが見つかりません。先に `@%s:opus tasks` を実行してください。", alias)
+		msg := "実装リンクが見つかりません。issue 本文に 🚀 reaction を付けてから **Backlog** → **Ready** の順で遷移してください。"
 		if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
 			slog.WarnContext(ctx, "ready flip: post warning failed", "item", item.ProjectItemID, "error", postErr)
 		}

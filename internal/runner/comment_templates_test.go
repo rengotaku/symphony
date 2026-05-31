@@ -54,20 +54,16 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 		},
 		{
 			cause:       "tasks_marker_missing",
-			wantContain: "@symphony:opus tasks",
+			wantContain: "🚀 reaction",
 			wantAbsent:  "自動で再走",
 		},
 		{
 			cause:       "tasks_marker_missing",
-			wantContain: "Ready",
-		},
-		{
-			cause:       "tasks_marker_missing",
-			wantContain: "🚀",
-		},
-		{
-			cause:       "tasks_marker_missing",
 			wantContain: "Backlog",
+		},
+		{
+			cause:      "tasks_marker_missing",
+			wantAbsent: "@symphony:opus tasks",
 		},
 		{
 			cause:       "empty_issue_body",

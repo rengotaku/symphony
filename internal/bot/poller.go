@@ -1094,15 +1094,22 @@ func (p *Poller) processBacklogRocketItems(ctx context.Context, items []Item) {
 		// been recorded in bot_events. This prevents a goroutine from being
 		// launched for already-completed items across daemon restarts and on
 		// every subsequent tick after a successful dispatch.
+		// Exception (#533): when a bot.backlog_rocket.reset event is present,
+		// a failed run cleared the marker and reaction, so re-dispatch is allowed.
 		if p.backlogRocketEvents != nil {
-			dispatched, err := p.backlogRocketEvents.HasEventOfType(ctx, it.Thread, "bot.backlog_rocket.flip")
+			flipped, err := p.backlogRocketEvents.HasEventOfType(ctx, it.Thread, "bot.backlog_rocket.flip")
 			if err != nil {
 				slog.WarnContext(ctx, "bot poller: backlog rocket event pre-check failed — will dispatch anyway",
 					"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
-			} else if dispatched {
-				slog.DebugContext(ctx, "bot poller: backlog rocket already dispatched (flip event in DB), skipping",
+			} else if flipped {
+				reset, _ := p.backlogRocketEvents.HasEventOfType(ctx, it.Thread, "bot.backlog_rocket.reset")
+				if !reset {
+					slog.DebugContext(ctx, "bot poller: backlog rocket already dispatched (flip event in DB), skipping",
+						"thread", it.Thread.String(), "item", it.ProjectItemID)
+					continue
+				}
+				slog.DebugContext(ctx, "bot poller: backlog rocket reset event found — allowing re-dispatch",
 					"thread", it.Thread.String(), "item", it.ProjectItemID)
-				continue
 			}
 		}
 		p.backlogRocketMu.Lock()

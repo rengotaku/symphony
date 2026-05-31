@@ -237,8 +237,8 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 		} else {
 			body = newBody
 			msg := "⚠️ issue body に `<!-- symphony:skip-tasks -->` が手動で挿入されていたため自動除去しました。\n\n" +
-				"このマーカーは bot が 🚀 reaction を受理した際に自動付与するものです。" +
-				"🚀 reaction を付けると bot が skip-tasks marker を付与して Backlog→Ready に進みます。"
+				"この内部マーカーは bot が 🚀 reaction を受理した際に自動付与するものです。" +
+				"🚀 reaction を付けると bot が自動で Backlog→Ready に進みます。"
 			if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
 				slog.WarnContext(ctx, "backlog rocket: marker eraser notification post failed",
 					"thread", item.Thread.String(), "error", postErr)
@@ -288,7 +288,7 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 
 	// #257: post ack comment immediately after 🚀 is confirmed so the user
 	// knows the daemon received the reaction before the flip takes effect.
-	ackMsg := "🚀 reaction を受理しました。tasks なしで実装を開始します。処理中です。"
+	ackMsg := "🚀 reaction を受理しました。実装を開始します。処理中です。"
 	if postErr := r.poster.Post(ctx, item.Thread, ackMsg); postErr != nil {
 		slog.WarnContext(ctx, "backlog rocket: ack comment post failed",
 			"item", item.ProjectItemID, "error", postErr)
@@ -332,7 +332,7 @@ func (r *BacklogRocketRunner) doFlipAndRecord(ctx context.Context, item Item, em
 	r.events.Record(ctx, item.Thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
 
 	if emptyBody {
-		msg := "⚠️ 🚀 reaction を検知し skip-tasks marker を付与しましたが、issue body が空です。" +
+		msg := "⚠️ 🚀 reaction を検知しましたが、issue body が空です。" +
 			"実装に必要な仕様を本文に記述したうえで再度 🚀 reaction を付け直してください。"
 		if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
 			slog.WarnContext(ctx, "backlog rocket: empty body warning post failed",
@@ -340,6 +340,156 @@ func (r *BacklogRocketRunner) doFlipAndRecord(ctx context.Context, item Item, em
 		}
 	}
 
+	return nil
+}
+
+// DeleteIssueReaction removes a single reaction from a GitHub issue body.
+func DeleteIssueReaction(ctx context.Context, hc *http.Client, owner, repo string, number int, reactionID int64) error {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d/reactions/%d",
+		owner, repo, number, reactionID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("delete reaction: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusNoContent {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<14))
+		return fmt.Errorf("GitHub API %d for %s/%s#%d reactions/%d: %s",
+			resp.StatusCode, owner, repo, number, reactionID, b)
+	}
+	return nil
+}
+
+// ReadyRollbackRunner implements runner.ReadyRollbackHandler. When a Ready item
+// has no skip-tasks marker, it posts a guide comment instructing the user to
+// apply the 🚀 reaction from Backlog, and records the rollback event.
+type ReadyRollbackRunner struct {
+	poster CommentPoster
+	events *EventRecorder
+}
+
+// NewReadyRollbackRunner creates a ReadyRollbackRunner.
+func NewReadyRollbackRunner(poster CommentPoster, events *EventRecorder) *ReadyRollbackRunner {
+	return &ReadyRollbackRunner{poster: poster, events: events}
+}
+
+// Rollback implements runner.ReadyRollbackHandler.
+// Returns (true, nil) when rollback was performed, (false, nil) when the
+// idempotency guard prevents it, or (false, err) on failure.
+func (r *ReadyRollbackRunner) Rollback(ctx context.Context, nameWithOwner string, issueNumber int) (bool, error) {
+	thread := ThreadKey{NameWithOwner: nameWithOwner, Number: issueNumber}
+
+	hasRollback, err := r.events.HasEventOfType(ctx, thread, "bot.ready_rollback.applied")
+	if err != nil {
+		slog.WarnContext(ctx, "ready rollback: idempotency check failed — skipping to avoid loop",
+			"thread", thread.String(), "error", err)
+		return false, fmt.Errorf("ready rollback: check idempotency: %w", err)
+	}
+	if hasRollback {
+		slog.DebugContext(ctx, "ready rollback: already applied, skipping",
+			"thread", thread.String())
+		return false, nil
+	}
+
+	msg := "🚀 reaction が無い状態で Ready に遷移したため、自動で Backlog に戻しました。\n\n" +
+		"実装を開始するには issue 本文に 🚀 reaction を付けてください。" +
+		"bot が自動で Backlog → Ready に遷移し、実装を開始します。"
+	if postErr := r.poster.Post(ctx, thread, msg); postErr != nil {
+		return false, fmt.Errorf("ready rollback: post guide comment: %w", postErr)
+	}
+
+	r.events.Record(ctx, thread, "bot.ready_rollback.applied", WithEventActor("bot"))
+	slog.InfoContext(ctx, "ready rollback: applied",
+		"thread", thread.String(),
+		"event", "bot.ready_rollback.applied",
+	)
+	return true, nil
+}
+
+// FailedResetRunner implements symphony.FailedResetHandler. When a run
+// transitions to Failed and the issue was started via the 🚀 fast-path
+// (skip-tasks marker present), it deletes the 🚀 reaction, removes the
+// skip-tasks marker, records a reset event, and posts a notification.
+type FailedResetRunner struct {
+	cfg    *config.Config
+	hc     *http.Client
+	poster CommentPoster
+	events *EventRecorder
+}
+
+// NewFailedResetRunner creates a FailedResetRunner.
+func NewFailedResetRunner(cfg *config.Config, poster CommentPoster, events *EventRecorder) *FailedResetRunner {
+	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
+	return &FailedResetRunner{cfg: cfg, hc: hc, poster: poster, events: events}
+}
+
+// WithHTTPClient overrides the HTTP client (used by tests against httptest).
+func (r *FailedResetRunner) WithHTTPClient(hc *http.Client) *FailedResetRunner {
+	r.hc = hc
+	return r
+}
+
+// ResetOnFailed implements symphony.FailedResetHandler.
+func (r *FailedResetRunner) ResetOnFailed(ctx context.Context, nameWithOwner string, issueNumber int) error {
+	owner, repo, ok := splitNameWithOwner(nameWithOwner)
+	if !ok {
+		return fmt.Errorf("failed reset: invalid NameWithOwner %q", nameWithOwner)
+	}
+	thread := ThreadKey{NameWithOwner: nameWithOwner, Number: issueNumber}
+
+	body, err := FetchIssueBody(ctx, r.hc, owner, repo, issueNumber)
+	if err != nil {
+		return fmt.Errorf("failed reset: fetch body: %w", err)
+	}
+	if !HasSkipTasksMarker(body) {
+		slog.DebugContext(ctx, "failed reset: no skip-tasks marker — skipping (not a 🚀 fast-path run)",
+			"thread", thread.String())
+		return nil
+	}
+
+	allowed := resolveAllowedAuthors(r.cfg.GetStringSlice("bot.allowed_authors"), owner)
+	reactions, fetchErr := FetchIssueReactions(ctx, r.hc, owner, repo, issueNumber)
+	if fetchErr != nil {
+		slog.WarnContext(ctx, "failed reset: fetch reactions failed — continuing with marker removal",
+			"thread", thread.String(), "error", fetchErr)
+	} else if trigger := firstAllowedRocketReaction(reactions, allowed); trigger != nil {
+		if delErr := DeleteIssueReaction(ctx, r.hc, owner, repo, issueNumber, trigger.ID); delErr != nil {
+			slog.WarnContext(ctx, "failed reset: delete reaction failed — continuing",
+				"thread", thread.String(), "error", delErr)
+		} else {
+			slog.InfoContext(ctx, "failed reset: 🚀 reaction deleted",
+				"thread", thread.String(), "reaction_id", trigger.ID)
+		}
+	}
+
+	newBody := RemoveSkipTasksMarker(body)
+	if patchErr := PatchIssueBody(ctx, r.hc, owner, repo, issueNumber, newBody); patchErr != nil {
+		slog.WarnContext(ctx, "failed reset: marker removal PATCH failed — continuing",
+			"thread", thread.String(), "error", patchErr)
+	} else {
+		slog.InfoContext(ctx, "failed reset: skip-tasks marker removed", "thread", thread.String())
+	}
+
+	r.events.Record(ctx, thread, "bot.backlog_rocket.reset", WithEventActor("bot"))
+
+	msg := "failed status のため 🚀 reaction を自動で外しました。再実行するには issue 本文に 🚀 reaction を付け直してください。"
+	if postErr := r.poster.Post(ctx, thread, msg); postErr != nil {
+		slog.WarnContext(ctx, "failed reset: notification comment post failed",
+			"thread", thread.String(), "error", postErr)
+	}
+
+	slog.InfoContext(ctx, "failed reset: applied",
+		"thread", thread.String(),
+		"event", "bot.backlog_rocket.reset",
+	)
 	return nil
 }
 
