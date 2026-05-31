@@ -405,6 +405,99 @@ func TestDispatcher_PoolPath_RawAPIErrorGuard_DoesNotBlockNormalReply(t *testing
 	assert.Equal(t, "You need to authenticate via OAuth.", poster.posts[0])
 }
 
+// TestDispatcher_PoolPath_RawAPIErrorGuard_DoesNotBlockQuotedError verifies
+// that an analysis reply which quotes "Failed to authenticate. API Error:"
+// inside a code fence (not at the start of the text) is NOT blocked by the
+// output guard. This is the false-positive case fixed in #541.
+func TestDispatcher_PoolPath_RawAPIErrorGuard_DoesNotBlockQuotedError(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		// Realistic analysis reply: the error string appears in a quoted JSON
+		// snippet mid-text, not at the start of the reply.
+		res: pool.Result{
+			AssistantText: "## 調査結果\n\n原因は Claude API 認証失敗です。\n\n```json\n" +
+				`{"result":"Failed to authenticate. API Error: 401 Invalid authentication credentials"}` +
+				"\n```\n\n対処方法: トークンを更新してください。",
+		},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	require.NoError(t, d.Handle(context.Background(), sampleEvent()),
+		"analysis reply quoting error string mid-text must not be blocked")
+	require.Len(t, poster.posts, 1)
+	assert.Contains(t, poster.posts[0], "Failed to authenticate. API Error:",
+		"the quoted error text must appear in the posted reply")
+}
+
+// TestDispatcher_PoolPath_RawAPIErrorGuard_BlocksLeadingErrorText verifies
+// that a reply whose trimmed text starts with "Failed to authenticate. API
+// Error:" is blocked by the output guard (B-2 regression test for #541).
+func TestDispatcher_PoolPath_RawAPIErrorGuard_BlocksLeadingErrorText(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{
+			AssistantText: "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+		},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err, "bare API error at start of text must be blocked")
+	require.Len(t, poster.posts, 1)
+	assert.NotContains(t, poster.posts[0], "Failed to authenticate. API Error:",
+		"fallback comment must not expose raw authentication error text")
+}
+
+// TestDispatcher_PoolPath_RawAPIErrorGuard_BlocksLeadingWhitespaceError
+// verifies that leading whitespace/newlines before the error string do not
+// defeat the guard — TrimSpace must be applied before the prefix check (B-3
+// regression test for #541).
+func TestDispatcher_PoolPath_RawAPIErrorGuard_BlocksLeadingWhitespaceError(t *testing.T) {
+	sess := &fakeSessionResolver{id: "u"}
+	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
+	run := &fakeRunner{}
+	poster := &fakePoster{}
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{
+			AssistantText: "\n\n  Failed to authenticate. API Error: 401 Invalid authentication credentials",
+		},
+		src: pool.DispatchSourcePool,
+	}
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  sess,
+		Worktrees: wt,
+		Runner:    run,
+		Poster:    poster,
+		Pool:      fpd,
+	})
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err, "error text after leading whitespace must still be blocked")
+	require.Len(t, poster.posts, 1)
+	assert.NotContains(t, poster.posts[0], "Failed to authenticate. API Error:",
+		"fallback comment must not expose raw authentication error text")
+}
+
 // TestDispatcher_PoolPath_WorktreeResolveErrorStageLabel verifies that when
 // the pool returns a Result with ErrorStage=ErrorStageWorktreeResolve the
 // dispatcher uses that specific stage label in the fallback comment instead
