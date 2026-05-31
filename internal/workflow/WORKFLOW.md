@@ -33,9 +33,21 @@ Symphony が Claude Code に渡すプロンプトのテンプレート。
 5. `make test`（またはプロジェクトのテストコマンド）を実行してカバレッジ 80% 以上を確認する
 6. 変更をコミットする（conventional commits 形式: `feat: ...`）
 7. PR を作成する:
-   ```
-   gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body "Closes #{{.IssueNumber}}"
-   ```
+   1. `.github/PULL_REQUEST_TEMPLATE.md` を Read ツールで読み込む
+   2. 以下の各セクションを埋めた PR 本文を用意する（空欄・チェックなしは禁止。該当なしは N/A と書く）:
+      - `## 概要`: このPRで「なぜ」「何を変えたか」を 1〜3 行で記述する
+      - `## 関連 Issue`: Issue 本文に `**Parent:** #NNN` がある場合は `Refs: #NNN` を書く（`Fixes:` / `Closes:` は使わないこと — 誤 close を防ぐ）。`Closes: #{{.IssueNumber}}` は必ず書く
+      - `## Affects`: 他 sub-issue の前提仕様を変える変更があれば記載、なければ「なし」
+      - `## 変更タイプ`: 該当する項目を `[x]` にする
+      - `## 動作確認手順（ローカル起動）`: コピペで起動できるコマンドと確認シナリオを記載する
+      - `## テスト`: 各チェックボックスを埋める
+      - `## チェックリスト`: 全チェックボックスを埋める（該当なしは N/A）
+      - `## 補足 / レビュー観点`: 設計判断のトレードオフ等を記載する。なければ N/A
+   3. Write ツールで PR 本文を一時ファイルに保存する。ファイル名はユニークになるようリポジトリ名と日付を含める（例: `/tmp/pr-body-symphony-20260531.md`）。Bash の heredoc + `$$` を複数呼び出しにまたいで参照してはいけない
+   4. 保存したパスを使って PR を作成する:
+      ```
+      gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body-file /tmp/pr-body-<リポジトリ名>-<YYYYMMDD>.md
+      ```
 
 ### 制約
 
@@ -76,9 +88,21 @@ Symphony が Claude Code に渡すプロンプトのテンプレート。
 6. 既存のテストがすべて PASS することを確認する（リグレッションなし）
 7. 変更をコミットする（conventional commits 形式: `fix: ...`）
 8. PR を作成する:
-   ```
-   gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body "Closes #{{.IssueNumber}}"
-   ```
+   1. `.github/PULL_REQUEST_TEMPLATE.md` を Read ツールで読み込む
+   2. 以下の各セクションを埋めた PR 本文を用意する（空欄・チェックなしは禁止。該当なしは N/A と書く）:
+      - `## 概要`: このPRで「なぜ」「何を変えたか」を 1〜3 行で記述する
+      - `## 関連 Issue`: Issue 本文に `**Parent:** #NNN` がある場合は `Refs: #NNN` を書く（`Fixes:` / `Closes:` は使わないこと — 誤 close を防ぐ）。`Closes: #{{.IssueNumber}}` は必ず書く
+      - `## Affects`: 他 sub-issue の前提仕様を変える変更があれば記載、なければ「なし」
+      - `## 変更タイプ`: 該当する項目を `[x]` にする
+      - `## 動作確認手順（ローカル起動）`: コピペで起動できるコマンドと確認シナリオを記載する
+      - `## テスト`: 各チェックボックスを埋める
+      - `## チェックリスト`: 全チェックボックスを埋める（該当なしは N/A）
+      - `## 補足 / レビュー観点`: 設計判断のトレードオフ等を記載する。なければ N/A
+   3. Write ツールで PR 本文を一時ファイルに保存する。ファイル名はユニークになるようリポジトリ名と日付を含める（例: `/tmp/pr-body-symphony-20260531.md`）。Bash の heredoc + `$$` を複数呼び出しにまたいで参照してはいけない
+   4. 保存したパスを使って PR を作成する:
+      ```
+      gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body-file /tmp/pr-body-<リポジトリ名>-<YYYYMMDD>.md
+      ```
 
 ### 制約
 
@@ -117,9 +141,21 @@ Symphony が Claude Code に渡すプロンプトのテンプレート。
 4. リンク切れや誤字を確認する
 5. 変更をコミットする（conventional commits 形式: `docs: ...`）
 6. PR を作成する:
-   ```
-   gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body "Closes #{{.IssueNumber}}"
-   ```
+   1. `.github/PULL_REQUEST_TEMPLATE.md` を Read ツールで読み込む
+   2. 以下の各セクションを埋めた PR 本文を用意する（空欄・チェックなしは禁止。該当なしは N/A と書く）:
+      - `## 概要`: このPRで「なぜ」「何を変えたか」を 1〜3 行で記述する
+      - `## 関連 Issue`: Issue 本文に `**Parent:** #NNN` がある場合は `Refs: #NNN` を書く（`Fixes:` / `Closes:` は使わないこと — 誤 close を防ぐ）。`Closes: #{{.IssueNumber}}` は必ず書く
+      - `## Affects`: 他 sub-issue の前提仕様を変える変更があれば記載、なければ「なし」
+      - `## 変更タイプ`: 該当する項目を `[x]` にする
+      - `## 動作確認手順（ローカル起動）`: コピペで起動できるコマンドと確認シナリオを記載する
+      - `## テスト`: 各チェックボックスを埋める
+      - `## チェックリスト`: 全チェックボックスを埋める（該当なしは N/A）
+      - `## 補足 / レビュー観点`: 設計判断のトレードオフ等を記載する。なければ N/A
+   3. Write ツールで PR 本文を一時ファイルに保存する。ファイル名はユニークになるようリポジトリ名と日付を含める（例: `/tmp/pr-body-symphony-20260531.md`）。Bash の heredoc + `$$` を複数呼び出しにまたいで参照してはいけない
+   4. 保存したパスを使って PR を作成する:
+      ```
+      gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body-file /tmp/pr-body-<リポジトリ名>-<YYYYMMDD>.md
+      ```
 
 ### 制約
 
@@ -156,9 +192,21 @@ Symphony が Claude Code に渡すプロンプトのテンプレート。
 4. 必要に応じてテストを追加・修正する（既存テストを壊さないこと）
 5. 変更をコミットする（conventional commits 形式: Issue タイトルの prefix に合わせる）
 6. PR を作成する:
-   ```
-   gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body "Closes #{{.IssueNumber}}"
-   ```
+   1. `.github/PULL_REQUEST_TEMPLATE.md` を Read ツールで読み込む
+   2. 以下の各セクションを埋めた PR 本文を用意する（空欄・チェックなしは禁止。該当なしは N/A と書く）:
+      - `## 概要`: このPRで「なぜ」「何を変えたか」を 1〜3 行で記述する
+      - `## 関連 Issue`: Issue 本文に `**Parent:** #NNN` がある場合は `Refs: #NNN` を書く（`Fixes:` / `Closes:` は使わないこと — 誤 close を防ぐ）。`Closes: #{{.IssueNumber}}` は必ず書く
+      - `## Affects`: 他 sub-issue の前提仕様を変える変更があれば記載、なければ「なし」
+      - `## 変更タイプ`: 該当する項目を `[x]` にする
+      - `## 動作確認手順（ローカル起動）`: コピペで起動できるコマンドと確認シナリオを記載する
+      - `## テスト`: 各チェックボックスを埋める
+      - `## チェックリスト`: 全チェックボックスを埋める（該当なしは N/A）
+      - `## 補足 / レビュー観点`: 設計判断のトレードオフ等を記載する。なければ N/A
+   3. Write ツールで PR 本文を一時ファイルに保存する。ファイル名はユニークになるようリポジトリ名と日付を含める（例: `/tmp/pr-body-symphony-20260531.md`）。Bash の heredoc + `$$` を複数呼び出しにまたいで参照してはいけない
+   4. 保存したパスを使って PR を作成する:
+      ```
+      gh pr create --base {{.BaseBranch}} --title "{{.IssueTitle}}" --body-file /tmp/pr-body-<リポジトリ名>-<YYYYMMDD>.md
+      ```
 
 ### 制約
 
