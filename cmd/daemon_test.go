@@ -2,7 +2,12 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,6 +27,7 @@ import (
 	"symphony/internal/runner/pool"
 	"symphony/internal/runner/retry"
 	"symphony/internal/symphony"
+	"symphony/internal/sysevent"
 )
 
 // apiRedirectTransport rewrites api.github.com requests to a local test server,
@@ -446,6 +452,108 @@ func TestHandleIssueClose_IssueLinksNil_NoPanic(t *testing.T) {
 	}
 	// Must not panic with a nil issueLinks.
 	h.HandleIssueClose(context.Background(), "o", "r", 55)
+}
+
+// writeTestPEMForDaemon generates a fresh RSA private key and writes it to a
+// PEM file inside t.TempDir(). Returns the path for use as PrivateKeyPath.
+func writeTestPEMForDaemon(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	der := x509.MarshalPKCS1PrivateKey(key)
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der})
+	path := filepath.Join(t.TempDir(), "github-app.pem")
+	require.NoError(t, os.WriteFile(path, pemBytes, 0o600))
+	return path
+}
+
+// TestValidateGitHubAppConfig_IncompleteConfig_ReturnsErrIncomplete verifies
+// that an empty/incomplete GitHub App config fails with bot.ErrIncomplete.
+// This is the key ordering property for #525: because daemonCmd calls
+// validateGitHubAppConfig BEFORE RecordStartup(), a missing config causes the
+// daemon to exit without writing a daemon.startup event — preventing System
+// Log flooding during crashloops.
+func TestValidateGitHubAppConfig_IncompleteConfig_ReturnsErrIncomplete(t *testing.T) {
+	_, _, err := validateGitHubAppConfig(config.GithubAppConfig{})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, bot.ErrIncomplete),
+		"incomplete config must return an error wrapping bot.ErrIncomplete; got: %v", err)
+}
+
+// TestValidateGitHubAppConfig_ValidConfig_ReturnsNonNilClients verifies that
+// a config with all required fields populated returns non-nil hc and
+// tokenSource. A real RSA PEM is written so bot.NewClient can construct a
+// ghinstallation.Transport; no GitHub roundtrip is made.
+func TestValidateGitHubAppConfig_ValidConfig_ReturnsNonNilClients(t *testing.T) {
+	pemPath := writeTestPEMForDaemon(t)
+	cfg := config.GithubAppConfig{
+		AppID:          3652608,
+		InstallationID: 130772748,
+		PrivateKeyPath: pemPath,
+	}
+
+	hc, tokenSource, err := validateGitHubAppConfig(cfg)
+	require.NoError(t, err)
+	assert.NotNil(t, hc, "hc must be non-nil on valid config")
+	assert.NotNil(t, tokenSource, "tokenSource must be non-nil on valid config")
+}
+
+// TestStartupOrdering_ValidationFailure_NoStartupEvent verifies the #525
+// ordering contract at the storage layer: when GitHub App config validation
+// fails, RecordStartup() must never be called, so no daemon.startup event
+// lands in the metrics DB. Uses a real (tmp) metrics.Store.
+func TestStartupOrdering_ValidationFailure_NoStartupEvent(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sysRec := sysevent.NewRecorder(store)
+
+	// Simulate the startup sequence from daemonCmd:
+	// 1. validate config — fails with incomplete config.
+	_, _, valErr := validateGitHubAppConfig(config.GithubAppConfig{})
+	// 2. RecordStartup is only called when validation succeeds.
+	if valErr == nil {
+		sysRec.RecordStartup(ctx, "test")
+	}
+
+	// Validation failed → no daemon.startup row must exist.
+	events, listErr := store.ListSysEvents(ctx, metrics.SysEventsFilter{Op: sysevent.OpDaemonStartup})
+	require.NoError(t, listErr)
+	assert.Empty(t, events,
+		"daemon.startup must not be recorded when config validation fails (#525)")
+}
+
+// TestStartupOrdering_ValidationSuccess_RecordsStartupEvent verifies the
+// complement of TestStartupOrdering_ValidationFailure_NoStartupEvent: when
+// config validation succeeds, exactly one daemon.startup event is recorded.
+func TestStartupOrdering_ValidationSuccess_RecordsStartupEvent(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sysRec := sysevent.NewRecorder(store)
+
+	pemPath := writeTestPEMForDaemon(t)
+	cfg := config.GithubAppConfig{
+		AppID:          3652608,
+		InstallationID: 130772748,
+		PrivateKeyPath: pemPath,
+	}
+
+	_, _, valErr := validateGitHubAppConfig(cfg)
+	if valErr == nil {
+		sysRec.RecordStartup(ctx, "test")
+	}
+
+	events, listErr := store.ListSysEvents(ctx, metrics.SysEventsFilter{Op: sysevent.OpDaemonStartup})
+	require.NoError(t, listErr)
+	assert.Len(t, events, 1,
+		"daemon.startup must be recorded exactly once when config validation succeeds (#525)")
 }
 
 // TestValidateLoopbackAddr_RejectsNonLoopback covers the addrs the daemon
