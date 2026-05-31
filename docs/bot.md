@@ -402,6 +402,42 @@ success). `ThrottleSkipTurnCap` and `cost-cap skip` paths already post
 a one-off warning comment, so they intentionally skip the cooldown
 reaction — only the silent-drop path needs it.
 
+### Auto-triggered mentions (#492, Refs: #475)
+
+In addition to user-origin mentions (comments posted by humans on GitHub),
+the bot can receive **synthetic MentionEvents** constructed internally
+without a backing GitHub comment. The only current source is
+`InReviewCIRunner` (`internal/bot/in_review_ci.go`), which:
+
+1. Detects that a linked PR's CI is failing.
+2. Constructs a `MentionEvent{Body: "ci.pass", AutoTriggered: true}` with
+   no `CommentID` (zero value — no GitHub comment exists).
+3. Submits it directly to the dispatcher, bypassing the poller entirely.
+
+**Reaction policy for auto-triggered mentions**: No reaction is posted.
+`commenter.go:reactionEndpoint()` returns `ok=false` whenever
+`ev.CommentID == 0`, causing both `AddMentionReaction` and
+`AddCooldownReaction` to no-op. This is correct — there is no user
+comment to react to, and the "拾われた" feedback is meaningless without
+a human-visible comment to attach it to.
+
+**Reaction loop prevention**: All three poller paths that can produce
+user-origin MentionEvents guard against bot-authored comments before
+calling `ParseMention`:
+
+| Poller path | Filter site | Code reference |
+|-------------|-------------|----------------|
+| Issue / PR conversation comments (`pollRepo`) | `c.IsBot()` → `continue` | `poller.go:L1351` |
+| PR review-line comments (`pollPRReviewStream`) | `c.IsBot()` → `continue` | `poller.go:L1538` |
+| PR review submissions (`pollPRReviewSubmissionStream`) | `r.IsBot()` → `continue` | `poller.go:L1699` |
+
+`Comment.IsBot()` returns `true` when `User.Type == "Bot"` (the GitHub
+App identity) or when the login ends with `[bot]` (Decision Log #13 in
+`comments.go:L284-296`). Because `MentionEvent` generation requires
+passing this filter, a bot-authored comment can **never** produce a
+`MentionEvent` — reaction loops are structurally impossible regardless
+of what text the bot posts.
+
 ### Per-mode buckets (#60)
 
 Counters accumulate independently per `(thread, mode)` bucket so a PR Ops
