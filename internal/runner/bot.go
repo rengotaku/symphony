@@ -17,6 +17,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/proxy"
+	"symphony/internal/runner/sessionlimit"
 )
 
 // BotRunOptions configures a single invocation of `claude -p` from the bot
@@ -240,39 +241,11 @@ var ErrClaudeSessionLimit = errors.New("claude session limit reached")
 // isSessionLimitResponse reports whether raw is a claude result event that
 // indicates the session hit its context-length or turn limit.
 //
-// Detection criteria (documented in PR for #457):
-//   - JSON field is_error == true AND api_error_status == 0 (not an HTTP error)
-//   - subtype == "error_max_turns"  (primary: Claude CLI's canonical signal)
-//   - OR result text contains "session" and ("maximum" OR "limit" OR "length")
-//     (fallback for CLI versions that omit the subtype field)
-//
-// api_error_status != 0 responses (401, 403, 5xx) are excluded because those
-// are HTTP-level auth/rate errors handled separately by ErrClaudeAuth401.
+// Delegates to sessionlimit.IsResultSessionLimit which handles both:
+//   - is_error=true: subtype="error_max_turns" or error text matching (#457)
+//   - is_error=false: assistant text-only session limit notification (#515)
 func isSessionLimitResponse(raw []byte) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var env struct {
-		IsError        bool   `json:"is_error"`
-		Subtype        string `json:"subtype"`
-		Result         string `json:"result"`
-		APIErrorStatus int    `json:"api_error_status"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return false
-	}
-	if !env.IsError {
-		return false
-	}
-	if env.APIErrorStatus != 0 {
-		return false
-	}
-	if env.Subtype == "error_max_turns" {
-		return true
-	}
-	lower := strings.ToLower(env.Result)
-	return strings.Contains(lower, "session") &&
-		(strings.Contains(lower, "maximum") || strings.Contains(lower, "limit") || strings.Contains(lower, "length"))
+	return sessionlimit.IsResultSessionLimit(raw)
 }
 
 // isClaudeErrorResult reports whether raw is a claude result JSON with
@@ -618,10 +591,12 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 	if runErr != nil {
 		return res, fmt.Errorf("bot claude run: exit=%d: %w", exitCode, runErr)
 	}
+	// Session limit detection runs before the generic is_error check so that
+	// is_error=false text-only responses (#515) are caught here too.
+	if isSessionLimitResponse(sres.rawResponse) {
+		return res, fmt.Errorf("%w", ErrClaudeSessionLimit)
+	}
 	if sres.isError {
-		if isSessionLimitResponse(sres.rawResponse) {
-			return res, fmt.Errorf("%w", ErrClaudeSessionLimit)
-		}
 		return res, fmt.Errorf("bot claude run: claude reported error in output")
 	}
 	if res.Reply == "" {

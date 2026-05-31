@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+
+	"symphony/internal/runner/sessionlimit"
 )
 
 // streamSession wires a single claude `--input-format stream-json
@@ -154,6 +156,12 @@ func (s *streamSession) Send(ctx context.Context, prompt string) Result {
 			if isPoolSessionLimit(ts.rawResult) {
 				res.IsSessionLimit = true
 			}
+		} else if sessionlimit.IsTextSessionLimit(ts.accText.String()) ||
+			isPoolSessionLimit(ts.rawResult) {
+			// is_error=false: detect session limit delivered as plain assistant text
+			// (#515). Check accumulated assistant events (accText) and the result
+			// JSON's result field (covers real Claude output that includes both).
+			res.IsSessionLimit = true
 		}
 		return res
 	case <-ctx.Done():
@@ -278,30 +286,10 @@ func (s *streamSession) handleEvent(raw []byte, ev streamEvent) {
 
 // isPoolSessionLimit reports whether raw is a pool stream-json result event
 // that indicates the session hit its context-length or turn limit.
-// Mirrors the detection logic in runner.isSessionLimitResponse — kept local
-// to avoid a circular import between pool and runner packages.
+// Delegates to sessionlimit.IsResultSessionLimit which is shared with the
+// runner package to avoid duplicating the detection patterns (#515).
 func isPoolSessionLimit(raw []byte) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var env struct {
-		IsError        bool   `json:"is_error"`
-		Subtype        string `json:"subtype"`
-		Result         string `json:"result"`
-		APIErrorStatus int    `json:"api_error_status"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return false
-	}
-	if !env.IsError || env.APIErrorStatus != 0 {
-		return false
-	}
-	if env.Subtype == "error_max_turns" {
-		return true
-	}
-	lower := strings.ToLower(env.Result)
-	return strings.Contains(lower, "session") &&
-		(strings.Contains(lower, "maximum") || strings.Contains(lower, "limit") || strings.Contains(lower, "length"))
+	return sessionlimit.IsResultSessionLimit(raw)
 }
 
 // markDead closes doneCh exactly once and fails any in-flight turn so a
