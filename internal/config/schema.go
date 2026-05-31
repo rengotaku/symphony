@@ -294,21 +294,21 @@ var Schema = map[string]FieldMeta{
 	},
 	"bot.model_qa": {
 		Type:        FieldTypeString,
-		Default:     "claude-opus-4-7",
+		Default:     "opus",
 		EnvVar:      "SYMPHONY_MODEL_QA",
-		Description: "Default Claude model for the QA pool phase.",
+		Description: "Alias key from bot.models for the QA pool phase. Must be a key defined in bot.models (e.g. \"opus\"). SYMPHONY_MODEL_QA also accepts an alias value.",
 	},
 	"bot.model_review": {
 		Type:        FieldTypeString,
-		Default:     "claude-opus-4-7",
+		Default:     "opus",
 		EnvVar:      "SYMPHONY_MODEL_REVIEW",
-		Description: "Default Claude model for the Review pool phase.",
+		Description: "Alias key from bot.models for the Review pool phase. Must be a key defined in bot.models (e.g. \"opus\"). SYMPHONY_MODEL_REVIEW also accepts an alias value.",
 	},
 	"bot.model_impl": {
 		Type:        FieldTypeString,
-		Default:     "claude-sonnet-4-6",
+		Default:     "sonnet",
 		EnvVar:      "SYMPHONY_MODEL_IMPL",
-		Description: "Default Claude model for the Impl autonomous spawn.",
+		Description: "Alias key from bot.models for the Impl autonomous spawn. Must be a key defined in bot.models (e.g. \"sonnet\"). SYMPHONY_MODEL_IMPL also accepts an alias value.",
 	},
 	"bot.bot_name": {
 		Type:        FieldTypeString,

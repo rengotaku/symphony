@@ -132,7 +132,7 @@ func NewBwrapSpawner(cfg BwrapSpawnerConfig) (*BwrapSpawner, error) {
 // `claude -p --model` for the given pool key. Extracted as a method so the
 // phase → cfg-field wiring is unit-testable without going through bwrap or
 // the worktree resolver (#364).
-func (s *BwrapSpawner) modelForKey(key Key) string {
+func (s *BwrapSpawner) modelForKey(key Key) (string, error) {
 	return runner.ResolvePoolPhaseModel(s.cfg.Cfg, key.Phase.String())
 }
 
@@ -275,7 +275,13 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 	// fallback path uses its own --resume semantics on the dispatcher side
 	// of the FallbackFunc closure.
 	sessionID := uuid.NewString()
-	resolvedModel := s.modelForKey(key)
+	resolvedModel, err := s.modelForKey(key)
+	if err != nil {
+		_ = stderrFile.Close()
+		cleanupCtx()
+		cleanupProxy()
+		return nil, fmt.Errorf("resolve model for %s: %w", key, err)
+	}
 
 	bwrapArgs = append(bwrapArgs, "--",
 		"claude", "-p",

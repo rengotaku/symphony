@@ -929,21 +929,23 @@ func TestLoad_PhaseModelDefaults(t *testing.T) {
 	cfg, err := Load(context.Background())
 	require.NoError(t, err)
 
-	assert.Equal(t, "claude-opus-4-7", cfg.GetString("bot.model_qa"), "QA pool must default to opus")
-	assert.Equal(t, "claude-opus-4-7", cfg.GetString("bot.model_review"), "Review pool must default to opus")
-	assert.Equal(t, "claude-sonnet-4-6", cfg.GetString("bot.model_impl"), "Impl spawn must default to sonnet")
+	// Defaults are now alias values, not raw model IDs (#554).
+	assert.Equal(t, "opus", cfg.GetString("bot.model_qa"), "QA pool must default to alias 'opus'")
+	assert.Equal(t, "opus", cfg.GetString("bot.model_review"), "Review pool must default to alias 'opus'")
+	assert.Equal(t, "sonnet", cfg.GetString("bot.model_impl"), "Impl spawn must default to alias 'sonnet'")
 }
 
 func TestLoad_PhaseModelEnvOverride(t *testing.T) {
 	t.Setenv("GH_CLASSIC_TOKEN", "test-token")
-	t.Setenv("SYMPHONY_MODEL_QA", "claude-sonnet-4-6")
-	t.Setenv("SYMPHONY_MODEL_REVIEW", "claude-sonnet-4-6")
-	t.Setenv("SYMPHONY_MODEL_IMPL", "claude-opus-4-7")
+	// Env vars now carry alias keys, not raw model IDs (#554).
+	t.Setenv("SYMPHONY_MODEL_QA", "sonnet")
+	t.Setenv("SYMPHONY_MODEL_REVIEW", "sonnet")
+	t.Setenv("SYMPHONY_MODEL_IMPL", "opus")
 
 	cfg, err := Load(context.Background())
 	require.NoError(t, err)
 
-	assert.Equal(t, "claude-sonnet-4-6", cfg.GetString("bot.model_qa"))
-	assert.Equal(t, "claude-sonnet-4-6", cfg.GetString("bot.model_review"))
-	assert.Equal(t, "claude-opus-4-7", cfg.GetString("bot.model_impl"))
+	assert.Equal(t, "sonnet", cfg.GetString("bot.model_qa"))
+	assert.Equal(t, "sonnet", cfg.GetString("bot.model_review"))
+	assert.Equal(t, "opus", cfg.GetString("bot.model_impl"))
 }

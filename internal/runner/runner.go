@@ -626,8 +626,12 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// worktree, the flow runs `--resume <sid>` with a /compact preflight when
 	// the inherited context exceeds CompactThresholdTokens.
 	claudeOpts := r.resolveClaudeRunOptions(ctx, item.NameWithOwner, item.Number, worktreePath, opts.Phase)
-	if opts.Phase == PhaseImpl && r.cfg != nil && r.cfg.GetString("bot.model_impl") != "" {
-		claudeOpts.Model = r.cfg.GetString("bot.model_impl")
+	if opts.Phase == PhaseImpl && r.cfg != nil {
+		implModel, merr := ResolvePoolPhaseModel(r.cfg, "impl")
+		if merr != nil {
+			return fmt.Errorf("resolve model for impl phase: %w", merr)
+		}
+		claudeOpts.Model = implModel
 	}
 	if claudeOpts.SessionID != "" && claudeOpts.Resume {
 		if err := compactPreflight(ctx, r.cfg.Runner(), r.home, worktreePath, claudeOpts.SessionID, sbCfg); err != nil {

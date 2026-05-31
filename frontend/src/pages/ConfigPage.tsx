@@ -487,12 +487,14 @@ function FieldInput({
   value,
   error,
   onChange,
+  options,
 }: {
   fieldKey: string;
   meta: SchemaField;
   value: FormValue;
   error?: string;
   onChange: (v: FormValue) => void;
+  options?: string[];
 }) {
   const ft = meta.type as FieldType;
   const inputId = fieldKey;
@@ -564,6 +566,27 @@ function FieldInput({
         aria-label={fieldKey}
       />
     );
+  } else if (options && options.length > 0 && ft === "string") {
+    const datalistId = `${inputId}-list`;
+    control = (
+      <>
+        <datalist id={datalistId}>
+          {options.map((o) => (
+            <option key={o} value={o} />
+          ))}
+        </datalist>
+        <Input
+          id={inputId}
+          type="text"
+          list={datalistId}
+          value={typeof value === "string" ? value : ""}
+          placeholder={options[0]}
+          onChange={(e) => onChange(e.target.value)}
+          className="max-w-sm"
+          aria-label={fieldKey}
+        />
+      </>
+    );
   } else {
     const placeholder =
       ft === "duration"
@@ -627,6 +650,18 @@ interface ConfigFormProps {
   statusData: ConfigStatus | undefined;
   reloadFn: () => void;
   pollIntervalMs: number;
+}
+
+const BOT_PHASE_MODEL_KEYS = new Set([
+  "bot.model_qa",
+  "bot.model_review",
+  "bot.model_impl",
+]);
+
+function botModelAliases(formData: FormData): string[] {
+  const entries = formData["bot.models"];
+  if (!Array.isArray(entries)) return [];
+  return (entries as MapEntry[]).map((e) => e.k).filter(Boolean);
 }
 
 function ConfigForm({
@@ -746,6 +781,9 @@ function ConfigForm({
                   value={formData[key] ?? ""}
                   error={fieldErrors[key]}
                   onChange={(v) => setField(key, v)}
+                  options={
+                    BOT_PHASE_MODEL_KEYS.has(key) ? botModelAliases(formData) : undefined
+                  }
                 />
               ))}
             </div>

@@ -154,6 +154,14 @@ func daemonCmd() *cobra.Command {
 				slog.InfoContext(ctx, "daemon: marked abandoned sys_events (sqlite) from previous run", "count", n)
 			}
 
+			// #554: validate bot model aliases fail-fast before recording startup.
+			// If any bot.model_* alias is absent from bot.models the daemon exits
+			// without calling RecordStartup(), consistent with the GitHub App
+			// credential check below (#525).
+			if err := config.ValidateBotModelAliases(cfg); err != nil {
+				return err
+			}
+
 			// #76 / #525: validate GitHub App config BEFORE recording startup.
 			// If validation fails the daemon exits here without calling
 			// RecordStartup(), preventing System Log flooding when systemd

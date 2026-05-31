@@ -390,7 +390,10 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		ContextDocsDir:    opts.ContextDocsDir,
 	})
 
-	resolvedModel := resolveBotModel(opts.Cfg, opts.ModelAlias, opts.PoolPhase)
+	resolvedModel, err := resolveBotModel(opts.Cfg, opts.ModelAlias, opts.PoolPhase)
+	if err != nil {
+		return BotRunResult{}, fmt.Errorf("resolve bot model: %w", err)
+	}
 	if _, err := fmt.Fprintf(logFile, "[bot] model_alias=%q pool_phase=%q resolved_model=%s streaming=%t\n", opts.ModelAlias, opts.PoolPhase, resolvedModel, opts.Streaming); err != nil {
 		// Logging is best-effort; a write failure here must not abort the
 		// run. The log file was just created above so this should never
@@ -413,17 +416,16 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 //  1. An explicit ModelAlias (the `:<suffix>` parsed from `@s:opus`) wins —
 //     ResolveModel maps it through cfg.GetStringMap("bot.models").
 //  2. Otherwise, when poolPhase is set (the #221 pool fallback closure passes
-//     pool.Phase.String()), apply the #364 phase default (Opus for both QA
-//     and Review). This keeps a `@s` mention served via the fallback path
-//     on the same model the pool itself would have used.
-//  3. Otherwise fall through to ResolveModel(cfg, "") — the legacy Sonnet
-//     default for non-pool callers (e.g. unit tests, future on-demand-only
-//     deployments).
-func resolveBotModel(cfg *config.Config, modelAlias, poolPhase string) string {
+//     pool.Phase.String()), apply the phase alias via ResolvePoolPhaseModel.
+//     This keeps a `@s` mention served via the fallback path on the same model
+//     the pool itself would have used.
+//  3. Otherwise fall through to ResolveModel(cfg, "") — the Sonnet default for
+//     non-pool callers.
+func resolveBotModel(cfg *config.Config, modelAlias, poolPhase string) (string, error) {
 	if modelAlias == "" && poolPhase != "" {
 		return ResolvePoolPhaseModel(cfg, poolPhase)
 	}
-	return ResolveModel(cfg, modelAlias)
+	return ResolveModel(cfg, modelAlias), nil
 }
 
 // runBotSimple is the original Q&A / Issue Ops path: `claude -p
