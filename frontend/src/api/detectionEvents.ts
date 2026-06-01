@@ -13,6 +13,8 @@ export interface DetectionEventsParams {
   exclude_synthetic?: boolean;
   // skip_reason filter (#517): "" = all, "__none__" = no skip_reason, or a specific reason value.
   skip_reason?: string;
+  // when true, rows with skip_reason="no_mention" are excluded (#579)
+  exclude_no_mention?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -28,6 +30,7 @@ export async function listDetectionEvents(
   if (params.min_lag_ms != null)
     searchParams.set("min_lag_ms", String(params.min_lag_ms));
   if (params.exclude_synthetic) searchParams.set("exclude_synthetic", "true");
+  if (params.exclude_no_mention) searchParams.set("exclude_no_mention", "true");
   if (params.skip_reason != null && params.skip_reason !== "")
     searchParams.set("skip_reason", params.skip_reason);
   if (params.limit != null) searchParams.set("limit", String(params.limit));

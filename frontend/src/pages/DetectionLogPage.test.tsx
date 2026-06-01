@@ -271,4 +271,72 @@ describe("DetectionLogPage", () => {
     const lastUrl = capturedUrls[capturedUrls.length - 1];
     expect(lastUrl).not.toContain("skip_reason=");
   });
+
+  it("sends exclude_no_mention=true by default (#579)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+    expect(capturedUrls[0]).toContain("exclude_no_mention=true");
+  });
+
+  it("shows 'メンション未検出も表示' checkbox in the filter area (#579)", async () => {
+    renderPage();
+    expect(await screen.findByLabelText("メンション未検出も表示")).toBeInTheDocument();
+  });
+
+  it("does not send exclude_no_mention when 'メンション未検出も表示' checkbox is checked (#579)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+    expect(capturedUrls[capturedUrls.length - 1]).toContain("exclude_no_mention=true");
+
+    const checkbox = await screen.findByLabelText("メンション未検出も表示");
+    await userEvent.click(checkbox);
+
+    await waitFor(() => {
+      const lastUrl = capturedUrls[capturedUrls.length - 1];
+      expect(lastUrl).not.toContain("exclude_no_mention=true");
+    });
+  });
+
+  it("sends exclude_no_mention=true after 'フィルタをクリア' resets the checkbox (#579)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+
+    // Enable the checkbox (show no_mention).
+    const checkbox = await screen.findByLabelText("メンション未検出も表示");
+    await userEvent.click(checkbox);
+    await waitFor(() => {
+      const last = capturedUrls[capturedUrls.length - 1];
+      expect(last).not.toContain("exclude_no_mention=true");
+    });
+
+    // Click "フィルタをクリア" to reset.
+    const clearBtn = await screen.findByText("フィルタをクリア");
+    await userEvent.click(clearBtn);
+
+    await waitFor(() => {
+      const last = capturedUrls[capturedUrls.length - 1];
+      expect(last).toContain("exclude_no_mention=true");
+    });
+  });
 });

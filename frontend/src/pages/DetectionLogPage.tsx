@@ -125,6 +125,8 @@ export function DetectionLogPage() {
   const [excludeSynthetic, setExcludeSynthetic] = useState(true);
   // デフォルト "": 全行を表示。"__none__" で実質完了のみ、reason値でスキップ種別絞込み (#517)
   const [skipReasonFilter, setSkipReasonFilter] = useState("");
+  // デフォルト false: no_mention 行を非表示。true にすると opt-in で表示 (#579)
+  const [showNoMention, setShowNoMention] = useState(false);
 
   const kindFilter = searchParams.get("kind") ?? "";
   const threadKeyFilter = searchParams.get("thread_key") ?? "";
@@ -146,6 +148,7 @@ export function DetectionLogPage() {
         minLagMs,
         excludeSynthetic,
         skipReasonFilter,
+        showNoMention,
       },
     ],
     queryFn: () =>
@@ -157,6 +160,7 @@ export function DetectionLogPage() {
         min_lag_ms: minLagMs,
         exclude_synthetic: excludeSynthetic || undefined,
         skip_reason: skipReasonFilter || undefined,
+        exclude_no_mention: skipReasonFilter === "" && !showNoMention ? true : undefined,
       }),
     placeholderData: (previous) => previous,
     refetchInterval: offset === 0 ? 15_000 : false,
@@ -177,6 +181,7 @@ export function DetectionLogPage() {
     setMinLagInput("");
     setExcludeSynthetic(true);
     setSkipReasonFilter("");
+    setShowNoMention(false);
     setOffset(0);
   }
 
@@ -185,7 +190,8 @@ export function DetectionLogPage() {
     !!threadKeyFilter ||
     minLagMs !== undefined ||
     !excludeSynthetic ||
-    !!skipReasonFilter;
+    !!skipReasonFilter ||
+    showNoMention;
 
   return (
     <div className="space-y-6">
@@ -271,6 +277,20 @@ export function DetectionLogPage() {
             </Button>
           ))}
         </div>
+
+        <label className="flex items-center gap-1.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={showNoMention}
+            onChange={(e) => {
+              setShowNoMention(e.target.checked);
+              setOffset(0);
+            }}
+            aria-label="メンション未検出も表示"
+            className="h-3.5 w-3.5 accent-primary"
+          />
+          <span className="text-xs text-muted-foreground">メンション未検出も表示</span>
+        </label>
 
         <div className="flex items-center gap-1">
           <span className="text-xs text-muted-foreground">ラグ ≥ (ms):</span>

@@ -68,6 +68,9 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 	if c.Query("exclude_synthetic") == "true" {
 		f.ExcludeSynthetic = true
 	}
+	if c.Query("exclude_no_mention") == "true" {
+		f.ExcludeNoMention = true
+	}
 
 	if v := c.Query("skip_reason"); v != "" {
 		f.SkipReasonFilter = v
