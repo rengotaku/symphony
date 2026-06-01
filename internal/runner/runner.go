@@ -108,6 +108,15 @@ type PoolDestroyer interface {
 	DestroyQAPool(ctx context.Context, owner, repo string, issueNumber int, reason string) error
 }
 
+// IssueLinkRecorder persists issue↔worktree links so the Issues detail page
+// can render an accurate per-issue worktree list (#531). Defined locally
+// (rather than importing internal/bot) to avoid an import cycle: internal/bot
+// already imports internal/runner. Structurally satisfied by *metrics.Store.
+// Wired via WithIssueLinkRecorder; nil disables persistence (no-op).
+type IssueLinkRecorder interface {
+	RecordIssueWorktree(ctx context.Context, threadKey, path, branch, head string) error
+}
+
 // Runner executes the work for a single GitHub Project item.
 // It satisfies symphony.Runner via Run(ctx, item) error.
 type Runner struct {
@@ -147,6 +156,10 @@ type Runner struct {
 	// marker. When non-nil it is called before the standard pre-claude failure
 	// path so the item can be rolled back to Backlog instead of failing.
 	rollbackHandler ReadyRollbackHandler
+	// issueLinks persists issue↔worktree links to bot_issue_worktrees so the
+	// Issues detail page lists runner-created worktrees (#531). nil is allowed:
+	// the runner still works without the recorder; recording is a no-op.
+	issueLinks IssueLinkRecorder
 }
 
 // NewRunner creates a Runner.
@@ -232,6 +245,33 @@ func (r *Runner) WithGhClient(c *ghclient.Client) *Runner {
 func (r *Runner) WithReadyRollbackHandler(h ReadyRollbackHandler) *Runner {
 	r.rollbackHandler = h
 	return r
+}
+
+// WithIssueLinkRecorder wires the bot_issue_worktrees recorder (#531). When
+// set, Run calls RecordIssueWorktree immediately after AddIssueWorktree or
+// RecreateIssueWorktree succeeds so the Issues detail page lists the worktree
+// without waiting for the startup backfill. nil disables recording.
+func (r *Runner) WithIssueLinkRecorder(rec IssueLinkRecorder) *Runner {
+	r.issueLinks = rec
+	return r
+}
+
+// recordIssueWorktreeLink persists a freshly created or recreated worktree to
+// bot_issue_worktrees best-effort. A nil issueLinks or empty path is treated
+// as "persistence disabled" — the run continues normally. Failures are logged
+// at WARN so a broken write path is observable without aborting the run.
+func (r *Runner) recordIssueWorktreeLink(ctx context.Context, threadTag, path, branch string) {
+	if r.issueLinks == nil || path == "" {
+		return
+	}
+	if err := r.issueLinks.RecordIssueWorktree(ctx, threadTag, path, branch, ""); err != nil {
+		slog.WarnContext(ctx, "runner: record issue-worktree link failed",
+			"thread", threadTag,
+			"event", "runner.issue_worktree_record_failed",
+			"path", path,
+			"err", err,
+		)
+	}
 }
 
 // destroyQAPoolBestEffort is the runner-side adapter that issues the
@@ -393,6 +433,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 				"owner", owner,
 				"repo", repo,
 			)
+			r.recordIssueWorktreeLink(ctx, threadTag, worktreePath, branchName)
 		} else {
 			dirtyPaths, archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number)
 			if archiveErr != nil {
@@ -419,6 +460,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 			r.postPreClaudeFailureComment(ctx, item, "worktree", wtErr, attempt)
 			return wtErr
 		}
+		r.recordIssueWorktreeLink(ctx, threadTag, worktreePath, branchName)
 	}
 	slog.InfoContext(ctx, "worktree ready",
 		"thread", threadTag,

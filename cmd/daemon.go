@@ -222,6 +222,9 @@ func daemonCmd() *cobra.Command {
 			// real sessions on disk.
 			r = r.WithSessionLookup(newFlowSessionLookup(bot.NewThreadStore(store.StateDB())))
 			r = r.WithImplSessionStore(newFlowImplSessionStore(bot.NewThreadStore(store.StateDB())))
+			// #531: record runner-created worktrees to bot_issue_worktrees so
+			// the Issues detail page lists them without waiting for the backfill.
+			r = r.WithIssueLinkRecorder(store)
 
 			// #178: shared rate-limit state lets the runner notify the poller of
 			// warning/exceeded events so new dispatch is suppressed before

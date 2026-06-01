@@ -61,6 +61,9 @@ func onceCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("create runner: %w", err)
 			}
+			// #531: record runner-created worktrees to bot_issue_worktrees so
+			// the Issues detail page lists them without waiting for the backfill.
+			r = r.WithIssueLinkRecorder(store)
 
 			items, err := symphony.Once(cmd.Context(), client, cfg, r, dryRun)
 			if err != nil {
