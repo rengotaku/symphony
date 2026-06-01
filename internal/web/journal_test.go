@@ -23,7 +23,7 @@ func (f *fakeJournalReader) ReadEntries(_ context.Context, _, _ string, _ int) (
 }
 
 func newJournalHandler(api *JournalAPI) http.Handler {
-	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, api)
+	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, api, nil)
 }
 
 // --- /api/journal/crashes ---

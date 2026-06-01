@@ -70,6 +70,11 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
+	docsAPI, err := openDocsAPI()
+	if err != nil {
+		return err
+	}
+
 	configAPI, err := newConfigAPI()
 	if err != nil {
 		slog.WarnContext(ctx, "config api disabled (config path unavailable)", "err", err)
@@ -83,7 +88,7 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI, docsAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}
@@ -258,6 +263,18 @@ func daemonSocketTokenSource() TokenSource {
 		}
 		return tok, nil
 	}
+}
+
+// openDocsAPI resolves the docs/ directory relative to the current working
+// directory and wires the docs tree and file endpoints (#574).
+// A missing docs/ directory is not an error — the tree handler returns an
+// empty array in that case.
+func openDocsAPI() (*DocsAPI, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("resolve cwd for docs api: %w", err)
+	}
+	return &DocsAPI{Root: filepath.Join(cwd, "docs")}, nil
 }
 
 // newConfigAPI constructs a ConfigAPI wired to the canonical config.toml path.
