@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,13 @@ func treeAddCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// CLI runs in a separate process from the daemon; recording to
+			// bot_issue_worktrees is not possible without an active daemon connection.
+			// The daemon startup backfill (#274) will record this worktree on next start.
+			slog.WarnContext(cmd.Context(), "tree add: worktree created but not recorded in bot_issue_worktrees; daemon backfill will record it on next start",
+				"event", "cli.issue_worktree_no_record",
+				"path", path,
+			)
 			w := cmd.OutOrStdout()
 			_, _ = fmt.Fprintf(w, "path=%s\n", path)
 			_, _ = fmt.Fprintf(w, "branch=%s\n", branch)

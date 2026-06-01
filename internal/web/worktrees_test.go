@@ -684,3 +684,119 @@ func mustRunWeb(t *testing.T, dir, name string, args ...string) {
 	out, err := cmd.CombinedOutput()
 	require.NoErrorf(t, err, "%s %v: %s", name, args, string(out))
 }
+
+// --- IssueLinkRecorder tests (#561) ---
+
+type fakeIssueLinkRecorder struct {
+	mu        sync.Mutex
+	calls     []fakeRecordCall
+	returnErr error
+}
+
+type fakeRecordCall struct {
+	threadKey, path, branch, head string
+}
+
+func (f *fakeIssueLinkRecorder) RecordIssueWorktree(_ context.Context, threadKey, path, branch, head string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeRecordCall{threadKey, path, branch, head})
+	return f.returnErr
+}
+
+// setupAddWorktree clones a local bare repo and returns a WorktreesAPI with
+// the GIT_CONFIG_GLOBAL env set so AddIssueWorktree redirects github.com URLs
+// to the on-disk bare repo. workspaceDir is a fresh temp dir.
+func setupAddWorktree(t *testing.T) (workspaceDir string, h http.Handler, api *WorktreesAPI) {
+	t.Helper()
+	workspaceDir = t.TempDir()
+	bare := setupBareOriginForWebTest(t)
+
+	stub := filepath.Join(t.TempDir(), "insteadof.gitconfig")
+	body := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/owner/repo.git\n", bare)
+	require.NoError(t, os.WriteFile(stub, []byte(body), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", stub)
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+	api = NewWorktreesAPI(workspaceDir, nil)
+	h = newWorktreesHandler(t, api)
+
+	// Clone main first so AddIssueWorktree has a base to branch from.
+	cloneReq := httptest.NewRequest(http.MethodPost, "/api/worktrees/clone",
+		strings.NewReader(`{"repo":"owner/repo"}`))
+	cloneReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, cloneReq)
+	require.Equal(t, http.StatusCreated, rec.Code, "clone setup failed: %s", rec.Body.String())
+
+	return workspaceDir, h, api
+}
+
+// TestWorktreesAPI_Add_RecordsIssueWorktreeLink verifies that POST /api/worktrees
+// calls IssueLinkRecorder.RecordIssueWorktree with the correct thread_key, path,
+// and branch when worktree creation succeeds (#561).
+func TestWorktreesAPI_Add_RecordsIssueWorktreeLink(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	_, h, api := setupAddWorktree(t)
+
+	recorder := &fakeIssueLinkRecorder{}
+	api.IssueLinks = recorder
+
+	addReq := httptest.NewRequest(http.MethodPost, "/api/worktrees",
+		strings.NewReader(`{"issue_url":"https://github.com/owner/repo/issues/42"}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, addReq)
+	require.Equal(t, http.StatusCreated, rec.Code, "add body=%s", rec.Body.String())
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	require.Len(t, recorder.calls, 1, "expected exactly one RecordIssueWorktree call")
+	got := recorder.calls[0]
+	assert.Equal(t, "owner/repo#42", got.threadKey)
+	assert.True(t, strings.HasPrefix(got.branch, "feat/issue-42-"), "branch=%s", got.branch)
+	assert.NotEmpty(t, got.path)
+	assert.Equal(t, "", got.head, "head must be empty string (metrics fills it separately)")
+}
+
+// TestWorktreesAPI_Add_RecordFailureReturns201 verifies that a RecordIssueWorktree
+// failure does not change the HTTP response — the worktree itself succeeded (#561).
+func TestWorktreesAPI_Add_RecordFailureReturns201(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	_, h, api := setupAddWorktree(t)
+
+	recorder := &fakeIssueLinkRecorder{returnErr: fmt.Errorf("db error")}
+	api.IssueLinks = recorder
+
+	addReq := httptest.NewRequest(http.MethodPost, "/api/worktrees",
+		strings.NewReader(`{"issue_url":"https://github.com/owner/repo/issues/7"}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, addReq)
+
+	assert.Equal(t, http.StatusCreated, rec.Code, "record failure must not change 201: body=%s", rec.Body.String())
+}
+
+// TestWorktreesAPI_Add_NilIssueLinks_ReturnsCreated verifies that a nil IssueLinks
+// field does not panic and the handler returns 201 normally (#561).
+func TestWorktreesAPI_Add_NilIssueLinks_ReturnsCreated(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	_, h, api := setupAddWorktree(t)
+
+	// IssueLinks is nil by default from NewWorktreesAPI — verify no panic.
+	assert.Nil(t, api.IssueLinks)
+
+	addReq := httptest.NewRequest(http.MethodPost, "/api/worktrees",
+		strings.NewReader(`{"issue_url":"https://github.com/owner/repo/issues/3"}`))
+	addReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, addReq)
+
+	assert.Equal(t, http.StatusCreated, rec.Code, "nil IssueLinks must not panic: body=%s", rec.Body.String())
+}

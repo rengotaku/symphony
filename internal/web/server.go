@@ -230,6 +230,7 @@ func openWorktreesAPI(store *metrics.Store) (*WorktreesAPI, error) {
 	workspaceDir := config.LoadWorkspaceDir(home)
 	api := NewWorktreesAPI(workspaceDir, daemonSocketTokenSource())
 	api.Store = store
+	api.IssueLinks = store
 	return api, nil
 }
 
