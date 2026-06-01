@@ -35,6 +35,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"symphony/internal/sysevent"
 )
 
 // AddOptions configures a single AddIssueWorktree call.
@@ -172,8 +174,12 @@ func ensureMainLocked(ctx context.Context, owner, repo, workspaceDir, token stri
 
 	cloneURL := fmt.Sprintf("https://github.com/%s/%s.git", owner, repo)
 	if err := runGitWithToken(ctx, "", token, "clone", cloneURL, mainDir); err != nil {
+		sanitized := sanitizeErr(err, token)
+		end := globalRec.Start(ctx, "worktree.main_removed", sysevent.ScopeDaemon,
+			owner+"/"+repo, nil, map[string]any{"main_dir": mainDir})
 		_ = os.RemoveAll(mainDir)
-		return fmt.Errorf("clone %s/%s: %w", owner, repo, sanitizeErr(err, token))
+		end(sanitized)
+		return fmt.Errorf("clone %s/%s: %w", owner, repo, sanitized)
 	}
 	return nil
 }
@@ -197,7 +203,40 @@ func Remove(ctx context.Context, path string) error {
 	if path == "" {
 		return errors.New("worktree: Remove requires path")
 	}
-	return runGit(ctx, path, nil, "worktree", "remove", "--force", path)
+	tn := sysevent.ParseTargetNumber(path)
+	end := globalRec.Start(ctx, "worktree.remove", sysevent.ScopeDaemon, "", tn,
+		map[string]any{"path": path})
+	err := runGit(ctx, path, nil, "worktree", "remove", "--force", path)
+	end(err)
+	return err
+}
+
+// Prune runs `git worktree prune` on repoDir and records a worktree.prune
+// event. Before and after the prune, List is called to compute the set of
+// removed worktree entries (best-effort: if listing fails, removed_paths is
+// nil and the event still fires). trigger describes why the prune was initiated
+// (e.g. "add_failed").
+func Prune(ctx context.Context, repoDir, trigger string) error {
+	before, _ := List(ctx, repoDir)
+	err := runGit(ctx, repoDir, nil, "worktree", "prune")
+
+	var removedPaths []string
+	if after, afterErr := List(ctx, repoDir); afterErr == nil {
+		afterSet := make(map[string]struct{}, len(after))
+		for _, w := range after {
+			afterSet[w.Path] = struct{}{}
+		}
+		for _, w := range before {
+			if _, found := afterSet[w.Path]; !found {
+				removedPaths = append(removedPaths, w.Path)
+			}
+		}
+	}
+
+	end := globalRec.Start(ctx, "worktree.prune", sysevent.ScopeDaemon, "",
+		nil, map[string]any{"trigger": trigger, "removed_paths": removedPaths})
+	end(err)
+	return err
 }
 
 // Fetch runs `git fetch origin <branch>` from repoDir with the
@@ -713,10 +752,15 @@ func archiveIssueWorktrees(ctx context.Context, workspaceDir, repo string, issue
 		}
 		for _, t := range targets {
 			archivePath := filepath.Join(archivesDir, filepath.Base(t.path)+"_archive_"+t.marker+"_"+ts)
-			if renameErr := os.Rename(t.path, archivePath); renameErr != nil {
+			tn := sysevent.ParseTargetNumber(t.path)
+			end := globalRec.Start(ctx, "worktree.archive", sysevent.ScopeDaemon, repo, tn,
+				map[string]any{"old_path": t.path, "new_path": archivePath, "marker": t.marker})
+			renameErr := os.Rename(t.path, archivePath)
+			if renameErr != nil {
 				slog.WarnContext(ctx, "worktree archive rename failed",
 					"path", t.path, "archive", archivePath, "error", renameErr)
 			}
+			end(renameErr)
 		}
 	}
 	return dirtyPaths, nil

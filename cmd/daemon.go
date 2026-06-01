@@ -143,6 +143,9 @@ func daemonCmd() *cobra.Command {
 			// #169: sys_events lifecycle recorder. Mark any orphaned start rows
 			// from the previous daemon run as abandoned (crash / OOM / SIGKILL).
 			sysRec := sysevent.NewRecorder(store).WithEventLog(eventLog)
+			// #559: wire the recorder into the worktree package so prune/remove/archive
+			// operations record events for orphan-cause investigation.
+			worktree.SetEventRecorder(sysRec)
 			if n, aErr := eventLog.MarkAbandonedSysEvents(ctx); aErr != nil {
 				slog.WarnContext(ctx, "daemon: MarkAbandonedSysEvents (jsonl) failed (non-fatal)", "err", aErr)
 			} else if n > 0 {
