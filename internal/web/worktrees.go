@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +27,14 @@ import (
 // decoupled from the metrics package in tests.
 type PRURLQuerier interface {
 	ListLatestPRURLsByThreadKeys(ctx context.Context, threadKeys []string) (map[string]string, error)
+}
+
+// IssueLinkRecorder persists issue↔worktree links so the Issues detail page
+// can render an accurate per-issue worktree list (#531).
+// Structurally satisfied by *metrics.Store.
+// Wired via WorktreesAPI.IssueLinks; nil disables persistence (no-op).
+type IssueLinkRecorder interface {
+	RecordIssueWorktree(ctx context.Context, threadKey, path, branch, head string) error
 }
 
 // issueBranchRE matches the branch convention `feat/issue-<N>-<hash>` and
@@ -71,7 +80,8 @@ type TokenSource func(ctx context.Context) (string, error)
 type WorktreesAPI struct {
 	WorkspaceDir string
 	TokenSrc     TokenSource
-	Store        PRURLQuerier // optional; nil disables PR-URL enrichment
+	Store        PRURLQuerier      // optional; nil disables PR-URL enrichment
+	IssueLinks   IssueLinkRecorder // optional; nil disables bot_issue_worktrees recording
 
 	mu       sync.Mutex
 	inflight map[string]struct{}
@@ -433,7 +443,7 @@ func (a *WorktreesAPI) add(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "INVALID_BODY", "issue_url is required")
 		return
 	}
-	_, repo, err := ownerRepoFromIssueURL(req.IssueURL)
+	owner, repo, issueNum, err := ownerRepoFromIssueURL(req.IssueURL)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, "INVALID_BODY", err.Error())
 		return
@@ -461,10 +471,30 @@ func (a *WorktreesAPI) add(c *gin.Context) {
 	}
 	// Best-effort: ignore error — meta is informational only.
 	_ = worktree.WriteWorktreeMeta(path, "manual")
+	threadKey := fmt.Sprintf("%s/%s#%d", owner, repo, issueNum)
+	a.recordIssueWorktreeLink(c.Request.Context(), threadKey, path, branch)
 	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
 		"path":   path,
 		"branch": branch,
 	}})
+}
+
+// recordIssueWorktreeLink persists a freshly created worktree to
+// bot_issue_worktrees best-effort. A nil IssueLinks or empty path is treated
+// as "persistence disabled" — the handler continues normally. Failures are
+// logged at WARN so a broken write path is observable without aborting the request.
+func (a *WorktreesAPI) recordIssueWorktreeLink(ctx context.Context, threadKey, path, branch string) {
+	if a.IssueLinks == nil || path == "" {
+		return
+	}
+	if err := a.IssueLinks.RecordIssueWorktree(ctx, threadKey, path, branch, ""); err != nil {
+		slog.WarnContext(ctx, "web: record issue-worktree link failed",
+			"thread", threadKey,
+			"event", "web.issue_worktree_record_failed",
+			"path", path,
+			"err", err,
+		)
+	}
 }
 
 // bestEffortPrune runs `git worktree prune` on `<workspaceDir>/<repo>/main`
@@ -598,23 +628,27 @@ func parseOwnerRepo(raw string) (owner, repo string, err error) {
 // ownerRepoFromIssueURL parses a canonical GitHub issue URL. The
 // internal/worktree package has the same parser but it is unexported;
 // duplicating the few lines here avoids exposing it just so the handler
-// can recover owner/repo on the error path.
-func ownerRepoFromIssueURL(raw string) (owner, repo string, err error) {
+// can recover owner/repo/issueNum on the error path.
+func ownerRepoFromIssueURL(raw string) (owner, repo string, issueNum int, err error) {
 	u, perr := url.Parse(strings.TrimSpace(raw))
 	if perr != nil {
-		return "", "", fmt.Errorf("parse issue url: %w", perr)
+		return "", "", 0, fmt.Errorf("parse issue url: %w", perr)
 	}
 	if u.Host != "github.com" {
-		return "", "", fmt.Errorf("not a github.com URL: %s", raw)
+		return "", "", 0, fmt.Errorf("not a github.com URL: %s", raw)
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(parts) < 4 || parts[2] != "issues" {
-		return "", "", fmt.Errorf("expected /<owner>/<repo>/issues/<N>, got %s", u.Path)
+		return "", "", 0, fmt.Errorf("expected /<owner>/<repo>/issues/<N>, got %s", u.Path)
 	}
 	if parts[0] == "" || parts[1] == "" {
-		return "", "", fmt.Errorf("owner/repo missing from %s", raw)
+		return "", "", 0, fmt.Errorf("owner/repo missing from %s", raw)
 	}
-	return parts[0], parts[1], nil
+	n, nerr := strconv.Atoi(parts[3])
+	if nerr != nil || n <= 0 {
+		return "", "", 0, fmt.Errorf("invalid issue number in %s", raw)
+	}
+	return parts[0], parts[1], n, nil
 }
 
 func pathExists(path string) bool {
