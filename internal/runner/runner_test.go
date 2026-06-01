@@ -524,3 +524,82 @@ func TestReuseExistingImplWorktree_SkipsArchivedWorktrees(t *testing.T) {
 	// (no real git repo) so ("", "") is expected.
 	assert.Empty(t, gotPath, "archived worktrees must not be reused")
 }
+
+// fakeIssueLinkRecorder captures RecordIssueWorktree calls for assertions.
+type fakeIssueLinkRecorder struct {
+	calls []issueLinkCall
+	err   error
+}
+
+type issueLinkCall struct {
+	threadKey, path, branch string
+}
+
+func (f *fakeIssueLinkRecorder) RecordIssueWorktree(_ context.Context, threadKey, path, branch, _ string) error {
+	f.calls = append(f.calls, issueLinkCall{threadKey: threadKey, path: path, branch: branch})
+	return f.err
+}
+
+// TestWithIssueLinkRecorder_WiresField verifies that WithIssueLinkRecorder
+// stores the recorder in the Runner so subsequent calls can reach it.
+func TestWithIssueLinkRecorder_WiresField(t *testing.T) {
+	r, err := NewRunner(&config.Config{}, nil, stubTokenSrc{tok: "ghs_test"})
+	require.NoError(t, err)
+	rec := &fakeIssueLinkRecorder{}
+	r = r.WithIssueLinkRecorder(rec)
+	assert.Equal(t, rec, r.issueLinks)
+}
+
+// TestRecordIssueWorktreeLink_CallsRecorder verifies that recordIssueWorktreeLink
+// passes the expected arguments to the IssueLinkRecorder exactly once.
+func TestRecordIssueWorktreeLink_CallsRecorder(t *testing.T) {
+	r, err := NewRunner(&config.Config{}, nil, stubTokenSrc{tok: "ghs_test"})
+	require.NoError(t, err)
+	rec := &fakeIssueLinkRecorder{}
+	r = r.WithIssueLinkRecorder(rec)
+
+	r.recordIssueWorktreeLink(context.Background(), "owner/repo#42", "/some/path", "feat/issue-42-abc123")
+
+	require.Len(t, rec.calls, 1)
+	assert.Equal(t, "owner/repo#42", rec.calls[0].threadKey)
+	assert.Equal(t, "/some/path", rec.calls[0].path)
+	assert.Equal(t, "feat/issue-42-abc123", rec.calls[0].branch)
+}
+
+// TestRecordIssueWorktreeLink_NilRecorder verifies that a nil issueLinks
+// field does not panic — recording is simply skipped.
+func TestRecordIssueWorktreeLink_NilRecorder(t *testing.T) {
+	r, err := NewRunner(&config.Config{}, nil, stubTokenSrc{tok: "ghs_test"})
+	require.NoError(t, err)
+	// issueLinks is nil by default; must not panic.
+	assert.NotPanics(t, func() {
+		r.recordIssueWorktreeLink(context.Background(), "owner/repo#1", "/path", "branch")
+	})
+}
+
+// TestRecordIssueWorktreeLink_EmptyPath verifies that an empty path is treated
+// as a no-op (no call to RecordIssueWorktree) because an empty path is invalid.
+func TestRecordIssueWorktreeLink_EmptyPath(t *testing.T) {
+	r, err := NewRunner(&config.Config{}, nil, stubTokenSrc{tok: "ghs_test"})
+	require.NoError(t, err)
+	rec := &fakeIssueLinkRecorder{}
+	r = r.WithIssueLinkRecorder(rec)
+
+	r.recordIssueWorktreeLink(context.Background(), "owner/repo#1", "", "branch")
+
+	assert.Empty(t, rec.calls, "empty path must be a no-op")
+}
+
+// TestRecordIssueWorktreeLink_LogsOnError verifies that a recorder error does
+// not panic or propagate — the call is best-effort and only logs at WARN.
+func TestRecordIssueWorktreeLink_LogsOnError(t *testing.T) {
+	r, err := NewRunner(&config.Config{}, nil, stubTokenSrc{tok: "ghs_test"})
+	require.NoError(t, err)
+	rec := &fakeIssueLinkRecorder{err: fmt.Errorf("db write failed")}
+	r = r.WithIssueLinkRecorder(rec)
+
+	assert.NotPanics(t, func() {
+		r.recordIssueWorktreeLink(context.Background(), "owner/repo#1", "/path", "branch")
+	})
+	assert.Len(t, rec.calls, 1, "RecordIssueWorktree must be called even when it returns an error")
+}
