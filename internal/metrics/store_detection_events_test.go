@@ -436,6 +436,73 @@ func TestListDetectionEvents_SkipReasonFilter_None(t *testing.T) {
 	assert.Len(t, rows, 3)
 }
 
+// TestListDetectionEvents_ExcludeNoMention verifies that ExcludeNoMention=true
+// hides rows with skip_reason="no_mention" (#579).
+func TestListDetectionEvents_ExcludeNoMention(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	insert := func(extID, skipReason string) {
+		t.Helper()
+		require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+			Kind: "issue_comment", ThreadKey: "owner/repo#1", ExternalID: extID,
+			GithubCreatedAt: now.Add(-time.Second), Op: "test.op", Attrs: "{}",
+		}))
+		if skipReason != "" {
+			require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", extID, skipReason))
+		}
+	}
+
+	insert("c-real", "") // skip_reason IS NULL (genuine completion)
+	insert("c-no-mention", "no_mention")
+	insert("c-other", "throttle_skipped")
+
+	// ExcludeNoMention=true must hide no_mention rows but keep others.
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{ExcludeNoMention: true, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 2, "no_mention row must be excluded")
+	for _, r := range rows {
+		assert.NotEqual(t, "no_mention", r.SkipReason)
+	}
+
+	// Default (ExcludeNoMention=false) must return all rows.
+	rows, err = s.ListDetectionEvents(ctx, DetectionEventsFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Len(t, rows, 3)
+}
+
+// TestCountDetectionEvents_ExcludeNoMention verifies that CountDetectionEvents
+// respects ExcludeNoMention the same way ListDetectionEvents does (#579).
+func TestCountDetectionEvents_ExcludeNoMention(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	for _, pair := range []struct{ id, reason string }{
+		{"c1", ""},
+		{"c2", "no_mention"},
+		{"c3", "no_mention"},
+		{"c4", "throttle_skipped"},
+	} {
+		require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+			Kind: "issue_comment", ThreadKey: "owner/repo#1", ExternalID: pair.id,
+			GithubCreatedAt: now.Add(-time.Second), Op: "test.op", Attrs: "{}",
+		}))
+		if pair.reason != "" {
+			require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", pair.id, pair.reason))
+		}
+	}
+
+	n, err := s.CountDetectionEvents(ctx, DetectionEventsFilter{ExcludeNoMention: true})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n, "ExcludeNoMention must exclude both no_mention rows")
+
+	n, err = s.CountDetectionEvents(ctx, DetectionEventsFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), n, "default must count all rows")
+}
+
 // TestCountDetectionEvents_SkipReasonFilter verifies that CountDetectionEvents
 // respects SkipReasonFilter the same way ListDetectionEvents does (#517).
 func TestCountDetectionEvents_SkipReasonFilter(t *testing.T) {

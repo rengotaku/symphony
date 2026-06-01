@@ -1611,6 +1611,7 @@ type DetectionEventsFilter struct {
 	//   "__none__"  → only rows where skip_reason IS NULL (genuine completions)
 	//   other value → only rows where skip_reason = value
 	SkipReasonFilter string
+	ExcludeNoMention bool // when true, rows with skip_reason="no_mention" are excluded (#579)
 	Limit            int
 	Offset           int
 }
@@ -1757,6 +1758,9 @@ func detectionEventsWhere(f DetectionEventsFilter) (where string, args []any) {
 	}
 	if f.ExcludeSynthetic {
 		clauses = append(clauses, "kind != 'synthetic'")
+	}
+	if f.ExcludeNoMention {
+		clauses = append(clauses, "(skip_reason IS NULL OR skip_reason != 'no_mention')")
 	}
 	switch f.SkipReasonFilter {
 	case "":

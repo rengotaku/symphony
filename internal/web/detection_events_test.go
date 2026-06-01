@@ -33,6 +33,21 @@ func (f *fakeDetectionStore) CountDetectionEvents(_ context.Context, _ metrics.D
 	return f.total, nil
 }
 
+// capturingDetectionStore records the last filter passed to ListDetectionEvents.
+type capturingDetectionStore struct {
+	fakeDetectionStore
+	lastFilter metrics.DetectionEventsFilter
+}
+
+func (s *capturingDetectionStore) ListDetectionEvents(ctx context.Context, f metrics.DetectionEventsFilter) ([]metrics.DetectionEvent, error) {
+	s.lastFilter = f
+	return s.fakeDetectionStore.ListDetectionEvents(ctx, f)
+}
+
+func (s *capturingDetectionStore) CountDetectionEvents(ctx context.Context, f metrics.DetectionEventsFilter) (int64, error) {
+	return s.fakeDetectionStore.CountDetectionEvents(ctx, f)
+}
+
 func newDetectionEventsHandler(api *DetectionEventsAPI) http.Handler {
 	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, api, nil, nil, nil)
 }
@@ -128,6 +143,30 @@ func TestDetectionEventsAPI_InvalidMinLagMs(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestDetectionEventsAPI_ExcludeNoMention(t *testing.T) {
+	store := &capturingDetectionStore{fakeDetectionStore: fakeDetectionStore{total: 0, rows: []metrics.DetectionEvent{}}}
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events?exclude_no_mention=true", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.True(t, store.lastFilter.ExcludeNoMention, "ExcludeNoMention must be true when exclude_no_mention=true")
+}
+
+func TestDetectionEventsAPI_ExcludeNoMentionDefault(t *testing.T) {
+	store := &capturingDetectionStore{fakeDetectionStore: fakeDetectionStore{total: 0, rows: []metrics.DetectionEvent{}}}
+	h := newDetectionEventsHandler(&DetectionEventsAPI{Store: store})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/detection-events", http.NoBody)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.False(t, store.lastFilter.ExcludeNoMention, "ExcludeNoMention must be false by default")
 }
 
 func TestDetectionEventsAPI_SkipReasonIncludedInResponse(t *testing.T) {
