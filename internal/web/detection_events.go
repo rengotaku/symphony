@@ -69,6 +69,10 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 		f.ExcludeSynthetic = true
 	}
 
+	if v := c.Query("skip_reason"); v != "" {
+		f.SkipReasonFilter = v
+	}
+
 	if v := c.Query("min_lag_ms"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {

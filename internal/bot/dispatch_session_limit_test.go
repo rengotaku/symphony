@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"symphony/internal/detectionevent"
 	"symphony/internal/runner"
 	"symphony/internal/runner/pool"
 )
@@ -163,4 +164,89 @@ func TestDispatcher_PoolPath_SessionLimitDoesNotIncrementTurnCounter(t *testing.
 
 	assert.Equal(t, 0, guard.recordedTurns,
 		"pool session limit must NOT call RecordQuotaTurn")
+}
+
+// TestDispatcher_SessionLimitError_RecordsSessionLimitOnlySkipReason asserts
+// #517: when the direct runner returns ErrClaudeSessionLimit, the dispatcher
+// must call RecordSkipReason with reason="session_limit_only".
+func TestDispatcher_SessionLimitError_RecordsSessionLimitOnlySkipReason(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt:  now.Add(-2 * time.Minute),
+		WindowStartedAt: now.Add(-time.Hour),
+		TurnsInWindow:   5,
+	})
+	run := &fakeRunner{err: runner.ErrClaudeSessionLimit}
+	poster := &fakePoster{}
+
+	capture := &skipReasonCapture{}
+	rec := detectionevent.NewRecorder(capture)
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{id: "uuid"},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    run,
+		Poster:    poster,
+		Guard:     guard,
+		Throttle:  DefaultThrottle(),
+		CostCap:   DefaultCostCap(),
+		Detection: rec,
+	}).WithNow(fixedNow(now))
+
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err, "session limit must propagate as an error")
+
+	calls := capture.snapshot()
+	require.Len(t, calls, 1, "RecordSkipReason must fire once on session limit")
+	assert.Equal(t, "issue_comment", calls[0].kind)
+	assert.Equal(t, "100", calls[0].externalID, "externalID derives from CommentID=100")
+	assert.Equal(t, detectionevent.SkipReasonSessionLimitOnly, calls[0].reason)
+}
+
+// TestDispatcher_PoolPath_SessionLimit_RecordsSessionLimitOnlySkipReason asserts
+// #517: when the pool returns IsSessionLimit=true, the dispatcher also calls
+// RecordSkipReason with reason="session_limit_only".
+func TestDispatcher_PoolPath_SessionLimit_RecordsSessionLimitOnlySkipReason(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt:  now.Add(-2 * time.Minute),
+		WindowStartedAt: now.Add(-time.Hour),
+		TurnsInWindow:   5,
+	})
+
+	fpd := &fakePoolDispatcher{
+		res: pool.Result{
+			AssistantText:  "partial response before session limit",
+			IsSessionLimit: true,
+		},
+		src: pool.DispatchSourcePool,
+	}
+	run := &fakeRunner{out: BotRunOutput{Reply: "must-not-run"}}
+	poster := &fakePoster{}
+
+	capture := &skipReasonCapture{}
+	rec := detectionevent.NewRecorder(capture)
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{id: "uuid"},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    run,
+		Poster:    poster,
+		Guard:     guard,
+		Pool:      fpd,
+		Throttle:  DefaultThrottle(),
+		CostCap:   DefaultCostCap(),
+		Detection: rec,
+	}).WithNow(fixedNow(now))
+
+	err := d.Handle(context.Background(), sampleEvent())
+	require.Error(t, err, "pool session limit must propagate as an error")
+
+	calls := capture.snapshot()
+	require.Len(t, calls, 1, "RecordSkipReason must fire once on pool session limit")
+	assert.Equal(t, "issue_comment", calls[0].kind)
+	assert.Equal(t, "100", calls[0].externalID)
+	assert.Equal(t, detectionevent.SkipReasonSessionLimitOnly, calls[0].reason)
 }

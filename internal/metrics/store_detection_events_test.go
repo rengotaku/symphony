@@ -384,3 +384,84 @@ func TestUpdateDetectionEventSkipReason_NoMatchIsNoOp(t *testing.T) {
 	// Must not error when no row matches.
 	require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", "nonexistent", "no_mention"))
 }
+
+// TestListDetectionEvents_SkipReasonFilter_None verifies that
+// SkipReasonFilter="__none__" returns only rows without a skip_reason (#517).
+func TestListDetectionEvents_SkipReasonFilter_None(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	insert := func(extID, skipReason string) {
+		require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+			Kind:            "issue_comment",
+			ThreadKey:       "owner/repo#1",
+			ExternalID:      extID,
+			GithubCreatedAt: now.Add(-time.Second),
+			Op:              "test.op",
+			Attrs:           "{}",
+		}))
+		if skipReason != "" {
+			require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", extID, skipReason))
+		}
+	}
+
+	insert("c-real", "") // genuine completion — no skip_reason
+	insert("c-throttle", "throttle_skipped")
+	insert("c-session", "session_limit_only")
+
+	// "__none__" should return only the row without skip_reason.
+	rows, err := s.ListDetectionEvents(ctx, DetectionEventsFilter{SkipReasonFilter: "__none__", Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "c-real", rows[0].ExternalID)
+
+	// "throttle_skipped" should return only that row.
+	rows, err = s.ListDetectionEvents(ctx, DetectionEventsFilter{SkipReasonFilter: "throttle_skipped", Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "c-throttle", rows[0].ExternalID)
+	assert.Equal(t, "throttle_skipped", rows[0].SkipReason)
+
+	// "session_limit_only" should return only that row.
+	rows, err = s.ListDetectionEvents(ctx, DetectionEventsFilter{SkipReasonFilter: "session_limit_only", Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "c-session", rows[0].ExternalID)
+	assert.Equal(t, "session_limit_only", rows[0].SkipReason)
+
+	// "" (empty) should return all three rows.
+	rows, err = s.ListDetectionEvents(ctx, DetectionEventsFilter{SkipReasonFilter: "", Limit: 10})
+	require.NoError(t, err)
+	assert.Len(t, rows, 3)
+}
+
+// TestCountDetectionEvents_SkipReasonFilter verifies that CountDetectionEvents
+// respects SkipReasonFilter the same way ListDetectionEvents does (#517).
+func TestCountDetectionEvents_SkipReasonFilter(t *testing.T) {
+	s := openMemoryStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	for _, extID := range []string{"c1", "c2", "c3"} {
+		require.NoError(t, s.InsertDetectionEvent(ctx, DetectionEventInsert{
+			Kind: "issue_comment", ThreadKey: "owner/repo#1", ExternalID: extID,
+			GithubCreatedAt: now.Add(-time.Second), Op: "test.op", Attrs: "{}",
+		}))
+	}
+	// c1 stays nil (genuine), c2 gets throttle_skipped, c3 gets session_limit_only.
+	require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", "c2", "throttle_skipped"))
+	require.NoError(t, s.UpdateDetectionEventSkipReason(ctx, "issue_comment", "c3", "session_limit_only"))
+
+	n, err := s.CountDetectionEvents(ctx, DetectionEventsFilter{SkipReasonFilter: "__none__"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n, "__none__ must count only rows without skip_reason")
+
+	n, err = s.CountDetectionEvents(ctx, DetectionEventsFilter{SkipReasonFilter: "throttle_skipped"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+
+	n, err = s.CountDetectionEvents(ctx, DetectionEventsFilter{SkipReasonFilter: ""})
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), n, "empty filter must count all rows")
+}

@@ -1606,6 +1606,11 @@ type DetectionEventsFilter struct {
 	Until            string // RFC3339 exclusive upper bound on detected_at
 	MinLagMs         int64  // if > 0, only rows with lag_ms >= MinLagMs
 	ExcludeSynthetic bool   // when true, kind="synthetic" rows are excluded (#450)
+	// SkipReasonFilter filters by skip_reason (#517):
+	//   ""          → all rows (no filter)
+	//   "__none__"  → only rows where skip_reason IS NULL (genuine completions)
+	//   other value → only rows where skip_reason = value
+	SkipReasonFilter string
 	Limit            int
 	Offset           int
 }
@@ -1752,6 +1757,15 @@ func detectionEventsWhere(f DetectionEventsFilter) (where string, args []any) {
 	}
 	if f.ExcludeSynthetic {
 		clauses = append(clauses, "kind != 'synthetic'")
+	}
+	switch f.SkipReasonFilter {
+	case "":
+		// no filter
+	case "__none__":
+		clauses = append(clauses, "skip_reason IS NULL")
+	default:
+		clauses = append(clauses, "skip_reason = ?")
+		args = append(args, f.SkipReasonFilter)
 	}
 	if len(clauses) == 0 {
 		return "", args
