@@ -5,9 +5,19 @@ import { useHorizontalScrollState } from "./useHorizontalScrollState";
 function makeEl(scrollLeft = 0, scrollWidth = 0, clientWidth = 0): HTMLDivElement {
   const el = document.createElement("div");
   document.body.appendChild(el);
-  Object.defineProperty(el, "scrollLeft", { get: () => scrollLeft, set: () => {}, configurable: true });
-  Object.defineProperty(el, "scrollWidth", { get: () => scrollWidth, configurable: true });
-  Object.defineProperty(el, "clientWidth", { get: () => clientWidth, configurable: true });
+  Object.defineProperty(el, "scrollLeft", {
+    get: () => scrollLeft,
+    set: () => {},
+    configurable: true,
+  });
+  Object.defineProperty(el, "scrollWidth", {
+    get: () => scrollWidth,
+    configurable: true,
+  });
+  Object.defineProperty(el, "clientWidth", {
+    get: () => clientWidth,
+    configurable: true,
+  });
   return el;
 }
 
@@ -53,7 +63,11 @@ describe("useHorizontalScrollState", () => {
     let currentScrollLeft = 0;
     const el = document.createElement("div");
     document.body.appendChild(el);
-    Object.defineProperty(el, "scrollLeft", { get: () => currentScrollLeft, set: () => {}, configurable: true });
+    Object.defineProperty(el, "scrollLeft", {
+      get: () => currentScrollLeft,
+      set: () => {},
+      configurable: true,
+    });
     Object.defineProperty(el, "scrollWidth", { get: () => 500, configurable: true });
     Object.defineProperty(el, "clientWidth", { get: () => 200, configurable: true });
 
@@ -104,8 +118,15 @@ describe("useHorizontalScrollState", () => {
     let currentScrollWidth = 200;
     const el = document.createElement("div");
     document.body.appendChild(el);
-    Object.defineProperty(el, "scrollLeft", { get: () => 0, set: () => {}, configurable: true });
-    Object.defineProperty(el, "scrollWidth", { get: () => currentScrollWidth, configurable: true });
+    Object.defineProperty(el, "scrollLeft", {
+      get: () => 0,
+      set: () => {},
+      configurable: true,
+    });
+    Object.defineProperty(el, "scrollWidth", {
+      get: () => currentScrollWidth,
+      configurable: true,
+    });
     Object.defineProperty(el, "clientWidth", { get: () => 200, configurable: true });
 
     const ref = { current: el };
@@ -128,7 +149,6 @@ describe("useHorizontalScrollState", () => {
     vi.stubGlobal(
       "ResizeObserver",
       class MockResizeObserver {
-        constructor(_: ResizeObserverCallback) {}
         observe() {}
         unobserve() {}
         disconnect() {

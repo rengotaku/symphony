@@ -10,7 +10,8 @@ interface TableProps extends React.HTMLAttributes<HTMLTableElement> {
 const Table = React.forwardRef<HTMLTableElement, TableProps>(
   ({ className, containerAriaLabel = "Scrollable table", ...props }, ref) => {
     const scrollContainerRef = React.useRef<HTMLDivElement | null>(null);
-    const { canScrollLeft, canScrollRight } = useHorizontalScrollState(scrollContainerRef);
+    const { canScrollLeft, canScrollRight } =
+      useHorizontalScrollState(scrollContainerRef);
 
     return (
       <div
