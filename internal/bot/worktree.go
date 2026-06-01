@@ -431,8 +431,18 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			_ = worktree.WriteWorktreeMeta(p, "daemon") // best-effort: informational only
 		}
 		path = p
+	case config.StatusInProgress:
+		// symphony poller (internal/runner) owns the worktree lifecycle for
+		// StatusInProgress; bot dispatch must not create a new worktree here,
+		// as that would race with the poller and leave duplicate trees.
+		// Only return an already-existing worktree managed by the runner.
+		p, findErr := m.findExistingWorktree(repo, key.Number)
+		if findErr != nil {
+			return "", fmt.Errorf("worktree: StatusInProgress requires an existing worktree owned by symphony poller (internal/runner); no symphony worktree found for issue #%d: %w", key.Number, findErr)
+		}
+		path = p
 	default:
-		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / Discussion / In Review)", status)
+		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / Discussion / Commands / In Review / In Progress)", status)
 	}
 
 	// Invalidate session_id only on actual path rotation. With unified

@@ -1008,6 +1008,59 @@ func TestWorktreeManager_Backlog_NoAutoReset(t *testing.T) {
 	assert.False(t, resetCalled, "CommandsResetter must NOT be called for StatusBacklog")
 }
 
+// TestWorktreeManager_InProgressReusesSymphonyWorktree verifies that
+// StatusInProgress finds and returns an existing symphony worktree without
+// calling the adder or recreator. The symphony poller (internal/runner) owns
+// the worktree lifecycle; bot dispatch must not create a new worktree.
+func TestWorktreeManager_InProgressReusesSymphonyWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	repoDir := filepath.Join(workspaceDir, "myrepo")
+	wt := filepath.Join(repoDir, "myrepo--feat-issue-4-deadbeef")
+	require.NoError(t, os.MkdirAll(wt, 0o700))
+
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithWorktreeAdder(func(context.Context, worktree.AddOptions) (string, string, error) {
+			t.Fatalf("In Progress must NOT call the adder; worktree lifecycle is owned by symphony poller")
+			return "", "", nil
+		}).
+		WithWorktreeRecreator(func(_ context.Context, _ string, _ int, _ worktree.AddOptions) (string, string, error) {
+			t.Fatalf("In Progress must NOT call the recreator; worktree lifecycle is owned by symphony poller")
+			return "", "", nil
+		})
+
+	key := ThreadKey{NameWithOwner: "owner/myrepo", Number: 4}
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusInProgress, 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, wt, got)
+
+	saved := store.state[key.String()]
+	assert.Equal(t, config.StatusInProgress, saved.Status)
+}
+
+// TestWorktreeManager_InProgressMissingWorktreeIsError verifies that when
+// no existing worktree is found for StatusInProgress (i.e. symphony poller
+// has not yet run), GetOrCreate returns an error whose message contains
+// "StatusInProgress" context so operators can identify the root cause.
+func TestWorktreeManager_InProgressMissingWorktreeIsError(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+
+	mgr := NewWorktreeManager(store, workspaceDir).WithWorktreeValidator(dirExists)
+
+	key := ThreadKey{NameWithOwner: "o/r", Number: 42}
+	_, err := mgr.GetOrCreate(context.Background(), key, config.StatusInProgress, 0, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "StatusInProgress",
+		"error must surface StatusInProgress context so the operator knows to check the symphony poller")
+	assert.Contains(t, err.Error(), "symphony poller",
+		"error must name the responsible component (symphony poller / internal/runner)")
+}
+
 // TestWorktreeManager_InReview_NoAutoReset verifies that the CommandsResetter
 // is NOT called when status is StatusInReview.
 func TestWorktreeManager_InReview_NoAutoReset(t *testing.T) {
