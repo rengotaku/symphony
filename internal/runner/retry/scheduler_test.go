@@ -275,3 +275,42 @@ func TestDecideRetry_RateLimitNextRetryAt(t *testing.T) {
 	want := time.Unix(resetsAt, 0).Add(rateLimitResetBuffer)
 	assert.Equal(t, want, decision.NextRetryAt)
 }
+
+// TestDecideRetry_TasksMarkerMissingIsNotAutoRetried is the DoD regression guard:
+// once a pre-claude failure is recorded with cause=tasks_marker_missing (Bug 1 fix),
+// DecideRetry must deny the retry (Bug 4 fix) because PolicyClassMention != PolicyClassAuto.
+// This test covers the full chain: record exists → classify → deny retry.
+func TestDecideRetry_TasksMarkerMissingIsNotAutoRetried(t *testing.T) {
+	store := openTestStore(t)
+	sched := NewScheduler(store, defaultRetryConfig())
+	ctx := context.Background()
+
+	now := time.Now()
+	insertRun(t, store, "item-tasks-marker", "tasks_marker_missing", 1, now.Add(-time.Hour))
+
+	decision, err := sched.DecideRetry(ctx, "item-tasks-marker", now)
+	require.NoError(t, err)
+	assert.False(t, decision.ShouldRetry,
+		"tasks_marker_missing must not be auto-retried (PolicyClassMention)")
+	assert.Contains(t, decision.DenyReason, "mention",
+		"deny reason must name the class so operators understand why retry was blocked")
+}
+
+// TestRetryQuotaOK_TasksMarkerMissingCountsInWindow verifies that rows recorded
+// with cause=tasks_marker_missing count toward the per-window cap, providing
+// the safety net that stops the 30 s loop even if ClassifyCause is bypassed.
+func TestRetryQuotaOK_TasksMarkerMissingCountsInWindow(t *testing.T) {
+	store := openTestStore(t)
+	cfg := config.RunnerRetry{MaxAttempts: 10, WindowSecs: 86400, MaxPerWindow: 2}
+	sched := NewScheduler(store, cfg)
+	ctx := context.Background()
+
+	now := time.Now()
+	insertRun(t, store, "item-tmm-quota", "tasks_marker_missing", 1, now.Add(-30*time.Minute))
+	insertRun(t, store, "item-tmm-quota", "tasks_marker_missing", 2, now.Add(-10*time.Minute))
+
+	allowed, reason := sched.RetryQuotaOK(ctx, "item-tmm-quota", 3, now)
+	assert.False(t, allowed,
+		"window already full with tasks_marker_missing rows; quota must fire")
+	assert.Contains(t, reason, "max_per_window")
+}

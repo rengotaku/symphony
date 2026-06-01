@@ -603,3 +603,66 @@ func TestRecordIssueWorktreeLink_LogsOnError(t *testing.T) {
 	})
 	assert.Len(t, rec.calls, 1, "RecordIssueWorktree must be called even when it returns an error")
 }
+
+// openTestMetricsRecorder creates an in-memory metrics.Store + Recorder for tests.
+func openTestMetricsRecorder(t *testing.T) (*metrics.Recorder, *metrics.Store) {
+	t.Helper()
+	store, err := metrics.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	rec := metrics.NewRecorder(t.TempDir(), store)
+	return rec, store
+}
+
+// TestRecordPreClaudeFailure_TasksMarkerMissing is the DoD unit test (Bug 1):
+// a pre-claude failure via tasks_marker_missing must write exactly one metrics
+// row with cause="tasks_marker_missing" so ClassifyCause can fire and
+// processFailedForRetry will not auto-retry the item.
+func TestRecordPreClaudeFailure_TasksMarkerMissing(t *testing.T) {
+	rec, store := openTestMetricsRecorder(t)
+	r, err := NewRunner(&config.Config{}, rec, stubTokenSrc{tok: "ghs_test"})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	item := projects.Item{
+		ID:            "PVTI_test_marker",
+		URL:           "https://github.com/owner/repo/issues/1",
+		NameWithOwner: "owner/repo",
+		Number:        1,
+	}
+	startedAt := time.Now().Add(-time.Second)
+	finishedAt := time.Now()
+
+	r.recordPreClaudeFailure(ctx, item, workflow.TaskTypeFeat, "tasks_marker_missing", 1, startedAt, finishedAt, "/tmp/worktree")
+
+	cause, attempt, _, _, err := store.LastRunForItem(ctx, item.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "tasks_marker_missing", cause,
+		"pre-claude failure must record cause=tasks_marker_missing")
+	assert.Equal(t, 1, attempt)
+}
+
+// TestRecordPreClaudeFailure_CountedInWindow is the DoD unit test (Bug 4):
+// rows written by recordPreClaudeFailure must be counted by CountRunsInWindow
+// so RetryQuotaOK fires when max_per_window is reached.
+func TestRecordPreClaudeFailure_CountedInWindow(t *testing.T) {
+	rec, store := openTestMetricsRecorder(t)
+	r, err := NewRunner(&config.Config{}, rec, stubTokenSrc{tok: "ghs_test"})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	item := projects.Item{
+		ID:            "PVTI_test_window",
+		URL:           "https://github.com/owner/repo/issues/2",
+		NameWithOwner: "owner/repo",
+		Number:        2,
+	}
+	now := time.Now()
+
+	r.recordPreClaudeFailure(ctx, item, workflow.TaskTypeFix, "tasks_marker_missing", 1, now.Add(-time.Minute), now, "")
+
+	count, err := store.CountRunsInWindow(ctx, item.ID, now.Add(-time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, 1, count,
+		"pre-claude failure row must be counted in the retry window")
+}

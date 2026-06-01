@@ -496,6 +496,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	}
 	var contextFile string
 	var fetchErr error
+	preClaudeStartedAt := time.Now()
 	if opts.Phase == PhaseImpl {
 		contextFile, fetchErr = fetcher.WriteImplContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner())
 	} else {
@@ -520,6 +521,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 			stage = "self_declare_failed"
 		}
 		r.postPreClaudeFailureComment(ctx, item, stage, fetchErr, attempt)
+		r.recordPreClaudeFailure(ctx, item, taskType, stage, attempt, preClaudeStartedAt, time.Now(), worktreePath)
 		return fmt.Errorf("fetch issue context: %w", fetchErr)
 	}
 	slog.InfoContext(ctx, "issue context written",
@@ -880,6 +882,45 @@ func (r *Runner) recordRun(
 
 	if err := r.recorder.Record(ctx, rec); err != nil {
 		slog.WarnContext(ctx, "metrics record failed", "error", err)
+	}
+}
+
+// recordPreClaudeFailure records a metrics row for a failure that occurred
+// before Claude was invoked (e.g. missing tasks-link marker, empty issue body).
+// It is intentionally separate from recordRun so the semantics of the
+// claude-execution path are never affected by this pre-claude fix.
+func (r *Runner) recordPreClaudeFailure(
+	ctx context.Context,
+	item projects.Item,
+	taskType workflow.TaskType,
+	cause string,
+	attempt int,
+	startedAt, finishedAt time.Time,
+	worktreePath string,
+) {
+	if r.recorder == nil {
+		return
+	}
+	if attempt <= 0 {
+		attempt = 1
+	}
+	rec := metrics.RunRecord{
+		ItemID:       item.ID,
+		IssueURL:     item.URL,
+		Repo:         item.NameWithOwner,
+		IssueKind:    string(taskType),
+		Model:        claudeModel,
+		ExitCode:     0,
+		Status:       "Failed",
+		StartedAt:    startedAt,
+		FinishedAt:   finishedAt,
+		WorktreePath: worktreePath,
+		Cause:        cause,
+		Attempt:      attempt,
+		IsRetry:      attempt > 1,
+	}
+	if err := r.recorder.Record(ctx, rec); err != nil {
+		slog.WarnContext(ctx, "metrics record failed (pre-claude)", "error", err)
 	}
 }
 
