@@ -224,16 +224,15 @@ func TestDispatcher_PRReviewLine_AddsEyesReaction(t *testing.T) {
 	assert.Equal(t, int64(800), calls[0].CommentID)
 }
 
-// TestDispatcher_ReactionFailure_DoesNotAbortDispatch covers the
-// best-effort guarantee: when GitHub returns 403 on the reactions
-// endpoint, the dispatcher logs and keeps going so the user still gets
-// the Q&A reply.
-func TestDispatcher_ReactionFailure_DoesNotAbortDispatch(t *testing.T) {
+// TestDispatcher_ReactionFailure_FailStops covers #514 Decision Log #2:
+// when the entry 👀 reaction fails, the dispatcher must fail-stop — return
+// an error and NOT proceed to the Q&A run.
+func TestDispatcher_ReactionFailure_FailStops(t *testing.T) {
 	parent := ThreadKey{NameWithOwner: "owner/repo", Number: 42}
 	pr := ThreadKey{NameWithOwner: "owner/repo", Number: 101}
 	sess := &fakeSessionResolver{id: "uuid"}
 	wt := &fakeWorktreeResolver{path: "/tmp/wt"}
-	run := &fakeRunner{out: BotRunOutput{Reply: "still answered"}}
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
 	poster := &fakeReviewPoster{}
 	reactor := &fakeReactor{err: assertReactionErr}
 
@@ -249,10 +248,11 @@ func TestDispatcher_ReactionFailure_DoesNotAbortDispatch(t *testing.T) {
 		ItemStatusOptionID: config.StatusInReview,
 		ProjectItemID:      "PVTI_parent",
 	}
-	require.NoError(t, d.Handle(context.Background(), ev), "reaction failure must NOT bubble up")
+	err := d.Handle(context.Background(), ev)
+	require.Error(t, err, "entry reaction failure must be returned as an error (fail-stop)")
 
-	require.Len(t, poster.posts, 1, "reply must still post when reaction fails")
-	assert.Equal(t, "still answered", poster.posts[0].Body)
+	assert.Empty(t, poster.posts, "Q&A reply must NOT post when entry reaction fails")
+	assert.Empty(t, run.inputs, "claude must NOT run when entry reaction fails")
 }
 
 // assertReactionErr is a sentinel used by the reaction failure test so
