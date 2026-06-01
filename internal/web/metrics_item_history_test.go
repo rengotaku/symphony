@@ -57,7 +57,7 @@ func makeItemRow(itemID, issueURL, startedAt string, attempt int, worktreePath s
 
 func TestItemHistory_NilStore_Returns200Empty(t *testing.T) {
 	api := &MetricsAPI{Store: nil, LogsDir: ""}
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_aaa/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -70,7 +70,7 @@ func TestItemHistory_NilStore_Returns200Empty(t *testing.T) {
 
 func TestItemHistory_NotFound_Returns200Empty(t *testing.T) {
 	api, _, _ := itemHistorySetup(t, []metrics.Row{})
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_absent/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -85,7 +85,7 @@ func TestItemHistory_ImplOnly_SkipsHeaderRow(t *testing.T) {
 		makeItemRow("PVTI_aaa", "https://github.com/owner/repo/issues/9", "2026-05-01T10:00:00Z", 3, "/wt/a"),
 	}
 	api, _, _ := itemHistorySetup(t, rows)
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_aaa/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -117,7 +117,7 @@ func TestItemHistory_QAOnly_FromLogFiles(t *testing.T) {
 	t0 := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 	writeBotLog(t, botDir, "owner_repo_42-1746090000", t0)
 
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_bbb/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -157,7 +157,7 @@ func TestItemHistory_ImplAndQA_MergedDescending(t *testing.T) {
 	writeBotLog(t, botDir, "owner_repo_7-1777618800", t1) // started_at = 2026-05-01T07:00:00Z
 	writeBotLog(t, botDir, "owner_repo_7-1777626000", t2) // started_at = 2026-05-01T09:00:00Z
 
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_ccc/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -181,7 +181,7 @@ func TestItemHistory_SingleImpl_HeaderOnly_EmptyPastRuns(t *testing.T) {
 		makeItemRow("PVTI_ddd", "https://github.com/owner/repo/issues/1", "2026-05-01T10:00:00Z", 1, ""),
 	}
 	api, _, _ := itemHistorySetup(t, rows)
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_ddd/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	body := decode(t, rec)
@@ -201,7 +201,7 @@ func TestItemHistory_BotLogNotMatchingThread_NotIncluded(t *testing.T) {
 	t0 := time.Now()
 	writeBotLog(t, botDir, "owner_repo_99-1746090000", t0) // issue #99, not #5
 
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_eee/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].([]any)
@@ -218,7 +218,7 @@ func TestItemHistory_RunID_ConstructedCorrectly(t *testing.T) {
 		makeItemRow("PVTI_fff", "", "2026-05-01T11:00:00Z", 2, ""),
 	}
 	api, _, _ := itemHistorySetup(t, rows)
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_fff/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].([]any)
@@ -258,7 +258,7 @@ func TestItemHistory_QAStatus_IsLogOnly(t *testing.T) {
 	api, _, botDir := itemHistorySetup(t, rows)
 	writeBotLog(t, botDir, "owner_repo_3-1746090000", time.Now())
 
-	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	rec := mustGET(t, h, "/api/metrics/PVTI_ggg/history")
 	require.Equal(t, http.StatusOK, rec.Code)
 	data := decode(t, rec)["data"].([]any)

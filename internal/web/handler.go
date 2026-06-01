@@ -14,8 +14,8 @@ import (
 
 // Routes builds the HTTP handler stack: logger / recovery middleware, the
 // /healthz health endpoint, the /api/metrics* + /api/runs* + /api/worktrees*
-// + /api/sys-events + /api/config endpoints, and an SPA fallback that
-// delegates unmatched routes to the embedded static handler.
+// + /api/sys-events + /api/journal + /api/config endpoints, and an SPA
+// fallback that delegates unmatched routes to the embedded static handler.
 //
 // The Prometheus /metrics scrape endpoint deliberately does NOT live here:
 // `symphony web` and `symphony daemon` run as separate processes, so a
@@ -26,7 +26,7 @@ import (
 //
 // Any API struct may be nil for tests that only exercise a subset of the
 // surface; production code passes populated structs from Run.
-func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI, contextDocsAPI *ContextDocsAPI, detectionEventsAPI *DetectionEventsAPI, githubAPICallsAPI *GitHubAPICallsAPI, configAPI *ConfigAPI) http.Handler {
+func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI, contextDocsAPI *ContextDocsAPI, detectionEventsAPI *DetectionEventsAPI, githubAPICallsAPI *GitHubAPICallsAPI, configAPI *ConfigAPI, journalAPI *JournalAPI) http.Handler {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
@@ -64,6 +64,9 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 	}
 	if githubAPICallsAPI != nil {
 		githubAPICallsAPI.register(r)
+	}
+	if journalAPI != nil {
+		journalAPI.register(r)
 	}
 
 	r.NoRoute(gin.WrapH(staticHandler))
