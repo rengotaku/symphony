@@ -11,6 +11,8 @@ export interface DetectionEventsParams {
   until?: string;
   min_lag_ms?: number;
   exclude_synthetic?: boolean;
+  // skip_reason filter (#517): "" = all, "__none__" = no skip_reason, or a specific reason value.
+  skip_reason?: string;
   limit?: number;
   offset?: number;
 }
@@ -26,6 +28,8 @@ export async function listDetectionEvents(
   if (params.min_lag_ms != null)
     searchParams.set("min_lag_ms", String(params.min_lag_ms));
   if (params.exclude_synthetic) searchParams.set("exclude_synthetic", "true");
+  if (params.skip_reason != null && params.skip_reason !== "")
+    searchParams.set("skip_reason", params.skip_reason);
   if (params.limit != null) searchParams.set("limit", String(params.limit));
   if (params.offset != null) searchParams.set("offset", String(params.offset));
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"symphony/internal/config"
+	"symphony/internal/detectionevent"
 	"symphony/internal/metrics"
 	"symphony/internal/runner"
 	"symphony/internal/runner/pool"
@@ -238,6 +239,10 @@ type Dispatcher struct {
 	// issue and applies discussion-only mode (tool block + prompt footer).
 	// Nil disables parent-issue detection.
 	parentIssueChecker ParentIssueChecker
+	// #517: optional — when non-nil the dispatcher records skip_reason on
+	// detection_events rows for throttle-skipped and session-limit turns.
+	// Nil-safe: a nil *detectionevent.Recorder is always a no-op.
+	detection *detectionevent.Recorder
 }
 
 // DispatcherDeps groups the dispatcher's external dependencies. Each is
@@ -352,6 +357,11 @@ type DispatcherDeps struct {
 	// DisableEditingParentIssue + noDirectImplementationFooter. Nil disables
 	// the feature; production wiring passes NewParentIssueLabelChecker.
 	ParentIssueChecker ParentIssueChecker
+	// #517: optional — detection_events recorder. When non-nil the dispatcher
+	// records skip_reason for throttle-skipped and session-limit turns so the
+	// Detection Log UI can distinguish "real completion" from garbage turns.
+	// Nil disables recording (nil *Recorder is always a no-op so this is safe).
+	Detection *detectionevent.Recorder
 }
 
 // NewDispatcher returns a Dispatcher with the given dependencies.
@@ -393,6 +403,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		commandBoardChecker:      deps.CommandBoardChecker,
 		projectAttacher:          deps.ProjectAttacher,
 		parentIssueChecker:       deps.ParentIssueChecker,
+		detection:                deps.Detection,
 	}
 }
 
@@ -760,6 +771,9 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			// Dispatcher.Handle, without importing runner internals.
 			slErr := fmt.Errorf("%w: %w", ErrPoolSessionLimit, err)
 			d.postFallback(ctx, ev, "pool session limit", slErr)
+			// #517: record session_limit_only so the Detection Log distinguishes
+			// garbage turns from genuine completions.
+			d.detection.RecordSkipReason(ctx, ev.detectionKind(), ev.detectionExternalID(), detectionevent.SkipReasonSessionLimitOnly)
 			return fmt.Errorf("claude run %s: %w", ev.Thread.String(), slErr)
 		case !errors.Is(err, runner.ErrBotRunNoAction):
 			// #50 salvage: distinguish "claude exited cleanly but did
@@ -1163,6 +1177,9 @@ func (d *Dispatcher) dispatchViaPool(
 	if res.IsSessionLimit {
 		sessionLimitErr := fmt.Errorf("%w: pool process hit session limit (source=%s)", ErrPoolSessionLimit, src)
 		d.postFallback(ctx, ev, "pool session limit", sessionLimitErr)
+		// #517: record session_limit_only so the Detection Log distinguishes
+		// garbage turns from genuine completions.
+		d.detection.RecordSkipReason(ctx, ev.detectionKind(), ev.detectionExternalID(), detectionevent.SkipReasonSessionLimitOnly)
 		return fmt.Errorf("pool session limit %s: %w", ev.Thread.String(), sessionLimitErr)
 	}
 
@@ -1476,6 +1493,9 @@ func (d *Dispatcher) checkGuards(ctx context.Context, ev MentionEvent, mode Quot
 			"comment_id", ev.CommentID,
 			"turns_in_window", state.TurnsInWindow,
 		)
+		// #517: record skip_reason so the Detection Log can distinguish
+		// throttle-dropped turns from genuine completions.
+		d.detection.RecordSkipReason(ctx, ev.detectionKind(), ev.detectionExternalID(), detectionevent.SkipReasonThrottleSkipped)
 		return state, false, throttleDecision, nil
 	}
 

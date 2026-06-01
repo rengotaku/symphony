@@ -145,7 +145,7 @@ describe("DetectionLogPage", () => {
     expect(badge).toBeDefined();
   });
 
-  it("shows all nine skip_reason Japanese labels", async () => {
+  it("shows all eleven skip_reason Japanese labels including new #517 reasons", async () => {
     const reasons = [
       { reason: "no_mention", label: "メンション未検出" },
       { reason: "author_not_allowed", label: "送信者対象外" },
@@ -156,6 +156,8 @@ describe("DetectionLogPage", () => {
       { reason: "not_rocket_reaction", label: "🚀 以外の reaction" },
       { reason: "reactor_not_allowed", label: "reaction 送信者対象外" },
       { reason: "duplicate_rocket", label: "🚀 重複" },
+      { reason: "throttle_skipped", label: "throttle skip (turn cap)" },
+      { reason: "session_limit_only", label: "session limit のみ" },
     ];
 
     server.use(
@@ -185,5 +187,88 @@ describe("DetectionLogPage", () => {
     for (const { label } of reasons) {
       expect(await screen.findByText(`処理対象外（${label}）`)).toBeInTheDocument();
     }
+  });
+
+  it("renders 区分 filter buttons for skip_reason (#517)", async () => {
+    renderPage();
+    // All four filter options should be visible by default.
+    expect(await screen.findByText("実質完了")).toBeInTheDocument();
+    expect(screen.getByText("session limit のみ")).toBeInTheDocument();
+    expect(screen.getByText("throttle skip")).toBeInTheDocument();
+  });
+
+  it("sends skip_reason=__none__ when '実質完了' filter is clicked (#517)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+
+    const btn = await screen.findByText("実質完了");
+    await userEvent.click(btn);
+
+    await waitFor(() => {
+      const lastUrl = capturedUrls[capturedUrls.length - 1];
+      expect(lastUrl).toContain("skip_reason=__none__");
+    });
+  });
+
+  it("sends skip_reason=throttle_skipped when 'throttle skip' filter is clicked (#517)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+
+    const btn = await screen.findByText("throttle skip");
+    await userEvent.click(btn);
+
+    await waitFor(() => {
+      const lastUrl = capturedUrls[capturedUrls.length - 1];
+      expect(lastUrl).toContain("skip_reason=throttle_skipped");
+    });
+  });
+
+  it("sends skip_reason=session_limit_only when 'session limit のみ' filter is clicked (#517)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+
+    const btn = await screen.findByText("session limit のみ");
+    await userEvent.click(btn);
+
+    await waitFor(() => {
+      const lastUrl = capturedUrls[capturedUrls.length - 1];
+      expect(lastUrl).toContain("skip_reason=session_limit_only");
+    });
+  });
+
+  it("does not send skip_reason when 'すべて' filter is active (default state) (#517)", async () => {
+    const capturedUrls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/api/detection-events`, ({ request }) => {
+        capturedUrls.push(request.url);
+        return HttpResponse.json({ data: [], total: 0 });
+      })
+    );
+    renderPage();
+    await waitFor(() => expect(capturedUrls.length).toBeGreaterThan(0));
+
+    const lastUrl = capturedUrls[capturedUrls.length - 1];
+    expect(lastUrl).not.toContain("skip_reason=");
   });
 });

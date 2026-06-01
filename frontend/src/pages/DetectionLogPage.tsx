@@ -94,6 +94,8 @@ const skipReasonLabel: Record<string, string> = {
   not_rocket_reaction: "🚀 以外の reaction",
   reactor_not_allowed: "reaction 送信者対象外",
   duplicate_rocket: "🚀 重複",
+  throttle_skipped: "throttle skip (turn cap)",
+  session_limit_only: "session limit のみ",
 };
 
 function SkipReasonBadge({ reason }: { reason: string }) {
@@ -106,11 +108,23 @@ function SkipReasonBadge({ reason }: { reason: string }) {
   );
 }
 
+// skipReasonFilterOptions defines the filter segments for the "区分" filter (#517).
+// "" = all rows, "__none__" = no skip_reason (genuine completions),
+// specific values filter by skip_reason.
+const SKIP_REASON_FILTER_OPTIONS = [
+  { value: "", label: "すべて" },
+  { value: "__none__", label: "実質完了" },
+  { value: "session_limit_only", label: "session limit のみ" },
+  { value: "throttle_skipped", label: "throttle skip" },
+] as const;
+
 export function DetectionLogPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [offset, setOffset] = useState(0);
   // デフォルト ON: synthetic を非表示にして既存 UX を維持する (#450)
   const [excludeSynthetic, setExcludeSynthetic] = useState(true);
+  // デフォルト "": 全行を表示。"__none__" で実質完了のみ、reason値でスキップ種別絞込み (#517)
+  const [skipReasonFilter, setSkipReasonFilter] = useState("");
 
   const kindFilter = searchParams.get("kind") ?? "";
   const threadKeyFilter = searchParams.get("thread_key") ?? "";
@@ -131,6 +145,7 @@ export function DetectionLogPage() {
         threadKeyFilter,
         minLagMs,
         excludeSynthetic,
+        skipReasonFilter,
       },
     ],
     queryFn: () =>
@@ -141,6 +156,7 @@ export function DetectionLogPage() {
         thread_key: threadKeyFilter || undefined,
         min_lag_ms: minLagMs,
         exclude_synthetic: excludeSynthetic || undefined,
+        skip_reason: skipReasonFilter || undefined,
       }),
     placeholderData: (previous) => previous,
     refetchInterval: offset === 0 ? 15_000 : false,
@@ -160,11 +176,16 @@ export function DetectionLogPage() {
     setSearchParams({});
     setMinLagInput("");
     setExcludeSynthetic(true);
+    setSkipReasonFilter("");
     setOffset(0);
   }
 
   const hasFilters =
-    !!kindFilter || !!threadKeyFilter || minLagMs !== undefined || !excludeSynthetic;
+    !!kindFilter ||
+    !!threadKeyFilter ||
+    minLagMs !== undefined ||
+    !excludeSynthetic ||
+    !!skipReasonFilter;
 
   return (
     <div className="space-y-6">
@@ -229,6 +250,24 @@ export function DetectionLogPage() {
                   : k === "synthetic"
                     ? "synthetic"
                     : "comment"}
+            </Button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-1">
+          <span className="text-xs text-muted-foreground">区分:</span>
+          {SKIP_REASON_FILTER_OPTIONS.map((opt) => (
+            <Button
+              key={opt.value}
+              size="sm"
+              variant={skipReasonFilter === opt.value ? "default" : "outline"}
+              className="h-7 px-2 text-xs"
+              onClick={() => {
+                setSkipReasonFilter(opt.value);
+                setOffset(0);
+              }}
+            >
+              {opt.label}
             </Button>
           ))}
         </div>

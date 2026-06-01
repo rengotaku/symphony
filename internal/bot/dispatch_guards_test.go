@@ -11,8 +11,45 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"symphony/internal/detectionevent"
 	"symphony/internal/metrics"
 )
+
+// skipReasonCapture is a test-local stub that captures UpdateDetectionEventSkipReason
+// calls without touching a real database, so dispatch_guards tests can assert that
+// RecordSkipReason fires with the correct arguments (#517).
+type skipReasonCapture struct {
+	mu    sync.Mutex
+	calls []capturedSkipCall
+}
+
+type capturedSkipCall struct {
+	kind, externalID, reason string
+}
+
+func (s *skipReasonCapture) InsertDetectionEvent(_ context.Context, _ metrics.DetectionEventInsert) error {
+	return nil
+}
+func (s *skipReasonCapture) UpdateDetectionEventStarted(_ context.Context, _, _ string) error {
+	return nil
+}
+func (s *skipReasonCapture) UpdateDetectionEventCompleted(_ context.Context, _, _ string) error {
+	return nil
+}
+func (s *skipReasonCapture) UpdateDetectionEventSkipReason(_ context.Context, kind, externalID, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, capturedSkipCall{kind, externalID, reason})
+	return nil
+}
+
+func (s *skipReasonCapture) snapshot() []capturedSkipCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]capturedSkipCall, len(s.calls))
+	copy(out, s.calls)
+	return out
+}
 
 // fakeGuard is the in-memory GuardStore used by the dispatcher tests in
 // this file. It records every mutation so tests can assert on call order
@@ -623,4 +660,110 @@ func TestDispatcher_PerModeOverride_TightCapFiresInOneMode_NotAnother(t *testing
 	assert.Empty(t, run.inputs, "issue_ops cap=5 must fire on the 6th attempt")
 	require.Len(t, poster.posts, 1, "turn cap warning posts once")
 	assert.Contains(t, poster.posts[0], "上限")
+}
+
+// TestDispatcher_TurnCap_RecordsThrottleSkippedSkipReason asserts #517: when
+// the turn cap is hit (ThrottleSkipTurnCap), the dispatcher calls
+// RecordSkipReason with reason="throttle_skipped". This covers both the first
+// breach (warning posted) and subsequent mentions (WarningAlreadyPosted=true).
+func TestDispatcher_TurnCap_RecordsThrottleSkippedSkipReason(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt:  now.Add(-2 * time.Minute),
+		WindowStartedAt: now.Add(-time.Hour),
+		TurnsInWindow:   DefaultBotMaxTurns,
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
+	poster := &fakePoster{}
+
+	capture := &skipReasonCapture{}
+	rec := detectionevent.NewRecorder(capture)
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{id: "uuid"},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    run,
+		Poster:    poster,
+		Guard:     guard,
+		Throttle:  DefaultThrottle(),
+		CostCap:   DefaultCostCap(),
+		Detection: rec,
+	}).WithNow(fixedNow(now))
+
+	ev := sampleEvent()
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	calls := capture.snapshot()
+	require.Len(t, calls, 1, "RecordSkipReason must fire once on turn cap")
+	assert.Equal(t, "issue_comment", calls[0].kind)
+	assert.Equal(t, "100", calls[0].externalID, "externalID derives from CommentID=100")
+	assert.Equal(t, detectionevent.SkipReasonThrottleSkipped, calls[0].reason)
+
+	// Second call (WarningAlreadyPosted=true) must also record the reason.
+	require.NoError(t, d.Handle(context.Background(), ev))
+	calls2 := capture.snapshot()
+	assert.Len(t, calls2, 2, "RecordSkipReason must fire on every throttle-skipped mention")
+	assert.Equal(t, detectionevent.SkipReasonThrottleSkipped, calls2[1].reason)
+}
+
+// TestDispatcher_TurnCap_RecordsThrottleSkipped_WithDetectionKind asserts that
+// when MentionEvent carries DetectionKind and DetectionExternalID (e.g. synthetic),
+// RecordSkipReason uses those values instead of the defaults (#517).
+func TestDispatcher_TurnCap_RecordsThrottleSkipped_WithDetectionKind(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt:  now.Add(-2 * time.Minute),
+		WindowStartedAt: now.Add(-time.Hour),
+		TurnsInWindow:   DefaultBotMaxTurns,
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
+	poster := &fakePoster{}
+
+	capture := &skipReasonCapture{}
+	rec := detectionevent.NewRecorder(capture)
+
+	d := NewDispatcher(DispatcherDeps{
+		Sessions:  &fakeSessionResolver{id: "uuid"},
+		Worktrees: &fakeWorktreeResolver{path: "/tmp/wt"},
+		Runner:    run,
+		Poster:    poster,
+		Guard:     guard,
+		Throttle:  DefaultThrottle(),
+		CostCap:   DefaultCostCap(),
+		Detection: rec,
+	}).WithNow(fixedNow(now))
+
+	ev := sampleEvent()
+	ev.DetectionKind = "synthetic"
+	ev.DetectionExternalID = "synthetic-owner_repo_7-99999"
+	require.NoError(t, d.Handle(context.Background(), ev))
+
+	calls := capture.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "synthetic", calls[0].kind)
+	assert.Equal(t, "synthetic-owner_repo_7-99999", calls[0].externalID)
+	assert.Equal(t, detectionevent.SkipReasonThrottleSkipped, calls[0].reason)
+}
+
+// TestDispatcher_TurnCap_NilDetection_DoesNotPanic asserts that a nil
+// detection recorder (legacy callers that don't set Detection) is safe (#517).
+func TestDispatcher_TurnCap_NilDetection_DoesNotPanic(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	guard := newFakeGuard()
+	guard.seedQuota(thread7, sampleEventQuotaMode(), QuotaState{
+		LastResponseAt:  now.Add(-2 * time.Minute),
+		WindowStartedAt: now.Add(-time.Hour),
+		TurnsInWindow:   DefaultBotMaxTurns,
+	})
+	run := &fakeRunner{out: BotRunOutput{Reply: "should not run"}}
+	poster := &fakePoster{}
+
+	// Detection not set → nil Recorder → must be a no-op, not a panic.
+	d := newGuardedDispatcher(guard, run, poster, DefaultThrottle(), DefaultCostCap(), now)
+
+	assert.NotPanics(t, func() {
+		_ = d.Handle(context.Background(), sampleEvent())
+	})
 }

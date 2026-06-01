@@ -404,6 +404,24 @@ type MentionEvent struct {
 	DetectionExternalID string
 }
 
+// detectionKind returns the detection_events.kind for this event,
+// applying the same defaulting logic as runWorkItem (#517).
+func (ev MentionEvent) detectionKind() string {
+	if ev.DetectionKind != "" {
+		return ev.DetectionKind
+	}
+	return "issue_comment"
+}
+
+// detectionExternalID returns the detection_events.external_id for this event,
+// applying the same defaulting logic as runWorkItem (#517).
+func (ev MentionEvent) detectionExternalID() string {
+	if ev.DetectionExternalID != "" {
+		return ev.DetectionExternalID
+	}
+	return fmt.Sprintf("%d", ev.CommentID)
+}
+
 // SourceKind enumerates the GitHub surface a mention came from. Issue and
 // PR conversation comments are both reachable via /issues/comments so they
 // share the polling code path; PR review-line comments live on

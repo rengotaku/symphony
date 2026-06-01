@@ -1123,6 +1123,11 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	clarifyRunner := bot.NewClarifyRunner(cfg, home, store, poster, tokenSource, worktreeResolver).
 		WithEventRecorder(eventRec)
 
+	// #361/#517: detection_events recorder. Records comment/reaction detection
+	// lag for the /detection-log UI. Shared across all components that observe
+	// GitHub events (Poller, BacklogRocketRunner, ReadyRocketRunner, Dispatcher).
+	detectionRec := detectionevent.NewRecorder(store)
+
 	sessionMgr := bot.NewSessionManager(threads)
 	deps := bot.DispatcherDeps{
 		Sessions:          bot.NewSessionResolver(sessionMgr, threads),
@@ -1180,6 +1185,9 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 		// #429: automatically attach command-board–created issues to the
 		// Projects v2 board with Status=Backlog.
 		ProjectAttacher: projectAttacher,
+		// #517: wire detection recorder so the dispatcher records skip_reason
+		// for throttle-skipped and session-limit turns in the Detection Log.
+		Detection: detectionRec,
 	}
 	slog.InfoContext(ctx, "bot retry path enabled",
 		"event", "bot.retry.wired",
@@ -1205,10 +1213,6 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// #159: Ready flip daemon runner. Dispatched when an item enters Ready status.
 	readyFlipRunner := bot.NewReadyFlipRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
-	// #361: detection_events recorder. Records comment/reaction detection lag
-	// for the /detection-log UI. Shared across all components that observe
-	// GitHub events (Poller, BacklogRocketRunner, ReadyRocketRunner).
-	detectionRec := detectionevent.NewRecorder(store)
 
 	// #206: Backlog 🚀 reaction runner. Adds skip-tasks marker + flips to Ready
 	// when an allowed user reacts with 🚀 on a Backlog issue body. Reuses the
