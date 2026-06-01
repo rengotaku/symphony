@@ -1,17 +1,46 @@
 import * as React from "react";
 
 import { cn } from "@/lib/utils";
+import { useHorizontalScrollState } from "@/hooks/useHorizontalScrollState";
 
-const Table = React.forwardRef<HTMLTableElement, React.HTMLAttributes<HTMLTableElement>>(
-  ({ className, ...props }, ref) => (
-    <div className="relative w-full overflow-auto">
-      <table
-        ref={ref}
-        className={cn("w-full caption-bottom text-sm", className)}
-        {...props}
-      />
-    </div>
-  )
+interface TableProps extends React.HTMLAttributes<HTMLTableElement> {
+  containerAriaLabel?: string;
+}
+
+const Table = React.forwardRef<HTMLTableElement, TableProps>(
+  ({ className, containerAriaLabel = "Scrollable table", ...props }, ref) => {
+    const scrollContainerRef = React.useRef<HTMLDivElement | null>(null);
+    const { canScrollLeft, canScrollRight } =
+      useHorizontalScrollState(scrollContainerRef);
+
+    return (
+      <div
+        ref={scrollContainerRef}
+        className="relative w-full overflow-auto"
+        role="region"
+        aria-label={containerAriaLabel}
+        tabIndex={0}
+      >
+        {canScrollLeft && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-gradient-to-r from-background to-transparent"
+          />
+        )}
+        {canScrollRight && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 z-10 w-8 bg-gradient-to-l from-background to-transparent"
+          />
+        )}
+        <table
+          ref={ref}
+          className={cn("w-full caption-bottom text-sm", className)}
+          {...props}
+        />
+      </div>
+    );
+  }
 );
 Table.displayName = "Table";
 
