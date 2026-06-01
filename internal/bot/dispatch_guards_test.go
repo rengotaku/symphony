@@ -231,8 +231,9 @@ func TestDispatcher_Cooldown_AddsConfusedReaction(t *testing.T) {
 	d := newGuardedDispatcherWithReactor(guard, run, poster, reactor, DefaultThrottle(), DefaultCostCap(), now)
 	require.NoError(t, d.Handle(context.Background(), sampleAutoTriggeredEvent()))
 
+	// #514 candidate B: entry 👀 fires first (fail-stop), then 😕 on cooldown drop.
+	require.Len(t, reactor.snapshot(), 1, "entry 👀 reaction must fire exactly once before cooldown check")
 	require.Len(t, reactor.cooldownSnapshot(), 1, "cooldown skip must trigger AddCooldownReaction exactly once")
-	assert.Empty(t, reactor.snapshot(), "👀 mention reaction must NOT fire on a cooldown skip (Q&A pipeline did not start)")
 	assert.Empty(t, poster.posts, "regression: cooldown skip must remain silent (no reply / fallback comment)")
 	assert.Empty(t, run.inputs, "regression: cooldown skip must not invoke claude")
 }

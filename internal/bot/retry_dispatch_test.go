@@ -135,7 +135,8 @@ func TestHandleRetry_MentionCause_Accepted(t *testing.T) {
 	ev := retryBaseEvent()
 	require.NoError(t, d.Handle(context.Background(), ev))
 
-	assert.Len(t, reactor.snapshot(), 1, "exactly one 👀 reaction expected")
+	// #514: entry 👀 (fail-stop) + handleRetry accepted 👀 = 2 AddMentionReaction calls.
+	assert.Len(t, reactor.snapshot(), 2, "entry 👀 + acceptance 👀 = two AddMentionReaction calls")
 	assert.Empty(t, reactor.cooldownSnapshot(), "no 😕 reaction on success")
 	require.Len(t, flipper.calls, 1)
 	assert.Equal(t, config.StatusReady, flipper.calls[0], "status must flip to Ready")
@@ -154,7 +155,8 @@ func TestHandleRetry_InfraCause_CommandRetry_Rejected(t *testing.T) {
 	ev := retryBaseEvent()
 	require.NoError(t, d.Handle(context.Background(), ev))
 
-	assert.Empty(t, reactor.snapshot(), "no 👀 on rejection")
+	// #514: entry 👀 fires before rejection; rejection path adds 😕 only.
+	assert.Len(t, reactor.snapshot(), 1, "entry 👀 fires before infra-cause rejection")
 	assert.Len(t, reactor.cooldownSnapshot(), 1, "one 😕 on infra-cause rejection")
 	assert.Empty(t, flipper.calls, "status must not flip")
 }
@@ -172,7 +174,8 @@ func TestHandleRetry_QuotaExceeded(t *testing.T) {
 	ev := retryBaseEvent()
 	require.NoError(t, d.Handle(context.Background(), ev))
 
-	assert.Empty(t, reactor.snapshot(), "no 👀 when quota exceeded")
+	// #514: entry 👀 fires before quota rejection; rejection path adds 😕 only.
+	assert.Len(t, reactor.snapshot(), 1, "entry 👀 fires before quota rejection")
 	assert.Len(t, reactor.cooldownSnapshot(), 1, "😕 on quota exceeded")
 	assert.Empty(t, flipper.calls, "status must not flip")
 }
@@ -199,7 +202,8 @@ func TestHandleRetry_Cooldown_SecondMention(t *testing.T) {
 	ev := retryBaseEvent()
 	require.NoError(t, d.Handle(context.Background(), ev))
 
-	assert.Empty(t, reactor.snapshot(), "no 👀 during cooldown")
+	// #514: entry 👀 fires before cooldown rejection; rejection path adds 😕 only.
+	assert.Len(t, reactor.snapshot(), 1, "entry 👀 fires before cooldown rejection")
 	assert.Len(t, reactor.cooldownSnapshot(), 1, "😕 on cooldown rejection")
 	assert.Empty(t, flipper.calls, "status must not flip during cooldown")
 }
@@ -217,7 +221,8 @@ func TestHandleRetry_AutoCause_Accepted(t *testing.T) {
 	ev := retryBaseEvent()
 	require.NoError(t, d.Handle(context.Background(), ev))
 
-	assert.Len(t, reactor.snapshot(), 1)
+	// #514: entry 👀 + acceptance 👀 = 2 AddMentionReaction calls.
+	assert.Len(t, reactor.snapshot(), 2)
 	assert.Empty(t, reactor.cooldownSnapshot())
 	require.Len(t, flipper.calls, 1)
 	assert.Equal(t, config.StatusReady, flipper.calls[0])
@@ -328,7 +333,8 @@ func TestHandleRetryForce_OwnerAccepted(t *testing.T) {
 	require.Len(t, flipper.calls, 1, "status must be flipped exactly once")
 	assert.Equal(t, config.StatusReady, flipper.calls[0])
 
-	assert.Len(t, reactor.snapshot(), 1, "👀 reaction on accept")
+	// #514: entry 👀 + acceptance 👀 = 2 AddMentionReaction calls.
+	assert.Len(t, reactor.snapshot(), 2, "entry 👀 + acceptance 👀 = two AddMentionReaction calls")
 	assert.Empty(t, reactor.cooldownSnapshot(), "no 😕 on success")
 }
 
@@ -346,7 +352,8 @@ func TestHandleRetryForce_NonOwnerRejected(t *testing.T) {
 
 	assert.Empty(t, *calls, "force-archive must not be called for non-owner")
 	assert.Empty(t, flipper.calls, "status must not flip for non-owner")
-	assert.Empty(t, reactor.snapshot(), "no 👀 on owner-only rejection")
+	// #514: entry 👀 fires before owner-only rejection; rejection path adds 😕 only.
+	assert.Len(t, reactor.snapshot(), 1, "entry 👀 fires before owner-only rejection")
 	assert.Len(t, reactor.cooldownSnapshot(), 1, "😕 on owner-only rejection")
 }
 
@@ -385,7 +392,8 @@ func TestHandleRetryForce_NoWorkspaceSkips(t *testing.T) {
 	require.NoError(t, d.Handle(context.Background(), retryForceBaseEvent()))
 
 	assert.Empty(t, flipper.calls, "status must not flip without workspace dir")
-	assert.Empty(t, reactor.snapshot())
+	// #514: entry 👀 fires before workspace-unconfigured rejection.
+	assert.Len(t, reactor.snapshot(), 1, "entry 👀 fires before workspace-unconfigured rejection")
 	assert.Len(t, reactor.cooldownSnapshot(), 1, "😕 when workspace dir is unconfigured")
 }
 

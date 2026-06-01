@@ -531,12 +531,13 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		WithEventBody(ev.Body),
 	)
 
-	// #262: slash commands get an immediate 👀 ACK so users see the command
-	// was received before the long-running operation completes. /retry is
-	// excluded here because it manages its own conditional reactions
-	// (👀 on accept, 😕 on reject) inside handleRetry.
-	if ev.SlashCmd != "" && ev.SlashCmd != "retry" {
-		d.tryReact(ctx, ev)
+	// #514: 👀 at Handle() entry for all mentions (fail-stop per Decision Log #2).
+	// Failure is the only surface where the user can see the bot received the
+	// mention; if the reaction API is down we mark it failed rather than
+	// silently proceeding to a run the user cannot observe.
+	if err := d.reactEntry(ctx, ev); err != nil {
+		d.markMentionFailed(ctx, ev.CommentID)
+		return fmt.Errorf("bot dispatch: entry reaction failed: %w", err)
 	}
 
 	// #463: slash body — when body text follows the slash command on lines
@@ -637,10 +638,6 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	if !gateOK {
 		return nil
 	}
-
-	// #46: 👀 reaction on the PR mention. PR threads otherwise stay silent
-	// until reply lands. Best-effort — failures must not abort the run.
-	d.tryReact(ctx, ev)
 
 	// #231: when a pool manager is wired, route the turn through it.
 	// The pool spawner owns its own worktree / session id (a fresh UUID
@@ -1542,6 +1539,26 @@ func (d *Dispatcher) tryReact(ctx context.Context, ev MentionEvent) {
 			"error", err,
 		)
 	}
+}
+
+// reactEntry fires the 👀 reaction at Handle() entry and returns the error
+// to the caller for fail-stop handling (#514 Decision Log #2). Unlike
+// tryReact, errors are not swallowed — the caller must invoke
+// markMentionFailed + return on error.
+func (d *Dispatcher) reactEntry(ctx context.Context, ev MentionEvent) error {
+	if d.reactor == nil {
+		return nil
+	}
+	if err := d.reactor.AddMentionReaction(ctx, ev); err != nil {
+		slog.WarnContext(ctx, "bot dispatch: entry reaction failed (fail-stop)",
+			"thread", ev.Thread.String(),
+			"source_kind", string(ev.SourceKind),
+			"comment_id", ev.CommentID,
+			"error", err,
+		)
+		return err
+	}
+	return nil
 }
 
 // tryReactCooldown fires the 😕 reaction on a cooldown-skipped mention so
