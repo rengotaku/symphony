@@ -1,5 +1,6 @@
 export { ChartsPage } from "./ChartsPage";
 export { ConfigPage } from "./ConfigPage";
+export { CrashLogPage } from "./CrashLogPage";
 export { UnifiedRunsPage } from "./UnifiedRunsPage";
 export { RunsLivePage } from "./RunsLivePage";
 export { RunLivePage } from "./RunLivePage";

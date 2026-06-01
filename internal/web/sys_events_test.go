@@ -51,7 +51,7 @@ func (f *fakeSysEventsStore) SummarizeGitHubAPICalls(_ context.Context, since, u
 }
 
 func newSysEventsHandler(api *SysEventsAPI) http.Handler {
-	return Routes(staticStub(), nil, nil, nil, nil, api, nil, nil, nil, nil)
+	return Routes(staticStub(), nil, nil, nil, nil, api, nil, nil, nil, nil, nil)
 }
 
 func TestSysEventsAPI_ListEmpty(t *testing.T) {
