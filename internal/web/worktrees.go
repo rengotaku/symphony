@@ -482,7 +482,7 @@ func (a *WorktreesAPI) bestEffortPrune(repo string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = exec.CommandContext(ctx, "git", "-C", mainDir, "worktree", "prune").Run()
+	_ = worktree.Prune(ctx, mainDir, "add_failed")
 }
 
 // RemoveRequest is the body of DELETE /api/worktrees.
