@@ -1,5 +1,7 @@
 # GitHub Bot — Mention Dispatch
 
+> 俯瞰: [`docs/1.1-web-daemon-roles.md`](1.1-web-daemon-roles.md)
+
 > クイックスタート（操作概要）: [`docs/bot-quickstart.md`](bot-quickstart.md)
 
 This document describes the bot feature that responds to `@<bot>` mentions on
