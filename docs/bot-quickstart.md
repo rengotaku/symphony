@@ -1,6 +1,7 @@
 # Bot クイックスタート
 
 > 詳細仕様: [`docs/bot-mentions.md`](bot-mentions.md)（mention BNF）・[`docs/bot.md`](bot.md)（設計）
+> 第3章 フロー俯瞰: [`docs/3.4-end-to-end-sequence.md`](3.4-end-to-end-sequence.md)
 
 ## Mention の基本形
 

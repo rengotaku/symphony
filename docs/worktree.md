@@ -1,5 +1,7 @@
 # Worktree Management
 
+> 第3章 フロー俯瞰: [`docs/3.4-end-to-end-sequence.md`](3.4-end-to-end-sequence.md)
+
 `internal/worktree` は symphony の bot / flow 両経路が使うオンディスク worktree ライフサイクルを管理するパッケージです。`wt` バイナリへの依存を排し、`git` を直接駆動します。
 
 ## EnsureMain

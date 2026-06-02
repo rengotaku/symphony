@@ -1,6 +1,7 @@
 # Bot Mention Grammar (unified slash form)
 
 > クイックスタート（操作概要）: [`docs/bot-quickstart.md`](bot-quickstart.md)
+> 第3章 フロー俯瞰: [`docs/3.4-end-to-end-sequence.md`](3.4-end-to-end-sequence.md)
 
 This document is the canonical reference for the `@<bot>` mention syntax after
 the #195 unification. The previous grammar had two incompatible forms — bare

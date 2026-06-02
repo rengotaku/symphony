@@ -1,6 +1,7 @@
 # GitHub Bot — Mention Dispatch
 
 > クイックスタート（操作概要）: [`docs/bot-quickstart.md`](bot-quickstart.md)
+> 第3章 フロー俯瞰: [`docs/3.4-end-to-end-sequence.md`](3.4-end-to-end-sequence.md)
 
 This document describes the bot feature that responds to `@<bot>` mentions on
 issues and pull requests. It is operationally independent from the symphony

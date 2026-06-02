@@ -1,5 +1,7 @@
 # Runner
 
+> 第3章 フロー俯瞰: [`docs/3.4-end-to-end-sequence.md`](3.4-end-to-end-sequence.md)
+
 Symphony の runner は `claude -p --output-format stream-json` を bubblewrap サンドボックス内で実行し、stream-json イベントを読みながら idle タイムアウト watchdog を動作させます。
 
 ## Heartbeat Watchdog
