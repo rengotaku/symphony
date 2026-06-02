@@ -45,6 +45,12 @@ import (
 // signal because the snapshotter only catches state, not events.
 const worktreeSnapshotInterval = 5 * time.Minute
 
+// backfillSweepInterval is how often the periodic backfill sweeper rescans
+// the workspace for unrecorded issue worktrees (#563). One hour balances
+// recovery latency against DB load; the minimum allowed is 30 minutes per
+// the issue's "やってはいけないこと" constraint.
+const backfillSweepInterval = time.Hour
+
 // #382: housekeeper schedule for the jsonl event log. Files older than
 // `eventlogGzipAfterDays` get gzip'd in place; files older than
 // `eventlogRetentionDays` (counted from the file-name date) get deleted.
@@ -1067,13 +1073,21 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 		WithIssueLinkRecorder(store)
 	worktreeResolver := bot.NewWorktreeResolver(worktreeMgr)
 
-	// #274 D: one-shot backfill. Seeds bot_issue_worktrees from the
+	// #274 D / #563: backfill runner. Seeds bot_issue_worktrees from the
 	// current `git worktree list` of every cloned repo so worktrees that
-	// pre-date the schema show up on the Issues detail page without
-	// waiting for a recreate/invalidate event. CountIssueWorktrees == 0
-	// guards against re-runs; once a row is present we trust the live
-	// WorktreeManager wiring to keep the table accurate.
-	bot.BackfillIssueWorktrees(ctx, store, workspaceDir, daemonRepoOwnerLookup(ctx, store))
+	// pre-date the schema show up on the Issues detail page without waiting
+	// for a recreate/invalidate event. Unlike the original one-shot guard,
+	// the backfiller is idempotent (INSERT OR IGNORE) and is also called
+	// after each PhaseImpl runner.Run completion and on an hourly sweep so
+	// transient misses are recovered quickly without daemon restart.
+	backfillRec := observability.NewBackfillRecorder()
+	backfiller := bot.NewIssueLinksBackfiller(store, workspaceDir, daemonRepoOwnerLookup(ctx, store)).
+		WithObserver(backfillRec)
+	backfiller.Run(ctx, bot.TriggerStartup)
+	// Wire the runner hook so every PhaseImpl completion triggers an async sweep.
+	codingRunner.WithBackfillHook(func(hookCtx context.Context) {
+		backfiller.Run(hookCtx, bot.TriggerRunner)
+	})
 	// #223: Prometheus recorder shared between the pool layer (warm /
 	// destroy / restart / hit / miss / breaker events) and the
 	// dispatcher (mention latency / turn duration / token usage). The
@@ -1273,18 +1287,28 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	slog.InfoContext(ctx, "bot poller starting in parallel", "interval", cfg.GetDuration("bot.interval"), "project", cfg.GetString("project_id"))
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (interval=%s)\n", cfg.GetDuration("bot.interval"))
 
-	// Chain pool shutdown onto the poller's done channel so the daemon's
-	// existing wait-on-done blocks until the pool has drained too.
-	if poolShutdown != nil {
-		wrapped := make(chan struct{})
-		go func() {
-			<-done
+	// #563: start the hourly backfill sweep now that the bot poller is
+	// confirmed running. The goroutine stops when ctx is cancelled so the
+	// daemon does not exit before an in-progress sweep completes.
+	sweeperDone := make(chan struct{})
+	go func() {
+		defer close(sweeperDone)
+		backfiller.RunSweeper(ctx, backfillSweepInterval)
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony backfill sweeper started (interval=%s)\n", backfillSweepInterval)
+
+	// Chain pool shutdown and sweeper into a single done channel so the
+	// daemon's shutdown sequence waits for all background work to finish.
+	wrapped := make(chan struct{})
+	go func() {
+		<-done
+		if poolShutdown != nil {
 			poolShutdown()
-			close(wrapped)
-		}()
-		return wrapped, nil
-	}
-	return done, nil
+		}
+		<-sweeperDone
+		close(wrapped)
+	}()
+	return wrapped, nil
 }
 
 // newBotRunner constructs a BotRunner wired with the given token source.

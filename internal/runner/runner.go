@@ -160,6 +160,12 @@ type Runner struct {
 	// Issues detail page lists runner-created worktrees (#531). nil is allowed:
 	// the runner still works without the recorder; recording is a no-op.
 	issueLinks IssueLinkRecorder
+	// backfillHook is called asynchronously in a new goroutine immediately after
+	// a PhaseImpl run completes (success or failure). It is used to trigger a
+	// best-effort bot_issue_worktrees backfill sweep (#563). nil disables the
+	// call. The hook receives an independent context with a 5-minute timeout so
+	// it is not affected by the runner ctx being cancelled on return.
+	backfillHook func(context.Context)
 }
 
 // NewRunner creates a Runner.
@@ -254,6 +260,31 @@ func (r *Runner) WithReadyRollbackHandler(h ReadyRollbackHandler) *Runner {
 func (r *Runner) WithIssueLinkRecorder(rec IssueLinkRecorder) *Runner {
 	r.issueLinks = rec
 	return r
+}
+
+// WithBackfillHook wires a hook that is called asynchronously (in a goroutine)
+// immediately after every PhaseImpl run completes, regardless of success or
+// failure. The hook receives a fresh context with a 5-minute timeout so the
+// runner's own ctx cancellation does not abort the backfill mid-scan.
+// nil (the default) disables the hook.
+func (r *Runner) WithBackfillHook(fn func(context.Context)) *Runner {
+	r.backfillHook = fn
+	return r
+}
+
+// triggerBackfillAsync fires r.backfillHook in a new goroutine so the runner's
+// return path is never blocked. The goroutine uses an independent timeout
+// context so a cancelled runner ctx does not abort the in-flight backfill.
+func (r *Runner) triggerBackfillAsync() {
+	if r.backfillHook == nil {
+		return
+	}
+	hook := r.backfillHook
+	go func() {
+		hookCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		hook(hookCtx)
+	}()
 }
 
 // recordIssueWorktreeLink persists a freshly created or recreated worktree to
@@ -374,6 +405,15 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	)
 
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
+
+	// Trigger a best-effort backfill asynchronously whenever a PhaseImpl run
+	// completes (success or failure). The goroutine uses an independent timeout
+	// context so a cancelled runner ctx does not abort the in-flight scan. The
+	// defer fires on all return paths including pre-claude failures, ensuring no
+	// worktree created or recreated during this run is missed (#563).
+	if opts.Phase == PhaseImpl {
+		defer r.triggerBackfillAsync()
+	}
 
 	// 1. Classify
 	taskType, err := workflow.Classify(item.Title)
