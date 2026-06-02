@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"symphony/internal/worktree"
 )
@@ -19,13 +21,24 @@ import (
 // rows whose path/branch pair belongs to a recognized issue worktree.
 var issueBranchRE = regexp.MustCompile(`^feat/issue-(\d+)-[0-9a-f]+$`)
 
+// BackfillTrigger identifies which code path invoked the backfill.
+type BackfillTrigger string
+
+const (
+	// TriggerStartup is the daemon-startup one-shot backfill.
+	TriggerStartup BackfillTrigger = "startup"
+	// TriggerRunner fires immediately after a PhaseImpl runner.Run completes.
+	TriggerRunner BackfillTrigger = "runner"
+	// TriggerSweep fires on the periodic hourly sweep ticker.
+	TriggerSweep BackfillTrigger = "sweep"
+)
+
 // IssueWorktreeBackfillStore is the subset of *metrics.Store
 // BackfillIssueWorktrees needs to seed bot_issue_worktrees from the
 // existing on-disk state. Wired as an interface so a future migration
 // runner (or a unit test) can drop in a fake without standing up the
 // full metrics package.
 type IssueWorktreeBackfillStore interface {
-	CountIssueWorktrees(ctx context.Context) (int, error)
 	RecordIssueWorktree(ctx context.Context, threadKey, path, branch, head string) error
 }
 
@@ -36,36 +49,87 @@ type IssueWorktreeBackfillStore interface {
 // can construct a correct ThreadKey without making a GitHub API call.
 type RepoOwnerLookup func(ctx context.Context, repo string) (owner string, ok bool)
 
+// BackfillObserver records backfill run outcomes for observability.
+// nil is a no-op; use it to wire Prometheus counters or test spies.
+type BackfillObserver interface {
+	ObserveBackfillRun(trigger string, inserted int)
+}
+
+// IssueLinksBackfiller manages recurring issue-worktree backfills and
+// ensures only one scan runs at a time via an internal mutex.
+// Construct with NewIssueLinksBackfiller.
+type IssueLinksBackfiller struct {
+	store        IssueWorktreeBackfillStore
+	workspaceDir string
+	ownerLookup  RepoOwnerLookup
+	observer     BackfillObserver
+	mu           sync.Mutex
+}
+
+// NewIssueLinksBackfiller creates a new IssueLinksBackfiller.
+func NewIssueLinksBackfiller(store IssueWorktreeBackfillStore, workspaceDir string, ownerLookup RepoOwnerLookup) *IssueLinksBackfiller {
+	return &IssueLinksBackfiller{
+		store:        store,
+		workspaceDir: workspaceDir,
+		ownerLookup:  ownerLookup,
+	}
+}
+
+// WithObserver wires an observability backend for metrics recording.
+func (b *IssueLinksBackfiller) WithObserver(obs BackfillObserver) *IssueLinksBackfiller {
+	b.observer = obs
+	return b
+}
+
+// Run executes one backfill scan under mutex. If another invocation is
+// already running, Run returns immediately without blocking — the in-
+// progress scan covers any worktrees that appeared during the wait.
+func (b *IssueLinksBackfiller) Run(ctx context.Context, trigger BackfillTrigger) {
+	if !b.mu.TryLock() {
+		slog.DebugContext(ctx, "issue worktree backfill: skipped (already running)",
+			"event", "issue_worktree.backfill_concurrent_skip",
+			"trigger", trigger,
+		)
+		return
+	}
+	defer b.mu.Unlock()
+
+	inserted, skipped := BackfillIssueWorktrees(ctx, b.store, b.workspaceDir, b.ownerLookup, trigger)
+	if b.observer != nil {
+		b.observer.ObserveBackfillRun(string(trigger), inserted)
+	}
+	_ = skipped
+}
+
+// RunSweeper blocks until ctx is cancelled, calling Run every interval
+// with TriggerSweep. The first tick waits a full interval; the startup
+// backfill covers the initial state so no immediate fire is needed.
+// Intended to be launched in a goroutine from cmd/daemon.go.
+func (b *IssueLinksBackfiller) RunSweeper(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.Run(ctx, TriggerSweep)
+		}
+	}
+}
+
 // BackfillIssueWorktrees seeds bot_issue_worktrees from the existing
-// on-disk state when the table is empty (#274 D). Without the backfill,
-// worktrees created before the schema change would never appear on the
-// Issues detail page until they are recreated.
+// on-disk state. It is idempotent: RecordIssueWorktree uses INSERT OR
+// IGNORE so re-scanning an already-recorded path is a no-op.
 //
 // The function is a no-op when:
 //   - the workspace dir is missing (fresh install with no clones yet)
-//   - the table already has rows (a previous run, or live writes from
-//     WorktreeManager have already populated it)
+//   - store or workspaceDir is empty
 //
 // All errors are non-fatal so a quirky `<workspace>/<repo>/main` cannot
-// block the daemon's startup; instead they are logged at WARN and
-// counted in the returned summary.
-func BackfillIssueWorktrees(ctx context.Context, store IssueWorktreeBackfillStore, workspaceDir string, ownerLookup RepoOwnerLookup) (inserted, skipped int) {
+// block the caller; they are logged at WARN and counted in skipped.
+func BackfillIssueWorktrees(ctx context.Context, store IssueWorktreeBackfillStore, workspaceDir string, ownerLookup RepoOwnerLookup, trigger BackfillTrigger) (inserted, skipped int) {
 	if store == nil || workspaceDir == "" {
-		return 0, 0
-	}
-	count, err := store.CountIssueWorktrees(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "issue worktree backfill: count failed",
-			"event", "issue_worktree.backfill_count_failed",
-			"err", err,
-		)
-		return 0, 0
-	}
-	if count > 0 {
-		slog.DebugContext(ctx, "issue worktree backfill: table already populated",
-			"event", "issue_worktree.backfill_skipped",
-			"existing_rows", count,
-		)
 		return 0, 0
 	}
 
@@ -140,6 +204,7 @@ func BackfillIssueWorktrees(ctx context.Context, store IssueWorktreeBackfillStor
 
 	slog.InfoContext(ctx, "issue worktree backfill complete",
 		"event", "issue_worktree.backfill_done",
+		"trigger", trigger,
 		"inserted", inserted,
 		"skipped", skipped,
 	)
