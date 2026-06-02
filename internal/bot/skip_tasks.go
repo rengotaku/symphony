@@ -382,8 +382,15 @@ func NewReadyRollbackRunner(poster CommentPoster, events *EventRecorder) *ReadyR
 }
 
 // Rollback implements runner.ReadyRollbackHandler.
-// Returns (true, nil) when rollback was performed, (false, nil) when the
-// idempotency guard prevents it, or (false, err) on failure.
+// Returns (true, nil) when rollback was performed for the first time, (false, nil)
+// when the idempotency guard prevents a repeat (bot.ready_rollback.applied already
+// recorded), or (false, err) on failure.
+//
+// Callers (runner.handleNoMarkerRollback) treat both performed=true and
+// performed=false (no error) as "flip to Backlog". The guard-fire case means the
+// item was re-raised to Ready without a marker for the second time; the runner still
+// returns ErrRolledBackToBacklog so the poller flips it back to Backlog without
+// posting a duplicate comment.
 func (r *ReadyRollbackRunner) Rollback(ctx context.Context, nameWithOwner string, issueNumber int) (bool, error) {
 	thread := ThreadKey{NameWithOwner: nameWithOwner, Number: issueNumber}
 
