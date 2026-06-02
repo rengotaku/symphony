@@ -1102,3 +1102,264 @@ func sanitize(branch string) string {
 	}
 	return string(out)
 }
+
+// setupGitdirLinks creates a valid bidirectional gitdir link structure so
+// cache-hit tests that use dirExists as the validator also satisfy the new
+// gitdir link check without touching git itself.
+//
+//	<worktreePath>/.git  →  "gitdir: <mainGitDir>"
+//	<mainGitDir>/gitdir  →  "<worktreePath>/.git"
+func setupGitdirLinks(t *testing.T, worktreePath, mainGitDir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(mainGitDir, 0o700))
+	gitFile := filepath.Join(worktreePath, ".git")
+	require.NoError(t, os.WriteFile(gitFile, []byte("gitdir: "+mainGitDir+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(mainGitDir, "gitdir"),
+		[]byte(gitFile+"\n"),
+		0o600,
+	))
+}
+
+// --- checkGitdirLinks unit tests ---
+
+// TestCheckGitdirLinks_NoDotGit verifies that a missing .git file is treated
+// as "not our concern" (returns nil) so the WorktreeValidator handles it and
+// orphan_detected fires rather than gitdir_link_broken.
+func TestCheckGitdirLinks_NoDotGit(t *testing.T) {
+	tmp := t.TempDir()
+	worktreePath := filepath.Join(tmp, "worktree")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o700))
+	// No .git file — let the real validator report the orphan.
+	result := checkGitdirLinks(worktreePath)
+	assert.Nil(t, result, "missing .git should return nil — handled by validator, not gitdir check")
+}
+
+// TestCheckGitdirLinks_DotGitIsDirectory verifies that a .git directory
+// (main worktree) is skipped — the check only applies to linked worktrees
+// where .git is a gitfile (regular file containing "gitdir: ...").
+func TestCheckGitdirLinks_DotGitIsDirectory(t *testing.T) {
+	tmp := t.TempDir()
+	worktreePath := filepath.Join(tmp, "worktree")
+	require.NoError(t, os.MkdirAll(filepath.Join(worktreePath, ".git"), 0o700))
+	result := checkGitdirLinks(worktreePath)
+	assert.Nil(t, result, ".git directory (main worktree) must not trigger gitdir_link_broken")
+}
+
+// TestCheckGitdirLinks_MalformedDotGit verifies that a .git file without a
+// "gitdir:" line (e.g. empty or corrupt) is reported as a link break.
+func TestCheckGitdirLinks_MalformedDotGit(t *testing.T) {
+	tmp := t.TempDir()
+	worktreePath := filepath.Join(tmp, "worktree")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o700))
+	gitFile := filepath.Join(worktreePath, ".git")
+	require.NoError(t, os.WriteFile(gitFile, []byte("not a gitdir line\n"), 0o600))
+
+	result := checkGitdirLinks(worktreePath)
+	require.NotNil(t, result, "malformed .git must return a gitdirLinkBreak")
+	assert.Equal(t, gitFile, result.path)
+	assert.Contains(t, result.expected, "gitdir:")
+}
+
+// TestCheckGitdirLinks_ForwardLinkMissing verifies that when .git points to a
+// gitdir directory that does not exist (or has no "gitdir" file), the forward
+// link is reported broken.
+func TestCheckGitdirLinks_ForwardLinkMissing(t *testing.T) {
+	tmp := t.TempDir()
+	worktreePath := filepath.Join(tmp, "worktree")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o700))
+
+	nonExistentGitDir := filepath.Join(tmp, "main", ".git", "worktrees", "nonexistent")
+	gitFile := filepath.Join(worktreePath, ".git")
+	require.NoError(t, os.WriteFile(gitFile, []byte("gitdir: "+nonExistentGitDir+"\n"), 0o600))
+	// nonExistentGitDir does not exist → reading gitdir inside it must fail
+
+	result := checkGitdirLinks(worktreePath)
+	require.NotNil(t, result, "missing forward-link target must return a gitdirLinkBreak")
+	assert.Contains(t, result.actual, "read error")
+}
+
+// TestCheckGitdirLinks_BackRefMismatch verifies the core detection scenario:
+// .git → worktrees/<NAME> is intact, but worktrees/<NAME>/gitdir points to
+// a different path. git rev-parse succeeds (so validate passes), but the
+// back-reference is stale — the worktree is at risk of being pruned.
+func TestCheckGitdirLinks_BackRefMismatch(t *testing.T) {
+	tmp := t.TempDir()
+	worktreePath := filepath.Join(tmp, "worktree")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o700))
+
+	mainGitDir := filepath.Join(tmp, "main", ".git", "worktrees", "worktree")
+	require.NoError(t, os.MkdirAll(mainGitDir, 0o700))
+
+	gitFile := filepath.Join(worktreePath, ".git")
+	require.NoError(t, os.WriteFile(gitFile, []byte("gitdir: "+mainGitDir+"\n"), 0o600))
+	// Write a back-reference that points somewhere else
+	require.NoError(t, os.WriteFile(
+		filepath.Join(mainGitDir, "gitdir"),
+		[]byte("/stale/old/path/.git\n"),
+		0o600,
+	))
+
+	result := checkGitdirLinks(worktreePath)
+	require.NotNil(t, result, "back-ref mismatch must return a gitdirLinkBreak")
+	assert.Contains(t, result.actual, "/stale/old/path/.git", "actual must carry the wrong back-ref path")
+	assert.Equal(t, filepath.Clean(gitFile), result.expected)
+}
+
+// TestCheckGitdirLinks_Consistent verifies that a properly set-up bidirectional
+// link returns nil (no break detected).
+func TestCheckGitdirLinks_Consistent(t *testing.T) {
+	tmp := t.TempDir()
+	worktreePath := filepath.Join(tmp, "worktree")
+	require.NoError(t, os.MkdirAll(worktreePath, 0o700))
+
+	mainGitDir := filepath.Join(tmp, "main", ".git", "worktrees", "worktree")
+	setupGitdirLinks(t, worktreePath, mainGitDir)
+
+	result := checkGitdirLinks(worktreePath)
+	assert.Nil(t, result, "consistent bidirectional links must return nil")
+}
+
+// --- GetOrCreate integration tests for gitdir_link_broken ---
+
+// TestWorktreeManager_GitdirLinkBroken_BackRefWrong verifies that GetOrCreate
+// detects a broken back-reference (worktrees/<NAME>/gitdir → wrong path) when
+// the primary validator passes and falls through to the orphan recovery flow:
+// path cleared, session cleared, adder called for a fresh worktree.
+//
+// This is the primary production scenario: git rev-parse still resolves the
+// forward link, but prune could later consider the worktree orphaned because
+// the back-reference is stale.
+func TestWorktreeManager_GitdirLinkBroken_BackRefWrong(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/r", Number: 1}
+
+	repoDir := filepath.Join(workspaceDir, "r")
+	wtPath := filepath.Join(repoDir, "r--feat-issue-1-abc")
+	require.NoError(t, os.MkdirAll(wtPath, 0o700))
+
+	// Set up .git → forward link OK, but back-ref points to wrong path.
+	mainGitDir := filepath.Join(workspaceDir, "r", "main", ".git", "worktrees", "r--feat-issue-1-abc")
+	require.NoError(t, os.MkdirAll(mainGitDir, 0o700))
+	gitFile := filepath.Join(wtPath, ".git")
+	require.NoError(t, os.WriteFile(gitFile, []byte("gitdir: "+mainGitDir+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(mainGitDir, "gitdir"),
+		[]byte("/stale/old/path/.git\n"),
+		0o600,
+	))
+
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: wtPath,
+		SessionID:    "stale-uuid",
+		Status:       config.StatusBacklog,
+	}
+
+	fresh := filepath.Join(repoDir, "r--feat-issue-1-def")
+	addCalls := 0
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists). // passes because directory exists
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			addCalls++
+			require.NoError(t, os.MkdirAll(fresh, 0o700))
+			return fresh, "feat/issue-1-def", nil
+		})
+
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, fresh, got, "gitdir_link_broken must trigger recreation and return the fresh path")
+	assert.Equal(t, 1, addCalls, "adder must be called once after gitdir_link_broken invalidation")
+
+	saved := store.state[key.String()]
+	assert.Empty(t, saved.SessionID, "session_id must be cleared after gitdir_link_broken")
+	assert.Equal(t, fresh, saved.WorktreePath)
+}
+
+// TestWorktreeManager_GitdirLinkBroken_ForwardLinkGone verifies that GetOrCreate
+// treats a missing forward-link target (worktrees/<NAME>/ directory removed)
+// as gitdir_link_broken when the primary validator still passes. This catches
+// a case where the directory check alone does not reveal the broken state.
+func TestWorktreeManager_GitdirLinkBroken_ForwardLinkGone(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/r", Number: 2}
+
+	repoDir := filepath.Join(workspaceDir, "r")
+	wtPath := filepath.Join(repoDir, "r--feat-issue-2-abc")
+	require.NoError(t, os.MkdirAll(wtPath, 0o700))
+
+	// .git file exists but points to a non-existent gitdir directory.
+	nonExistentGitDir := filepath.Join(workspaceDir, "r", "main", ".git", "worktrees", "gone")
+	gitFile := filepath.Join(wtPath, ".git")
+	require.NoError(t, os.WriteFile(gitFile, []byte("gitdir: "+nonExistentGitDir+"\n"), 0o600))
+
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: wtPath,
+		SessionID:    "stale-uuid",
+		Status:       config.StatusBacklog,
+	}
+
+	fresh := filepath.Join(repoDir, "r--feat-issue-2-def")
+	addCalls := 0
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(dirExists).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			addCalls++
+			require.NoError(t, os.MkdirAll(fresh, 0o700))
+			return fresh, "feat/issue-2-def", nil
+		})
+
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, fresh, got)
+	assert.Equal(t, 1, addCalls)
+
+	saved := store.state[key.String()]
+	assert.Empty(t, saved.SessionID, "session_id must be cleared after gitdir_link_broken")
+}
+
+// TestWorktreeManager_GitdirLinkBroken_DoesNotFireWhenOrphan verifies that
+// gitdir_link_broken does NOT fire when the primary validator already returns
+// false (orphan_detected takes priority). The two events must be mutually
+// exclusive per the design in issue #571.
+func TestWorktreeManager_GitdirLinkBroken_DoesNotFireWhenOrphan(t *testing.T) {
+	tmp := t.TempDir()
+	workspaceDir := filepath.Join(tmp, "Workspace")
+	store := newFakeWorktreeStore()
+	key := ThreadKey{NameWithOwner: "owner/r", Number: 3}
+
+	repoDir := filepath.Join(workspaceDir, "r")
+	// Path in store points to a non-existent directory — pure orphan.
+	wtPath := filepath.Join(repoDir, "r--feat-issue-3-gone")
+
+	store.state[key.String()] = ThreadState{
+		ThreadKey:    key,
+		WorktreePath: wtPath,
+		SessionID:    "stale",
+		Status:       config.StatusBacklog,
+	}
+
+	fresh := filepath.Join(repoDir, "r--feat-issue-3-new")
+	// Validator that returns false for the missing path (simulates real behavior)
+	mgr := NewWorktreeManager(store, workspaceDir).
+		WithWorktreeValidator(func(path string) bool { return path != wtPath }).
+		WithEnsureMain(func(_ context.Context, _, _ string, _ worktree.AddOptions) error { return nil }).
+		WithWorktreeAdder(func(_ context.Context, _ worktree.AddOptions) (string, string, error) {
+			require.NoError(t, os.MkdirAll(fresh, 0o700))
+			return fresh, "feat/issue-3-new", nil
+		})
+
+	got, err := mgr.GetOrCreate(context.Background(), key, config.StatusBacklog, 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, fresh, got, "orphan path must trigger fresh worktree creation")
+
+	saved := store.state[key.String()]
+	assert.Empty(t, saved.SessionID, "session_id must be cleared on orphan")
+}
