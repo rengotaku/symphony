@@ -55,7 +55,7 @@ func TestConfigAPI_GetConfig_OK(t *testing.T) {
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&result))
 
 	// Schema defaults must be present.
-	assert.NotContains(t, result, "bot.enabled")
+	assert.Contains(t, result, "bot.enabled")
 	assert.Contains(t, result, "runner.claude_timeout")
 	assert.Contains(t, result, "poller.interval")
 }

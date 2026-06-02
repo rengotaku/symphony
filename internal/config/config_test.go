@@ -353,6 +353,7 @@ func TestLoad_BotInterval_FromEnv(t *testing.T) {
 }
 
 func TestLoad_BotName_Required(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // isolate from real ~/.config/symphony/config.toml
 	t.Setenv("GH_CLASSIC_TOKEN", "tok")
 	t.Setenv("SYMPHONY_BOT_NAME", "") // empty string triggers required-field check
 

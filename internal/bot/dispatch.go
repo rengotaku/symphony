@@ -1332,7 +1332,7 @@ func phaseForStreaming(streaming bool) pool.Phase {
 // keeps tests that supply a minimal fakePoster passing while production
 // (IssueResponseClient) always implements both.
 // sessionID is appended as a session footer when non-empty.
-func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source ThreadKey, body string, sessionID string) error {
+func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source ThreadKey, body, sessionID string) error {
 	body = runner.AppendSessionFooter(body, sessionID)
 	if ev.SourceKind == SourceKindPRReviewLine && ev.ReviewContext.InReplyToID > 0 {
 		if rp, ok := d.poster.(ReviewReplyPoster); ok {

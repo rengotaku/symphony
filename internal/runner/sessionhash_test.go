@@ -25,7 +25,7 @@ func TestHashSessionID_eightHexChars(t *testing.T) {
 		t.Errorf("expected 8 chars, got %d: %q", len(got), got)
 	}
 	for _, c := range got {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			t.Errorf("expected lowercase hex, got %q", got)
 		}
 	}
@@ -33,8 +33,10 @@ func TestHashSessionID_eightHexChars(t *testing.T) {
 
 func TestHashSessionID_deterministicSameInput(t *testing.T) {
 	sid := "00000000-0000-0000-0000-000000000001"
-	if HashSessionID(sid) != HashSessionID(sid) {
-		t.Error("expected same output for same input")
+	first := HashSessionID(sid)
+	second := HashSessionID(sid)
+	if first != second {
+		t.Errorf("expected same output for same input, got %q and %q", first, second)
 	}
 }
 
