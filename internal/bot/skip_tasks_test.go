@@ -715,6 +715,10 @@ func newTestFailedResetRunner(t *testing.T, env *rocketTestEnv, poster CommentPo
 	cfg.Set("bot.allowed_authors", []string{"alice"})
 	r := NewFailedResetRunner(cfg, poster, events)
 	r.WithHTTPClient(env.httpClient())
+	// Default: no open PR (PR check must not block existing happy-path tests).
+	r.WithFindOpenPRFn(func(_ context.Context, _ string, _ int) (string, error) {
+		return "", nil
+	})
 	return r
 }
 
@@ -796,6 +800,69 @@ func TestFailedResetRunner_ResetOnFailed_NoReaction(t *testing.T) {
 	hasEv, _ := events.HasEventOfType(ctx, thread, "bot.backlog_rocket.reset")
 	assert.True(t, hasEv, "reset event still recorded")
 	assert.Len(t, poster.posts, 1, "notification still posted")
+}
+
+// TestFailedResetRunner_ResetOnFailed_SkipsWhenOpenPRExists verifies that when
+// an open PR already exists for the issue, ResetOnFailed is a no-op: it does
+// not delete the 🚀 reaction, does not remove the skip-tasks marker, does not
+// record a reset event, and does not post a notification (#583).
+func TestFailedResetRunner_ResetOnFailed_SkipsWhenOpenPRExists(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newTestFailedResetEnv(t, body, []ghReaction{
+		{ID: 42, Content: "rocket", User: &commentUser{Login: "alice"}},
+	})
+	poster := &fakePoster{}
+	events := newInMemoryEvents(t)
+	r := newTestFailedResetRunner(t, env, poster, events)
+	r.WithFindOpenPRFn(func(_ context.Context, _ string, _ int) (string, error) {
+		return "https://github.com/o/repo/pull/99", nil
+	})
+	ctx := context.Background()
+
+	err := r.ResetOnFailed(ctx, "o/repo", 7)
+	require.NoError(t, err)
+
+	assert.Empty(t, env.deletedReactions, "🚀 reaction must NOT be deleted when open PR exists")
+	assert.Equal(t, 0, env.patchCalls, "body must NOT be PATCHed when open PR exists")
+	assert.Empty(t, poster.posts, "no notification comment when open PR exists")
+
+	thread := ThreadKey{NameWithOwner: "o/repo", Number: 7}
+	hasEv, evErr := events.HasEventOfType(ctx, thread, "bot.backlog_rocket.reset")
+	require.NoError(t, evErr)
+	assert.False(t, hasEv, "reset event must NOT be recorded when open PR exists")
+}
+
+// TestFailedResetRunner_ResetOnFailed_FindPRError_FallsBackToReset verifies
+// that when the PR-existence check returns an error, ResetOnFailed falls back
+// to the normal reset behaviour (marker and reaction removed, event recorded,
+// notification posted) rather than silently swallowing the failure (#583).
+func TestFailedResetRunner_ResetOnFailed_FindPRError_FallsBackToReset(t *testing.T) {
+	body := "# Spec\n\nDo the thing.\n\n" + SkipTasksMarker
+	env := newTestFailedResetEnv(t, body, []ghReaction{
+		{ID: 42, Content: "rocket", User: &commentUser{Login: "alice"}},
+	})
+	poster := &fakePoster{}
+	events := newInMemoryEvents(t)
+	r := newTestFailedResetRunner(t, env, poster, events)
+	r.WithFindOpenPRFn(func(_ context.Context, _ string, _ int) (string, error) {
+		return "", errors.New("gh: command not found")
+	})
+	ctx := context.Background()
+
+	err := r.ResetOnFailed(ctx, "o/repo", 7)
+	require.NoError(t, err)
+
+	// Must fall back to the normal reset: reaction deleted, marker removed.
+	require.Len(t, env.deletedReactions, 1, "🚀 reaction must be deleted on fallback")
+	assert.Equal(t, int64(42), env.deletedReactions[0])
+	require.Equal(t, 1, env.patchCalls, "body must be PATCHed on fallback")
+	assert.NotContains(t, env.patchedBodies[0], SkipTasksMarker)
+
+	thread := ThreadKey{NameWithOwner: "o/repo", Number: 7}
+	hasEv, evErr := events.HasEventOfType(ctx, thread, "bot.backlog_rocket.reset")
+	require.NoError(t, evErr)
+	assert.True(t, hasEv, "reset event must be recorded on fallback")
+	require.Len(t, poster.posts, 1, "notification comment must be posted on fallback")
 }
 
 // TestBacklogRocketRunner_Dispatch_AllowsReDispatchAfterReset verifies that the

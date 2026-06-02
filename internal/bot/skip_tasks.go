@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -426,21 +427,60 @@ func (r *ReadyRollbackRunner) Rollback(ctx context.Context, nameWithOwner string
 // (skip-tasks marker present), it deletes the 🚀 reaction, removes the
 // skip-tasks marker, records a reset event, and posts a notification.
 type FailedResetRunner struct {
-	cfg    *config.Config
-	hc     *http.Client
-	poster CommentPoster
-	events *EventRecorder
+	cfg          *config.Config
+	hc           *http.Client
+	poster       CommentPoster
+	events       *EventRecorder
+	findOpenPRFn func(ctx context.Context, repoNameWithOwner string, issueNumber int) (prURL string, err error)
+}
+
+// defaultFindOpenPR calls `gh pr list` and returns the URL of the first open
+// PR whose head branch matches the feat/issue-<N>-* naming convention, or ""
+// when none exist. Errors are returned so the caller can fall back to normal
+// reset behaviour (#583).
+func defaultFindOpenPR(ctx context.Context, repoNameWithOwner string, issueNumber int) (string, error) {
+	args := []string{
+		"pr", "list",
+		"--repo", repoNameWithOwner,
+		"--state", "open",
+		"--json", "url,headRefName",
+		"--limit", "100",
+	}
+	out, err := exec.CommandContext(ctx, "gh", args...).Output() //nolint:gosec // args are statically constructed, no user input
+	if err != nil {
+		return "", fmt.Errorf("gh pr list: %w", err)
+	}
+	var prs []struct {
+		URL         string `json:"url"`
+		HeadRefName string `json:"headRefName"`
+	}
+	if err := json.Unmarshal(out, &prs); err != nil {
+		return "", fmt.Errorf("parse gh output: %w", err)
+	}
+	prefix := fmt.Sprintf("feat/issue-%d-", issueNumber)
+	for _, pr := range prs {
+		if strings.HasPrefix(pr.HeadRefName, prefix) {
+			return pr.URL, nil
+		}
+	}
+	return "", nil
 }
 
 // NewFailedResetRunner creates a FailedResetRunner.
 func NewFailedResetRunner(cfg *config.Config, poster CommentPoster, events *EventRecorder) *FailedResetRunner {
 	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
-	return &FailedResetRunner{cfg: cfg, hc: hc, poster: poster, events: events}
+	return &FailedResetRunner{cfg: cfg, hc: hc, poster: poster, events: events, findOpenPRFn: defaultFindOpenPR}
 }
 
 // WithHTTPClient overrides the HTTP client (used by tests against httptest).
 func (r *FailedResetRunner) WithHTTPClient(hc *http.Client) *FailedResetRunner {
 	r.hc = hc
+	return r
+}
+
+// WithFindOpenPRFn overrides the PR-detection function (used by tests).
+func (r *FailedResetRunner) WithFindOpenPRFn(fn func(ctx context.Context, repoNameWithOwner string, issueNumber int) (string, error)) *FailedResetRunner {
+	r.findOpenPRFn = fn
 	return r
 }
 
@@ -459,6 +499,18 @@ func (r *FailedResetRunner) ResetOnFailed(ctx context.Context, nameWithOwner str
 	if !HasSkipTasksMarker(body) {
 		slog.DebugContext(ctx, "failed reset: no skip-tasks marker — skipping (not a 🚀 fast-path run)",
 			"thread", thread.String())
+		return nil
+	}
+
+	// If an open PR already exists for this issue, the work is substantially
+	// complete. Preserve the marker and reaction so that the auto-retry path
+	// can reuse the existing worktree via reuseExistingImplWorktree (#583).
+	if prURL, prErr := r.findOpenPRFn(ctx, nameWithOwner, issueNumber); prErr != nil {
+		slog.WarnContext(ctx, "failed reset: PR existence check failed — falling back to reset",
+			"thread", thread.String(), "error", prErr)
+	} else if prURL != "" {
+		slog.InfoContext(ctx, "failed reset: open PR exists — skipping marker/reaction removal to allow auto-retry to reuse worktree",
+			"thread", thread.String(), "pr_url", prURL)
 		return nil
 	}
 
