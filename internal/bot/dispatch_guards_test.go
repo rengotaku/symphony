@@ -575,7 +575,7 @@ func TestDispatcher_GuardReadFailure_ProceedsUnguarded(t *testing.T) {
 
 	require.Len(t, run.inputs, 1, "claude must still run on a transient guard read error")
 	require.Len(t, poster.posts, 1)
-	assert.Equal(t, "ok", poster.posts[0])
+	assert.Contains(t, poster.posts[0], "ok", "reply body must contain the claude response")
 }
 
 // TestDispatcher_ConfigOverride_TightCooldownFires asserts that a

@@ -67,7 +67,7 @@ func (d *Dispatcher) handleRetry(ctx context.Context, ev MentionEvent) error {
 
 	cause, attempt, _, _, err := d.retryStore.LastRunForItem(ctx, itemID)
 	if err != nil {
-		d.postFallback(ctx, ev, "retry: last run lookup", err)
+		d.postFallback(ctx, ev, "retry: last run lookup", err, "")
 		return fmt.Errorf("retry last run for item %s: %w", itemID, err)
 	}
 
@@ -118,7 +118,7 @@ func (d *Dispatcher) handleRetry(ctx context.Context, ev MentionEvent) error {
 	flipErr := d.statusFlipper.FlipStatus(ctx, itemID, config.StatusReady)
 	sysevFlipEnd(flipErr)
 	if flipErr != nil {
-		d.postFallback(ctx, ev, "retry: status flip", flipErr)
+		d.postFallback(ctx, ev, "retry: status flip", flipErr, "")
 		return fmt.Errorf("retry status flip %s: %w", itemID, flipErr)
 	}
 
@@ -213,10 +213,10 @@ func (d *Dispatcher) handleRetryForce(ctx context.Context, ev MentionEvent) erro
 		if errors.Is(archiveErr, worktree.ErrDirtyWorktree) {
 			// Should not happen because dirtyPolicyArchive renames
 			// dirty worktrees, but guard defensively.
-			d.postFallback(ctx, ev, "retry-force: dirty worktree (unexpected)", archiveErr)
+			d.postFallback(ctx, ev, "retry-force: dirty worktree (unexpected)", archiveErr, "")
 			return fmt.Errorf("retry-force archive %s: %w", ev.Thread.String(), archiveErr)
 		}
-		d.postFallback(ctx, ev, "retry-force: worktree archive", archiveErr)
+		d.postFallback(ctx, ev, "retry-force: worktree archive", archiveErr, "")
 		return fmt.Errorf("retry-force archive %s: %w", ev.Thread.String(), archiveErr)
 	}
 
@@ -227,7 +227,7 @@ func (d *Dispatcher) handleRetryForce(ctx context.Context, ev MentionEvent) erro
 	flipErr := d.statusFlipper.FlipStatus(ctx, itemID, config.StatusReady)
 	sysevFlipEnd(flipErr)
 	if flipErr != nil {
-		d.postFallback(ctx, ev, "retry-force: status flip", flipErr)
+		d.postFallback(ctx, ev, "retry-force: status flip", flipErr, "")
 		return fmt.Errorf("retry-force status flip %s: %w", itemID, flipErr)
 	}
 

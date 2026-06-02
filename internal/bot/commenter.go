@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+
+	"symphony/internal/runner"
 )
 
 // IssueResponseClient posts response comments to GitHub issues authenticated
@@ -342,6 +344,31 @@ func (c *IssueResponseClient) postReaction(ctx context.Context, endpoint string,
 			source.String(), commentID, content, resp.StatusCode, string(respBody))
 	}
 	return nil
+}
+
+// SessionCommentPoster wraps a CommentPoster to append a session ID footer to
+// every posted comment body. It implements CommentPoster and is used where a
+// session ID is known at dispatch time (clarify, nissue, Q&A reply paths).
+// When sessionID is empty the wrapper is a pass-through (no footer appended).
+type SessionCommentPoster struct {
+	inner     CommentPoster
+	sessionID string
+}
+
+// NewSessionCommentPoster returns a CommentPoster that appends a session hash
+// footer (via runner.AppendSessionFooter) to every body before delegating to
+// inner. When sessionID is empty, returns inner unchanged to avoid a needless
+// wrapper allocation.
+func NewSessionCommentPoster(inner CommentPoster, sessionID string) CommentPoster {
+	if sessionID == "" {
+		return inner
+	}
+	return &SessionCommentPoster{inner: inner, sessionID: sessionID}
+}
+
+// Post appends the session footer and delegates to the wrapped poster.
+func (p *SessionCommentPoster) Post(ctx context.Context, thread ThreadKey, body string) error {
+	return p.inner.Post(ctx, thread, runner.AppendSessionFooter(body, p.sessionID))
 }
 
 // FormatFallback is the user-facing reply posted when a Q&A turn fails

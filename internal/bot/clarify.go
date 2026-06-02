@@ -274,11 +274,11 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 	// subsequent @-mention Q&A sessions share the same cwd and Claude session.
 	workDir, resolveErr := r.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID, installToken)
 	if resolveErr != nil {
-		return r.postFailureComment(ctx, ev, fmt.Errorf("get worktree: %w", resolveErr))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("get worktree: %w", resolveErr), "")
 	}
 	projectsDir, err := EnsureClaudeProjectsDir(r.home, workDir)
 	if err != nil {
-		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure projects dir: %w", err))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure projects dir: %w", err), "")
 	}
 
 	// Fresh session UUID per run — clarify runs never resume past sessions.
@@ -287,7 +287,7 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 		safeFilename(ev.Thread.String()), time.Now().Unix()))
 	eventsLogPath, eventsErr := ensureEventsLogPath(logPath)
 	if eventsErr != nil {
-		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure events log: %w", eventsErr))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure events log: %w", eventsErr), sessionID)
 	}
 
 	// Clarify always runs on opus for thorough analysis.
@@ -295,7 +295,8 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 	resolvedModel := runner.ResolveModel(r.cfg, clarifyModelAlias)
 
 	progressMsg := fmt.Sprintf("🔄 /clarify 仕様レビューを開始しました (model: %s)。完了までしばらくお待ちください。", resolvedModel)
-	if progressErr := r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(progressMsg, ev.HTMLURL)); progressErr != nil {
+	progressBody := runner.AppendSessionFooter(runner.FormatReplyTo(progressMsg, ev.HTMLURL), sessionID)
+	if progressErr := r.poster.Post(ctx, ev.Thread, progressBody); progressErr != nil {
 		slog.WarnContext(ctx, "clarify: progress comment post failed",
 			"thread", ev.Thread.String(), "error", progressErr)
 	}
@@ -334,7 +335,7 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 			FinishedAt:   finishedAt.Format(time.RFC3339),
 			Attempt:      1,
 		})
-		return r.postFailureComment(ctx, ev, runErr)
+		return r.postFailureComment(ctx, ev, runErr, sessionID)
 	}
 
 	decisionCount := countClarifyDecisionPoints(res.Reply)
@@ -362,7 +363,8 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 			clarifyCommentHeader, resolvedModel, res.Reply)
 	}
 
-	if postErr := r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(commentBody, ev.HTMLURL)); postErr != nil {
+	resultBody := runner.AppendSessionFooter(runner.FormatReplyTo(commentBody, ev.HTMLURL), sessionID)
+	if postErr := r.poster.Post(ctx, ev.Thread, resultBody); postErr != nil {
 		slog.WarnContext(ctx, "clarify: comment post failed",
 			"thread", ev.Thread.String(), "error", postErr)
 		_ = r.store.Insert(ctx, metrics.Row{
@@ -416,9 +418,11 @@ func (r *ClarifyRunner) runVerification(ctx context.Context, ev MentionEvent, is
 // leaves the item in place regardless of outcome. Best-effort: if the
 // comment post itself fails the original cause is still returned so the
 // caller's error log captures it.
-func (r *ClarifyRunner) postFailureComment(ctx context.Context, ev MentionEvent, cause error) error {
+// sessionID is appended as a session footer when non-empty.
+func (r *ClarifyRunner) postFailureComment(ctx context.Context, ev MentionEvent, cause error, sessionID string) error {
 	msg := fmt.Sprintf("⚠️ /clarify 仕様レビューが失敗しました (cause: %s)。", cause)
-	if postErr := r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(msg, ev.HTMLURL)); postErr != nil {
+	body := runner.AppendSessionFooter(runner.FormatReplyTo(msg, ev.HTMLURL), sessionID)
+	if postErr := r.poster.Post(ctx, ev.Thread, body); postErr != nil {
 		slog.WarnContext(ctx, "clarify: failure comment post failed",
 			"thread", ev.Thread.String(), "error", postErr)
 	}

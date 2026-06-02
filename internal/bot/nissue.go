@@ -227,28 +227,28 @@ func (r *NissueRunner) runGeneration(ctx context.Context, ev MentionEvent, owner
 		err := fmt.Errorf("nissue: installation token source not configured")
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(err.Error()))
-		return r.postFailureComment(ctx, ev, err)
+		return r.postFailureComment(ctx, ev, err, "")
 	}
 
 	installToken, mintErr := r.tokenSource.InstallationTokenWithMinTTL(ctx, 10*time.Minute)
 	if mintErr != nil {
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(mintErr.Error()))
-		return r.postFailureComment(ctx, ev, fmt.Errorf("mint installation token: %w", mintErr))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("mint installation token: %w", mintErr), "")
 	}
 
 	workDir := filepath.Join(r.home, ".config", "symphony", "nissue", safeFilename(ev.Thread.String()))
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(err.Error()))
-		return r.postFailureComment(ctx, ev, fmt.Errorf("mkdir: %w", err))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("mkdir: %w", err), "")
 	}
 
 	projectsDir, err := EnsureClaudeProjectsDir(r.home, workDir)
 	if err != nil {
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(err.Error()))
-		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure projects dir: %w", err))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure projects dir: %w", err), "")
 	}
 
 	sessionID := r.newSessionID()
@@ -259,7 +259,7 @@ func (r *NissueRunner) runGeneration(ctx context.Context, ev MentionEvent, owner
 	if eventsErr != nil {
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(eventsErr.Error()))
-		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure events log: %w", eventsErr))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("ensure events log: %w", eventsErr), sessionID)
 	}
 
 	slog.InfoContext(ctx, "nissue: running issue generation",
@@ -283,21 +283,21 @@ func (r *NissueRunner) runGeneration(ctx context.Context, ev MentionEvent, owner
 	if runErr != nil {
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(runErr.Error()))
-		return r.postFailureComment(ctx, ev, fmt.Errorf("claude run: %w", runErr))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("claude run: %w", runErr), sessionID)
 	}
 
 	if res.Reply == "" {
 		err := fmt.Errorf("nissue: claude returned empty reply")
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(err.Error()))
-		return r.postFailureComment(ctx, ev, err)
+		return r.postFailureComment(ctx, ev, err, sessionID)
 	}
 
 	parsed, parseErr := parseNissueOutput(res.Reply)
 	if parseErr != nil {
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(parseErr.Error()))
-		return r.postFailureComment(ctx, ev, parseErr)
+		return r.postFailureComment(ctx, ev, parseErr, sessionID)
 	}
 
 	// Build a write client with the installation token for GitHub mutations.
@@ -313,7 +313,7 @@ func (r *NissueRunner) runGeneration(ctx context.Context, ev MentionEvent, owner
 	if createErr != nil {
 		r.events.Record(ctx, ev.Thread, "bot.nissue.failed",
 			WithEventActor("bot"), WithEventBody(createErr.Error()))
-		return r.postFailureComment(ctx, ev, fmt.Errorf("create issue: %w", createErr))
+		return r.postFailureComment(ctx, ev, fmt.Errorf("create issue: %w", createErr), sessionID)
 	}
 
 	issueURL := fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, newIssueNumber)
@@ -340,7 +340,8 @@ func (r *NissueRunner) runGeneration(ctx context.Context, ev MentionEvent, owner
 	if parsed.ParentNumber > 0 {
 		fmt.Fprintf(&msg, " (親Issue #%d にリンク済み)", parsed.ParentNumber)
 	}
-	return r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(msg.String(), ev.HTMLURL))
+	body := runner.AppendSessionFooter(runner.FormatReplyTo(msg.String(), ev.HTMLURL), sessionID)
+	return r.poster.Post(ctx, ev.Thread, body)
 }
 
 // tryLinkSubIssue best-effort links newIssueNumber as a sub-issue of parentNumber.
@@ -373,9 +374,11 @@ func (r *NissueRunner) tryLinkSubIssue(ctx context.Context, ev MentionEvent, hc 
 }
 
 // postFailureComment posts a ⚠️ comment when the nissue run fails.
-func (r *NissueRunner) postFailureComment(ctx context.Context, ev MentionEvent, cause error) error {
+// sessionID is appended as a session footer when non-empty.
+func (r *NissueRunner) postFailureComment(ctx context.Context, ev MentionEvent, cause error, sessionID string) error {
 	msg := fmt.Sprintf("⚠️ /nissue の実行が失敗しました: %s", cause)
-	if postErr := r.poster.Post(ctx, ev.Thread, runner.FormatReplyTo(msg, ev.HTMLURL)); postErr != nil {
+	body := runner.AppendSessionFooter(runner.FormatReplyTo(msg, ev.HTMLURL), sessionID)
+	if postErr := r.poster.Post(ctx, ev.Thread, body); postErr != nil {
 		slog.WarnContext(ctx, "nissue: failure comment post failed",
 			"thread", ev.Thread.String(), "error", postErr)
 	}
