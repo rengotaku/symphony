@@ -1,4 +1,4 @@
-.PHONY: install build build-frontend run genqlient lint lint-frontend format-check test test-frontend test-cov test-cov-check check ci clean help install-sandbox sandbox-check bench-persistence
+.PHONY: install build build-frontend run genqlient lint lint-frontend format-check test test-frontend test-coverage-frontend test-cov test-cov-check test-race vet build-check goimports-check migration-smoke genqlient-drift e2e-smoke check ci clean help install-sandbox sandbox-check bench-persistence
 
 SANDBOX_SRC := sandbox
 SANDBOX_DST := $(HOME)/.config/symphony/sandbox
@@ -58,6 +58,47 @@ test:
 test-frontend:
 	cd $(FRONTEND_DIR) && npm run test
 
+## test-coverage-frontend: Run frontend tests with coverage threshold check
+test-coverage-frontend:
+	cd $(FRONTEND_DIR) && npm run test:coverage
+
+## vet: Run go vet
+vet:
+	go vet ./...
+
+## build-check: Verify all packages compile (catches build-tag differences)
+build-check:
+	go build ./...
+
+## goimports-check: Verify import formatting with goimports (exit 1 if any file would change)
+goimports-check:
+	@if ! command -v goimports >/dev/null 2>&1; then \
+		echo "goimports not found; install with: go install golang.org/x/tools/cmd/goimports@latest"; \
+		exit 1; \
+	fi
+	@out=$$(goimports -l -local symphony .); \
+	if [ -n "$$out" ]; then \
+		echo "goimports: the following files need formatting:"; \
+		echo "$$out"; \
+		exit 1; \
+	fi
+
+## test-race: Run Go tests with the race detector
+test-race:
+	go test -race $(GO_PKGS)
+
+## migration-smoke: Run up-down-up migration smoke test
+migration-smoke:
+	go test -v -run TestMigrationSmoke ./internal/metrics/...
+
+## genqlient-drift: Fail if generated GraphQL client is out of sync with schema
+genqlient-drift: genqlient
+	git diff --exit-code -- internal/projects/generated.go
+
+## e2e-smoke: Build binary, start web server, smoke-test key API endpoints
+e2e-smoke:
+	./scripts/e2e-smoke.sh
+
 ## test-cov: Run tests with coverage
 test-cov:
 	go test -coverprofile=$(COVERAGE_FILE) $(GO_PKGS)
@@ -73,8 +114,8 @@ test-cov-check: test-cov
 ## check: Run lint + test
 check: lint test
 
-## ci: Run lint + test with coverage threshold check + frontend lint and format check
-ci: lint test-cov-check lint-frontend format-check
+## ci: Run lint + static checks + tests + frontend checks
+ci: lint vet build-check test-cov-check lint-frontend format-check test-frontend
 
 ## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist,bin,skills} to ~/.config/symphony/sandbox/
 install-sandbox:

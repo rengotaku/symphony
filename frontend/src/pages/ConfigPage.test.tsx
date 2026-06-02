@@ -338,7 +338,7 @@ describe("DefaultChip", () => {
   it("shows default chip for bool field", async () => {
     renderPage();
     await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
-    // bot.enabled has default: false
+    // runner.pool_enabled has default: false
     expect(screen.getByText("default: false")).toBeInTheDocument();
   });
 

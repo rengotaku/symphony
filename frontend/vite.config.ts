@@ -18,4 +18,18 @@ export default defineConfig({
     outDir: "../internal/static/dist",
     emptyOutDir: true,
   },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["./src/test/setup.ts"],
+    coverage: {
+      provider: "v8",
+      reporter: ["text", "lcov"],
+      thresholds: {
+        statements: 75,
+        branches: 68,
+        functions: 71,
+        lines: 78,
+      },
+    },
+  },
 });
