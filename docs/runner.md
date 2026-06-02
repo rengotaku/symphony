@@ -1,3 +1,5 @@
+> **俯瞰**: daemon 全体のサブプロセス構成は [`docs/2.1-subprocesses-overview.md`](2.1-subprocesses-overview.md) を参照してください。
+
 # Runner
 
 Symphony の runner は `claude -p --output-format stream-json` を bubblewrap サンドボックス内で実行し、stream-json イベントを読みながら idle タイムアウト watchdog を動作させます。

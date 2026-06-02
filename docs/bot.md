@@ -1,3 +1,5 @@
+> **俯瞰**: daemon 全体のサブプロセス構成は [`docs/2.1-subprocesses-overview.md`](2.1-subprocesses-overview.md) を参照してください。
+
 # GitHub Bot — Mention Dispatch
 
 > クイックスタート（操作概要）: [`docs/bot-quickstart.md`](bot-quickstart.md)
