@@ -22,9 +22,12 @@ import (
 // Run starts the web server with graceful shutdown driven by ctx
 // cancellation. Blocks until the server exits.
 //
+// docsFS is the fs.FS for the embedded docs/ directory. Pass nil to disable
+// the docs API (used in tests and environments where docs are unavailable).
+//
 // Returns the first error from ListenAndServe / Shutdown, or nil on a clean
 // shutdown.
-func Run(ctx context.Context, cfg *config.WebConfig) error {
+func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 	if err := validateAddr(cfg.Addr); err != nil {
 		return err
 	}
@@ -70,9 +73,9 @@ func Run(ctx context.Context, cfg *config.WebConfig) error {
 		return err
 	}
 
-	docsAPI, err := openDocsAPI()
-	if err != nil {
-		return err
+	var docsAPI *DocsAPI
+	if docsFS != nil {
+		docsAPI = &DocsAPI{FS: docsFS}
 	}
 
 	configAPI, err := newConfigAPI()
@@ -263,18 +266,6 @@ func daemonSocketTokenSource() TokenSource {
 		}
 		return tok, nil
 	}
-}
-
-// openDocsAPI resolves the docs/ directory relative to the current working
-// directory and wires the docs tree and file endpoints (#574).
-// A missing docs/ directory is not an error — the tree handler returns an
-// empty array in that case.
-func openDocsAPI() (*DocsAPI, error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("resolve cwd for docs api: %w", err)
-	}
-	return &DocsAPI{Root: filepath.Join(cwd, "docs")}, nil
 }
 
 // newConfigAPI constructs a ConfigAPI wired to the canonical config.toml path.

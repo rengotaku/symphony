@@ -1,9 +1,10 @@
 package web
 
 import (
+	"errors"
+	"io/fs"
 	"net/http"
-	"os"
-	"path/filepath"
+	"path"
 	"sort"
 	"strings"
 
@@ -11,9 +12,9 @@ import (
 )
 
 // DocsAPI serves the docs/ tree and file content endpoints (#574).
-// Root is the absolute path to the docs/ directory.
+// FS is the fs.FS rooted at the docs/ directory.
 type DocsAPI struct {
-	Root string
+	FS fs.FS
 }
 
 // DocsTreeNode is one entry in the tree response.
@@ -42,9 +43,9 @@ func (a *DocsAPI) register(r *gin.Engine) {
 }
 
 func (a *DocsAPI) getTree(c *gin.Context) {
-	nodes, err := buildDocsTree(a.Root, "")
+	nodes, err := buildDocsTree(a.FS, "")
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			c.JSON(http.StatusOK, DocsTreeResponse{Nodes: []DocsTreeNode{}})
 			return
 		}
@@ -54,11 +55,15 @@ func (a *DocsAPI) getTree(c *gin.Context) {
 	c.JSON(http.StatusOK, DocsTreeResponse{Nodes: nodes})
 }
 
-// buildDocsTree recursively lists entries under absDir.
-// relBase is the relative path prefix from the docs/ root (empty for the root itself).
+// buildDocsTree recursively lists entries under relBase within fsys.
+// relBase is the relative path prefix from the docs/ root (empty string for the root itself).
 // Directories with no .md descendants are omitted from the result.
-func buildDocsTree(absDir, relBase string) ([]DocsTreeNode, error) {
-	entries, err := os.ReadDir(absDir)
+func buildDocsTree(fsys fs.FS, relBase string) ([]DocsTreeNode, error) {
+	dir := relBase
+	if dir == "" {
+		dir = "."
+	}
+	entries, err := fs.ReadDir(fsys, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +77,7 @@ func buildDocsTree(absDir, relBase string) ([]DocsTreeNode, error) {
 		}
 
 		if e.IsDir() {
-			children, err := buildDocsTree(filepath.Join(absDir, name), relPath)
+			children, err := buildDocsTree(fsys, relPath)
 			if err != nil {
 				return nil, err
 			}
@@ -86,7 +91,7 @@ func buildDocsTree(absDir, relBase string) ([]DocsTreeNode, error) {
 				Children: children,
 			})
 		} else {
-			if strings.ToLower(filepath.Ext(name)) != ".md" {
+			if strings.ToLower(path.Ext(name)) != ".md" {
 				continue
 			}
 			nodes = append(nodes, DocsTreeNode{
@@ -116,7 +121,7 @@ func (a *DocsAPI) getFile(c *gin.Context) {
 	}
 
 	// Reject absolute paths.
-	if filepath.IsAbs(relPath) {
+	if strings.HasPrefix(relPath, "/") {
 		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "path must be relative")
 		return
 	}
@@ -126,49 +131,21 @@ func (a *DocsAPI) getFile(c *gin.Context) {
 		return
 	}
 	// Only .md files are served.
-	if strings.ToLower(filepath.Ext(relPath)) != ".md" {
+	if strings.ToLower(path.Ext(relPath)) != ".md" {
 		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "path must have .md extension")
 		return
 	}
 
-	absRoot := filepath.Clean(a.Root)
-	absPath := filepath.Clean(filepath.Join(absRoot, relPath))
-
-	// Reject any path that escapes the docs/ root after cleaning.
-	rootWithSep := absRoot + string(filepath.Separator)
-	if !strings.HasPrefix(absPath+string(filepath.Separator), rootWithSep) {
+	// Clean the path and reject any traversal that escapes the docs root.
+	clean := path.Clean(relPath)
+	if clean == ".." || strings.HasPrefix(clean, "../") {
 		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "invalid file path")
 		return
 	}
 
-	// Resolve symlinks and re-verify to prevent symlink escapes.
-	realRoot, err := filepath.EvalSymlinks(absRoot)
+	fi, err := fs.Stat(a.FS, clean)
 	if err != nil {
-		if os.IsNotExist(err) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "file not found")
-			return
-		}
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
-		return
-	}
-	realPath, err := filepath.EvalSymlinks(absPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "file not found")
-			return
-		}
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
-		return
-	}
-	realRootWithSep := realRoot + string(filepath.Separator)
-	if !strings.HasPrefix(realPath+string(filepath.Separator), realRootWithSep) {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "invalid file path")
-		return
-	}
-
-	fi, err := os.Stat(realPath)
-	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			writeError(c, http.StatusNotFound, "NOT_FOUND", "file not found")
 			return
 		}
@@ -180,7 +157,7 @@ func (a *DocsAPI) getFile(c *gin.Context) {
 		return
 	}
 
-	content, err := os.ReadFile(realPath)
+	content, err := fs.ReadFile(a.FS, clean)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
 		return

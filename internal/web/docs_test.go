@@ -21,7 +21,7 @@ func newDocsHandler(t *testing.T, api *DocsAPI) http.Handler {
 // the endpoint returns an empty tree with HTTP 200.
 func TestDocsAPI_GetTree_DirNotExists(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "docs")
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/docs", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -42,7 +42,7 @@ func TestDocsAPI_GetTree_FilesAndDirs(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "b.md"), []byte("b"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "sub", "c.md"), []byte("c"), 0o600))
 
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 	req := httptest.NewRequest(http.MethodGet, "/api/docs", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -74,7 +74,7 @@ func TestDocsAPI_GetTree_FiltersNonMd(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "skip.yaml"), []byte("no"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "noext"), []byte("no"), 0o600))
 
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 	req := httptest.NewRequest(http.MethodGet, "/api/docs", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -96,7 +96,7 @@ func TestDocsAPI_GetTree_SortOrder(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "z.md"), []byte("z"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "a.md"), []byte("a"), 0o600))
 
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 	req := httptest.NewRequest(http.MethodGet, "/api/docs", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -123,7 +123,7 @@ func TestDocsAPI_GetTree_EmptyDirOmitted(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "empty", "skip.txt"), []byte("no"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "keep.md"), []byte("ok"), 0o600))
 
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 	req := httptest.NewRequest(http.MethodGet, "/api/docs", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -140,7 +140,7 @@ func TestDocsAPI_GetFile_OK(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(root, "hello.md"), []byte("# Hello"), 0o600))
 
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 	req := httptest.NewRequest(http.MethodGet, "/api/docs/file?path=hello.md", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -158,7 +158,7 @@ func TestDocsAPI_GetFile_SubdirOK(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "decisions"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "decisions", "adr-001.md"), []byte("# ADR"), 0o600))
 
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 	req := httptest.NewRequest(http.MethodGet, "/api/docs/file?path=decisions/adr-001.md", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -173,7 +173,7 @@ func TestDocsAPI_GetFile_SubdirOK(t *testing.T) {
 // TestDocsAPI_GetFile_NotFound verifies that a missing file returns 404.
 func TestDocsAPI_GetFile_NotFound(t *testing.T) {
 	root := t.TempDir()
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/docs/file?path=missing.md", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -186,7 +186,7 @@ func TestDocsAPI_GetFile_NotFound(t *testing.T) {
 // TestDocsAPI_GetFile_PathRequired verifies that omitting path returns 400.
 func TestDocsAPI_GetFile_PathRequired(t *testing.T) {
 	root := t.TempDir()
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/docs/file", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -199,7 +199,7 @@ func TestDocsAPI_GetFile_PathRequired(t *testing.T) {
 // TestDocsAPI_GetFile_NonMdExtension verifies that non-.md paths are rejected with 400.
 func TestDocsAPI_GetFile_NonMdExtension(t *testing.T) {
 	root := t.TempDir()
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 
 	cases := []string{"secret.txt", "config.yaml", "noext"}
 	for _, p := range cases {
@@ -216,7 +216,7 @@ func TestDocsAPI_GetFile_NonMdExtension(t *testing.T) {
 // TestDocsAPI_GetFile_PathTraversal verifies that traversal attempts are rejected with 400.
 func TestDocsAPI_GetFile_PathTraversal(t *testing.T) {
 	root := t.TempDir()
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 
 	cases := []string{
 		"../etc/passwd",
@@ -237,7 +237,7 @@ func TestDocsAPI_GetFile_PathTraversal(t *testing.T) {
 // TestDocsAPI_GetFile_AbsolutePath verifies that absolute paths are rejected with 400.
 func TestDocsAPI_GetFile_AbsolutePath(t *testing.T) {
 	root := t.TempDir()
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/docs/file?path=/etc/passwd.md", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -252,7 +252,7 @@ func TestDocsAPI_GetFile_IsDirectory(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "subdir.md"), 0o700))
 
-	h := newDocsHandler(t, &DocsAPI{Root: root})
+	h := newDocsHandler(t, &DocsAPI{FS: os.DirFS(root)})
 	req := httptest.NewRequest(http.MethodGet, "/api/docs/file?path=subdir.md", http.NoBody)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
