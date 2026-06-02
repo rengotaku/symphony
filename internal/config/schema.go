@@ -237,42 +237,54 @@ var Schema = map[string]FieldMeta{
 		EnvVar:      "SYMPHONY_BOT_TOKEN_CAP_OUTPUT",
 		Description: "Per-thread output token cap.",
 	},
-	// per-mode caps — zero means "fall back to the mode-agnostic value"
+	// Per-mode overrides for turn-window and token caps. When unset (0), each key
+	// explicitly defers to its mode-agnostic counterpart via ThrottlesByMode
+	// (internal/bot/throttle.go) and CostCapsByMode (internal/bot/cost_cap.go).
+	// Set to a positive integer to tighten or relax limits for that mode alone.
 	"bot.qa_max_turns_per_window": {
-		Type:   FieldTypeInt,
-		EnvVar: "SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW",
+		Type:        FieldTypeInt,
+		EnvVar:      "SYMPHONY_BOT_QA_MAX_TURNS_PER_WINDOW",
+		Description: "QA mode override for bot.max_turns_per_window (internal/bot/throttle.go:ThrottlesByMode). When unset or 0, defers to bot.max_turns_per_window. Set to a positive integer to apply a different per-window turn limit to QA threads only.",
 	},
 	"bot.qa_token_cap_input": {
-		Type:   FieldTypeInt64,
-		EnvVar: "SYMPHONY_BOT_QA_TOKEN_CAP_INPUT",
+		Type:        FieldTypeInt64,
+		EnvVar:      "SYMPHONY_BOT_QA_TOKEN_CAP_INPUT",
+		Description: "QA mode override for bot.token_cap_input (internal/bot/cost_cap.go:CostCapsByMode). When unset or 0, defers to bot.token_cap_input. Set to a positive integer to apply a different per-thread input token cap to QA threads only.",
 	},
 	"bot.qa_token_cap_output": {
-		Type:   FieldTypeInt64,
-		EnvVar: "SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT",
+		Type:        FieldTypeInt64,
+		EnvVar:      "SYMPHONY_BOT_QA_TOKEN_CAP_OUTPUT",
+		Description: "QA mode override for bot.token_cap_output (internal/bot/cost_cap.go:CostCapsByMode). When unset or 0, defers to bot.token_cap_output. Set to a positive integer to apply a different per-thread output token cap to QA threads only.",
 	},
 	"bot.issue_ops_max_turns_per_window": {
-		Type:   FieldTypeInt,
-		EnvVar: "SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW",
+		Type:        FieldTypeInt,
+		EnvVar:      "SYMPHONY_BOT_ISSUE_OPS_MAX_TURNS_PER_WINDOW",
+		Description: "Issue Ops mode override for bot.max_turns_per_window (internal/bot/throttle.go:ThrottlesByMode). When unset or 0, defers to bot.max_turns_per_window. Set to a positive integer to apply a different per-window turn limit to Issue Ops threads only.",
 	},
 	"bot.issue_ops_token_cap_input": {
-		Type:   FieldTypeInt64,
-		EnvVar: "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT",
+		Type:        FieldTypeInt64,
+		EnvVar:      "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_INPUT",
+		Description: "Issue Ops mode override for bot.token_cap_input (internal/bot/cost_cap.go:CostCapsByMode). When unset or 0, defers to bot.token_cap_input. Set to a positive integer to apply a different per-thread input token cap to Issue Ops threads only.",
 	},
 	"bot.issue_ops_token_cap_output": {
-		Type:   FieldTypeInt64,
-		EnvVar: "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT",
+		Type:        FieldTypeInt64,
+		EnvVar:      "SYMPHONY_BOT_ISSUE_OPS_TOKEN_CAP_OUTPUT",
+		Description: "Issue Ops mode override for bot.token_cap_output (internal/bot/cost_cap.go:CostCapsByMode). When unset or 0, defers to bot.token_cap_output. Set to a positive integer to apply a different per-thread output token cap to Issue Ops threads only.",
 	},
 	"bot.pr_ops_max_turns_per_window": {
-		Type:   FieldTypeInt,
-		EnvVar: "SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW",
+		Type:        FieldTypeInt,
+		EnvVar:      "SYMPHONY_BOT_PR_OPS_MAX_TURNS_PER_WINDOW",
+		Description: "PR Ops mode override for bot.max_turns_per_window (internal/bot/throttle.go:ThrottlesByMode). When unset or 0, defers to bot.max_turns_per_window. Set to a positive integer to apply a different per-window turn limit to PR Ops threads only.",
 	},
 	"bot.pr_ops_token_cap_input": {
-		Type:   FieldTypeInt64,
-		EnvVar: "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT",
+		Type:        FieldTypeInt64,
+		EnvVar:      "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_INPUT",
+		Description: "PR Ops mode override for bot.token_cap_input (internal/bot/cost_cap.go:CostCapsByMode). When unset or 0, defers to bot.token_cap_input. Set to a positive integer to apply a different per-thread input token cap to PR Ops threads only.",
 	},
 	"bot.pr_ops_token_cap_output": {
-		Type:   FieldTypeInt64,
-		EnvVar: "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT",
+		Type:        FieldTypeInt64,
+		EnvVar:      "SYMPHONY_BOT_PR_OPS_TOKEN_CAP_OUTPUT",
+		Description: "PR Ops mode override for bot.token_cap_output (internal/bot/cost_cap.go:CostCapsByMode). When unset or 0, defers to bot.token_cap_output. Set to a positive integer to apply a different per-thread output token cap to PR Ops threads only.",
 	},
 	"bot.mention_aliases": {
 		Type:        FieldTypeStringSlice,

@@ -102,6 +102,33 @@ func TestSchemaLintCallSites(t *testing.T) {
 	}
 }
 
+// TestPerModeKeysHaveDescription asserts that every per-mode config key has a
+// non-empty Description, so GET /api/config/schema communicates their purpose
+// and the zero-means-defer-to-mode-agnostic convention explicitly.
+func TestPerModeKeysHaveDescription(t *testing.T) {
+	perModeKeys := []string{
+		"bot.qa_max_turns_per_window",
+		"bot.qa_token_cap_input",
+		"bot.qa_token_cap_output",
+		"bot.issue_ops_max_turns_per_window",
+		"bot.issue_ops_token_cap_input",
+		"bot.issue_ops_token_cap_output",
+		"bot.pr_ops_max_turns_per_window",
+		"bot.pr_ops_token_cap_input",
+		"bot.pr_ops_token_cap_output",
+	}
+	for _, key := range perModeKeys {
+		meta, ok := Schema[key]
+		if !ok {
+			t.Errorf("per-mode key %q not found in Schema", key)
+			continue
+		}
+		if meta.Description == "" {
+			t.Errorf("per-mode key %q has empty Description; add a description explaining the zero-means-defer behavior", key)
+		}
+	}
+}
+
 // findModuleRoot walks up from start until it finds a directory containing go.mod.
 func findModuleRoot(t *testing.T, start string) string {
 	t.Helper()

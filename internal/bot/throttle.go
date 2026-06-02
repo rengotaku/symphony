@@ -35,8 +35,11 @@ func ThrottleFromConfig(cfg *config.Config) Throttle {
 // ThrottlesByMode builds the per-mode Throttle map the dispatcher uses to
 // gate cap counters by Mode. The base (mode-agnostic) Throttle is taken
 // from ThrottleFromConfig; per-mode `..._max_turns_per_window` overrides
-// only the MaxTurns field. Cooldown and WindowWidth stay shared so a tight
-// cooldown does not silently fragment by mode.
+// only the MaxTurns field when explicitly set to a positive value. When the
+// per-mode key is unset (0), the base value is used — this deference is the
+// intended behavior documented in the schema Description for each per-mode key
+// (see internal/config/schema.go). Cooldown and WindowWidth stay shared so a
+// tight cooldown does not silently fragment by mode.
 //
 // All three QuotaModes are always populated so callers never have to
 // nil-check on map miss.

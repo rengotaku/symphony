@@ -30,9 +30,11 @@ func CostCapFromConfig(cfg *config.Config) CostCap {
 
 // CostCapsByMode builds the per-mode CostCap map the dispatcher uses to
 // gate token budgets by Mode. The base (mode-agnostic) cap is taken from
-// CostCapFromConfig; per-mode `..._token_cap_input/output` overrides
-// replace the corresponding field only. All three QuotaModes are always
-// populated.
+// CostCapFromConfig; per-mode `..._token_cap_input/output` overrides replace
+// the corresponding field only when explicitly set to a positive value. When a
+// per-mode key is unset (0), the base value is used — this deference is the
+// intended behavior documented in the schema Description for each per-mode key
+// (see internal/config/schema.go). All three QuotaModes are always populated.
 func CostCapsByMode(cfg *config.Config) map[QuotaMode]CostCap {
 	base := CostCapFromConfig(cfg)
 	out := map[QuotaMode]CostCap{
