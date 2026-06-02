@@ -30,7 +30,7 @@ func TestDocsAPI_GetTree_DirNotExists(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	var resp DocsTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Empty(t, resp.Tree)
+	assert.Empty(t, resp.Nodes)
 }
 
 // TestDocsAPI_GetTree_FilesAndDirs verifies that dirs and .md files are listed
@@ -51,19 +51,19 @@ func TestDocsAPI_GetTree_FilesAndDirs(t *testing.T) {
 	var resp DocsTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 
-	// Expect: dir "sub" first, then files "a.md" and "b.md".
-	require.Len(t, resp.Tree, 3)
-	assert.Equal(t, "dir", resp.Tree[0].Type)
-	assert.Equal(t, "sub", resp.Tree[0].Name)
-	assert.Equal(t, "sub", resp.Tree[0].Path)
-	require.Len(t, resp.Tree[0].Children, 1)
-	assert.Equal(t, "c.md", resp.Tree[0].Children[0].Name)
-	assert.Equal(t, "sub/c.md", resp.Tree[0].Children[0].Path)
+	// Expect: folder "sub" first, then files "a.md" and "b.md".
+	require.Len(t, resp.Nodes, 3)
+	assert.Equal(t, "folder", resp.Nodes[0].Type)
+	assert.Equal(t, "sub", resp.Nodes[0].Name)
+	assert.Equal(t, "sub", resp.Nodes[0].Path)
+	require.Len(t, resp.Nodes[0].Children, 1)
+	assert.Equal(t, "c.md", resp.Nodes[0].Children[0].Name)
+	assert.Equal(t, "sub/c.md", resp.Nodes[0].Children[0].Path)
 
-	assert.Equal(t, "file", resp.Tree[1].Type)
-	assert.Equal(t, "a.md", resp.Tree[1].Name)
-	assert.Equal(t, "file", resp.Tree[2].Type)
-	assert.Equal(t, "b.md", resp.Tree[2].Name)
+	assert.Equal(t, "file", resp.Nodes[1].Type)
+	assert.Equal(t, "a.md", resp.Nodes[1].Name)
+	assert.Equal(t, "file", resp.Nodes[2].Type)
+	assert.Equal(t, "b.md", resp.Nodes[2].Name)
 }
 
 // TestDocsAPI_GetTree_FiltersNonMd verifies that non-.md files are excluded.
@@ -82,11 +82,11 @@ func TestDocsAPI_GetTree_FiltersNonMd(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	var resp DocsTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.Len(t, resp.Tree, 1)
-	assert.Equal(t, "keep.md", resp.Tree[0].Name)
+	require.Len(t, resp.Nodes, 1)
+	assert.Equal(t, "keep.md", resp.Nodes[0].Name)
 }
 
-// TestDocsAPI_GetTree_SortOrder verifies dir-first then alphabetical within each group.
+// TestDocsAPI_GetTree_SortOrder verifies folder-first then alphabetical within each group.
 func TestDocsAPI_GetTree_SortOrder(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "zzz"), 0o700))
@@ -105,15 +105,15 @@ func TestDocsAPI_GetTree_SortOrder(t *testing.T) {
 	var resp DocsTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 
-	require.Len(t, resp.Tree, 4)
-	assert.Equal(t, "dir", resp.Tree[0].Type)
-	assert.Equal(t, "aaa", resp.Tree[0].Name)
-	assert.Equal(t, "dir", resp.Tree[1].Type)
-	assert.Equal(t, "zzz", resp.Tree[1].Name)
-	assert.Equal(t, "file", resp.Tree[2].Type)
-	assert.Equal(t, "a.md", resp.Tree[2].Name)
-	assert.Equal(t, "file", resp.Tree[3].Type)
-	assert.Equal(t, "z.md", resp.Tree[3].Name)
+	require.Len(t, resp.Nodes, 4)
+	assert.Equal(t, "folder", resp.Nodes[0].Type)
+	assert.Equal(t, "aaa", resp.Nodes[0].Name)
+	assert.Equal(t, "folder", resp.Nodes[1].Type)
+	assert.Equal(t, "zzz", resp.Nodes[1].Name)
+	assert.Equal(t, "file", resp.Nodes[2].Type)
+	assert.Equal(t, "a.md", resp.Nodes[2].Name)
+	assert.Equal(t, "file", resp.Nodes[3].Type)
+	assert.Equal(t, "z.md", resp.Nodes[3].Name)
 }
 
 // TestDocsAPI_GetTree_EmptyDirOmitted verifies that directories with no .md files are omitted.
@@ -131,8 +131,8 @@ func TestDocsAPI_GetTree_EmptyDirOmitted(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	var resp DocsTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.Len(t, resp.Tree, 1)
-	assert.Equal(t, "keep.md", resp.Tree[0].Name)
+	require.Len(t, resp.Nodes, 1)
+	assert.Equal(t, "keep.md", resp.Nodes[0].Name)
 }
 
 // TestDocsAPI_GetFile_OK verifies that an existing .md file is returned with its content.

@@ -18,7 +18,7 @@ type DocsAPI struct {
 
 // DocsTreeNode is one entry in the tree response.
 type DocsTreeNode struct {
-	Type     string         `json:"type"` // "dir" or "file"
+	Type     string         `json:"type"` // "folder" or "file"
 	Name     string         `json:"name"`
 	Path     string         `json:"path"`
 	Children []DocsTreeNode `json:"children,omitempty"`
@@ -26,7 +26,7 @@ type DocsTreeNode struct {
 
 // DocsTreeResponse is the payload for GET /api/docs.
 type DocsTreeResponse struct {
-	Tree []DocsTreeNode `json:"tree"`
+	Nodes []DocsTreeNode `json:"nodes"`
 }
 
 // DocsFileResponse is the payload for GET /api/docs/file.
@@ -45,13 +45,13 @@ func (a *DocsAPI) getTree(c *gin.Context) {
 	nodes, err := buildDocsTree(a.Root, "")
 	if err != nil {
 		if os.IsNotExist(err) {
-			c.JSON(http.StatusOK, DocsTreeResponse{Tree: []DocsTreeNode{}})
+			c.JSON(http.StatusOK, DocsTreeResponse{Nodes: []DocsTreeNode{}})
 			return
 		}
 		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
 		return
 	}
-	c.JSON(http.StatusOK, DocsTreeResponse{Tree: nodes})
+	c.JSON(http.StatusOK, DocsTreeResponse{Nodes: nodes})
 }
 
 // buildDocsTree recursively lists entries under absDir.
@@ -80,7 +80,7 @@ func buildDocsTree(absDir, relBase string) ([]DocsTreeNode, error) {
 				continue
 			}
 			nodes = append(nodes, DocsTreeNode{
-				Type:     "dir",
+				Type:     "folder",
 				Name:     name,
 				Path:     relPath,
 				Children: children,
@@ -100,7 +100,7 @@ func buildDocsTree(absDir, relBase string) ([]DocsTreeNode, error) {
 	// Sort: directories first, then files; each group alphabetically by name.
 	sort.Slice(nodes, func(i, j int) bool {
 		if nodes[i].Type != nodes[j].Type {
-			return nodes[i].Type == "dir"
+			return nodes[i].Type == "folder"
 		}
 		return nodes[i].Name < nodes[j].Name
 	})
