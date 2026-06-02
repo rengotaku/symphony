@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/bin/bash
 # E2E smoke test: build symphony binary, start the web server, verify key API
 # endpoints respond, then shut down.
 #

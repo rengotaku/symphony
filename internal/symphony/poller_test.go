@@ -22,6 +22,7 @@ import (
 
 // mockClient implements ProjectClient for testing.
 type mockClient struct {
+	mu            sync.Mutex
 	items         []projects.Item
 	failedItems   []projects.Item
 	updateHistory []updateCall
@@ -48,7 +49,9 @@ func (m *mockClient) FetchItems(_ context.Context, _ string, filterIDs ...string
 }
 
 func (m *mockClient) UpdateStatus(_ context.Context, _, itemID, _, optionID string) error {
+	m.mu.Lock()
 	m.updateHistory = append(m.updateHistory, updateCall{itemID: itemID, optionID: optionID})
+	m.mu.Unlock()
 	return m.updateErr
 }
 
