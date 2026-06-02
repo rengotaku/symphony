@@ -43,7 +43,6 @@ func testRouter(api *ConfigAPI) *gin.Engine {
 func TestConfigAPI_GetConfig_OK(t *testing.T) {
 	// Isolate from real ~/.config/symphony/config.toml so only schema defaults appear.
 	t.Setenv("HOME", t.TempDir())
-	// LoadRaw skips required-field validation, so GH_CLASSIC_TOKEN is not needed.
 	api, _, _ := newTestConfigAPI(t)
 	r := testRouter(api)
 
