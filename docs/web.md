@@ -1,5 +1,7 @@
 # Web UI — `symphony web` subcommand
 
+> 俯瞰: [`docs/1.1-web-daemon-roles.md`](1.1-web-daemon-roles.md)
+
 This document describes the local web UI server added by issue #6. It serves
 the React SPA embedded under `internal/static/dist/` and exposes a single
 health-check endpoint as a foundation for future API endpoints (metrics in
