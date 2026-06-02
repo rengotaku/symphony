@@ -594,7 +594,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	if ev.SlashCmd == "clarify" {
 		if d.clarifyDispatcher == nil {
 			err := fmt.Errorf("clarify dispatcher not configured")
-			d.postFallback(ctx, ev, "clarify dispatch", err)
+			d.postFallback(ctx, ev, "clarify dispatch", err, "")
 			return fmt.Errorf("clarify %s: %w", ev.Thread.String(), err)
 		}
 		return d.clarifyDispatcher.Dispatch(ctx, ev)
@@ -606,7 +606,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	if ev.SlashCmd == "nissue" {
 		if d.nissueDispatcher == nil {
 			err := fmt.Errorf("nissue dispatcher not configured")
-			d.postFallback(ctx, ev, "nissue dispatch", err)
+			d.postFallback(ctx, ev, "nissue dispatch", err, "")
 			return fmt.Errorf("nissue %s: %w", ev.Thread.String(), err)
 		}
 		return d.nissueDispatcher.Dispatch(ctx, ev)
@@ -634,7 +634,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// and Q&A are short reads, so the simple path is enough.
 	quotaMode, quotaErr := quotaModeFromStatus(ev.ItemStatusOptionID)
 	if quotaErr != nil {
-		d.postFallback(ctx, ev, "status resolve", quotaErr)
+		d.postFallback(ctx, ev, "status resolve", quotaErr, "")
 		return fmt.Errorf("status resolve %s: %w", ev.Thread.String(), quotaErr)
 	}
 	streaming := ev.ItemStatusOptionID == config.StatusInReview
@@ -681,7 +681,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	if d.tokenSource != nil {
 		tok, mintErr := d.tokenSource.InstallationTokenWithMinTTL(ctx, botWorktreeTokenMinTTL)
 		if mintErr != nil {
-			d.postFallback(ctx, ev, "installation token mint", mintErr)
+			d.postFallback(ctx, ev, "installation token mint", mintErr, "")
 			return fmt.Errorf("installation token mint %s: %w", ev.Thread.String(), mintErr)
 		}
 		installToken = tok
@@ -694,13 +694,13 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 	// resuming the old UUID would fail (#40 re-open).
 	worktreePath, err := d.worktrees.Resolve(ctx, ev.Thread, ev.ItemStatusOptionID, installToken)
 	if err != nil {
-		d.postFallback(ctx, ev, "worktree resolve", err)
+		d.postFallback(ctx, ev, "worktree resolve", err, "")
 		return fmt.Errorf("worktree resolve %s: %w", ev.Thread.String(), err)
 	}
 
 	sessionID, isResume, err := d.sessions.Acquire(ctx, ev.Thread, worktreePath)
 	if err != nil {
-		d.postFallback(ctx, ev, "session acquire", err)
+		d.postFallback(ctx, ev, "session acquire", err, "")
 		return fmt.Errorf("session acquire %s: %w", ev.Thread.String(), err)
 	}
 
@@ -762,7 +762,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			// during the cooldown (#93 invariant preserved).
 			out, err = d.auth401Retry(ctx, ev, worktreePath, sessionID, streaming, appendSystemPrompt)
 			if err != nil {
-				d.postFallback(ctx, ev, "claude run (auth 401 retry)", err)
+				d.postFallback(ctx, ev, "claude run (auth 401 retry)", err, sessionID)
 				return fmt.Errorf("claude run 401 retry %s: %w", ev.Thread.String(), err)
 			}
 		case errors.Is(err, runner.ErrClaudeSessionLimit):
@@ -770,7 +770,7 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			// can detect session limits via errors.Is on the error returned by
 			// Dispatcher.Handle, without importing runner internals.
 			slErr := fmt.Errorf("%w: %w", ErrPoolSessionLimit, err)
-			d.postFallback(ctx, ev, "pool session limit", slErr)
+			d.postFallback(ctx, ev, "pool session limit", slErr, sessionID)
 			// #517: record session_limit_only so the Detection Log distinguishes
 			// garbage turns from genuine completions.
 			d.detection.RecordSkipReason(ctx, ev.detectionKind(), ev.detectionExternalID(), detectionevent.SkipReasonSessionLimitOnly)
@@ -783,12 +783,12 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 			// thread for reasons a second `claude -p --resume` would not
 			// help with. We bail to fallback in those cases without spending
 			// another claude turn.
-			d.postFallback(ctx, ev, "claude run", err)
+			d.postFallback(ctx, ev, "claude run", err, sessionID)
 			return fmt.Errorf("claude run %s: %w", ev.Thread.String(), err)
 		default:
 			out, err = d.salvageRetry(ctx, ev, worktreePath, sessionID, streaming, ev.ModelAlias)
 			if err != nil {
-				d.postFallback(ctx, ev, "claude salvage retry", err)
+				d.postFallback(ctx, ev, "claude salvage retry", err, sessionID)
 				return fmt.Errorf("claude salvage retry %s: %w", ev.Thread.String(), err)
 			}
 		}
@@ -828,10 +828,10 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		}
 	}
 
-	if err := d.postReply(ctx, ev, source, replyBody); err != nil {
+	if err := d.postReply(ctx, ev, source, replyBody, sessionID); err != nil {
 		// We still managed to compute a reply but couldn't post it. Try
 		// the fallback so the user knows something went wrong.
-		d.postFallback(ctx, ev, "comment post", err)
+		d.postFallback(ctx, ev, "comment post", err, sessionID)
 		return fmt.Errorf("post reply %s: %w", source.String(), err)
 	}
 
@@ -932,7 +932,7 @@ func (d *Dispatcher) runSlashBodyQA(ctx context.Context, ev MentionEvent) error 
 
 	if out.Reply != "" {
 		source := ev.ResolvedSource()
-		if postErr := d.postReply(ctx, bodyEv, source, out.Reply); postErr != nil {
+		if postErr := d.postReply(ctx, bodyEv, source, out.Reply, ""); postErr != nil {
 			return fmt.Errorf("slash body post reply: %w", postErr)
 		}
 	}
@@ -1035,7 +1035,7 @@ func (d *Dispatcher) dispatchViaPool(
 	owner, repo, ok := splitNameWithOwner(ev.Thread.NameWithOwner)
 	if !ok {
 		err := fmt.Errorf("invalid NameWithOwner %q", ev.Thread.NameWithOwner)
-		d.postFallback(ctx, ev, "pool key parse", err)
+		d.postFallback(ctx, ev, "pool key parse", err, "")
 		return fmt.Errorf("pool dispatch %s: %w", ev.Thread.String(), err)
 	}
 	poolKey := pool.Key{
@@ -1157,14 +1157,14 @@ func (d *Dispatcher) dispatchViaPool(
 	d.poolMetrics.ObserveTurnDuration(poolKey, string(quotaMode), dispatchElapsed)
 	if dispErr != nil {
 		if errors.Is(dispErr, pool.ErrBreakerOpen) {
-			d.postFallback(ctx, ev, "pool breaker open", dispErr)
+			d.postFallback(ctx, ev, "pool breaker open", dispErr, "")
 			return fmt.Errorf("pool breaker open %s: %w", ev.Thread.String(), dispErr)
 		}
 		stage := "pool dispatch"
 		if res.ErrorStage != "" {
 			stage = res.ErrorStage
 		}
-		d.postFallback(ctx, ev, stage, dispErr)
+		d.postFallback(ctx, ev, stage, dispErr, "")
 		return fmt.Errorf("pool dispatch %s (source=%s, stage=%s): %w", ev.Thread.String(), src, stage, dispErr)
 	}
 
@@ -1176,7 +1176,7 @@ func (d *Dispatcher) dispatchViaPool(
 	// detect session limits via errors.Is without importing runner internals.
 	if res.IsSessionLimit {
 		sessionLimitErr := fmt.Errorf("%w: pool process hit session limit (source=%s)", ErrPoolSessionLimit, src)
-		d.postFallback(ctx, ev, "pool session limit", sessionLimitErr)
+		d.postFallback(ctx, ev, "pool session limit", sessionLimitErr, "")
 		// #517: record session_limit_only so the Detection Log distinguishes
 		// garbage turns from genuine completions.
 		d.detection.RecordSkipReason(ctx, ev.detectionKind(), ev.detectionExternalID(), detectionevent.SkipReasonSessionLimitOnly)
@@ -1190,7 +1190,7 @@ func (d *Dispatcher) dispatchViaPool(
 		// always a degenerate turn. Post the generic fallback so the
 		// user gets feedback.
 		emptyErr := fmt.Errorf("assistant text empty (source=%s)", src)
-		d.postFallback(ctx, ev, "pool empty reply", emptyErr)
+		d.postFallback(ctx, ev, "pool empty reply", emptyErr, "")
 		return fmt.Errorf("pool empty reply %s: %w", ev.Thread.String(), emptyErr)
 	}
 
@@ -1203,12 +1203,12 @@ func (d *Dispatcher) dispatchViaPool(
 		rawErr := fmt.Errorf("pool returned raw API error text, blocked from GitHub (source=%s)", src)
 		slog.WarnContext(ctx, "pool: raw API error guard triggered",
 			"thread", ev.Thread.String(), "source", src.String())
-		d.postFallback(ctx, ev, "pool raw api error", rawErr)
+		d.postFallback(ctx, ev, "pool raw api error", rawErr, "")
 		return fmt.Errorf("pool raw api error %s: %w", ev.Thread.String(), rawErr)
 	}
 
-	if err := d.postReply(ctx, ev, source, res.AssistantText); err != nil {
-		d.postFallback(ctx, ev, "pool comment post", err)
+	if err := d.postReply(ctx, ev, source, res.AssistantText, ""); err != nil {
+		d.postFallback(ctx, ev, "pool comment post", err, "")
 		return fmt.Errorf("pool post reply %s: %w", source.String(), err)
 	}
 
@@ -1331,7 +1331,9 @@ func phaseForStreaming(streaming bool) pool.Phase {
 // ReviewReplyPoster silently degrades to the conversation comment — this
 // keeps tests that supply a minimal fakePoster passing while production
 // (IssueResponseClient) always implements both.
-func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source ThreadKey, body string) error {
+// sessionID is appended as a session footer when non-empty.
+func (d *Dispatcher) postReply(ctx context.Context, ev MentionEvent, source ThreadKey, body, sessionID string) error {
+	body = runner.AppendSessionFooter(body, sessionID)
 	if ev.SourceKind == SourceKindPRReviewLine && ev.ReviewContext.InReplyToID > 0 {
 		if rp, ok := d.poster.(ReviewReplyPoster); ok {
 			return rp.PostReviewReply(ctx, source, ev.ReviewContext.InReplyToID, body)
@@ -1605,7 +1607,8 @@ func (d *Dispatcher) tryReactCooldown(ctx context.Context, ev MentionEvent) {
 // channel to surface the failure to the user. The fallback always lands
 // on ev.ResolvedSource so PR-direct mentions get their answer on the PR
 // thread instead of the (silent) parent Issue.
-func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage string, cause error) {
+// sessionID is appended as a session footer when non-empty.
+func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage string, cause error, sessionID string) {
 	slog.WarnContext(ctx, "bot dispatch: stage failed, posting fallback",
 		"thread", ev.Thread.String(), "event", "bot.dispatch.stage_failed", "stage", stage, "error", cause)
 	d.events.Record(ctx, ev.Thread, "bot.dispatch.stage_failed",
@@ -1616,7 +1619,8 @@ func (d *Dispatcher) postFallback(ctx context.Context, ev MentionEvent, stage st
 	if d.poster == nil {
 		return
 	}
-	if err := d.poster.Post(ctx, ev.ResolvedSource(), runner.FormatReplyTo(FormatFallback(stage), ev.HTMLURL)); err != nil {
+	body := runner.AppendSessionFooter(runner.FormatReplyTo(FormatFallback(stage), ev.HTMLURL), sessionID)
+	if err := d.poster.Post(ctx, ev.ResolvedSource(), body); err != nil {
 		slog.WarnContext(ctx, "bot dispatch: fallback post failed",
 			"thread", ev.Thread.String(), "error", err)
 		// #236: nothing landed on GitHub — record FAILED so #221's

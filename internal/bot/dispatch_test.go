@@ -132,7 +132,7 @@ func TestDispatcher_FirstMention_PassesSessionIDFlag(t *testing.T) {
 	assert.Equal(t, "uuid-new", run.inputs[0].SessionID)
 	assert.False(t, run.inputs[0].IsResume, "first mention must use --session-id, not --resume")
 	require.Len(t, poster.posts, 1)
-	assert.Equal(t, "hello!", poster.posts[0])
+	assert.Contains(t, poster.posts[0], "hello!", "reply body must contain the claude response")
 }
 
 // TestDispatcher_ResumeMention_PassesResumeFlag asserts subsequent mentions
@@ -647,7 +647,7 @@ func TestDispatcher_ClaudeAuth401_RetriesWithResume(t *testing.T) {
 	assert.True(t, run.inputs[1].IsResume, "retry must use --resume")
 	assert.Equal(t, "uuid-401", run.inputs[1].SessionID, "retry must preserve session_id")
 	require.Len(t, poster.posts, 1, "exactly one reply comment posted")
-	assert.Equal(t, "recovered!", poster.posts[0])
+	assert.Contains(t, poster.posts[0], "recovered!", "reply body must contain the claude response")
 }
 
 // TestDispatcher_ClaudeAuth401_ExhaustsRetries_PostsFallback verifies the
@@ -804,8 +804,8 @@ func TestDispatcher_ConcurrentSameThread_QueuedAndProcessed(t *testing.T) {
 	poster.mu.Lock()
 	defer poster.mu.Unlock()
 	require.Len(t, poster.posts, 2, "both queued mentions must produce a reply")
-	assert.Equal(t, "first reply", poster.posts[0])
-	assert.Equal(t, "second reply", poster.posts[1])
+	assert.Contains(t, poster.posts[0], "first reply", "first reply body must contain the claude response")
+	assert.Contains(t, poster.posts[1], "second reply", "second reply body must contain the claude response")
 	assert.Equal(t, int32(2), run.runCalls.Load())
 }
 

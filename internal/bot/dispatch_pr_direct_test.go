@@ -112,7 +112,7 @@ func TestDispatcher_PRReviewLine_UsesReviewReplyEndpoint(t *testing.T) {
 	require.Len(t, poster.reviewReplies, 1)
 	assert.Equal(t, pr, poster.reviewReplies[0].PR)
 	assert.Equal(t, int64(555), poster.reviewReplies[0].InReplyToID, "must reply into the original review thread")
-	assert.Equal(t, "the answer", poster.reviewReplies[0].Body)
+	assert.Contains(t, poster.reviewReplies[0].Body, "the answer", "review reply must contain the claude response")
 	assert.Empty(t, poster.posts, "review-line mention must NOT fall back to /issues/comments")
 }
 

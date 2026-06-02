@@ -522,7 +522,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// Uses GHBotToken when configured so the comment is authored by the bot
 	// account (symphony-bot-rengotaku) rather than the repo owner (#471).
 	if branchName != "" {
-		if postErr := newIssueCommenter(r.cfg.StartCommentToken(), r.rateLimitSink).postComment(
+		if postErr := newIssueCommenter(r.cfg.StartCommentToken(), r.rateLimitSink, "").postComment(
 			ctx, owner, repo, item.Number,
 			formatStartComment(branchName),
 		); postErr != nil {
@@ -768,7 +768,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 
 	if runErr != nil {
 		slog.ErrorContext(ctx, "claude failed", "id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", logPath)
-		r.postFailureComment(ctx, item, res.exitCode, res.cause, res.rateLimitWaits, res.modifiedFiles, attempt)
+		r.postFailureComment(ctx, item, res.exitCode, res.cause, res.rateLimitWaits, res.modifiedFiles, attempt, claudeOpts.SessionID)
 		// Backfill: claude may have pushed a branch and created a PR before failing.
 		// Record it so bot_issue_prs is populated even on failed runs (#498).
 		if failedPRURL, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, worktreePath); failedPRURL != "" {
@@ -785,7 +785,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		// This prevents issues from silently transitioning to "In review" without a PR.
 		noPRErr := fmt.Errorf("no PR created after run")
 		slog.ErrorContext(ctx, "no PR found after run", "id", item.ID)
-		r.postFailureComment(ctx, item, 1, killCauseNoPR, res.rateLimitWaits, res.modifiedFiles, attempt)
+		r.postFailureComment(ctx, item, 1, killCauseNoPR, res.rateLimitWaits, res.modifiedFiles, attempt, claudeOpts.SessionID)
 		noPRRes := res
 		noPRRes.cause = killCauseNoPR
 		r.recordRun(ctx, item, taskType, noPRRes, attempt, startedAt, finishedAt, "", worktreePath, noPRErr)
@@ -795,14 +795,14 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	if validateErr := validatePRBase(ctx, r.ghClient, prURL); validateErr != nil {
 		closePR(ctx, r.ghClient, prURL)
 		slog.ErrorContext(ctx, "invalid PR base, closed PR", "url", prURL, "error", validateErr)
-		r.postFailureComment(ctx, item, 1, killCauseRuntime, res.rateLimitWaits, res.modifiedFiles, attempt)
+		r.postFailureComment(ctx, item, 1, killCauseRuntime, res.rateLimitWaits, res.modifiedFiles, attempt, claudeOpts.SessionID)
 		rtRes := res
 		rtRes.cause = killCauseRuntime
 		r.recordRun(ctx, item, taskType, rtRes, attempt, startedAt, finishedAt, prURL, worktreePath, validateErr)
 		return validateErr
 	}
 	slog.InfoContext(ctx, "PR created", "url", prURL)
-	r.postSuccessComment(ctx, item, prURL, attempt)
+	r.postSuccessComment(ctx, item, prURL, attempt, claudeOpts.SessionID)
 	r.recordIssuePR(ctx, item, prURL)
 
 	// 8. Check that the PR has a closing issue reference (Closes #N).
@@ -812,12 +812,12 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	// This step is non-fatal: the run still succeeds either way.
 	if !prClosesIssue(ctx, r.ghClient, prURL) {
 		if linkedN, linkErr := linkPRToIssue(ctx, r.ghClient, prURL, item.Number); linkErr == nil {
-			r.postLinkReportComment(ctx, item, prURL, linkedN, opts.MentionURL)
+			r.postLinkReportComment(ctx, item, prURL, linkedN, opts.MentionURL, claudeOpts.SessionID)
 		} else {
 			slog.WarnContext(ctx, "runner: auto-link failed, posting manual hint",
 				"pr", prURL, "issue", item.Number, "error", linkErr)
 			r.postWarningComment(ctx, item, prURL,
-				"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。", opts.MentionURL)
+				"PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。", opts.MentionURL, claudeOpts.SessionID)
 		}
 	}
 
@@ -1033,17 +1033,18 @@ func (r *Runner) handleNoMarkerRollback(ctx context.Context, item projects.Item)
 
 // postPreClaudeFailureComment posts a comment to the issue when a pre-claude step fails.
 // Failures to post are logged as warnings and do not abort the caller.
+// Session ID is not yet available at this stage, so no session footer is appended.
 func (r *Runner) postPreClaudeFailureComment(ctx context.Context, item projects.Item, stage string, err error, attempt int) {
 	slog.WarnContext(ctx, "pre-claude failure", "stage", stage, "error", err)
 	maxAttempts := r.cfg.GetInt("runner.retry.max_attempts")
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatPreClaudeFailureCommentWithGuidance(stage, stageToSummary(stage), attempt, maxAttempts)
-	if postErr := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
+	if postErr := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink, "").postComment(ctx, owner, repo, item.Number, body); postErr != nil {
 		slog.WarnContext(ctx, "post pre-claude failure comment failed", "stage", stage, "error", postErr)
 	}
 }
 
-func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exitCode int, cause killCause, rateLimitWaits []rateLimitWait, modifiedFiles, attempt int) {
+func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exitCode int, cause killCause, rateLimitWaits []rateLimitWait, modifiedFiles, attempt int, sessionID string) {
 	maxAttempts := r.cfg.GetInt("runner.retry.max_attempts")
 	var rateLimitResetAt int64
 	if cause == killCauseRateLimitExceeded {
@@ -1055,7 +1056,7 @@ func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exi
 	}
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatFailureComment(exitCode, cause, rateLimitWaits, modifiedFiles, attempt, maxAttempts, rateLimitResetAt)
-	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink, sessionID).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.ErrorContext(ctx, "post failure comment failed", "error", err)
 	}
 }
@@ -1063,11 +1064,11 @@ func (r *Runner) postFailureComment(ctx context.Context, item projects.Item, exi
 // postSuccessComment posts a best-effort comment to the issue when a PR is created
 // successfully. The attempt N/M suffix is shown only for retried runs (attempt >= 2).
 // Posting failure is warn-only and does not affect the run's success status.
-func (r *Runner) postSuccessComment(ctx context.Context, item projects.Item, prURL string, attempt int) {
+func (r *Runner) postSuccessComment(ctx context.Context, item projects.Item, prURL string, attempt int, sessionID string) {
 	maxAttempts := r.cfg.GetInt("runner.retry.max_attempts")
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := formatSuccessComment(prURL, attempt, maxAttempts)
-	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink, sessionID).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post success comment failed", "error", err)
 	}
 }
@@ -1098,30 +1099,31 @@ func (r *Runner) buildRateLimitNotify() func(string, time.Time) {
 // worktrees are detected at impl-phase start. The impl run is not aborted
 // (#335), but the user is notified so they can commit or inspect the changes.
 // Failures to post are logged as warnings and do not abort the caller.
+// Session ID is not yet available at this stage, so no session footer is appended.
 func (r *Runner) postDirtyQAWorktreeComment(ctx context.Context, item projects.Item, dirtyPaths []string, replyToURL string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := FormatReplyTo(formatDirtyQAWorktreeComment(dirtyPaths), replyToURL)
-	if postErr := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); postErr != nil {
+	if postErr := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink, "").postComment(ctx, owner, repo, item.Number, body); postErr != nil {
 		slog.WarnContext(ctx, "post dirty QA worktree comment failed", "error", postErr)
 	}
 }
 
 // postWarningComment posts a non-fatal warning on the issue when the PR is missing
 // a Closes #N reference.
-func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message, replyToURL string) {
+func (r *Runner) postWarningComment(ctx context.Context, item projects.Item, prURL, message, replyToURL, sessionID string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := FormatReplyTo(formatWarningComment(prURL, message), replyToURL)
-	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink, sessionID).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post warning comment failed", "error", err)
 	}
 }
 
 // postLinkReportComment posts a non-fatal report on the issue confirming that
 // the runner auto-linked the PR back to this issue via `Closes #N`.
-func (r *Runner) postLinkReportComment(ctx context.Context, item projects.Item, prURL string, issueNumber int, replyToURL string) {
+func (r *Runner) postLinkReportComment(ctx context.Context, item projects.Item, prURL string, issueNumber int, replyToURL, sessionID string) {
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
 	body := FormatReplyTo(formatLinkReportComment(prURL, issueNumber), replyToURL)
-	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink).postComment(ctx, owner, repo, item.Number, body); err != nil {
+	if err := newIssueCommenter(r.cfg.GetString("gh_classic_token"), r.rateLimitSink, sessionID).postComment(ctx, owner, repo, item.Number, body); err != nil {
 		slog.WarnContext(ctx, "post auto-link report comment failed", "error", err)
 	}
 }

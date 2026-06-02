@@ -41,6 +41,8 @@ func testRouter(api *ConfigAPI) *gin.Engine {
 // TestConfigAPI_GetConfig_OK verifies that GET /api/config returns a JSON map
 // with the effective config values (including schema defaults).
 func TestConfigAPI_GetConfig_OK(t *testing.T) {
+	// Isolate from real ~/.config/symphony/config.toml so only schema defaults appear.
+	t.Setenv("HOME", t.TempDir())
 	// LoadRaw skips required-field validation, so GH_CLASSIC_TOKEN is not needed.
 	api, _, _ := newTestConfigAPI(t)
 	r := testRouter(api)
@@ -54,7 +56,7 @@ func TestConfigAPI_GetConfig_OK(t *testing.T) {
 	var result map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&result))
 
-	// Schema defaults must be present.
+	// Schema defaults must be present; bot.enabled has no default so must be absent.
 	assert.NotContains(t, result, "bot.enabled")
 	assert.Contains(t, result, "runner.claude_timeout")
 	assert.Contains(t, result, "poller.interval")

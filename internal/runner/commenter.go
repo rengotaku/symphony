@@ -17,16 +17,18 @@ import (
 // issueCommenter posts comments to GitHub Issues via REST.
 // It uses the same authTransport pattern as projects.Client.
 type issueCommenter struct {
-	client *http.Client
+	client    *http.Client
+	sessionID string
 }
 
-func newIssueCommenter(token string, sink projects.RateLimitSink) *issueCommenter {
+func newIssueCommenter(token string, sink projects.RateLimitSink, sessionID string) *issueCommenter {
 	var transport http.RoundTripper = &bearerTransport{token: token, base: http.DefaultTransport}
 	if sink != nil {
 		transport = &projects.RateLimitCapturingTransport{Base: transport, Sink: sink}
 	}
 	return &issueCommenter{
-		client: &http.Client{Transport: transport},
+		client:    &http.Client{Transport: transport},
+		sessionID: sessionID,
 	}
 }
 
@@ -60,6 +62,7 @@ func assertNoLeak(body string) error {
 
 // postComment posts body as a new comment on the given issue.
 func (c *issueCommenter) postComment(ctx context.Context, owner, repo string, issueNumber int, body string) error {
+	body = AppendSessionFooter(body, c.sessionID)
 	if err := assertNoLeak(body); err != nil {
 		return err
 	}
