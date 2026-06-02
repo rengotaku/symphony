@@ -38,6 +38,7 @@ func (f *fakeSessionResolver) Acquire(_ context.Context, _ ThreadKey, worktreePa
 }
 
 type fakeWorktreeResolver struct {
+	mu     sync.Mutex
 	path   string
 	err    error
 	calls  []string
@@ -45,8 +46,10 @@ type fakeWorktreeResolver struct {
 }
 
 func (f *fakeWorktreeResolver) Resolve(_ context.Context, _ ThreadKey, status, token string) (string, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, status)
 	f.tokens = append(f.tokens, token)
+	f.mu.Unlock()
 	return f.path, f.err
 }
 

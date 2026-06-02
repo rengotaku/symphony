@@ -22,6 +22,7 @@ import (
 
 // mockClient implements ProjectClient for testing.
 type mockClient struct {
+	mu            sync.Mutex
 	items         []projects.Item
 	failedItems   []projects.Item
 	updateHistory []updateCall
@@ -48,7 +49,9 @@ func (m *mockClient) FetchItems(_ context.Context, _ string, filterIDs ...string
 }
 
 func (m *mockClient) UpdateStatus(_ context.Context, _, itemID, _, optionID string) error {
+	m.mu.Lock()
 	m.updateHistory = append(m.updateHistory, updateCall{itemID: itemID, optionID: optionID})
+	m.mu.Unlock()
 	return m.updateErr
 }
 
@@ -845,10 +848,11 @@ func TestPoller_runItem_RolledBackToBacklog(t *testing.T) {
 		WithFailedResetHandler(resetHandler)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = poller.Run(ctx) }()
+	done := make(chan struct{})
+	go func() { _ = poller.Run(ctx); close(done) }()
 	time.Sleep(200 * time.Millisecond)
 	cancel()
+	<-done
 
 	assert.Empty(t, resetHandler.calls, "FailedResetHandler must NOT be called for rollback")
 	// First two updates: InProgress (setup) then Backlog (rollback).
@@ -878,10 +882,11 @@ func TestPoller_runItem_FailedCallsResetHandler(t *testing.T) {
 		WithFailedResetHandler(resetHandler)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = poller.Run(ctx) }()
+	done := make(chan struct{})
+	go func() { _ = poller.Run(ctx); close(done) }()
 	time.Sleep(200 * time.Millisecond)
 	cancel()
+	<-done
 
 	assert.Len(t, resetHandler.calls, 1, "FailedResetHandler must be called once")
 	assert.Contains(t, resetHandler.calls[0], "owner/repo#42")
@@ -910,10 +915,11 @@ func TestPoller_runItem_SuccessDoesNotCallResetHandler(t *testing.T) {
 		WithFailedResetHandler(resetHandler)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = poller.Run(ctx) }()
+	done := make(chan struct{})
+	go func() { _ = poller.Run(ctx); close(done) }()
 	time.Sleep(200 * time.Millisecond)
 	cancel()
+	<-done
 
 	assert.Empty(t, resetHandler.calls, "FailedResetHandler must NOT be called on success")
 	require.GreaterOrEqual(t, len(client.updateHistory), 2)

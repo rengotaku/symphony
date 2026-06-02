@@ -322,6 +322,12 @@ export const mockConfigSchema = {
     default: ["symphony"],
     description: "Mention aliases.",
   },
+  "runner.pool_enabled": {
+    type: "bool",
+    default: false,
+    env_var: "SYMPHONY_POOL_ENABLED",
+    description: "Gates the dispatcher's pool path.",
+  },
 };
 
 export const mockConfigValues = {

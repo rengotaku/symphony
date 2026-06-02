@@ -6,6 +6,7 @@ on:
   pull_request:
 
 jobs:
+  # ── Go: existing lint + coverage ────────────────────────────────────────
   test:
     runs-on: ubuntu-latest
 
@@ -29,6 +30,84 @@ jobs:
       - name: Test with coverage (threshold-checked)
         run: make test-cov-check
 
+  # ── A-2: Go static analysis (independent of golangci-lint) ──────────────
+  go-static:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: Install goimports
+        run: go install golang.org/x/tools/cmd/goimports@$(go list -m -f '{{.Version}}' golang.org/x/tools)
+
+      - name: goimports check
+        run: |
+          out=$(goimports -l -local symphony .)
+          if [ -n "$out" ]; then
+            echo "Files need goimports formatting:"
+            echo "$out"
+            exit 1
+          fi
+
+  # ── A-2: go test -race ───────────────────────────────────────────────────
+  go-race:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: go test -race
+        run: go test -race ./...
+
+  # ── A-1: frontend tests + coverage ──────────────────────────────────────
+  frontend-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/.node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+
+      - name: Run tests
+        run: npm run test
+
+      - name: Run tests with coverage (threshold-checked)
+        run: npm run test:coverage
+
+  # ── A-1/A-2: frontend lint + format ─────────────────────────────────────
   frontend-lint:
     runs-on: ubuntu-latest
     defaults:
@@ -50,3 +129,63 @@ jobs:
       - run: npm run lint
 
       - run: npm run build
+
+  # ── A-3: genqlient drift detection ──────────────────────────────────────
+  genqlient-drift:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Regenerate GraphQL client
+        run: make genqlient
+
+      - name: Check for uncommitted drift
+        run: git diff --exit-code -- internal/projects/generated.go
+
+  # ── A-3: migration smoke (up → down → up) ───────────────────────────────
+  migration-smoke:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Migration smoke test (up-down-up)
+        run: go test -v -run TestMigrationSmoke ./internal/metrics/...
+
+  # ── A-4: E2E smoke (daemon start → API smoke) ────────────────────────────
+  e2e-smoke:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: E2E smoke (build → start web → API checks)
+        run: ./scripts/e2e-smoke.sh

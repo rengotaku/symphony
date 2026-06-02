@@ -274,6 +274,9 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 
 	runItemNum := int64(item.Number)
 	if runErr != nil {
+		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+			return
+		}
 		if errors.Is(runErr, runner.ErrRolledBackToBacklog) {
 			slog.InfoContext(ctx, "poller: item rolled back to Backlog (no skip-tasks marker)",
 				"item", item.ID, "thread", item.NameWithOwner)
