@@ -5,6 +5,7 @@ export * from "./worktrees";
 export * from "./issues";
 export * from "./sysEvents";
 export * from "./context_docs";
+export * from "./docs";
 export * from "./detectionEvents";
 export * from "./githubApiCalls";
 export * from "./journal";
