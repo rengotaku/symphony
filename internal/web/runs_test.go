@@ -221,6 +221,8 @@ func TestRuns_Log_InvalidRunID_Returns400(t *testing.T) {
 
 // flushRecorder bundles httptest.ResponseRecorder with http.Flusher so the
 // SSE handler's flusher type-assertion succeeds in tests.
+// The embedded ResponseRecorder.Body (*bytes.Buffer) is NOT goroutine-safe, so
+// we gate every write and read through mu to prevent data races in SSE tests.
 type flushRecorder struct {
 	*httptest.ResponseRecorder
 	flushes int
@@ -231,6 +233,28 @@ func (f *flushRecorder) Flush() {
 	f.mu.Lock()
 	f.flushes++
 	f.mu.Unlock()
+}
+
+// Write overrides ResponseRecorder.Write to hold mu during the write so that
+// concurrent reads of Body (via BodyString) do not race.
+func (f *flushRecorder) Write(b []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ResponseRecorder.Write(b)
+}
+
+// WriteString overrides ResponseRecorder.WriteString for the same reason.
+func (f *flushRecorder) WriteString(s string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ResponseRecorder.WriteString(s)
+}
+
+// BodyString returns the current body content under the lock.
+func (f *flushRecorder) BodyString() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Body.String()
 }
 
 func TestRuns_Log_SSE_StreamsAppendedLines(t *testing.T) {
@@ -271,7 +295,7 @@ func TestRuns_Log_SSE_StreamsAppendedLines(t *testing.T) {
 	// Wait until both lines have been emitted (max ~3s).
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		body := rec.Body.String()
+		body := rec.BodyString()
 		if strings.Contains(body, "phase=") {
 			break
 		}
@@ -283,7 +307,7 @@ func TestRuns_Log_SSE_StreamsAppendedLines(t *testing.T) {
 	cancel()
 	<-done
 
-	body := rec.Body.String()
+	body := rec.BodyString()
 	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
 	assert.Equal(t, "no-cache", rec.Header().Get("Cache-Control"))
 	// Each JSON line is wrapped in a "data: ...\n\n" frame.
@@ -329,7 +353,7 @@ func TestRuns_Log_SSE_BotRun_ResolvesViaSidecar(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		// With envelope format, "reading" appears inside the JSON-encoded line field.
-		if strings.Contains(rec.Body.String(), "reading") {
+		if strings.Contains(rec.BodyString(), "reading") {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -338,7 +362,7 @@ func TestRuns_Log_SSE_BotRun_ResolvesViaSidecar(t *testing.T) {
 	<-done
 
 	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
-	assert.Contains(t, rec.Body.String(), `\"phase\":\"reading\"`)
+	assert.Contains(t, rec.BodyString(), `\"phase\":\"reading\"`)
 }
 
 func TestRuns_Log_SSE_ClientCancelStopsFollow(t *testing.T) {
@@ -396,7 +420,7 @@ func TestRuns_Log_SSE_SinceBackfillsLastNLines(t *testing.T) {
 	cancel()
 	<-done
 
-	got := rec.Body.String()
+	got := rec.BodyString()
 	assert.Equal(t, 2, countSSEFrames(got), "since=2 must emit exactly the last two lines, got: %s", got)
 	// With envelope format, values appear JSON-encoded inside the "line" field.
 	assert.Contains(t, got, `y1`)
@@ -481,7 +505,7 @@ func TestRuns_Log_SSE_EnvelopeHasReceivedAt(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(rec.Body.String(), "received_at") {
+		if strings.Contains(rec.BodyString(), "received_at") {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -489,7 +513,7 @@ func TestRuns_Log_SSE_EnvelopeHasReceivedAt(t *testing.T) {
 	cancel()
 	<-done
 
-	body := rec.Body.String()
+	body := rec.BodyString()
 	assert.Contains(t, body, `"received_at"`, "SSE frame must include received_at field")
 	assert.Contains(t, body, `"line"`, "SSE frame must include line field")
 	// "assistant" appears JSON-encoded inside the line field value.
