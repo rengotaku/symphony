@@ -23,3 +23,7 @@ systemd を使った常駐方法（ユーザーモード / システムモード
 
 Symphony は SQLite 2 ファイル（`state.db` / `metrics.db`）と jsonl イベントログのハイブリッド構成を採用しています。
 backup / restore / rotation / migration 手順については [`docs/persistence.md`](docs/persistence.md) を参照してください。
+
+## ドキュメント規約
+
+`docs/` 配下の記載方法・更新タイミングは [`docs/styleguide.md`](docs/styleguide.md) を参照してください。

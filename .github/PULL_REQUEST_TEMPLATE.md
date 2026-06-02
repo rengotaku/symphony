@@ -62,6 +62,7 @@ Closes: #sub-issue番号
 - [ ] PR タイトルが Conventional Commits 形式
 - [ ] base ブランチが `main`
 - [ ] mention 文法 / slash command / reaction の仕様変更を含む場合、`docs/bot-quickstart.md` を更新した（該当なし: N/A）
+- [ ] コード/挙動変更を含む場合、対応する `docs/` の追記/更新を含めた（該当なし: N/A） — 詳細: [docs/styleguide.md](docs/styleguide.md)
 
 ## 補足 / レビュー観点
 
