@@ -10,6 +10,7 @@ export { IssuesPage } from "./IssuesPage";
 export { IssueDetailPage } from "./IssueDetailPage";
 export { IssueEventsAllPage } from "./IssueEventsAllPage";
 export { ContextDocPage } from "./ContextDocPage";
+export { DocsPage } from "./DocsPage";
 export { SystemLogPage } from "./SystemLogPage";
 export { DetectionLogPage } from "./DetectionLogPage";
 export { NotFoundPage } from "./NotFoundPage";

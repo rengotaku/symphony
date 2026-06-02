@@ -7,6 +7,7 @@ import {
   ContextDocPage,
   CrashLogPage,
   DetectionLogPage,
+  DocsPage,
   HistoryRunDetailPage,
   IssueDetailPage,
   IssueEventsAllPage,
@@ -58,6 +59,8 @@ function App() {
             <Route path="crash-log" element={<CrashLogPage />} />
             <Route path="detection-log" element={<DetectionLogPage />} />
             <Route path="config" element={<ConfigPage />} />
+            <Route path="docs" element={<DocsPage />} />
+            <Route path="docs/*" element={<DocsPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

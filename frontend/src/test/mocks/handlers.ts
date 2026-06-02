@@ -341,6 +341,21 @@ export const mockConfigStatus = {
 };
 
 export const handlers = [
+  http.get(`${API_BASE}/api/docs`, () => HttpResponse.json(mockDocsTree)),
+
+  http.get(`${API_BASE}/api/docs/file`, ({ request }) => {
+    const url = new URL(request.url);
+    const path = url.searchParams.get("path") ?? "";
+    const content = mockDocFileContents[path];
+    if (content === undefined) {
+      return HttpResponse.json(
+        { error: { code: "NOT_FOUND", message: "file not found" } },
+        { status: 404 }
+      );
+    }
+    return HttpResponse.json({ path, content });
+  }),
+
   http.get(`${API_BASE}/api/config/schema`, () => HttpResponse.json(mockConfigSchema)),
 
   http.get(`${API_BASE}/api/config`, () => HttpResponse.json(mockConfigValues)),
@@ -586,6 +601,34 @@ export const handlers = [
     });
   }),
 ];
+
+export const mockDocsTree = {
+  nodes: [
+    {
+      type: "folder" as const,
+      name: "runbook",
+      path: "runbook",
+      children: [
+        {
+          type: "file" as const,
+          name: "persistence-backup.md",
+          path: "runbook/persistence-backup.md",
+        },
+      ],
+    },
+    {
+      type: "file" as const,
+      name: "overview.md",
+      path: "overview.md",
+    },
+  ],
+};
+
+export const mockDocFileContents: Record<string, string> = {
+  "overview.md": "# Overview\n\nThis is the overview document.",
+  "runbook/persistence-backup.md":
+    "# Persistence Backup\n\nRunbook for backup procedures.",
+};
 
 export const mockContextDocsList = {
   dir: "/home/user/.symphony/context/rengotaku/symphony/165",
