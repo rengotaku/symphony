@@ -1,5 +1,7 @@
 # Runner Auto Retry
 
+> 第3章 フロー俯瞰: [`docs/3.4-end-to-end-sequence.md`](3.4-end-to-end-sequence.md)
+
 Symphony の runner は flow run が **Failed** に落ちたあと、cause の種類に応じて自動またはメンション経由でリトライを行います。
 
 ## Cause × Policy Class 表
