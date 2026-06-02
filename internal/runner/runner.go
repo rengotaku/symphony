@@ -34,8 +34,15 @@ var ErrRolledBackToBacklog = errors.New("item rolled back to Backlog: no skip-ta
 // or tasks-link marker. It posts a guide comment and records a rollback event.
 type ReadyRollbackHandler interface {
 	// Rollback performs the rollback. Returns (true, nil) when rollback was
-	// performed, (false, nil) when idempotency guard prevents it, (false, err)
-	// on failure.
+	// performed for the first time, (false, nil) when the idempotency guard
+	// prevents a repeat, or (false, err) on failure.
+	//
+	// The runner treats both performed=true and performed=false (no error) as
+	// "return ErrRolledBackToBacklog". The guard-fired case (performed=false)
+	// means the item was previously rolled back but was re-raised to Ready
+	// without a marker again; the correct response is still to flip to Backlog.
+	// postPreClaudeFailureComment is intentionally skipped in both cases to
+	// avoid duplicate comments (the guide was already posted on the first run).
 	Rollback(ctx context.Context, nameWithOwner string, issueNumber int) (performed bool, err error)
 }
 
@@ -546,13 +553,8 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		stage := "context_fetch"
 		switch {
 		case errors.Is(fetchErr, ErrNoTasksLinkMarker):
-			if r.rollbackHandler != nil {
-				performed, rbErr := r.rollbackHandler.Rollback(ctx, item.NameWithOwner, item.Number)
-				if rbErr != nil {
-					slog.WarnContext(ctx, "runner: ready rollback failed", "item", item.ID, "error", rbErr)
-				} else if performed {
-					return ErrRolledBackToBacklog
-				}
+			if r.handleNoMarkerRollback(ctx, item) {
+				return ErrRolledBackToBacklog
 			}
 			stage = "tasks_marker_missing"
 		case errors.Is(fetchErr, ErrEmptyIssueBody):
@@ -1001,6 +1003,32 @@ func (r *Runner) ensureFreshOAuth(ctx context.Context) error {
 		return fmt.Errorf("stat credentials: %w", err)
 	}
 	return ensureFreshOAuthToken(ctx, path, defaultOAuthRefresher(nil), r.cfg.GetDuration("runner.claude_timeout"))
+}
+
+// handleNoMarkerRollback processes the ErrNoTasksLinkMarker case from the context
+// fetcher. It returns true when the caller should return ErrRolledBackToBacklog
+// (poller flips item to Backlog); false when the normal pre-claude failure path
+// should proceed.
+//
+// Both a fresh rollback (performed=true) and an idempotency-guard fire
+// (performed=false, err=nil) return true. The guard case means the item was
+// previously rolled back but re-raised to Ready without a marker — the correct
+// response is still to flip to Backlog (Bug 2 fix, #542). postPreClaudeFailureComment
+// is not called in either case: the guide comment was already posted on the first run.
+func (r *Runner) handleNoMarkerRollback(ctx context.Context, item projects.Item) bool {
+	if r.rollbackHandler == nil {
+		return false
+	}
+	performed, rbErr := r.rollbackHandler.Rollback(ctx, item.NameWithOwner, item.Number)
+	if rbErr != nil {
+		slog.WarnContext(ctx, "runner: ready rollback failed", "item", item.ID, "error", rbErr)
+		return false
+	}
+	if !performed {
+		slog.InfoContext(ctx, "runner: ready rollback guard already applied — flipping to Backlog without duplicate comment",
+			"item", item.ID, "event", "runner.ready_rollback_guard_reapplied")
+	}
+	return true
 }
 
 // postPreClaudeFailureComment posts a comment to the issue when a pre-claude step fails.
