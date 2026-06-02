@@ -73,7 +73,7 @@ env vars > [web] section of ~/.config/symphony/config.toml > built-in defaults.`
 			// unconditionally before web.Run.
 			time.AfterFunc(config.BootSuccessDelay, config.MarkBootSuccess)
 
-			return web.Run(ctx, webCfg)
+			return web.Run(ctx, webCfg, rootDocsFS)
 		},
 	}
 

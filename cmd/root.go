@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 
@@ -18,8 +19,9 @@ import (
 var Version = "dev"
 
 var (
-	cfg    *config.Config
-	logOut io.Writer = os.Stderr
+	cfg        *config.Config
+	logOut     io.Writer = os.Stderr
+	rootDocsFS fs.FS
 )
 
 var rootCmd = &cobra.Command{
@@ -72,6 +74,8 @@ func init() {
 }
 
 // Execute runs the root command with a background context.
-func Execute() error {
+// docsFS is the fs.FS for the embedded docs/ directory; pass nil to disable the docs API.
+func Execute(docsFS fs.FS) error {
+	rootDocsFS = docsFS
 	return rootCmd.ExecuteContext(context.Background())
 }

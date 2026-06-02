@@ -76,7 +76,7 @@ func TestRun_GracefulShutdown(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, cfg)
+		done <- Run(ctx, cfg, nil)
 	}()
 
 	// Wait until /healthz responds. Polls because the goroutine may not have
@@ -113,6 +113,6 @@ func TestRun_RejectsInvalidAddr(t *testing.T) {
 		Addr:            "0.0.0.0:7117",
 		ShutdownTimeout: time.Second,
 	}
-	err := Run(context.Background(), cfg)
+	err := Run(context.Background(), cfg, nil)
 	assert.Error(t, err)
 }
