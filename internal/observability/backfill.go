@@ -8,7 +8,7 @@ import (
 // It satisfies bot.BackfillObserver so cmd/daemon.go can wire it without
 // importing the observability package from inside bot.
 type BackfillRecorder struct {
-	runsTotal    *prometheus.CounterVec
+	runsTotal     *prometheus.CounterVec
 	insertedTotal prometheus.Counter
 }
 

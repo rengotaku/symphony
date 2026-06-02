@@ -41,14 +41,20 @@ func (f *fakeBackfillStore) insertCount() int {
 
 // fakeBackfillObserver counts ObserveBackfillRun calls for test assertions.
 type fakeBackfillObserver struct {
-	mu      sync.Mutex
-	runs    []struct{ trigger string; inserted int }
+	mu   sync.Mutex
+	runs []struct {
+		trigger  string
+		inserted int
+	}
 }
 
 func (o *fakeBackfillObserver) ObserveBackfillRun(trigger string, inserted int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.runs = append(o.runs, struct{ trigger string; inserted int }{trigger, inserted})
+	o.runs = append(o.runs, struct {
+		trigger  string
+		inserted int
+	}{trigger, inserted})
 }
 
 func (o *fakeBackfillObserver) count() int {
