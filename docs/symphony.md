@@ -1,3 +1,5 @@
+> **俯瞰**: daemon 全体のサブプロセス構成は [`docs/2.1-subprocesses-overview.md`](2.1-subprocesses-overview.md) を参照してください。
+
 # Symphony Poller — Parallel Execution
 
 This document covers the symphony main-pipeline poller (`internal/symphony/poller.go`)

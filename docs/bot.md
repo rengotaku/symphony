@@ -1,3 +1,5 @@
+> **俯瞰**: daemon 全体のサブプロセス構成は [`docs/2.1-subprocesses-overview.md`](2.1-subprocesses-overview.md) を参照してください。
+
 # GitHub Bot — Mention Dispatch
 
 > 俯瞰: [`docs/1.1-web-daemon-roles.md`](1.1-web-daemon-roles.md)
