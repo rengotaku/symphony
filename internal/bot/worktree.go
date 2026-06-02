@@ -303,7 +303,18 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 	// through to the glob / recreate path and a fresh `--resume` is not
 	// issued against a UUID whose JSONL lives at the soon-to-be-rotated cwd.
 	if st.WorktreePath != "" {
-		if m.validate(st.WorktreePath) {
+		validWorktree := m.validate(st.WorktreePath)
+
+		// Gitdir bidirectional link check (#571): run only when the primary
+		// validator passes so a plain orphan (directory or metadata missing)
+		// goes through the existing orphan_detected path without also firing
+		// gitdir_link_broken. The two events are mutually exclusive.
+		var lb *gitdirLinkBreak
+		if validWorktree {
+			lb = checkGitdirLinks(st.WorktreePath)
+		}
+
+		if validWorktree && lb == nil {
 			slog.DebugContext(ctx, "worktree state",
 				"thread", threadTag,
 				"event", "worktree.cache_hit",
@@ -332,16 +343,39 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			}
 			return st.WorktreePath, nil
 		}
-		slog.WarnContext(ctx, "worktree orphan detected, invalidating cache",
-			"thread", threadTag,
-			"event", "worktree.orphan_detected",
-			"path", st.WorktreePath,
-			"working_dir_exists", dirExists(st.WorktreePath),
-		)
-		m.events.Record(ctx, key, "worktree.orphan_detected",
-			WithEventActor("system"),
-			WithEventBody(st.WorktreePath),
-		)
+
+		// Invalidation path: record the appropriate event before clearing state.
+		// gitdir_link_broken fires when validate passed but bidirectional links are
+		// inconsistent. orphan_detected fires when validate itself failed.
+		if lb != nil {
+			body := fmt.Sprintf(`{"path":%q,"expected":%q,"actual":%q}`,
+				lb.path, lb.expected, lb.actual)
+			slog.WarnContext(ctx, "worktree gitdir link broken, invalidating cache",
+				"thread", threadTag,
+				"event", "worktree.gitdir_link_broken",
+				"check_path", lb.path,
+				"expected", lb.expected,
+				"actual", lb.actual,
+			)
+			m.events.Record(ctx, key, "worktree.gitdir_link_broken",
+				WithEventActor("system"),
+				WithEventBody(body),
+			)
+		} else {
+			slog.WarnContext(ctx, "worktree orphan detected, invalidating cache",
+				"thread", threadTag,
+				"event", "worktree.orphan_detected",
+				"path", st.WorktreePath,
+				"working_dir_exists", dirExists(st.WorktreePath),
+			)
+			m.events.Record(ctx, key, "worktree.orphan_detected",
+				WithEventActor("system"),
+				WithEventBody(st.WorktreePath),
+			)
+		}
+
+		// Shared invalidation: clear cached path and session so the resolver
+		// falls through to glob / recreate and a fresh --resume is issued.
 		clearedPath := st.WorktreePath
 		clearedSession := st.SessionID
 		st.WorktreePath = ""
@@ -512,6 +546,14 @@ func (m *WorktreeManager) findExistingWorktree(repo string, issueNumber int) (st
 		if !m.validate(p) {
 			continue
 		}
+		// #571: skip paths whose bidirectional gitdir links are broken so a
+		// worktree that is about to become a prune candidate is not handed
+		// back to the caller. Events are only recorded in GetOrCreate's
+		// cache-hit path; here we silently filter to keep the glob pass-through
+		// correct after a gitdir_link_broken invalidation.
+		if checkGitdirLinks(p) != nil {
+			continue
+		}
 		fi, err := os.Stat(p)
 		if err != nil {
 			continue
@@ -625,6 +667,104 @@ func dirExists(path string) bool {
 	}
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()
+}
+
+// gitdirLinkBreak describes a detected inconsistency in the bidirectional
+// gitdir link for a linked worktree. Both paths point to each other when the
+// link is healthy; this struct records what was found when they do not.
+type gitdirLinkBreak struct {
+	path     string // file path inspected when the inconsistency was detected
+	expected string // what the file was expected to contain
+	actual   string // what the file actually contains (or an error description)
+}
+
+// checkGitdirLinks verifies the bidirectional gitdir link integrity for a
+// linked worktree. A linked worktree's <worktree>/.git is a regular file
+// with "gitdir: <repo>/.git/worktrees/<NAME>" and that directory contains a
+// "gitdir" file pointing back to <worktree>/.git.
+//
+// Returns nil when:
+//   - <worktree>/.git does not exist — let the WorktreeValidator handle this
+//   - <worktree>/.git is a directory — main / bare repo, nothing to check
+//   - both links are mutually consistent
+//
+// Returns a *gitdirLinkBreak describing the first inconsistency found when:
+//   - <worktree>/.git is readable but has no "gitdir:" line (malformed / empty)
+//   - the forward link (<repo>/.git/worktrees/<NAME>/gitdir) is missing/unreadable
+//   - the backward link does not match <worktree>/.git
+//
+// The function is intentionally pure (no side effects) and is called on the
+// hot path of GetOrCreate only after validate() has already returned true.
+func checkGitdirLinks(worktreePath string) *gitdirLinkBreak {
+	gitFile := filepath.Join(worktreePath, ".git")
+	fi, err := os.Lstat(gitFile)
+	if err != nil {
+		// .git doesn't exist or is inaccessible — let the validator handle it
+		return nil
+	}
+	if !fi.Mode().IsRegular() {
+		// .git is a directory → main worktree or bare repo, skip
+		return nil
+	}
+
+	data, err := os.ReadFile(gitFile)
+	if err != nil {
+		return &gitdirLinkBreak{
+			path:     gitFile,
+			expected: `gitdir: <path>`,
+			actual:   "read error: " + err.Error(),
+		}
+	}
+
+	// Parse "gitdir: <target>" from the file content
+	var fwdTarget string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "gitdir:") {
+			fwdTarget = strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+			break
+		}
+	}
+	if fwdTarget == "" {
+		return &gitdirLinkBreak{
+			path:     gitFile,
+			expected: `gitdir: <path>`,
+			actual:   strings.TrimSpace(string(data)),
+		}
+	}
+
+	// Resolve relative forward target against the directory containing .git
+	if !filepath.IsAbs(fwdTarget) {
+		fwdTarget = filepath.Join(filepath.Dir(gitFile), fwdTarget)
+	}
+	fwdTarget = filepath.Clean(fwdTarget)
+
+	// Read the back-reference: <fwdTarget>/gitdir
+	backRefFile := filepath.Join(fwdTarget, "gitdir")
+	backRefData, err := os.ReadFile(backRefFile)
+	if err != nil {
+		return &gitdirLinkBreak{
+			path:     backRefFile,
+			expected: filepath.Clean(gitFile),
+			actual:   "read error: " + err.Error(),
+		}
+	}
+
+	backRef := strings.TrimSpace(string(backRefData))
+	if !filepath.IsAbs(backRef) {
+		backRef = filepath.Join(fwdTarget, backRef)
+	}
+	backRef = filepath.Clean(backRef)
+
+	expectedBackRef := filepath.Clean(gitFile)
+	if backRef != expectedBackRef {
+		return &gitdirLinkBreak{
+			path:     backRefFile,
+			expected: expectedBackRef,
+			actual:   backRef,
+		}
+	}
+	return nil
 }
 
 // isValidWorktree returns true when path is a directory whose git linkage
