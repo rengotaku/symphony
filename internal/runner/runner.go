@@ -25,11 +25,6 @@ import (
 	"symphony/internal/worktree"
 )
 
-// ErrRolledBackToBacklog is returned by Run when ErrNoTasksLinkMarker was
-// detected and the rollback handler successfully rolled the item back to Backlog.
-// The symphony poller checks for this error to flip to Backlog (not Failed).
-var ErrRolledBackToBacklog = errors.New("item rolled back to Backlog: no skip-tasks marker found")
-
 // RunFailedError is returned by Run when the runner fails with a known cause.
 // It carries the failure cause string so the poller can decide whether to call
 // FailedResetHandler.ResetOnFailed. The poller uses errors.As to extract it; a
@@ -47,22 +42,6 @@ func (e *RunFailedError) Error() string {
 }
 
 func (e *RunFailedError) Unwrap() error { return e.Err }
-
-// ReadyRollbackHandler handles the case where a Ready item has no skip-tasks
-// or tasks-link marker. It posts a guide comment and records a rollback event.
-type ReadyRollbackHandler interface {
-	// Rollback performs the rollback. Returns (true, nil) when rollback was
-	// performed for the first time, (false, nil) when the idempotency guard
-	// prevents a repeat, or (false, err) on failure.
-	//
-	// The runner treats both performed=true and performed=false (no error) as
-	// "return ErrRolledBackToBacklog". The guard-fired case (performed=false)
-	// means the item was previously rolled back but was re-raised to Ready
-	// without a marker again; the correct response is still to flip to Backlog.
-	// postPreClaudeFailureComment is intentionally skipped in both cases to
-	// avoid duplicate comments (the guide was already posted on the first run).
-	Rollback(ctx context.Context, nameWithOwner string, issueNumber int) (performed bool, err error)
-}
 
 // codingInstallTokenMinTTL is the freshness floor for GH_TOKEN injected into
 // the coding sandbox: a token minted just before launch must still be valid
@@ -177,10 +156,6 @@ type Runner struct {
 	// github_api_calls table. nil disables recording (gh still works via
 	// plain exec).
 	ghClient *ghclient.Client
-	// rollbackHandler handles Ready items that have no skip-tasks or tasks-link
-	// marker. When non-nil it is called before the standard pre-claude failure
-	// path so the item can be rolled back to Backlog instead of failing.
-	rollbackHandler ReadyRollbackHandler
 	// issueLinks persists issue↔worktree links to bot_issue_worktrees so the
 	// Issues detail page lists runner-created worktrees (#531). nil is allowed:
 	// the runner still works without the recorder; recording is a no-op.
@@ -272,14 +247,6 @@ func (r *Runner) WithRateLimitSink(sink projects.RateLimitSink) *Runner {
 // no recording occurs.
 func (r *Runner) WithGhClient(c *ghclient.Client) *Runner {
 	r.ghClient = c
-	return r
-}
-
-// WithReadyRollbackHandler wires the handler that rolls a Ready item back to
-// Backlog when no skip-tasks or tasks-link marker is found. When nil (the
-// default), the standard pre-claude failure comment is posted instead.
-func (r *Runner) WithReadyRollbackHandler(h ReadyRollbackHandler) *Runner {
-	r.rollbackHandler = h
 	return r
 }
 
@@ -584,11 +551,6 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	if fetchErr != nil {
 		stage := "context_fetch"
 		switch {
-		case errors.Is(fetchErr, ErrNoTasksLinkMarker):
-			if r.handleNoMarkerRollback(ctx, item) {
-				return ErrRolledBackToBacklog
-			}
-			stage = "tasks_marker_missing"
 		case errors.Is(fetchErr, ErrEmptyIssueBody):
 			stage = "empty_issue_body"
 		case errors.Is(fetchErr, ErrSelfDeclareFailed):
@@ -1036,32 +998,6 @@ func (r *Runner) ensureFreshOAuth(ctx context.Context) error {
 		return fmt.Errorf("stat credentials: %w", err)
 	}
 	return ensureFreshOAuthToken(ctx, path, defaultOAuthRefresher(nil), r.cfg.GetDuration("runner.claude_timeout"))
-}
-
-// handleNoMarkerRollback processes the ErrNoTasksLinkMarker case from the context
-// fetcher. It returns true when the caller should return ErrRolledBackToBacklog
-// (poller flips item to Backlog); false when the normal pre-claude failure path
-// should proceed.
-//
-// Both a fresh rollback (performed=true) and an idempotency-guard fire
-// (performed=false, err=nil) return true. The guard case means the item was
-// previously rolled back but re-raised to Ready without a marker — the correct
-// response is still to flip to Backlog (Bug 2 fix, #542). postPreClaudeFailureComment
-// is not called in either case: the guide comment was already posted on the first run.
-func (r *Runner) handleNoMarkerRollback(ctx context.Context, item projects.Item) bool {
-	if r.rollbackHandler == nil {
-		return false
-	}
-	performed, rbErr := r.rollbackHandler.Rollback(ctx, item.NameWithOwner, item.Number)
-	if rbErr != nil {
-		slog.WarnContext(ctx, "runner: ready rollback failed", "item", item.ID, "error", rbErr)
-		return false
-	}
-	if !performed {
-		slog.InfoContext(ctx, "runner: ready rollback guard already applied — flipping to Backlog without duplicate comment",
-			"item", item.ID, "event", "runner.ready_rollback_guard_reapplied")
-	}
-	return true
 }
 
 // postPreClaudeFailureComment posts a comment to the issue when a pre-claude step fails.

@@ -289,28 +289,25 @@ func TestContextFetcher_WriteContext(t *testing.T) {
 }
 
 // TestRunner_ImplPhase_PromptOmitsHistory verifies that WriteImplContext
-// produces a context file containing only the Tasks comment and NOT any
-// past discussion comments (#175 DoD: "prompt に過去コメント grep が含まれないこと").
+// produces a context file from the issue body and does NOT include past
+// discussion comment history (#175 DoD).
 func TestRunner_ImplPhase_PromptOmitsHistory(t *testing.T) {
-	const tasksCommentID = 999
-	const tasksBody = "- [ ] Implement feature A\n- [ ] Write tests"
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Only the specific tasks comment endpoint should be called.
-		if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/issues/comments/%d", tasksCommentID)) {
-			c := ghComment{Body: tasksBody}
-			c.User.Login = "symphony-bot"
-			_ = json.NewEncoder(w).Encode(c)
+		// Only /issues/42/comments should be called (for Q&A detection).
+		if strings.Contains(r.URL.Path, "/issues/42/comments") {
+			_ = json.NewEncoder(w).Encode([]ghComment{})
 			return
 		}
-		// Any other endpoint (e.g. /issues/42/comments) must not be called.
+		t.Errorf("unexpected GitHub API call: %s", r.URL.Path)
 		http.Error(w, "unexpected endpoint: "+r.URL.Path, http.StatusBadRequest)
 	}))
 	defer srv.Close()
 
-	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+	const selfDeclaredTasksReply = "- [ ] Implement feature A\n- [ ] Write tests"
+	sd := &mockSelfDeclarer{reply: selfDeclaredTasksReply}
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	issueBody := fmt.Sprintf("issue body\n\n<!-- symphony:tasks-link comment_id=%d generated_at=2026-01-01T00:00:00Z model=opus -->", tasksCommentID)
+	issueBody := "issue body\n\nImplement feature A and write tests."
 
 	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 42, issueBody, defaultCfg())
 	if err != nil {
@@ -324,12 +321,9 @@ func TestRunner_ImplPhase_PromptOmitsHistory(t *testing.T) {
 	}
 	got := string(content)
 
-	// Must contain the Tasks comment.
-	if !strings.Contains(got, tasksBody) {
-		t.Errorf("WriteImplContext: missing tasks body in:\n%s", got)
-	}
-	if !strings.Contains(got, "## Tasks") {
-		t.Errorf("WriteImplContext: missing '## Tasks' section in:\n%s", got)
+	// Must contain the issue body spec.
+	if !strings.Contains(got, "issue body") {
+		t.Errorf("WriteImplContext: missing issue body in:\n%s", got)
 	}
 	// Must NOT contain past discussion comment history.
 	if strings.Contains(got, "Issue コメント") {
@@ -337,34 +331,6 @@ func TestRunner_ImplPhase_PromptOmitsHistory(t *testing.T) {
 	}
 	if strings.Contains(got, "関連 Issue") {
 		t.Errorf("WriteImplContext: must not include related issues ('関連 Issue') in:\n%s", got)
-	}
-}
-
-// TestWriteImplContext_NoMarkerFails verifies that WriteImplContext returns an
-// error when no tasks-link marker is present in the issue body (#175).
-func TestWriteImplContext_NoMarkerFails(t *testing.T) {
-	f := &contextFetcher{client: &http.Client{}, baseURL: "http://unused.invalid"}
-	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, "no marker here", defaultCfg())
-	if err == nil {
-		t.Fatal("expected error when no tasks-link marker is present")
-	}
-	if !strings.Contains(err.Error(), "tasks-link marker") {
-		t.Errorf("error should mention 'tasks-link marker', got: %v", err)
-	}
-}
-
-// TestWriteImplContext_NoMarkerReturnsErrNoTasksLinkMarker verifies that the
-// "no marker" failure surfaces ErrNoTasksLinkMarker via errors.Is, so the
-// runner can route it to the dedicated `tasks_marker_missing` stage instead
-// of the generic `context_fetch` stage (which falsely promises auto-retry).
-func TestWriteImplContext_NoMarkerReturnsErrNoTasksLinkMarker(t *testing.T) {
-	f := &contextFetcher{client: &http.Client{}, baseURL: "http://unused.invalid"}
-	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, "no marker here", defaultCfg())
-	if err == nil {
-		t.Fatal("expected error when no tasks-link marker is present")
-	}
-	if !errors.Is(err, ErrNoTasksLinkMarker) {
-		t.Errorf("expected errors.Is(err, ErrNoTasksLinkMarker)=true, got: %v", err)
 	}
 }
 
@@ -381,10 +347,10 @@ func (m *mockSelfDeclarer) Generate(_ context.Context, _, modelAlias string) (st
 	return m.reply, m.err
 }
 
-// TestWriteImplContext_SkipTasksFromBody verifies that when the issue body has
-// the skip-tasks marker, WriteImplContext embeds the body (with the marker
-// stripped) and the self-declared tasks into the context file (#485).
-func TestWriteImplContext_SkipTasksFromBody(t *testing.T) {
+// TestWriteImplContext_BodyAsSpec verifies that WriteImplContext uses the issue
+// body directly as the implementation spec without requiring any marker. This
+// is the DoD requirement: マーカー不在でも rollback されない (#631).
+func TestWriteImplContext_BodyAsSpec(t *testing.T) {
 	// The self-declare phase must fetch comments for Q&A detection.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/issues/42/comments") {
@@ -401,7 +367,8 @@ func TestWriteImplContext_SkipTasksFromBody(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: selfDeclaredTasksReply}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	issueBody := "Implement feature X.\n\n## Background\nFoo bar.\n\n<!-- symphony:skip-tasks -->"
+	// No skip-tasks marker — plain issue body.
+	issueBody := "Implement feature X.\n\n## Background\nFoo bar."
 
 	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 42, issueBody, defaultCfg())
 	if err != nil {
@@ -415,17 +382,11 @@ func TestWriteImplContext_SkipTasksFromBody(t *testing.T) {
 	}
 	got := string(content)
 
-	if !strings.Contains(got, "# Issue Context (Impl Phase, skip-tasks)") {
-		t.Errorf("WriteImplContext: missing skip-tasks header in:\n%s", got)
+	if !strings.Contains(got, "# Issue Context (Impl Phase)") {
+		t.Errorf("WriteImplContext: missing impl phase header in:\n%s", got)
 	}
 	if !strings.Contains(got, "Implement feature X.") {
 		t.Errorf("WriteImplContext: missing body spec in:\n%s", got)
-	}
-	if strings.Contains(got, "symphony:skip-tasks") {
-		t.Errorf("WriteImplContext: marker should be stripped from rendered body in:\n%s", got)
-	}
-	if strings.Contains(got, "## Tasks\n") {
-		t.Errorf("WriteImplContext: must NOT include tasks-link '## Tasks' header in:\n%s", got)
 	}
 	if !strings.Contains(got, "## Self-declared Tasks") {
 		t.Errorf("WriteImplContext: missing '## Self-declared Tasks' section in:\n%s", got)
@@ -439,68 +400,32 @@ func TestWriteImplContext_SkipTasksFromBody(t *testing.T) {
 	}
 }
 
-// TestWriteImplContext_SkipTasksEmptyBody verifies that when the issue body
-// contains only the skip-tasks marker (nothing else), WriteImplContext returns
-// ErrEmptyIssueBody so the runner can surface a user-actionable comment
-// instead of forwarding empty content to claude (#206 Phase 2).
-func TestWriteImplContext_SkipTasksEmptyBody(t *testing.T) {
+// TestWriteImplContext_EmptyBody verifies that WriteImplContext returns
+// ErrEmptyIssueBody when the issue body is empty so the runner can surface
+// a user-actionable comment instead of forwarding empty content to claude.
+func TestWriteImplContext_EmptyBody(t *testing.T) {
 	f := &contextFetcher{client: &http.Client{}, baseURL: "http://unused.invalid"}
 
-	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1,
-		"<!-- symphony:skip-tasks -->", defaultCfg())
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, "", defaultCfg())
 	if err == nil {
-		t.Fatal("expected ErrEmptyIssueBody when only the marker is present")
+		t.Fatal("expected ErrEmptyIssueBody when body is empty")
 	}
 	if !errors.Is(err, ErrEmptyIssueBody) {
 		t.Errorf("expected errors.Is(err, ErrEmptyIssueBody)=true, got: %v", err)
 	}
 }
 
-// TestWriteImplContext_TasksLinkWinsOverSkipTasks verifies the precedence rule:
-// when both markers are present, the explicit tasks-link comment is used and
-// the skip-tasks fast path is ignored. This protects users from accidentally
-// regressing to body-based impl after a real Tasks comment has been generated.
-func TestWriteImplContext_TasksLinkWinsOverSkipTasks(t *testing.T) {
-	const tasksCommentID = 555
-	const tasksBody = "- [ ] curated task"
+// TestWriteImplContext_WhitespaceOnlyBody verifies that whitespace-only bodies
+// are treated as empty.
+func TestWriteImplContext_WhitespaceOnlyBody(t *testing.T) {
+	f := &contextFetcher{client: &http.Client{}, baseURL: "http://unused.invalid"}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/issues/comments/%d", tasksCommentID)) {
-			c := ghComment{Body: tasksBody}
-			c.User.Login = "symphony-bot"
-			_ = json.NewEncoder(w).Encode(c)
-			return
-		}
-		http.Error(w, "unexpected endpoint: "+r.URL.Path, http.StatusBadRequest)
-	}))
-	defer srv.Close()
-
-	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
-
-	issueBody := "Some discussion notes.\n\n" +
-		fmt.Sprintf("<!-- symphony:tasks-link comment_id=%d generated_at=2026-01-01T00:00:00Z model=opus -->\n", tasksCommentID) +
-		"<!-- symphony:skip-tasks -->"
-
-	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 7, issueBody, defaultCfg())
-	if err != nil {
-		t.Fatalf("WriteImplContext: %v", err)
+	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, "   \n\n\t  ", defaultCfg())
+	if err == nil {
+		t.Fatal("expected ErrEmptyIssueBody when body is whitespace only")
 	}
-	defer func() { _ = os.Remove(path) }()
-
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read impl context file: %v", err)
-	}
-	got := string(content)
-
-	if !strings.Contains(got, tasksBody) {
-		t.Errorf("expected tasks-link comment to win (body contains %q); got:\n%s", tasksBody, got)
-	}
-	if !strings.Contains(got, "## Tasks") {
-		t.Errorf("expected '## Tasks' header from tasks-link path; got:\n%s", got)
-	}
-	if strings.Contains(got, "# Issue Context (Impl Phase, skip-tasks)") {
-		t.Errorf("skip-tasks rendering must NOT be used when tasks-link is present; got:\n%s", got)
+	if !errors.Is(err, ErrEmptyIssueBody) {
+		t.Errorf("expected errors.Is(err, ErrEmptyIssueBody)=true, got: %v", err)
 	}
 }
 
@@ -606,7 +531,7 @@ func TestWriteImplContext_SelfDeclare_OpusWhenQAExists(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: tasks}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	body := "Do something.\n\n<!-- symphony:skip-tasks -->"
+	body := "Do something."
 	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 5, body, defaultCfg())
 	if err != nil {
 		t.Fatalf("WriteImplContext: %v", err)
@@ -633,7 +558,7 @@ func TestWriteImplContext_SelfDeclare_SonnetWhenNoQA(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: tasks}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	body := "Do something.\n\n<!-- symphony:skip-tasks -->"
+	body := "Do something."
 	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 6, body, defaultCfg())
 	if err != nil {
 		t.Fatalf("WriteImplContext: %v", err)
@@ -647,8 +572,6 @@ func TestWriteImplContext_SelfDeclare_SonnetWhenNoQA(t *testing.T) {
 
 // ── A-1〜A-4 失敗ケース ──────────────────────────────────────────────────────
 
-// A-1: issue 本文が空 → ErrEmptyIssueBody (既存テスト TestWriteImplContext_SkipTasksEmptyBody で確認済み)
-
 // A-2: モデルが空文字を返す → ErrSelfDeclareFailed
 func TestWriteImplContext_SelfDeclare_A2_EmptyResponse(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -659,7 +582,7 @@ func TestWriteImplContext_SelfDeclare_A2_EmptyResponse(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: ""} // empty response
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	body := "Some spec."
 	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 1, body, defaultCfg())
 	if err == nil {
 		t.Fatal("expected ErrSelfDeclareFailed for empty response")
@@ -679,7 +602,7 @@ func TestWriteImplContext_SelfDeclare_A3_APIError(t *testing.T) {
 	sd := &mockSelfDeclarer{err: fmt.Errorf("rate limit exceeded")}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	body := "Some spec."
 	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 2, body, defaultCfg())
 	if err == nil {
 		t.Fatal("expected ErrSelfDeclareFailed for API error")
@@ -700,7 +623,7 @@ func TestWriteImplContext_SelfDeclare_A4_NoTaskItems(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: "Just some text without any task checkboxes.\n\nNo tasks here."}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	body := "Some spec."
 	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 3, body, defaultCfg())
 	if err == nil {
 		t.Fatal("expected ErrSelfDeclareFailed for response with 0 task items")
@@ -719,7 +642,7 @@ func TestWriteImplContext_SelfDeclare_NilRunner(t *testing.T) {
 
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL} // no selfDeclarer
 
-	body := "Some spec.\n\n<!-- symphony:skip-tasks -->"
+	body := "Some spec."
 	_, err := f.WriteImplContext(context.Background(), "owner", "repo", 4, body, defaultCfg())
 	if err == nil {
 		t.Fatal("expected ErrSelfDeclareFailed when selfDeclarer is nil")
@@ -748,7 +671,7 @@ func TestWriteImplContext_SelfDeclare_Success_EmbedsTasks(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: taskReply}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	issueBody := "Build feature Y.\n\n<!-- symphony:skip-tasks -->"
+	issueBody := "Build feature Y."
 	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 10, issueBody, defaultCfg())
 	if err != nil {
 		t.Fatalf("WriteImplContext: %v", err)

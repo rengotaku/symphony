@@ -956,40 +956,6 @@ func (r *blockingAfterFirstRunner) Run(ctx context.Context, _ projects.Item, _ r
 	return ctx.Err()
 }
 
-// TestPoller_runItem_RolledBackToBacklog verifies that when the runner returns
-// ErrRolledBackToBacklog, the poller flips the item to Backlog (not Failed)
-// and does NOT call the failed reset handler.
-func TestPoller_runItem_RolledBackToBacklog(t *testing.T) {
-	item := projects.Item{
-		ID:             "item1",
-		NameWithOwner:  "owner/repo",
-		Number:         42,
-		Title:          "feat: no marker",
-		StatusOptionID: config.StatusReady,
-	}
-	client := &mockClient{items: []projects.Item{item}}
-	r := newBlockingAfterFirstRunner(runner.ErrRolledBackToBacklog)
-	resetHandler := &fakeFailedResetHandler{}
-
-	state := NewState()
-	cfg := testConfig()
-	poller := NewPoller(client, r, state, cfg).
-		WithFailedResetHandler(resetHandler)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { _ = poller.Run(ctx); close(done) }()
-	time.Sleep(200 * time.Millisecond)
-	cancel()
-	<-done
-
-	assert.Empty(t, resetHandler.calls, "FailedResetHandler must NOT be called for rollback")
-	// First two updates: InProgress (setup) then Backlog (rollback).
-	require.GreaterOrEqual(t, len(client.updateHistory), 2)
-	assert.Equal(t, config.StatusInProgress, client.updateHistory[0].optionID)
-	assert.Equal(t, config.StatusBacklog, client.updateHistory[1].optionID)
-}
-
 // TestPoller_runItem_FailedCallsResetHandler verifies that when the runner
 // returns a non-rollback error, the item is set to Failed AND the
 // FailedResetHandler is called.

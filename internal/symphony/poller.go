@@ -277,20 +277,6 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 			return
 		}
-		if errors.Is(runErr, runner.ErrRolledBackToBacklog) {
-			slog.InfoContext(ctx, "poller: item rolled back to Backlog (no skip-tasks marker)",
-				"item", item.ID, "thread", item.NameWithOwner)
-			sysevBacklogEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
-				item.NameWithOwner, &runItemNum, nil)
-			updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusBacklog)
-			sysevBacklogEnd(updateErr)
-			if updateErr != nil {
-				slog.ErrorContext(ctx, "poller: failed to flip item back to Backlog", "item", item.ID, "error", updateErr)
-				return
-			}
-			p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusBacklog)
-			return
-		}
 		slog.ErrorContext(ctx, "runner failed", "item", item.ID, "error", runErr)
 		sysevFailEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
 			item.NameWithOwner, &runItemNum, nil)

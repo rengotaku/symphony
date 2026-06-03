@@ -20,19 +20,10 @@ import (
 	"symphony/internal/projects"
 )
 
-// ErrNoTasksLinkMarker is returned by WriteImplContext when the issue body
-// lacks both a `<!-- symphony:tasks-link comment_id=... -->` marker and a
-// `<!-- symphony:skip-tasks -->` marker. Distinguished from generic
-// context_fetch failures because it is a permanent condition until the
-// operator runs `@symphony:opus tasks` or adds a 🚀 reaction, so retrying
-// is futile.
-var ErrNoTasksLinkMarker = errors.New("no tasks-link marker found in issue body")
-
-// ErrEmptyIssueBody is returned by WriteImplContext when the skip-tasks marker
-// is present but the issue body has no actual content beyond the marker.
-// Without a spec the impl runner has nothing to implement, so this fails fast
-// with a Manual retry policy (#206).
-var ErrEmptyIssueBody = errors.New("issue body is empty under skip-tasks marker")
+// ErrEmptyIssueBody is returned by WriteImplContext when the issue body is
+// empty. Without a spec the impl runner has nothing to implement, so this
+// fails fast with a Manual retry policy.
+var ErrEmptyIssueBody = errors.New("issue body is empty")
 
 // ErrSelfDeclareFailed is returned by WriteImplContext when the self-declared
 // Tasks generation phase fails for any of the following reasons (#485):
@@ -59,14 +50,6 @@ var taskItemRe = regexp.MustCompile(`(?m)^\s*- \[ \]`)
 
 var issueRefRe = regexp.MustCompile(`#(\d+)`)
 
-// implTasksLinkRe matches <!-- symphony:tasks-link comment_id=<N> ... -->.
-// Mirrors bot.ParseTasksLinkMarker without importing the bot package (import cycle).
-var implTasksLinkRe = regexp.MustCompile(`<!-- symphony:tasks-link comment_id=(\d+)[^>]* -->`)
-
-// implSkipTasksRe matches the skip-tasks marker (#206). Kept here, parallel
-// to implTasksLinkRe, to avoid importing the bot package (would create an
-// import cycle: bot already imports runner).
-var implSkipTasksRe = regexp.MustCompile(`<!-- symphony:skip-tasks -->`)
 
 // Default limits — overridable via config.toml or SYMPHONY_RUNNER_CONTEXT_* env vars.
 const (
@@ -422,79 +405,24 @@ func capComments(comments []ghComment, n int) []ghComment {
 	return comments
 }
 
-// parseImplTasksLinkMarker extracts comment_id from a
-// <!-- symphony:tasks-link comment_id=NNN ... --> marker in body.
-// Returns (0, false) when no such marker exists.
-func parseImplTasksLinkMarker(body string) (commentID int64, ok bool) {
-	m := implTasksLinkRe.FindStringSubmatch(body)
-	if m == nil {
-		return 0, false
-	}
-	var id int64
-	if _, err := fmt.Sscanf(m[1], "%d", &id); err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
-}
-
-// fetchComment fetches a single issue comment by its numeric ID.
-func (f *contextFetcher) fetchComment(ctx context.Context, owner, repo string, commentID int64) (string, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", f.baseURL, owner, repo, commentID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := f.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var c ghComment
-	if err := json.NewDecoder(resp.Body).Decode(&c); err != nil {
-		return "", err
-	}
-	return c.Body, nil
-}
-
-// WriteImplContext writes a context file for the impl phase containing only
-// the Tasks comment referenced by the tasks-link marker in issueBody. The
-// file intentionally omits past discussion comments so the impl runner starts
-// with a clean context derived from issue body + Tasks SoT (#175).
+// WriteImplContext writes a context file for the impl phase using the issue
+// body directly as the implementation spec. The file intentionally omits past
+// discussion comments so the impl runner starts with a clean context.
 //
-// Precedence (#206):
-//  1. tasks-link marker present → fetch and embed that comment (existing path)
-//  2. skip-tasks marker present and body has content beyond the marker →
-//     embed the issue body itself as the spec (Phase 2 fast-path)
-//  3. neither marker → ErrNoTasksLinkMarker
-//
-// When both markers coexist, tasks-link wins because the explicit Tasks comment
-// reflects the curated breakdown decided through the discussion flow.
+// The 🚀 reaction is the single gate (BacklogRocketRunner flips Backlog → Ready);
+// no marker in the body is required. The self-declare Tasks phase (#485) runs
+// before impl starts.
 func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo string, issueNumber int, issueBody string, _ config.RunnerConfig) (string, error) {
-	var content string
-	if commentID, ok := parseImplTasksLinkMarker(issueBody); ok {
-		tasksBody, err := f.fetchComment(ctx, owner, repo, commentID)
-		if err != nil {
-			return "", fmt.Errorf("fetch tasks comment %d: %w", commentID, err)
-		}
-		content = buildImplContextMarkdown(tasksBody)
-	} else if implSkipTasksRe.MatchString(issueBody) {
-		spec := stripImplSkipTasksMarker(issueBody)
-		if strings.TrimSpace(spec) == "" {
-			return "", fmt.Errorf("%w; add the spec to the issue body and re-react", ErrEmptyIssueBody)
-		}
-		// Self-declare Tasks phase (#485): generate task list before impl starts.
-		selfDeclaredTasks, sdErr := f.generateSelfDeclaredTasks(ctx, owner, repo, issueNumber, spec)
-		if sdErr != nil {
-			return "", sdErr
-		}
-		content = buildImplContextMarkdownFromBody(spec, selfDeclaredTasks)
-	} else {
-		return "", fmt.Errorf("%w; add a 🚀 reaction to the issue body (#206)", ErrNoTasksLinkMarker)
+	spec := strings.TrimSpace(issueBody)
+	if spec == "" {
+		return "", fmt.Errorf("%w; add the spec to the issue body and re-apply 🚀 reaction", ErrEmptyIssueBody)
 	}
+	// Self-declare Tasks phase (#485): generate task list before impl starts.
+	selfDeclaredTasks, sdErr := f.generateSelfDeclaredTasks(ctx, owner, repo, issueNumber, spec)
+	if sdErr != nil {
+		return "", sdErr
+	}
+	content := buildImplContextMarkdownFromBody(spec, selfDeclaredTasks)
 
 	repoSlug := strings.ReplaceAll(fmt.Sprintf("%s-%s", owner, repo), "/", "-")
 	path := fmt.Sprintf("%s/symphony-impl-context-%s-%d-%d.md",
@@ -505,20 +433,12 @@ func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo strin
 	return path, nil
 }
 
-// stripImplSkipTasksMarker removes the skip-tasks marker line from body so the
-// rendered context file does not include the meta marker in the user-visible
-// spec section.
-func stripImplSkipTasksMarker(body string) string {
-	return strings.TrimSpace(implSkipTasksRe.ReplaceAllString(body, ""))
-}
-
-// buildImplContextMarkdownFromBody assembles the markdown for impl-phase
-// context when the spec comes from the issue body itself (#206 Phase 2).
+// buildImplContextMarkdownFromBody assembles the markdown for impl-phase context.
 // selfDeclaredTasks is the output of the self-declare LLM phase (#485);
 // when non-empty it is embedded as a "## Self-declared Tasks" section.
 func buildImplContextMarkdownFromBody(issueBody, selfDeclaredTasks string) string {
 	var sb strings.Builder
-	sb.WriteString("# Issue Context (Impl Phase, skip-tasks)\n\n")
+	sb.WriteString("# Issue Context (Impl Phase)\n\n")
 	fmt.Fprintf(&sb, "_Symphony が %s に生成_\n\n", time.Now().UTC().Format("2006-01-02 15:04:05 UTC"))
 	sb.WriteString("## Issue Body\n\n")
 	sb.WriteString(issueBody)
@@ -528,18 +448,6 @@ func buildImplContextMarkdownFromBody(issueBody, selfDeclaredTasks string) strin
 		sb.WriteString(selfDeclaredTasks)
 		sb.WriteString("\n")
 	}
-	return sb.String()
-}
-
-// buildImplContextMarkdown assembles the markdown for impl-phase context.
-// Only includes the Tasks comment; discussion history is intentionally omitted.
-func buildImplContextMarkdown(tasksCommentBody string) string {
-	var sb strings.Builder
-	sb.WriteString("# Issue Context (Impl Phase)\n\n")
-	fmt.Fprintf(&sb, "_Symphony が %s に生成_\n\n", time.Now().UTC().Format("2006-01-02 15:04:05 UTC"))
-	sb.WriteString("## Tasks\n\n")
-	sb.WriteString(tasksCommentBody)
-	sb.WriteString("\n")
 	return sb.String()
 }
 
