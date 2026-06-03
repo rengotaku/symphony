@@ -24,7 +24,7 @@ func TestExtractProjectsFromToml_NewForm_Single(t *testing.T) {
 	tomlMap := map[string]any{
 		"projects": []any{
 			map[string]any{
-				"project_url":    "https://github.com/orgs/rengotaku/projects/1",
+				"project_url":     "https://github.com/orgs/rengotaku/projects/1",
 				"board_issue_url": "https://github.com/rengotaku/symphony/issues/1",
 			},
 		},
@@ -40,11 +40,11 @@ func TestExtractProjectsFromToml_NewForm_Multiple(t *testing.T) {
 	tomlMap := map[string]any{
 		"projects": []any{
 			map[string]any{
-				"project_url":    "https://github.com/orgs/rengotaku/projects/1",
+				"project_url":     "https://github.com/orgs/rengotaku/projects/1",
 				"board_issue_url": "https://github.com/rengotaku/symphony/issues/1",
 			},
 			map[string]any{
-				"project_url":    "https://github.com/orgs/rengotaku/projects/2",
+				"project_url":     "https://github.com/orgs/rengotaku/projects/2",
 				"board_issue_url": "https://github.com/rengotaku/symphony/issues/2",
 			},
 		},
@@ -83,7 +83,7 @@ func TestExtractProjectsFromToml_NewForm_EmptyArray(t *testing.T) {
 
 func TestExtractProjectsFromToml_LegacyForm_BothKeys(t *testing.T) {
 	tomlMap := map[string]any{
-		"project_url":    "https://github.com/orgs/rengotaku/projects/1",
+		"project_url":     "https://github.com/orgs/rengotaku/projects/1",
 		"board_issue_url": "https://github.com/rengotaku/symphony/issues/1",
 	}
 	projects, err := extractProjectsFromToml(tomlMap)
@@ -129,7 +129,7 @@ func TestExtractProjectsFromToml_AmbiguousForm_Error(t *testing.T) {
 
 func TestExtractProjectsFromToml_AmbiguousForm_BoardIssueURLAlone_Error(t *testing.T) {
 	tomlMap := map[string]any{
-		"projects":       []any{map[string]any{"project_url": "https://..."}},
+		"projects":        []any{map[string]any{"project_url": "https://..."}},
 		"board_issue_url": "https://github.com/rengotaku/symphony/issues/99",
 	}
 	_, err := extractProjectsFromToml(tomlMap)
