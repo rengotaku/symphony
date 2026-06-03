@@ -219,9 +219,20 @@ func daemonCmd() *cobra.Command {
 			// github_rate_limits table) so no IPC is needed.
 			client := projects.NewClientWithRateLimitSink(cfg.GetString("gh_classic_token"), store)
 			state := symphony.NewState()
+
+			// #628/#629: construct the opt-in headroom Manager once, up front, so
+			// it can be wired into every claude spawn path (flow runner, pool,
+			// legacy bot RunBot) for ANTHROPIC_BASE_URL gating before the
+			// lifecycle goroutine starts warming it up. nil when disabled/invalid
+			// — wired only when non-nil so the disabled path never injects.
+			headroomMgr := buildHeadroomManager(ctx, cfg.Headroom())
+
 			r, err := runner.NewRunner(cfg, rec, tokenSource)
 			if err != nil {
 				return fmt.Errorf("create runner: %w", err)
+			}
+			if headroomMgr != nil {
+				r = r.WithHeadroom(headroomMgr)
 			}
 			// #89: 1 issue = 1 worktree. When a bot mention has already
 			// opened a Claude session in this worktree, the flow runner
@@ -277,7 +288,7 @@ func daemonCmd() *cobra.Command {
 			r = r.WithReadyRollbackHandler(bot.NewReadyRollbackRunner(botPoster, eventRec))
 			poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
 
-			botDone, err := startBot(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec)
+			botDone, err := startBot(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec, headroomMgr)
 			if err != nil {
 				return err
 			}
@@ -302,13 +313,14 @@ func daemonCmd() *cobra.Command {
 			// take down the poller.
 			metricsDone := startMetricsListener(ctx, cmd, cfg.GetString("metrics.addr"))
 
-			// #628: opt-in headroom context-compression proxy. enabled=false
-			// is a strict no-op (returns nil). When enabled, the operator's
-			// headroom.bin is started once as a long-lived shared service and
-			// polled until /livez is healthy; daemon shutdown stops it. A
-			// warm-up failure logs WARN and the daemon keeps running without
-			// compression — an opt-in feature must never crashloop the daemon.
-			headroomDone := startHeadroom(ctx, cmd, cfg.Headroom())
+			// #628: opt-in headroom context-compression proxy. headroomMgr is
+			// nil when disabled (strict no-op → startHeadroom returns nil).
+			// When enabled, headroomMgr was already wired into the runner/pool/
+			// bot paths above; here we start its long-lived lifecycle: warm up
+			// until /livez is healthy, then stop on daemon shutdown. A warm-up
+			// failure logs WARN and the daemon keeps running without compression
+			// — an opt-in feature must never crashloop the daemon.
+			headroomDone := startHeadroom(ctx, cmd, headroomMgr)
 
 			// #154 Layer 0: snapshot every <workspace>/<repo> every 5 min
 			// to a JSONL so a future "when did this worktree go orphan?"
@@ -525,23 +537,17 @@ func startMetricsListener(ctx context.Context, cmd *cobra.Command, addr string) 
 	return done
 }
 
-// startHeadroom starts the opt-in headroom context-compression proxy (#628)
-// as a long-lived shared service. headroom warms up for ~20s on first load, so
-// — unlike the per-run tinyproxy (internal/proxy) — it must be started once and
-// shared across all runs; this helper models the same long-lived goroutine +
-// done-channel shape as startMetricsListener / startTokenSocket.
+// buildHeadroomManager constructs the opt-in headroom Manager (#628/#629) when
+// headroom is enabled and validly configured, otherwise returns a nil
+// *headroom.Manager. Returning the concrete typed nil (never an interface) is
+// deliberate: callers wire it into the runner/pool/bot paths only after a
+// `!= nil` check, so a disabled headroom never reaches HeadroomBaseURL as a
+// typed-nil interface (which would panic) and never injects ANTHROPIC_BASE_URL.
 //
-// Returns nil (no channel to await) in every disabled / misconfigured case so
-// the daemon's shutdown sequence does not block on a never-closing channel:
-//   - headroom.enabled=false → strict no-op, existing behavior unchanged.
-//   - config invalid (bad mode / empty bin / bad port) → log WARN, stay off.
-//   - construction error → log WARN, stay off.
-//
-// When enabled and valid, a goroutine starts headroom.bin and polls /livez
-// until healthy. A warm-up failure logs WARN and the goroutine exits (the
-// daemon keeps running without compression); on success it parks until ctx is
-// cancelled, then stops the process so daemon shutdown reaps it cleanly.
-func startHeadroom(ctx context.Context, cmd *cobra.Command, hr config.HeadroomConfig) <-chan struct{} {
+//   - headroom.enabled=false → strict no-op (Debug log only, no startup noise).
+//   - config invalid (bad mode / empty bin / bad port) → WARN, stay off.
+//   - construction error → WARN, stay off.
+func buildHeadroomManager(ctx context.Context, hr config.HeadroomConfig) *headroom.Manager {
 	if !hr.Enabled {
 		// Debug, not Info: enabled=false is the default and must read as a
 		// build without headroom — no startup-log noise for operators who
@@ -556,6 +562,27 @@ func startHeadroom(ctx context.Context, cmd *cobra.Command, hr config.HeadroomCo
 	mgr, err := headroom.New(headroom.Options{Bin: hr.Bin, Port: hr.Port, Mode: hr.Mode})
 	if err != nil {
 		slog.WarnContext(ctx, "headroom disabled", "err", err)
+		return nil
+	}
+	return mgr
+}
+
+// startHeadroom drives the lifecycle of an already-constructed headroom Manager
+// (#628) as a long-lived shared service. headroom warms up for ~20s on first
+// load, so — unlike the per-run tinyproxy (internal/proxy) — it is started once
+// and shared across all runs; this helper models the same long-lived goroutine
+// + done-channel shape as startMetricsListener / startTokenSocket.
+//
+// mgr is nil whenever headroom is disabled/misconfigured (see
+// buildHeadroomManager); startHeadroom then returns nil so the daemon's
+// shutdown sequence does not block on a never-closing channel. When mgr is
+// non-nil a goroutine starts headroom.bin and polls /livez until healthy; a
+// warm-up failure logs WARN and the goroutine exits (the daemon keeps running
+// without compression — gating then leaves every run on the direct path). On
+// success it parks until ctx is cancelled, then stops the process so daemon
+// shutdown reaps it cleanly.
+func startHeadroom(ctx context.Context, cmd *cobra.Command, mgr *headroom.Manager) <-chan struct{} {
+	if mgr == nil {
 		return nil
 	}
 
@@ -579,7 +606,7 @@ func startHeadroom(ctx context.Context, cmd *cobra.Command, hr config.HeadroomCo
 		<-ctx.Done()
 		mgr.Stop()
 	}()
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony headroom starting (port=%d, mode=%s)\n", hr.Port, hr.Mode)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony headroom starting (%s, mode=%s)\n", mgr.BaseURL(), mgr.Mode())
 	return done
 }
 
@@ -983,6 +1010,7 @@ func startPoolManagerIfEnabled(
 	tokenSource bot.InstallationTokenSource,
 	metricsRecorder pool.MetricsRecorder,
 	sysRec *sysevent.Recorder,
+	headroomMgr *headroom.Manager,
 ) (*pool.Manager, *pool.Breaker, func(), error) {
 	if !daemonCfg.Runner().PoolEnabled {
 		return nil, nil, func() {}, nil
@@ -994,6 +1022,13 @@ func startPoolManagerIfEnabled(
 	const poolTokenMinTTL = 10 * time.Minute
 
 	maxProcessAge := time.Duration(daemonCfg.Runner().PoolMaxProcessAgeMin) * time.Minute
+	// #629: assign the headroom provider as an interface only when the Manager
+	// is real; a typed-nil *headroom.Manager in the interface field would panic
+	// in HeadroomBaseURL. nil interface → pool spawns stay on the direct path.
+	var headroomProvider runner.HeadroomProvider
+	if headroomMgr != nil {
+		headroomProvider = headroomMgr
+	}
 	spawner, err := pool.NewBwrapSpawner(pool.BwrapSpawnerConfig{
 		Cfg:  daemonCfg,
 		Home: home,
@@ -1024,6 +1059,8 @@ func startPoolManagerIfEnabled(
 		// #420: surface bwrap stderr in System Log when a pool process
 		// dies within 1s of spawn (e.g. missing sandbox bind path).
 		SysEvents: sysRec,
+		// #629: gate ANTHROPIC_BASE_URL injection for pool processes.
+		Headroom: headroomProvider,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build pool bwrap spawner: %w", err)
@@ -1074,7 +1111,17 @@ func startPoolManagerIfEnabled(
 // hc and tokenSource are built once at the daemon level (#76: the same
 // installation token now powers the coding sandbox too) and threaded in
 // here so the bot does not re-mint a parallel transport.
-func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler, rec *metrics.Recorder) (<-chan struct{}, error) {
+func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc *http.Client, tokenSource bot.InstallationTokenSource, eventRec *bot.EventRecorder, sysRec *sysevent.Recorder, codingRunner *runner.Runner, retrySched *retry.Scheduler, rec *metrics.Recorder, headroomMgr *headroom.Manager) (<-chan struct{}, error) {
+	// #629: when headroom is enabled+constructed, every legacy RunBot turn gets
+	// ANTHROPIC_BASE_URL stamped (gated on Manager.Healthy()) via this wrapped
+	// RunFunc. nil headroomMgr → headroomRunFn is plain runner.RunBot, so the
+	// disabled path uses the identical default and bot dispatchers are not
+	// touched below. headroomMgr is passed as the interface only when non-nil to
+	// avoid a typed-nil HeadroomProvider.
+	headroomRunFn := runner.RunFunc(runner.RunBot)
+	if headroomMgr != nil {
+		headroomRunFn = runner.WithHeadroomRunFunc(headroomMgr, runner.RunBot)
+	}
 	// Projects v2 GraphQL is not exposed to GitHub Apps with the granular
 	// permissions we need; even with Organization Projects=Read the API
 	// returns "Resource not accessible by integration" for user-owned
@@ -1171,7 +1218,7 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// the dispatcher then keeps every mention on the legacy on-demand
 	// RunBot flow. The shutdown closure is invoked after the poller
 	// returns so in-flight turns can drain.
-	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource, poolMetrics, sysRec)
+	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource, poolMetrics, sysRec, headroomMgr)
 	if err != nil {
 		return nil, err
 	}
@@ -1209,6 +1256,10 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// wired — `/clarify` never flips status.
 	clarifyRunner := bot.NewClarifyRunner(cfg, home, store, poster, tokenSource, worktreeResolver).
 		WithEventRecorder(eventRec)
+	// #629: route /clarify model calls through headroom when enabled+healthy.
+	if headroomMgr != nil {
+		clarifyRunner = clarifyRunner.WithRunFn(headroomRunFn)
+	}
 
 	// #361/#517: detection_events recorder. Records comment/reaction detection
 	// lag for the /detection-log UI. Shared across all components that observe
@@ -1216,11 +1267,18 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	detectionRec := detectionevent.NewRecorder(store)
 
 	sessionMgr := bot.NewSessionManager(threads)
+	// #629: the main mention runner routes model calls through headroom when
+	// enabled+healthy via the wrapped RunFunc. nil headroomMgr leaves it on the
+	// default RunBot path (legacy behavior).
+	botRunner := newBotRunner(cfg, home, tokenSource, rec)
+	if headroomMgr != nil {
+		botRunner = botRunner.WithRunFn(headroomRunFn)
+	}
 	deps := bot.DispatcherDeps{
 		Sessions:          bot.NewSessionResolver(sessionMgr, threads),
 		SessionClearer:    sessionMgr,
 		Worktrees:         worktreeResolver,
-		Runner:            newBotRunner(cfg, home, tokenSource, rec),
+		Runner:            botRunner,
 		Poster:            poster,
 		Reactor:           poster,
 		Guard:             threads,
@@ -1300,6 +1358,10 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// #159: Ready flip daemon runner. Dispatched when an item enters Ready status.
 	readyFlipRunner := bot.NewReadyFlipRunner(cfg, home, threads, store, poster, tokenSource).
 		WithEventRecorder(eventRec)
+	// #629: route Ready-flip model calls through headroom when enabled+healthy.
+	if headroomMgr != nil {
+		readyFlipRunner = readyFlipRunner.WithRunFn(headroomRunFn)
+	}
 
 	// #206: Backlog 🚀 reaction runner. Adds skip-tasks marker + flips to Ready
 	// when an allowed user reacts with 🚀 on a Backlog issue body. Reuses the

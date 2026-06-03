@@ -22,16 +22,21 @@ type botSelfDeclarer struct {
 	logDir       string
 	worktreePath string
 	tokenSrc     installTokenSource
-	runFn        func(ctx context.Context, opts BotRunOptions) (BotRunResult, error)
+	// headroom gates ANTHROPIC_BASE_URL injection for the self-declare run
+	// (#629); inherited from the flow Runner so task generation routes through
+	// headroom on the same terms as the impl run. nil/unhealthy → direct.
+	headroom HeadroomProvider
+	runFn    func(ctx context.Context, opts BotRunOptions) (BotRunResult, error)
 }
 
-func newBotSelfDeclarer(cfg *config.Config, home, logDir, worktreePath string, tokenSrc installTokenSource) *botSelfDeclarer {
+func newBotSelfDeclarer(cfg *config.Config, home, logDir, worktreePath string, tokenSrc installTokenSource, headroom HeadroomProvider) *botSelfDeclarer {
 	return &botSelfDeclarer{
 		cfg:          cfg,
 		home:         home,
 		logDir:       logDir,
 		worktreePath: worktreePath,
 		tokenSrc:     tokenSrc,
+		headroom:     headroom,
 	}
 }
 
@@ -83,6 +88,7 @@ func (d *botSelfDeclarer) Generate(ctx context.Context, prompt, modelAlias strin
 		InstallationToken: installToken,
 		ModelAlias:        modelAlias,
 		DisableEditing:    true,
+		HeadroomBaseURL:   HeadroomBaseURL(d.headroom),
 	})
 	if err != nil {
 		return "", fmt.Errorf("claude run failed: %w", err)

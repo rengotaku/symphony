@@ -191,6 +191,11 @@ type Runner struct {
 	// call. The hook receives an independent context with a 5-minute timeout so
 	// it is not affected by the runner ctx being cancelled on return.
 	backfillHook func(context.Context)
+	// headroom gates ANTHROPIC_BASE_URL injection (#629). nil (the disabled
+	// default) or unhealthy → no injection, so claude reaches api.anthropic.com
+	// directly exactly as before. Healthy → the flow run routes model calls
+	// through the headroom proxy.
+	headroom HeadroomProvider
 }
 
 // NewRunner creates a Runner.
@@ -294,6 +299,15 @@ func (r *Runner) WithIssueLinkRecorder(rec IssueLinkRecorder) *Runner {
 // nil (the default) disables the hook.
 func (r *Runner) WithBackfillHook(fn func(context.Context)) *Runner {
 	r.backfillHook = fn
+	return r
+}
+
+// WithHeadroom wires the opt-in headroom proxy provider (#629). Callers pass a
+// nil provider (or never call this) when headroom is disabled, leaving model
+// calls on the direct path. Must receive a nil interface — not a typed-nil
+// *Manager — when disabled (see HeadroomBaseURL).
+func (r *Runner) WithHeadroom(h HeadroomProvider) *Runner {
+	r.headroom = h
 	return r
 }
 
@@ -556,7 +570,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	if opts.Phase == PhaseImpl {
 		// Wire the self-declare runner so WriteImplContext can generate the
 		// self-declared task list for the skip-tasks fast path (#485).
-		sd := newBotSelfDeclarer(r.cfg, r.home, r.logDir, worktreePath, r.tokenSrc)
+		sd := newBotSelfDeclarer(r.cfg, r.home, r.logDir, worktreePath, r.tokenSrc, r.headroom)
 		fetcher = fetcher.withSelfDeclarer(sd)
 	}
 	var contextFile string
@@ -705,6 +719,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		WorktreePath:      worktreePath,
 		SandboxGHToken:    sandboxGHToken,
 		ProxyEnvVars:      pm.EnvVars(),
+		HeadroomBaseURL:   HeadroomBaseURL(r.headroom),
 		ContextFile:       contextFile,
 		ClaudeProjectsDir: claudeProjectsDir,
 		EventsLogPath:     eventsLogPath,
