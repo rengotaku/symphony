@@ -3,6 +3,7 @@ package runner
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHashSessionID_emptyReturnsEmpty(t *testing.T) {
@@ -87,6 +88,55 @@ func TestAppendSessionFooter_preservesOriginalBody(t *testing.T) {
 	got := AppendSessionFooter(original, "some-session")
 	if !strings.HasPrefix(got, original) {
 		t.Errorf("expected original body as prefix, got %q", got)
+	}
+}
+
+func TestHashJobID_emptyItemIDReturnsEmpty(t *testing.T) {
+	ts := time.Unix(1_700_000_000, 0)
+	if got := HashJobID("", 1, ts); got != "" {
+		t.Errorf("expected empty for empty itemID, got %q", got)
+	}
+}
+
+func TestHashJobID_eightHexChars(t *testing.T) {
+	ts := time.Unix(1_700_000_000, 0)
+	got := HashJobID("item-abc", 1, ts)
+	if len(got) != 8 {
+		t.Errorf("expected 8 chars, got %d: %q", len(got), got)
+	}
+	for _, c := range got {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			t.Errorf("expected lowercase hex, got %q", got)
+			break
+		}
+	}
+}
+
+func TestHashJobID_deterministicSameInput(t *testing.T) {
+	ts := time.Unix(1_700_000_000, 0)
+	first := HashJobID("item-1", 2, ts)
+	second := HashJobID("item-1", 2, ts)
+	if first != second {
+		t.Errorf("expected same output for same input, got %q and %q", first, second)
+	}
+}
+
+func TestHashJobID_differentAttemptsDifferentHashes(t *testing.T) {
+	ts := time.Unix(1_700_000_000, 0)
+	a1 := HashJobID("item-1", 1, ts)
+	a2 := HashJobID("item-1", 2, ts)
+	if a1 == a2 {
+		t.Errorf("expected different hashes for different attempts, both got %q", a1)
+	}
+}
+
+func TestHashJobID_differentStartedAtDifferentHashes(t *testing.T) {
+	t1 := time.Unix(1_700_000_000, 0)
+	t2 := time.Unix(1_700_000_001, 0)
+	h1 := HashJobID("item-1", 1, t1)
+	h2 := HashJobID("item-1", 1, t2)
+	if h1 == h2 {
+		t.Errorf("expected different hashes for different startedAt, both got %q", h1)
 	}
 }
 

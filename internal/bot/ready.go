@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"symphony/internal/config"
+	"symphony/internal/runner"
 )
 
 // ReadyFlipDispatcher dispatches a daemon run for items that have just entered
@@ -95,7 +96,8 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 		return nil
 	}
 
-	msg := "🚀 reaction が見つかりません。issue 本文に 🚀 reaction を付けてから **Backlog** → **Ready** の順で遷移してください。"
+	readySessionID := runner.HashSessionID(fmt.Sprintf("ready_flip:%s", item.Thread.String()))
+	msg := runner.AppendSessionFooter("🚀 reaction が見つかりません。issue 本文に 🚀 reaction を付けてから **Backlog** → **Ready** の順で遷移してください。", readySessionID)
 	if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
 		slog.WarnContext(ctx, "ready flip: post warning failed", "item", item.ProjectItemID, "error", postErr)
 	}

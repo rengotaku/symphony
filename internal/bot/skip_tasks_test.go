@@ -254,6 +254,29 @@ func TestBacklogRocketRunner_Dispatch_AckComment(t *testing.T) {
 	require.Len(t, poster.posts, 1, "exactly one ack comment must be posted")
 	assert.Contains(t, poster.posts[0], "受理", "ack comment must contain 受理")
 	assert.Contains(t, poster.posts[0], "処理中", "ack comment must tell user processing is underway")
+	assert.Contains(t, poster.posts[0], "<sub>session:", "ack comment must include session footer")
+}
+
+// TestBacklogRocketRunner_Dispatch_AckFooterDeterministic verifies that the
+// session footer in the ack comment is stable for the same item+reaction.
+func TestBacklogRocketRunner_Dispatch_AckFooterDeterministic(t *testing.T) {
+	reaction := ghReaction{ID: 42, Content: "rocket", User: &commentUser{Login: "alice"}}
+	env1 := newRocketTestEnv(t, []ghReaction{reaction}, "# Title")
+	env2 := newRocketTestEnv(t, []ghReaction{reaction}, "# Title")
+	poster1 := &fakePoster{}
+	poster2 := &fakePoster{}
+	updater := &fakeProjectUpdater{}
+
+	r1 := newTestRocketRunner(t, env1, poster1, updater)
+	r2 := newTestRocketRunner(t, env2, poster2, updater)
+
+	ctx := context.Background()
+	require.NoError(t, r1.Dispatch(ctx, rocketTestItem()))
+	require.NoError(t, r2.Dispatch(ctx, rocketTestItem()))
+
+	require.Len(t, poster1.posts, 1)
+	require.Len(t, poster2.posts, 1)
+	assert.Equal(t, poster1.posts[0], poster2.posts[0], "same item+reaction must produce identical ack comment (deterministic footer)")
 }
 
 // TestBacklogRocketRunner_Dispatch_AckFailureDoesNotBlockFlip verifies that a
@@ -448,6 +471,7 @@ func TestFailedResetRunner_ResetOnFailed_HappyPath(t *testing.T) {
 	assert.Contains(t, poster.posts[0], "🚀 reaction", "comment must mention 🚀")
 	assert.Contains(t, poster.posts[0], "付け直して", "comment must guide the user to re-apply")
 	assert.NotContains(t, poster.posts[0], "tasks", "comment must not mention tasks")
+	assert.Contains(t, poster.posts[0], "<sub>session:", "notification comment must include session footer")
 }
 
 // TestFailedResetRunner_ResetOnFailed_SkipsWhenNoFlipEvent verifies that

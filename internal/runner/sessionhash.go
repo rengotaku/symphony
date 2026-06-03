@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // HashSessionID returns the first 8 hex characters of the SHA-256 of
@@ -14,6 +15,23 @@ func HashSessionID(sessionID string) string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(sessionID))
+	return fmt.Sprintf("%x", sum[:4])
+}
+
+// HashJobID returns the first 8 hex characters of the SHA-256 of the
+// concatenation of itemID, attempt, and startedAt Unix seconds, formatted as
+// "itemID:attempt:unixSec". Returns "" when itemID is empty so callers can
+// skip footer attachment for runs where the item ID is not yet known.
+//
+// Unlike HashSessionID (which hashes an opaque Claude pool session string),
+// HashJobID produces a stable identifier for a specific runner job attempt so
+// pre-claude comments can carry the same footer across retries.
+func HashJobID(itemID string, attempt int, startedAt time.Time) string {
+	if itemID == "" {
+		return ""
+	}
+	key := fmt.Sprintf("%s:%d:%d", itemID, attempt, startedAt.Unix())
+	sum := sha256.Sum256([]byte(key))
 	return fmt.Sprintf("%x", sum[:4])
 }
 
