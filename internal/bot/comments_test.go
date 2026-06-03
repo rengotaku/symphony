@@ -360,8 +360,8 @@ func TestParseMention_UnknownCommand_NoMatch(t *testing.T) {
 		"@symphony:opus /foobar",
 		"@symphony /sync",
 		"@symphony:opus /sync",
-		"@symphony /tasks",
-		"@symphony:opus /tasks",
+		"@symphony /removed",
+		"@symphony:opus /removed",
 	}
 	for _, body := range cases {
 		t.Run(body, func(t *testing.T) {
@@ -456,12 +456,12 @@ func TestParseMention_SlashBody(t *testing.T) {
 		},
 		{
 			name:      "tasks slash command — silently dropped (removed in #484)",
-			body:      "@symphony /tasks\nbody content here",
+			body:      "@symphony /removed\nbody content here",
 			wantMatch: false, wantCmd: "", wantBody: "",
 		},
 		{
 			name:      "tasks with model alias — silently dropped (removed in #484)",
-			body:      "@symphony:opus /tasks\nsome background",
+			body:      "@symphony:opus /removed\nsome background",
 			wantMatch: false, wantCmd: "", wantBody: "",
 		},
 		{

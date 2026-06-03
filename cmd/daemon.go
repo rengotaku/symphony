@@ -282,10 +282,9 @@ func daemonCmd() *cobra.Command {
 			)
 			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 
-			// #533: Wire 🚀 rollback and failed-reset handlers.
+			// #533: Wire failed-reset handler.
 			// The poster uses the same authenticated hc as the bot subsystem.
 			botPoster := bot.NewIssueResponseClient(hc)
-			r = r.WithReadyRollbackHandler(bot.NewReadyRollbackRunner(botPoster, eventRec))
 			poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
 
 			botDone, err := startBot(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec, headroomMgr)
@@ -1356,14 +1355,11 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	prResolver := bot.NewPRParentResolver(botProjects)
 
 	// #159: Ready flip daemon runner. Dispatched when an item enters Ready status.
-	readyFlipRunner := bot.NewReadyFlipRunner(cfg, home, threads, store, poster, tokenSource).
+	// Defers to symphony poller when 🚀 reaction is present; posts a guide comment otherwise.
+	readyFlipRunner := bot.NewReadyFlipRunner(cfg, threads, poster).
 		WithEventRecorder(eventRec)
-	// #629: route Ready-flip model calls through headroom when enabled+healthy.
-	if headroomMgr != nil {
-		readyFlipRunner = readyFlipRunner.WithRunFn(headroomRunFn)
-	}
 
-	// #206: Backlog 🚀 reaction runner. Adds skip-tasks marker + flips to Ready
+	// #206: Backlog 🚀 reaction runner. Flips to Ready
 	// when an allowed user reacts with 🚀 on a Backlog issue body. Reuses the
 	// same project status flipper as `/retry`.
 	backlogRocketRunner := bot.NewBacklogRocketRunner(cfg, poster, statusFlipper).
