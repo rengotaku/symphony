@@ -129,8 +129,9 @@ type RunnerConfig struct {
 // struct fields. Adding a new TOML key + schema entry is all that is needed
 // for it to appear in GET /api/config/schema without any code change here.
 type Config struct {
-	raw     map[string]any
-	devMode bool
+	raw      map[string]any
+	devMode  bool
+	projects []ProjectConfig // nil = not configured; []ProjectConfig{} = explicitly empty
 }
 
 // detectDevMode returns true when running under go test or SYMPHONY_ENV=dev.
@@ -438,8 +439,17 @@ func loadCore(_ context.Context) (*Config, error) {
 
 	// Step 2: load TOML file (overrides defaults; env wins later).
 	// bot.models is handled in step 4 with a special per-key merge — skip it here.
+	// projects: [] is extracted before flattening and stored in c.projects.
 	var tomlModelsRaw map[string]any
 	if tomlMap, ok := loadTomlMap(); ok {
+		// Step 2a: extract projects before flattening (new [[projects]] form and legacy
+		// top-level project_url / board_issue_url).
+		projects, err := extractProjectsFromToml(tomlMap)
+		if err != nil {
+			return nil, err
+		}
+		c.projects = projects
+
 		flat := flattenTomlMap(tomlMap, "")
 		for key, val := range flat {
 			if key == "bot.models" {
@@ -447,6 +457,10 @@ func loadCore(_ context.Context) (*Config, error) {
 				if m, ok := val.(map[string]any); ok {
 					tomlModelsRaw = m
 				}
+				continue
+			}
+			// Skip project-related keys that were extracted in step 2a.
+			if key == "projects" || key == "project_url" || key == "board_issue_url" {
 				continue
 			}
 			// Only apply TOML values for keys without an env override.

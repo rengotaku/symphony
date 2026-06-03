@@ -643,6 +643,18 @@ func TestPoller_SubmitHandle_ReactorError(t *testing.T) {
 	close(unblock)
 	tickWg.Wait()
 
+	// The reactor is invoked in a fire-and-forget goroutine that tickWg does
+	// not track, so poll until it lands. Same pattern as the saturated-pool
+	// test above.
+	deadline := time.After(500 * time.Millisecond)
+	for len(reactor.snapshot()) < 1 {
+		select {
+		case <-deadline:
+			t.Fatalf("pre-enqueue reaction did not fire within 500ms; got 0 reaction(s), want 1")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
 	// The reactor was called (and returned an error), but we confirm it was
 	// called at all — proving the error path is exercised.
 	assert.Len(t, reactor.snapshot(), 1, "reactor.AddMentionReaction must be called once despite error")
