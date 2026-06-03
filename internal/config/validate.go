@@ -55,6 +55,41 @@ func ValidateBotModelAliases(cfg *Config) error {
 	return fmt.Errorf("bot model alias validation failed:\n  - %s", strings.Join(errs, "\n  - "))
 }
 
+// ValidateHeadroom checks the headroom proxy configuration (#628). It is a
+// strict no-op when headroom.enabled=false: a disabled headroom must never
+// block daemon startup regardless of the other keys' values (opt-in principle).
+//
+// When enabled, all problems are collected and returned together so the
+// operator can fix them in one edit cycle:
+//   - headroom.bin must be non-empty (symphony has no default; the proxy is
+//     operator-installed and the launch command is operator-specific).
+//   - headroom.port must be in the valid TCP range 1..65535.
+//   - headroom.mode must be "token" or "cache".
+//
+// It takes the resolved HeadroomConfig (not *Config) so callers validate the
+// exact value they will act on, with no hidden re-read of global config.
+func ValidateHeadroom(hr HeadroomConfig) error {
+	if !hr.Enabled {
+		return nil
+	}
+
+	var errs []string
+	if strings.TrimSpace(hr.Bin) == "" {
+		errs = append(errs, "headroom.bin is empty; set it to the operator-installed headroom launch command (e.g. \"~/headroom-poc/venv/bin/headroom proxy --port 8787\")")
+	}
+	if hr.Port < 1 || hr.Port > 65535 {
+		errs = append(errs, fmt.Sprintf("headroom.port=%d is out of range; use a TCP port between 1 and 65535", hr.Port))
+	}
+	if hr.Mode != "token" && hr.Mode != "cache" {
+		errs = append(errs, fmt.Sprintf("headroom.mode=%q is invalid; use \"token\" or \"cache\"", hr.Mode))
+	}
+
+	if len(errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("headroom config validation failed:\n  - %s", strings.Join(errs, "\n  - "))
+}
+
 // joinedKeys returns the sorted, quoted keys of m as a comma-separated string.
 func joinedKeys(m map[string]string) string {
 	keys := make([]string, 0, len(m))

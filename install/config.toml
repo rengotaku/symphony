@@ -260,3 +260,44 @@ mise_trusted_config_paths = [
 # (`SYMPHONY_WORKSPACE_DIR` env も同様)。
 # [workspace]
 # dir = "/home/operator/Workspace"
+
+# [headroom] は headroom（コンテキスト圧縮 Proxy）の opt-in 設定 (#628)。
+# headroom は claude のモデル通信を Proxy で受けて過去ターン / tool 出力を
+# 圧縮し、入力トークンを削減する（PoC 実測: 約55%減 / #625）。サブスク課金下では
+# 金額は変わらないが、コンテキスト余裕・レート緩和・速度に効く。
+#
+# enabled は **既定 false**（opt-in）。false のとき daemon は headroom を一切
+# 起動せず、headroom 無しビルドと完全に同一挙動になる。
+#
+# headroom はオペレータが事前インストールする（symphony は pip install しない）:
+#   python -m venv ~/headroom-poc/venv
+#   ~/headroom-poc/venv/bin/pip install "headroom-ai[proxy]"
+#
+# headroom は初回 warm-up に約20秒（圧縮モデルロード）かかるため per-run 起動は
+# 不可。daemon が起動時に 1 度だけ bin を起動し、`/livez` が healthy になるまで
+# ポーリングしてから全 run で共有する長寿命サービスとして扱う。healthy になる前
+# (warm-up 中) は listen していない。warm-up が timeout した場合は WARN ログを
+# 出して headroom 無しで継続する（opt-in 機能が daemon を crashloop させない）。
+#
+# env でも上書き可:
+#   SYMPHONY_HEADROOM_ENABLED  (例: true / false)
+#   SYMPHONY_HEADROOM_PORT     (例: 8787)
+#   SYMPHONY_HEADROOM_BIN      (起動コマンド全体)
+#   SYMPHONY_HEADROOM_MODE     (token / cache)
+#
+# 各キー:
+#   - enabled: headroom を有効化するか。既定 false。
+#   - port:    headroom が listen するループバックポート。symphony はこのポートに
+#              対して `/livez` を叩き、BaseURL() を組み立てる。bin 側もこのポートで
+#              listen するよう設定すること（両者一致が前提）。既定 8787。
+#   - bin:     オペレータがインストールした headroom の起動コマンド全体。
+#              symphony は起動・監視のみ行い、そのまま実行する（program + 引数を
+#              空白区切りで解釈。先頭の `~` / `$HOME` は展開）。enabled=true のとき必須。
+#   - mode:    圧縮モード。"token"（過去ターンを書き換えてトークン最大削減）または
+#              "cache"（過去ターンを凍結し prefix キャッシュヒット優先）。symphony は
+#              記録・検証のみ行い、実際のフラグは bin 側に反映する。既定 "token"。
+# [headroom]
+# enabled = false
+# port = 8787
+# bin = "~/headroom-poc/venv/bin/headroom proxy --port 8787"
+# mode = "token"

@@ -66,6 +66,20 @@ type SandboxConfig struct {
 	MiseTrustedConfigPaths []string
 }
 
+// HeadroomConfig holds settings for the opt-in headroom compression proxy (#628).
+// When Enabled is false the daemon starts nothing and behaves identically to a
+// build without headroom.
+type HeadroomConfig struct {
+	Enabled bool
+	Port    int
+	// Bin is the operator-supplied launch command (program + optional args).
+	// symphony only starts and monitors it; it never owns headroom packaging.
+	Bin string
+	// Mode is "token" or "cache" — recorded for observability and the
+	// downstream ANTHROPIC_BASE_URL wiring (#629).
+	Mode string
+}
+
 // RunnerRetry holds auto-retry policy configuration.
 type RunnerRetry struct {
 	MaxAttempts  int
@@ -285,6 +299,16 @@ func (c *Config) Sandbox() SandboxConfig {
 		CacheDirs:              c.GetStringSlice("sandbox.cache_dirs"),
 		RoBinds:                c.GetStringSlice("sandbox.ro_binds"),
 		MiseTrustedConfigPaths: c.GetStringSlice("sandbox.mise_trusted_config_paths"),
+	}
+}
+
+// Headroom constructs a HeadroomConfig from the map values (#628).
+func (c *Config) Headroom() HeadroomConfig {
+	return HeadroomConfig{
+		Enabled: c.GetBool("headroom.enabled"),
+		Port:    c.GetInt("headroom.port"),
+		Bin:     c.GetString("headroom.bin"),
+		Mode:    c.GetString("headroom.mode"),
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"symphony/internal/daemonsock"
 	"symphony/internal/detectionevent"
 	"symphony/internal/eventlog"
+	"symphony/internal/headroom"
 	"symphony/internal/metrics"
 	"symphony/internal/observability"
 	"symphony/internal/persistlog"
@@ -301,6 +302,14 @@ func daemonCmd() *cobra.Command {
 			// take down the poller.
 			metricsDone := startMetricsListener(ctx, cmd, cfg.GetString("metrics.addr"))
 
+			// #628: opt-in headroom context-compression proxy. enabled=false
+			// is a strict no-op (returns nil). When enabled, the operator's
+			// headroom.bin is started once as a long-lived shared service and
+			// polled until /livez is healthy; daemon shutdown stops it. A
+			// warm-up failure logs WARN and the daemon keeps running without
+			// compression — an opt-in feature must never crashloop the daemon.
+			headroomDone := startHeadroom(ctx, cmd, cfg.Headroom())
+
 			// #154 Layer 0: snapshot every <workspace>/<repo> every 5 min
 			// to a JSONL so a future "when did this worktree go orphan?"
 			// query can be answered without inotify/fanotify/auditd. The
@@ -335,6 +344,9 @@ func daemonCmd() *cobra.Command {
 			}
 			if metricsDone != nil {
 				<-metricsDone
+			}
+			if headroomDone != nil {
+				<-headroomDone
 			}
 			return runErr
 		},
@@ -510,6 +522,64 @@ func startMetricsListener(ctx context.Context, cmd *cobra.Command, addr string) 
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony metrics listening at http://%s/metrics\n", addr)
+	return done
+}
+
+// startHeadroom starts the opt-in headroom context-compression proxy (#628)
+// as a long-lived shared service. headroom warms up for ~20s on first load, so
+// — unlike the per-run tinyproxy (internal/proxy) — it must be started once and
+// shared across all runs; this helper models the same long-lived goroutine +
+// done-channel shape as startMetricsListener / startTokenSocket.
+//
+// Returns nil (no channel to await) in every disabled / misconfigured case so
+// the daemon's shutdown sequence does not block on a never-closing channel:
+//   - headroom.enabled=false → strict no-op, existing behavior unchanged.
+//   - config invalid (bad mode / empty bin / bad port) → log WARN, stay off.
+//   - construction error → log WARN, stay off.
+//
+// When enabled and valid, a goroutine starts headroom.bin and polls /livez
+// until healthy. A warm-up failure logs WARN and the goroutine exits (the
+// daemon keeps running without compression); on success it parks until ctx is
+// cancelled, then stops the process so daemon shutdown reaps it cleanly.
+func startHeadroom(ctx context.Context, cmd *cobra.Command, hr config.HeadroomConfig) <-chan struct{} {
+	if !hr.Enabled {
+		// Debug, not Info: enabled=false is the default and must read as a
+		// build without headroom — no startup-log noise for operators who
+		// never opted in.
+		slog.DebugContext(ctx, "headroom disabled (headroom.enabled=false)")
+		return nil
+	}
+	if err := config.ValidateHeadroom(hr); err != nil {
+		slog.WarnContext(ctx, "headroom disabled", "err", err)
+		return nil
+	}
+	mgr, err := headroom.New(headroom.Options{Bin: hr.Bin, Port: hr.Port, Mode: hr.Mode})
+	if err != nil {
+		slog.WarnContext(ctx, "headroom disabled", "err", err)
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if startErr := mgr.Start(ctx); startErr != nil {
+			// ctx cancellation/deadline during warm-up is shutdown, not a
+			// fault. A genuine warm-up timeout is a plain error (not
+			// context.DeadlineExceeded), so it still logs WARN below.
+			if !errors.Is(startErr, context.Canceled) && !errors.Is(startErr, context.DeadlineExceeded) {
+				slog.WarnContext(ctx, "headroom failed to become healthy; continuing without it", "err", startErr)
+			}
+			mgr.Stop()
+			return
+		}
+		slog.InfoContext(ctx, "headroom proxy healthy",
+			"base_url", mgr.BaseURL(),
+			"mode", mgr.Mode(),
+		)
+		<-ctx.Done()
+		mgr.Stop()
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony headroom starting (port=%d, mode=%s)\n", hr.Port, hr.Mode)
 	return done
 }
 
