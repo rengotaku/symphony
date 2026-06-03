@@ -45,7 +45,7 @@ var KnownSlashCommands = map[string]bool{
 //   - `@<alias>:<model> /<command> [args]`    → slash command with model
 //
 // args are space-separated tokens passed verbatim to the command handler.
-// No `--` prefix is accepted (use `/tasks force`, not `/tasks --force`).
+// No `--` prefix is accepted.
 //
 // legacyForm is true when the old `@<alias>:<model> command` (non-slash)
 // form is detected. These were valid before #195 and are now rejected so
@@ -367,7 +367,7 @@ type MentionEvent struct {
 	SlashCmd string
 
 	// SlashArgs is the space-separated argument string following the
-	// slash command (e.g. "force" for `/tasks force`). Empty when no
+	// slash command. Empty when no
 	// args were provided. No `--` prefix is used — handlers receive raw tokens.
 	SlashArgs string
 

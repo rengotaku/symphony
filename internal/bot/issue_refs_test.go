@@ -13,61 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestTasksLinkFetchHelper verifies ParseTasksLinkMarker extracts the comment_id correctly.
-func TestTasksLinkFetchHelper(t *testing.T) {
-	body := `# Issue Title
-
-Some content.
-
-<!-- symphony:tasks-link comment_id=12345 generated_at=2026-05-18T10:00:00Z model=opus -->`
-
-	id, ok := ParseTasksLinkMarker(body)
-	require.True(t, ok, "expected to find tasks-link marker")
-	assert.Equal(t, int64(12345), id)
-}
-
-// TestTasksLinkFetchHelper_NotFound verifies ParseTasksLinkMarker returns false when
-// no marker is present.
-func TestTasksLinkFetchHelper_NotFound(t *testing.T) {
-	body := "# Issue Title\n\nNo marker here."
-	_, ok := ParseTasksLinkMarker(body)
-	assert.False(t, ok)
-}
-
-// TestUpsertTasksLink_AppendsWhenAbsent verifies UpsertTasksLink appends the marker
-// when none exists.
-func TestUpsertTasksLink_AppendsWhenAbsent(t *testing.T) {
-	body := "# Title\n\nContent."
-	ts := time.Date(2026, 5, 18, 10, 0, 0, 0, time.UTC)
-	result := UpsertTasksLink(body, 99, ts, "opus")
-	assert.Contains(t, result, "<!-- symphony:tasks-link comment_id=99")
-	assert.Contains(t, result, "model=opus")
-	// Only one marker.
-	count := 0
-	for _, line := range splitLines(result) {
-		if line != "" && line[0] == '<' {
-			count++
-		}
-	}
-	assert.Equal(t, 1, count, "only one tasks-link marker should exist")
-}
-
-// TestUpsertTasksLink_ReplacesExisting verifies UpsertTasksLink replaces the existing
-// marker so only one marker remains.
-func TestUpsertTasksLink_ReplacesExisting(t *testing.T) {
-	body := "# Title\n\nContent.\n<!-- symphony:tasks-link comment_id=11 generated_at=2026-01-01T00:00:00Z model=sonnet -->"
-	ts := time.Date(2026, 5, 18, 10, 0, 0, 0, time.UTC)
-	result := UpsertTasksLink(body, 22, ts, "opus")
-
-	// Old marker replaced.
-	assert.NotContains(t, result, "comment_id=11")
-	assert.Contains(t, result, "comment_id=22")
-
-	// Exactly one marker.
-	markerCount := countSubstring(result, "symphony:tasks-link")
-	assert.Equal(t, 1, markerCount, "exactly one tasks-link marker must remain after upsert")
-}
-
 // TestUpsertSyncCheckpoint_AppendsWhenAbsent verifies the marker is appended correctly.
 func TestUpsertSyncCheckpoint_AppendsWhenAbsent(t *testing.T) {
 	body := "# Title\n\nContent."
@@ -176,21 +121,6 @@ func (rt *rewriteToServer) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // helpers
-
-func splitLines(s string) []string {
-	var lines []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			lines = append(lines, s[start:i])
-			start = i + 1
-		}
-	}
-	if start < len(s) {
-		lines = append(lines, s[start:])
-	}
-	return lines
-}
 
 func countSubstring(s, sub string) int {
 	count := 0
