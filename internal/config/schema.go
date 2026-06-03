@@ -134,6 +134,36 @@ var Schema = map[string]FieldMeta{
 		Description: "Bind address for the daemon-local Prometheus scrape endpoint.",
 	},
 
+	// ─── headroom section (#628) ─────────────────────────────────────────────
+	// opt-in context-compression proxy. The daemon starts headroom.bin once as
+	// a long-lived shared service (warm-up ~20s precludes per-run startup) and
+	// polls /livez until healthy. enabled=false is a strict no-op: nothing is
+	// started and existing behavior is unchanged.
+	"headroom.enabled": {
+		Type:        FieldTypeBool,
+		Default:     false,
+		EnvVar:      "SYMPHONY_HEADROOM_ENABLED",
+		Description: "Opt-in gate for the headroom context-compression proxy. Default false; when false the daemon starts nothing and behaves identically to a build without headroom.",
+	},
+	"headroom.port": {
+		Type:        FieldTypeInt,
+		Default:     8787,
+		EnvVar:      "SYMPHONY_HEADROOM_PORT",
+		Description: "Loopback port the headroom proxy listens on. Used for the /livez health poll and BaseURL(); headroom.bin must be configured to listen on this same port.",
+	},
+	"headroom.bin": {
+		Type:        FieldTypeString,
+		Default:     "",
+		EnvVar:      "SYMPHONY_HEADROOM_BIN",
+		Description: "Launch command for the operator-installed headroom proxy (e.g. \"~/headroom-poc/venv/bin/headroom proxy --port 8787\"). Required when headroom.enabled=true. symphony only starts/monitors it; it never pip-installs headroom.",
+	},
+	"headroom.mode": {
+		Type:        FieldTypeString,
+		Default:     "token",
+		EnvVar:      "SYMPHONY_HEADROOM_MODE",
+		Description: "Compression mode the operator runs headroom in: \"token\" (rewrites past turns for max token savings) or \"cache\" (freezes past turns to preserve prefix-cache hits). Recorded and validated by symphony; reflect the chosen mode in headroom.bin flags.",
+	},
+
 	// ─── symphony section ────────────────────────────────────────────────────
 	"symphony.max_concurrent_runs": {
 		Type:        FieldTypeInt,

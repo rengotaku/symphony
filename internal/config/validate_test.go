@@ -114,3 +114,76 @@ func TestValidateBotModelAliases_EmptyAlias_DescriptiveError(t *testing.T) {
 		"error must mention the empty field name",
 	)
 }
+
+// enabledHeadroomConfig returns a Config with a valid, enabled headroom setup.
+func enabledHeadroomConfig() *Config {
+	c := &Config{}
+	c.Set("headroom.enabled", true)
+	c.Set("headroom.port", 8787)
+	c.Set("headroom.bin", "~/headroom-poc/venv/bin/headroom proxy --port 8787")
+	c.Set("headroom.mode", "token")
+	return c
+}
+
+func TestValidateHeadroom_DisabledIsAlwaysNoOp(t *testing.T) {
+	// enabled=false must pass even when every other key is garbage — opt-in
+	// must never block startup.
+	c := &Config{}
+	c.Set("headroom.enabled", false)
+	c.Set("headroom.port", -1)
+	c.Set("headroom.bin", "")
+	c.Set("headroom.mode", "nonsense")
+
+	require.NoError(t, ValidateHeadroom(c.Headroom()))
+}
+
+func TestValidateHeadroom_EnabledValid(t *testing.T) {
+	require.NoError(t, ValidateHeadroom(enabledHeadroomConfig().Headroom()))
+}
+
+func TestValidateHeadroom_EnabledValidCacheMode(t *testing.T) {
+	c := enabledHeadroomConfig()
+	c.Set("headroom.mode", "cache")
+	require.NoError(t, ValidateHeadroom(c.Headroom()))
+}
+
+func TestValidateHeadroom_EmptyBin(t *testing.T) {
+	c := enabledHeadroomConfig()
+	c.Set("headroom.bin", "   ")
+	err := ValidateHeadroom(c.Headroom())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "headroom.bin is empty")
+}
+
+func TestValidateHeadroom_PortOutOfRange(t *testing.T) {
+	for _, p := range []int{0, -1, 70000} {
+		c := enabledHeadroomConfig()
+		c.Set("headroom.port", p)
+		err := ValidateHeadroom(c.Headroom())
+		require.Errorf(t, err, "port %d should be rejected", p)
+		assert.Contains(t, err.Error(), "headroom.port")
+	}
+}
+
+func TestValidateHeadroom_InvalidMode(t *testing.T) {
+	c := enabledHeadroomConfig()
+	c.Set("headroom.mode", "compress")
+	err := ValidateHeadroom(c.Headroom())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "headroom.mode")
+}
+
+func TestValidateHeadroom_MultipleErrorsReportedTogether(t *testing.T) {
+	c := &Config{}
+	c.Set("headroom.enabled", true)
+	c.Set("headroom.port", 0)
+	c.Set("headroom.bin", "")
+	c.Set("headroom.mode", "bad")
+
+	err := ValidateHeadroom(c.Headroom())
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "headroom.bin")
+	assert.Contains(t, msg, "headroom.port")
+	assert.Contains(t, msg, "headroom.mode")
+}
