@@ -50,7 +50,6 @@ var taskItemRe = regexp.MustCompile(`(?m)^\s*- \[ \]`)
 
 var issueRefRe = regexp.MustCompile(`#(\d+)`)
 
-
 // Default limits — overridable via config.toml or SYMPHONY_RUNNER_CONTEXT_* env vars.
 const (
 	defaultCommentLimit        = 5
