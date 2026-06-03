@@ -13,6 +13,7 @@ import (
 
 	"symphony/internal/config"
 	"symphony/internal/detectionevent"
+	"symphony/internal/runner"
 )
 
 // RocketReaction is the GitHub Reactions API "rocket" content type.
@@ -178,7 +179,8 @@ func (r *BacklogRocketRunner) Dispatch(ctx context.Context, item Item) error {
 
 	// #257: post ack comment immediately after 🚀 is confirmed so the user
 	// knows the daemon received the reaction before the flip takes effect.
-	ackMsg := "🚀 reaction を受理しました。実装を開始します。処理中です。"
+	ackSessionID := runner.HashSessionID(fmt.Sprintf("%s:rocket:%d", item.ProjectItemID, trigger.ID))
+	ackMsg := runner.AppendSessionFooter("🚀 reaction を受理しました。実装を開始します。処理中です。", ackSessionID)
 	if postErr := r.poster.Post(ctx, item.Thread, ackMsg); postErr != nil {
 		slog.WarnContext(ctx, "backlog rocket: ack comment post failed",
 			"item", item.ProjectItemID, "error", postErr)
@@ -348,7 +350,8 @@ func (r *FailedResetRunner) ResetOnFailed(ctx context.Context, nameWithOwner str
 
 	r.events.Record(ctx, thread, "bot.backlog_rocket.reset", WithEventActor("bot"))
 
-	msg := "failed status のため 🚀 reaction を自動で外しました。再実行するには issue 本文に 🚀 reaction を付け直してください。"
+	resetSessionID := runner.HashSessionID(thread.String())
+	msg := runner.AppendSessionFooter("failed status のため 🚀 reaction を自動で外しました。再実行するには issue 本文に 🚀 reaction を付け直してください。", resetSessionID)
 	if postErr := r.poster.Post(ctx, thread, msg); postErr != nil {
 		slog.WarnContext(ctx, "failed reset: notification comment post failed",
 			"thread", thread.String(), "error", postErr)
