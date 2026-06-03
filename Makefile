@@ -1,4 +1,4 @@
-.PHONY: install build build-frontend run genqlient lint lint-frontend format-check test test-frontend test-coverage-frontend test-cov test-cov-check test-race vet build-check goimports-check migration-smoke genqlient-drift e2e-smoke check ci clean help install-sandbox sandbox-check bench-persistence
+.PHONY: install build build-frontend run genqlient lint lint-frontend format-check test test-frontend test-coverage-frontend test-cov cov-ratchet-check test-cov-ratchet coverage-report test-race vet build-check goimports-check migration-smoke genqlient-drift e2e-smoke check ci clean help install-sandbox sandbox-check bench-persistence
 
 SANDBOX_SRC := sandbox
 SANDBOX_DST := $(HOME)/.config/symphony/sandbox
@@ -10,9 +10,18 @@ SANDBOX_DST := $(HOME)/.config/symphony/sandbox
 BINARY_NAME := symphony
 BIN_DIR := bin
 COVERAGE_FILE := coverage.out
+COVERAGE_HTML := coverage.html
+JUNIT_FILE := junit.xml
 FRONTEND_DIR := frontend
-MIN_COVERAGE ?= 39
+# Coverage ratchet (#603): floor = baseline - RATCHET_TOLERANCE. A PR that drops
+# total coverage below the floor turns CI red. The baseline is the current
+# measured value; bump it up (never down without justification) as coverage grows.
+COVERAGE_BASELINE_FILE := .github/coverage-baseline.txt
+RATCHET_TOLERANCE ?= 0.5
 AWK := $(shell command -v awk 2>/dev/null || command -v mawk 2>/dev/null || echo /usr/bin/mawk)
+# Use gotestsum (JUnit + readable summary) when it is on PATH; fall back to
+# plain `go test` so local runs work without the extra tool installed.
+GOTESTSUM := $(shell command -v gotestsum 2>/dev/null)
 
 ## install: Install Go modules and frontend deps
 install:
@@ -99,23 +108,44 @@ genqlient-drift: genqlient
 e2e-smoke:
 	./scripts/e2e-smoke.sh
 
-## test-cov: Run tests with coverage
+## test-cov: Run tests with coverage (gotestsum + JUnit when available)
 test-cov:
+ifeq ($(GOTESTSUM),)
 	go test -coverprofile=$(COVERAGE_FILE) $(GO_PKGS)
-	go tool cover -func=$(COVERAGE_FILE)
+else
+	$(GOTESTSUM) --junitfile=$(JUNIT_FILE) --format=pkgname -- -coverprofile=$(COVERAGE_FILE) $(GO_PKGS)
+endif
+	go tool cover -func=$(COVERAGE_FILE) | tail -n 1
 
-## test-cov-check: Run test-cov and fail if total coverage < MIN_COVERAGE (default $(MIN_COVERAGE)%)
-test-cov-check: test-cov
+## cov-ratchet-check: Fail if total coverage dropped below the ratchet floor (uses existing $(COVERAGE_FILE))
+cov-ratchet-check:
+	@test -f $(COVERAGE_FILE) || { echo "ratchet: $(COVERAGE_FILE) not found; run 'make test-cov' first"; exit 1; }
 	@total=$$(go tool cover -func=$(COVERAGE_FILE) | $(AWK) '/^total:/ {print $$3}' | tr -d '%'); \
-	echo "Total coverage: $$total% (minimum: $(MIN_COVERAGE)%)"; \
-	$(AWK) -v t="$$total" -v m="$(MIN_COVERAGE)" 'BEGIN { if (t+0 < m+0) exit 1 }' || { \
-		echo "FAIL: coverage $$total% is below minimum $(MIN_COVERAGE)%"; exit 1; }
+	baseline=$$(tr -d ' \n' < $(COVERAGE_BASELINE_FILE) 2>/dev/null); \
+	case "$$baseline" in \
+		''|*[!0-9.]*) echo "ratchet: invalid or missing baseline '$$baseline' in $(COVERAGE_BASELINE_FILE) (expected a number)"; exit 1;; \
+	esac; \
+	floor=$$($(AWK) -v b="$$baseline" -v tol="$(RATCHET_TOLERANCE)" 'BEGIN { printf "%.2f", b - tol }'); \
+	echo "Total coverage: $$total% (baseline: $$baseline%, ratchet floor: $$floor%)"; \
+	$(AWK) -v t="$$total" -v f="$$floor" 'BEGIN { if (t+0 < f+0) exit 1 }' || { \
+		echo "FAIL: coverage $$total% is below the ratchet floor $$floor% (baseline $$baseline% - tolerance $(RATCHET_TOLERANCE)%)."; \
+		echo "      If this drop is intentional, lower $(COVERAGE_BASELINE_FILE) in the same PR and explain why."; \
+		exit 1; }; \
+	$(AWK) -v t="$$total" -v b="$$baseline" 'BEGIN { if (t+0 > b+0) exit 0; exit 1 }' \
+		&& echo "NOTE: coverage rose to $$total%; consider bumping the baseline in $(COVERAGE_BASELINE_FILE)." || true
+
+## test-cov-ratchet: Run coverage then enforce the ratchet floor
+test-cov-ratchet: test-cov cov-ratchet-check
+
+## coverage-report: Print a per-package coverage table (Markdown) from $(COVERAGE_FILE)
+coverage-report:
+	@./scripts/coverage-report.sh $(COVERAGE_FILE) "$$(tr -d ' \n' < $(COVERAGE_BASELINE_FILE) 2>/dev/null)"
 
 ## check: Run lint + test
 check: lint test
 
 ## ci: Run lint + static checks + tests + frontend checks
-ci: lint vet build-check test-cov-check lint-frontend format-check test-frontend
+ci: lint vet build-check test-cov-ratchet lint-frontend format-check test-frontend
 
 ## install-sandbox: Copy sandbox/{CLAUDE.md,settings.json,hooks,rules,skills.allowlist,bin,skills} to ~/.config/symphony/sandbox/
 install-sandbox:
@@ -162,7 +192,7 @@ bench-persistence:
 
 ## clean: Remove build artifacts
 clean:
-	rm -rf $(BIN_DIR)/ $(COVERAGE_FILE)
+	rm -rf $(BIN_DIR)/ $(COVERAGE_FILE) $(COVERAGE_HTML) $(JUNIT_FILE)
 	@if [ -d $(FRONTEND_DIR) ]; then rm -rf $(FRONTEND_DIR)/node_modules $(FRONTEND_DIR)/coverage; fi
 	find internal/static/dist -mindepth 1 ! -name '.gitkeep' -delete 2>/dev/null || true
 

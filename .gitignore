@@ -1,6 +1,10 @@
 bin/
 !sandbox/bin/
 coverage.out
+coverage.html
+coverage-report.md
+junit.xml
+e2e-smoke.log
 metrics.db
 metrics/*.json
 logs/
@@ -8,3 +12,4 @@ logs/
 # frontend
 frontend/node_modules/
 frontend/coverage/
+frontend/vite-build.log

@@ -5,10 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege by default; the coverage-comment step needs PR write.
+permissions:
+  contents: read
+
 jobs:
-  # ── Go: existing lint + coverage ────────────────────────────────────────
+  # ── Go: lint + coverage (ratchet) + gotestsum/JUnit ─────────────────────
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v4
@@ -20,19 +28,88 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Install dependencies
+        timeout-minutes: 5
         run: go mod download
 
+      - name: Install gotestsum
+        timeout-minutes: 5
+        run: |
+          go install gotest.tools/gotestsum@v1.13.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # golangci-lint-action registers a problem matcher, so findings surface as
+      # GitHub PR annotations automatically (equivalent to --out-format=github-actions).
       - name: Lint
         uses: golangci/golangci-lint-action@v7
         with:
           version: v2.11
 
-      - name: Test with coverage (threshold-checked)
-        run: make test-cov-check
+      - name: Test with coverage (gotestsum + JUnit)
+        timeout-minutes: 10
+        run: make test-cov
+
+      - name: Enforce coverage ratchet
+        timeout-minutes: 2
+        run: make cov-ratchet-check
+
+      - name: Build coverage HTML + package report
+        if: always()
+        timeout-minutes: 2
+        run: |
+          if [ ! -f coverage.out ]; then
+            echo "coverage.out not produced; skipping report" >&2
+            exit 0
+          fi
+          go tool cover -html=coverage.out -o coverage.html
+          ./scripts/coverage-report.sh coverage.out "$(tr -d ' \n' < .github/coverage-baseline.txt)" > coverage-report.md
+          {
+            echo "## Go coverage"
+            cat coverage-report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage + test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: |
+            coverage.out
+            coverage.html
+            coverage-report.md
+            junit.xml
+          if-no-files-found: warn
+
+      # Post (or update) a sticky coverage comment so reviewers see the diff on
+      # the PR even when the ratchet fails (if: always()).
+      - name: Comment coverage on PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- coverage-report -->';
+            let table = '';
+            try {
+              table = fs.readFileSync('coverage-report.md', 'utf8');
+            } catch (e) {
+              core.info('coverage-report.md not found; skipping comment');
+              return;
+            }
+            const body = `${marker}\n## Go coverage\n${table}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({ owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
 
   # ── A-2: Go static analysis (independent of golangci-lint) ──────────────
   go-static:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +144,7 @@ jobs:
   # ── A-2: go test -race ───────────────────────────────────────────────────
   go-race:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +164,7 @@ jobs:
   # ── A-1: frontend tests + coverage ──────────────────────────────────────
   frontend-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend
@@ -110,6 +189,7 @@ jobs:
   # ── A-1/A-2: frontend lint + format ─────────────────────────────────────
   frontend-lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend
@@ -128,11 +208,23 @@ jobs:
 
       - run: npm run lint
 
-      - run: npm run build
+      - name: Build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee vite-build.log
+
+      - name: Upload vite build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vite-build-log
+          path: frontend/vite-build.log
+          if-no-files-found: ignore
 
   # ── A-3: genqlient drift detection ──────────────────────────────────────
   genqlient-drift:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -155,6 +247,7 @@ jobs:
   # ── A-3: migration smoke (up → down → up) ───────────────────────────────
   migration-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -174,6 +267,7 @@ jobs:
   # ── A-4: E2E smoke (daemon start → API smoke) ────────────────────────────
   e2e-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -188,4 +282,18 @@ jobs:
         run: go mod download
 
       - name: E2E smoke (build → start web → API checks)
-        run: ./scripts/e2e-smoke.sh
+        run: |
+          set -o pipefail
+          ./scripts/e2e-smoke.sh 2>&1 | tee e2e-smoke.log
+
+      - name: Redact secrets from daemon log
+        if: failure()
+        run: ./scripts/redact-secrets.sh e2e-smoke.log
+
+      - name: Upload daemon log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-daemon-log
+          path: e2e-smoke.log
+          if-no-files-found: ignore
