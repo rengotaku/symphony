@@ -180,10 +180,8 @@ func (c *ghPRStateClient) GetPRStates(ctx context.Context, refs []PRRef) (map[PR
 
 	var wg sync.WaitGroup
 	for _, ref := range unique {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			break
-		default:
 		}
 
 		wg.Add(1)
