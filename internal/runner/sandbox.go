@@ -24,6 +24,14 @@ var ErrEventsLogPathRequired = errors.New("sandbox: EventsLogPath must be set (#
 type WorkSandboxConfig struct {
 	WorktreePath string
 	ProxyEnvVars []string // from proxy.Manager.EnvVars()
+	// HeadroomBaseURL, when non-empty, is emitted as
+	// `--setenv ANTHROPIC_BASE_URL <url>` so the sandbox claude routes its
+	// model calls through the opt-in headroom compression proxy (#629).
+	// Empty → no setenv → claude reaches api.anthropic.com directly (current
+	// behavior). loopback is NO_PROXY-exempt (#625 DL#3) so this traffic
+	// bypasses tinyproxy; the URL MUST carry the http:// scheme or claude
+	// exits silently (PoC).
+	HeadroomBaseURL string
 	// SandboxGHToken is set as GH_TOKEN inside the sandbox so `gh` /
 	// `git` use the App's installation token rather than picking up the
 	// host's credentials. Always sourced from
@@ -396,6 +404,15 @@ func buildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
 		}
 	}
 
+	// #629: route claude's model calls through the opt-in headroom proxy.
+	// Empty → no setenv → identical bwrap args to a build without headroom.
+	// The caller is responsible for gating this on headroom.enabled &&
+	// Manager.Healthy() so an unhealthy proxy falls back to a direct
+	// (NO_PROXY-exempt) connection instead of breaking the run.
+	if cfg.HeadroomBaseURL != "" {
+		args = append(args, "--setenv", "ANTHROPIC_BASE_URL", cfg.HeadroomBaseURL)
+	}
+
 	return args, nil
 }
 
@@ -511,16 +528,43 @@ func claudeProjectsDirFor(home, worktreePath string) string {
 	return filepath.Join(home, ".claude", "projects", encoded)
 }
 
+// HeadroomProvider reports the liveness and base URL of the opt-in headroom
+// compression proxy (#629). It is satisfied by *internal/headroom.Manager;
+// declared here as an interface so the runner/pool/bot paths depend only on
+// the two methods they need and avoid an import on the headroom package.
+type HeadroomProvider interface {
+	// Healthy reports whether the proxy is currently serving (warm-up done).
+	Healthy() bool
+	// BaseURL is the http://host:port to inject as ANTHROPIC_BASE_URL.
+	BaseURL() string
+}
+
+// HeadroomBaseURL resolves the gated ANTHROPIC_BASE_URL to inject: the
+// provider's BaseURL when it is non-nil and healthy, otherwise "" (no
+// injection → direct connection fallback). Callers MUST pass a nil interface
+// — not a typed-nil *Manager — when headroom is disabled, so the nil check
+// holds and Healthy() is never invoked on a nil receiver.
+func HeadroomBaseURL(p HeadroomProvider) string {
+	if p == nil || !p.Healthy() {
+		return ""
+	}
+	return p.BaseURL()
+}
+
 // WorkSandboxInputs is the caller-side argument bundle for BuildWorkSandboxConfig.
 // Empty fields propagate as empty WorkSandboxConfig fields → no --bind / --setenv
 // emitted by buildBwrapArgs. #77: a single shared builder removes the prior
 // runner.Run / RunBot duplication of sbCfg construction.
 type WorkSandboxInputs struct {
-	Cfg               *config.Config
-	Home              string
-	WorktreePath      string
-	SandboxGHToken    string
-	ProxyEnvVars      []string
+	Cfg            *config.Config
+	Home           string
+	WorktreePath   string
+	SandboxGHToken string
+	ProxyEnvVars   []string
+	// HeadroomBaseURL is the already-gated headroom proxy URL (#629). Callers
+	// resolve it via HeadroomBaseURL(provider) so it is empty unless headroom
+	// is enabled AND healthy; it propagates verbatim to WorkSandboxConfig.
+	HeadroomBaseURL   string
 	ContextFile       string
 	ClaudeProjectsDir string
 	EventsLogPath     string
@@ -547,6 +591,7 @@ func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 	cfg := WorkSandboxConfig{
 		WorktreePath:      in.WorktreePath,
 		ProxyEnvVars:      in.ProxyEnvVars,
+		HeadroomBaseURL:   in.HeadroomBaseURL,
 		SandboxGHToken:    in.SandboxGHToken,
 		Home:              in.Home,
 		ContextFile:       in.ContextFile,

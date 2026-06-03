@@ -146,6 +146,35 @@ type BotRunOptions struct {
 	// discussion-only mode via parentIssueDisallowedTools. Takes precedence
 	// over DisableEditing when both are true.
 	DisableEditingParentIssue bool
+
+	// HeadroomBaseURL is the already-gated headroom proxy URL (#629). Empty →
+	// no ANTHROPIC_BASE_URL injection → direct connection (current behavior).
+	// The bot dispatchers do not set it per call; daemon stamps it via the
+	// RunFunc returned by WithHeadroomRunFunc so every legacy RunBot turn picks
+	// it up without touching each dispatcher.
+	HeadroomBaseURL string
+}
+
+// RunFunc is the signature shared by RunBot and the dispatcher-injected
+// closures (each bot dispatcher's runFn). Declaring it here lets daemon wrap
+// RunBot with headroom gating (#629) in one place.
+type RunFunc func(ctx context.Context, opts BotRunOptions) (BotRunResult, error)
+
+// WithHeadroomRunFunc returns a RunFunc that stamps the gated HeadroomBaseURL
+// (#629) onto every BotRunOptions before delegating to inner. A pre-set
+// HeadroomBaseURL on opts is preserved (tests / explicit callers win). Passing
+// a nil provider returns inner unchanged so the disabled path keeps the exact
+// same RunBot reference.
+func WithHeadroomRunFunc(h HeadroomProvider, inner RunFunc) RunFunc {
+	if h == nil {
+		return inner
+	}
+	return func(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
+		if opts.HeadroomBaseURL == "" {
+			opts.HeadroomBaseURL = HeadroomBaseURL(h)
+		}
+		return inner(ctx, opts)
+	}
 }
 
 // noExitPlanModeSystemPrompt is injected as --append-system-prompt on every
@@ -380,6 +409,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		WorktreePath:      opts.WorktreePath,
 		SandboxGHToken:    sandboxGHToken,
 		ProxyEnvVars:      pm.EnvVars(),
+		HeadroomBaseURL:   opts.HeadroomBaseURL,
 		ContextFile:       ctxFile,
 		ClaudeProjectsDir: opts.ClaudeProjectsDir,
 		ActionLogPath:     opts.ActionLogPath,

@@ -94,6 +94,13 @@ type BwrapSpawnerConfig struct {
 	// so operators can diagnose bwrap mount failures via System Log without
 	// tailing the per-pool log file. nil disables the event.
 	SysEvents *sysevent.Recorder
+
+	// Headroom gates ANTHROPIC_BASE_URL injection for pool processes (#629).
+	// nil (the disabled default) or unhealthy → no injection → claude reaches
+	// api.anthropic.com directly as before. Healthy → pool model calls route
+	// through the headroom proxy. Pool processes are long-lived; the URL is
+	// gated once at spawn time.
+	Headroom runner.HeadroomProvider
 }
 
 // BwrapSpawner is the production Spawner: it launches one long-running
@@ -250,6 +257,7 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 		WorktreePath:      worktreePath,
 		SandboxGHToken:    token,
 		ProxyEnvVars:      pm.EnvVars(),
+		HeadroomBaseURL:   runner.HeadroomBaseURL(s.cfg.Headroom),
 		ContextFile:       ctxFilePath,
 		ClaudeProjectsDir: projectsDir,
 		EventsLogPath:     eventsLogPath,
