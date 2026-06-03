@@ -30,6 +30,24 @@ import (
 // The symphony poller checks for this error to flip to Backlog (not Failed).
 var ErrRolledBackToBacklog = errors.New("item rolled back to Backlog: no skip-tasks marker found")
 
+// RunFailedError is returned by Run when the runner fails with a known cause.
+// It carries the failure cause string so the poller can decide whether to call
+// FailedResetHandler.ResetOnFailed. The poller uses errors.As to extract it; a
+// missing RunFailedError means an unknown cause — treat as non-auto (infra).
+type RunFailedError struct {
+	Cause string
+	Err   error
+}
+
+func (e *RunFailedError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "runner failed (cause=" + e.Cause + ")"
+}
+
+func (e *RunFailedError) Unwrap() error { return e.Err }
+
 // ReadyRollbackHandler handles the case where a Ready item has no skip-tasks
 // or tasks-link marker. It posts a guide comment and records a rollback event.
 type ReadyRollbackHandler interface {
@@ -564,7 +582,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		}
 		r.postPreClaudeFailureComment(ctx, item, stage, fetchErr, attempt)
 		r.recordPreClaudeFailure(ctx, item, taskType, stage, attempt, preClaudeStartedAt, time.Now(), worktreePath)
-		return fmt.Errorf("fetch issue context: %w", fetchErr)
+		return &RunFailedError{Cause: stage, Err: fmt.Errorf("fetch issue context: %w", fetchErr)}
 	}
 	slog.InfoContext(ctx, "issue context written",
 		"thread", threadTag,
@@ -775,7 +793,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 			r.recordIssuePR(ctx, item, failedPRURL)
 		}
 		r.recordRun(ctx, item, taskType, res, attempt, startedAt, finishedAt, "", worktreePath, runErr)
-		return runErr
+		return &RunFailedError{Cause: string(res.cause), Err: runErr}
 	}
 
 	// 7. Find PR and validate base (DL18)
@@ -789,7 +807,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		noPRRes := res
 		noPRRes.cause = killCauseNoPR
 		r.recordRun(ctx, item, taskType, noPRRes, attempt, startedAt, finishedAt, "", worktreePath, noPRErr)
-		return noPRErr
+		return &RunFailedError{Cause: string(killCauseNoPR), Err: noPRErr}
 	}
 
 	if validateErr := validatePRBase(ctx, r.ghClient, prURL); validateErr != nil {
@@ -799,7 +817,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		rtRes := res
 		rtRes.cause = killCauseRuntime
 		r.recordRun(ctx, item, taskType, rtRes, attempt, startedAt, finishedAt, prURL, worktreePath, validateErr)
-		return validateErr
+		return &RunFailedError{Cause: string(killCauseRuntime), Err: validateErr}
 	}
 	slog.InfoContext(ctx, "PR created", "url", prURL)
 	r.postSuccessComment(ctx, item, prURL, attempt, claudeOpts.SessionID)

@@ -14,16 +14,36 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 		wantContain string
 		wantAbsent  string
 	}{
-		// auto class
+		// auto class: must say "自動再走" and must NOT mention "🚀 を付け直して"
 		{
 			cause:       "heartbeat_killed",
 			wantContain: "自動で再走されます",
 		},
 		{
+			cause:      "heartbeat_killed",
+			wantAbsent: "🚀 を付け直して",
+		},
+		{
+			cause:       "rate_limit_exceeded",
+			wantContain: "自動再走します",
+		},
+		{
+			cause:      "rate_limit_exceeded",
+			wantAbsent: "🚀 を付け直して",
+		},
+		{
 			cause:       "context_fetch",
 			wantContain: "自動で再走されます",
 		},
-		// mention class
+		{
+			cause:      "context_fetch",
+			wantAbsent: "🚀 を付け直して",
+		},
+		{
+			cause:      "claude_auth_401",
+			wantAbsent: "🚀 を付け直して",
+		},
+		// mention class: must NOT say "自動再走"
 		{
 			cause:       "no_pr_created",
 			wantContain: "Claude が PR を作成せずに完了しました",
@@ -33,12 +53,20 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 			wantContain: MentionRetry,
 		},
 		{
+			cause:      "no_pr_created",
+			wantAbsent: "自動再走",
+		},
+		{
 			cause:       "timeout",
 			wantContain: "タイムアウトで停止しました",
 		},
 		{
 			cause:       "timeout",
 			wantContain: MentionRetry,
+		},
+		{
+			cause:      "timeout",
+			wantAbsent: "自動再走",
 		},
 		{
 			cause:       "worktree",

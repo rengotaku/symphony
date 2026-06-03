@@ -302,7 +302,11 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 		}
 		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusFailed)
 		if p.failedResetHandler != nil {
-			if resetErr := p.failedResetHandler.ResetOnFailed(shutdownCtx, item.NameWithOwner, item.Number); resetErr != nil {
+			var rfe *runner.RunFailedError
+			if errors.As(runErr, &rfe) && retry.ClassifyCause(rfe.Cause).Class == retry.PolicyClassAuto {
+				slog.InfoContext(shutdownCtx, "poller: skipping failed reset: auto-retry cause",
+					"item", item.ID, "cause", rfe.Cause)
+			} else if resetErr := p.failedResetHandler.ResetOnFailed(shutdownCtx, item.NameWithOwner, item.Number); resetErr != nil {
 				slog.WarnContext(shutdownCtx, "poller: failed reset handler error",
 					"item", item.ID, "thread", item.NameWithOwner, "error", resetErr)
 			}

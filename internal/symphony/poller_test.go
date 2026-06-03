@@ -692,6 +692,135 @@ func TestPoller_SameIssueNotPickedTwice(t *testing.T) {
 	assert.Len(t, r.calls, 1, "same item.ID must not be dispatched twice in one poll cycle")
 }
 
+// mockFailedResetHandler records every ResetOnFailed call.
+type mockFailedResetHandler struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (h *mockFailedResetHandler) ResetOnFailed(_ context.Context, nameWithOwner string, issueNumber int) error {
+	h.mu.Lock()
+	h.calls = append(h.calls, fmt.Sprintf("%s#%d", nameWithOwner, issueNumber))
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *mockFailedResetHandler) snapshot() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, len(h.calls))
+	copy(out, h.calls)
+	return out
+}
+
+// TestRunItem_AutoRetryCause_SkipsResetOnFailed verifies that when Run returns a
+// RunFailedError with a PolicyClassAuto cause (rate_limit_exceeded, heartbeat_killed,
+// context_fetch, claude_auth_401), ResetOnFailed is NOT called so the 🚀 reaction
+// and skip-tasks marker are preserved for the auto-retry scheduler (#630).
+func TestRunItem_AutoRetryCause_SkipsResetOnFailed(t *testing.T) {
+	autoCauses := []string{"rate_limit_exceeded", "heartbeat_killed", "context_fetch", "claude_auth_401"}
+	for _, cause := range autoCauses {
+		t.Run(cause, func(t *testing.T) {
+			item := projects.Item{
+				ID:            "item-auto",
+				URL:           "https://github.com/owner/repo/issues/1",
+				NameWithOwner: "owner/repo",
+				Number:        1,
+				Title:         "task",
+			}
+			r := &mockRunner{err: &runner.RunFailedError{
+				Cause: cause,
+				Err:   errors.New("simulated auto-retry failure"),
+			}}
+			resetHandler := &mockFailedResetHandler{}
+			client := &mockClient{items: []projects.Item{item}}
+			poller := NewPoller(client, r, NewState(), testConfig()).
+				WithFailedResetHandler(resetHandler)
+
+			require.NoError(t, poller.poll(context.Background()))
+			poller.wg.Wait()
+
+			assert.Empty(t, resetHandler.snapshot(),
+				"cause=%s: ResetOnFailed must NOT be called for PolicyClassAuto", cause)
+		})
+	}
+}
+
+// TestRunItem_MentionCause_CallsResetOnFailed verifies that when Run returns a
+// RunFailedError with a PolicyClassMention cause, ResetOnFailed IS called.
+func TestRunItem_MentionCause_CallsResetOnFailed(t *testing.T) {
+	item := projects.Item{
+		ID:            "item-mention",
+		URL:           "https://github.com/owner/repo/issues/2",
+		NameWithOwner: "owner/repo",
+		Number:        2,
+		Title:         "task",
+	}
+	r := &mockRunner{err: &runner.RunFailedError{
+		Cause: "no_pr_created",
+		Err:   errors.New("no PR created"),
+	}}
+	resetHandler := &mockFailedResetHandler{}
+	client := &mockClient{items: []projects.Item{item}}
+	poller := NewPoller(client, r, NewState(), testConfig()).
+		WithFailedResetHandler(resetHandler)
+
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	assert.Equal(t, []string{"owner/repo#2"}, resetHandler.snapshot(),
+		"ResetOnFailed must be called once for PolicyClassMention cause")
+}
+
+// TestRunItem_InfraCause_CallsResetOnFailed verifies that when Run returns a
+// RunFailedError with a PolicyClassInfra cause, ResetOnFailed IS called.
+func TestRunItem_InfraCause_CallsResetOnFailed(t *testing.T) {
+	item := projects.Item{
+		ID:            "item-infra",
+		URL:           "https://github.com/owner/repo/issues/3",
+		NameWithOwner: "owner/repo",
+		Number:        3,
+		Title:         "task",
+	}
+	r := &mockRunner{err: &runner.RunFailedError{
+		Cause: "runtime_error",
+		Err:   errors.New("infra failure"),
+	}}
+	resetHandler := &mockFailedResetHandler{}
+	client := &mockClient{items: []projects.Item{item}}
+	poller := NewPoller(client, r, NewState(), testConfig()).
+		WithFailedResetHandler(resetHandler)
+
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	assert.Equal(t, []string{"owner/repo#3"}, resetHandler.snapshot(),
+		"ResetOnFailed must be called once for PolicyClassInfra cause")
+}
+
+// TestRunItem_GenericError_CallsResetOnFailed verifies that when Run returns a
+// plain error without RunFailedError, ResetOnFailed IS called (fail-safe default).
+func TestRunItem_GenericError_CallsResetOnFailed(t *testing.T) {
+	item := projects.Item{
+		ID:            "item-generic",
+		URL:           "https://github.com/owner/repo/issues/4",
+		NameWithOwner: "owner/repo",
+		Number:        4,
+		Title:         "task",
+	}
+	r := &mockRunner{err: errors.New("unexpected generic error")}
+	resetHandler := &mockFailedResetHandler{}
+	client := &mockClient{items: []projects.Item{item}}
+	poller := NewPoller(client, r, NewState(), testConfig()).
+		WithFailedResetHandler(resetHandler)
+
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
+
+	assert.Equal(t, []string{"owner/repo#4"}, resetHandler.snapshot(),
+		"ResetOnFailed must be called for plain errors (fail-safe)")
+}
+
 // TestPoller_ShutdownDrain verifies that cancelling ctx while runners are
 // in-flight causes poller.wg.Wait() to return once all goroutines complete.
 func TestPoller_ShutdownDrain(t *testing.T) {
