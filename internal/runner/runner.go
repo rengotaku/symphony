@@ -555,6 +555,10 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		switch {
 		case errors.Is(fetchErr, ErrEmptyIssueBody):
 			stage = "empty_issue_body"
+		case errors.Is(fetchErr, ErrContextFetch):
+			// #650: transient GitHub-API fetch failure → auto-retriable.
+			// Explicit (matches the default) to document the classification.
+			stage = "context_fetch"
 		case errors.Is(fetchErr, ErrSelfDeclareFailed):
 			stage = "self_declare_failed"
 		}
