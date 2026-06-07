@@ -631,7 +631,7 @@ function GCBadgeChip({ badge, reason }: { badge: string; reason: string }) {
   const styles: Record<string, string> = {
     safe: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
     stale: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-    "GC候補": "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+    GC候補: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
     保護: "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300",
   };
   const cls = styles[badge] ?? "";
@@ -656,7 +656,7 @@ function GCSummaryChips({
   onScan: () => void;
   scanning: boolean;
 }) {
-  const counts: Record<string, number> = { safe: 0, stale: 0, "GC候補": 0, 保護: 0 };
+  const counts: Record<string, number> = { safe: 0, stale: 0, GC候補: 0, 保護: 0 };
   for (const row of data) {
     counts[row.badge] = (counts[row.badge] ?? 0) + 1;
   }
@@ -708,10 +708,7 @@ function GCHistorySection() {
   });
 
   return (
-    <details
-      open={open}
-      onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
-    >
+    <details open={open} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
       <summary className="cursor-pointer select-none text-lg font-medium">
         GC 履歴
       </summary>

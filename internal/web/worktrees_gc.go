@@ -188,7 +188,8 @@ func (a *WorktreesGCAPI) history(c *gin.Context) {
 	}
 
 	out := make([]gcHistoryRow, 0, len(rows))
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, gcHistoryRow{
 			Ts:           r.Ts,
 			Op:           r.Op,
