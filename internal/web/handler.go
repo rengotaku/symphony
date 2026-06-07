@@ -26,7 +26,7 @@ import (
 //
 // Any API struct may be nil for tests that only exercise a subset of the
 // surface; production code passes populated structs from Run.
-func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI, contextDocsAPI *ContextDocsAPI, detectionEventsAPI *DetectionEventsAPI, githubAPICallsAPI *GitHubAPICallsAPI, configAPI *ConfigAPI, journalAPI *JournalAPI, docsAPI *DocsAPI) http.Handler {
+func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI, contextDocsAPI *ContextDocsAPI, detectionEventsAPI *DetectionEventsAPI, githubAPICallsAPI *GitHubAPICallsAPI, configAPI *ConfigAPI, journalAPI *JournalAPI, docsAPI *DocsAPI, worktreesGCAPI *WorktreesGCAPI) http.Handler {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
@@ -70,6 +70,9 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 	}
 	if docsAPI != nil {
 		docsAPI.register(r)
+	}
+	if worktreesGCAPI != nil {
+		worktreesGCAPI.register(r)
 	}
 
 	r.NoRoute(gin.WrapH(staticHandler))
