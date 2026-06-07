@@ -67,6 +67,7 @@ func compactPreflight(
 	runnerCfg config.RunnerConfig,
 	home, worktreePath, sessionID string,
 	sbCfg WorkSandboxConfig,
+	permissionMode string,
 ) error {
 	if sessionID == "" {
 		return nil
@@ -92,7 +93,7 @@ func compactPreflight(
 	}
 	slog.InfoContext(ctx, "compact preflight: invoking /compact",
 		"input_tokens", tokens, "threshold", runnerCfg.CompactThresholdTokens, "session_id", sessionID)
-	return runCompact(ctx, runnerCfg, sessionID, sbCfg)
+	return runCompact(ctx, runnerCfg, sessionID, sbCfg, permissionMode)
 }
 
 // lastInputTokens scans the session's JSONL transcript and returns the
@@ -174,7 +175,7 @@ func transcriptFilePath(home, worktreePath, sessionID string) string {
 // transcript stay confined to the ro/rw binds the flow already opened.
 // The grace period is short — /compact is a single non-tool turn so it
 // should never need the full ClaudeTimeout.
-func runCompact(ctx context.Context, runnerCfg config.RunnerConfig, sessionID string, sbCfg WorkSandboxConfig) error {
+func runCompact(ctx context.Context, runnerCfg config.RunnerConfig, sessionID string, sbCfg WorkSandboxConfig, permissionMode string) error {
 	bwrapArgs, err := buildBwrapArgs(sbCfg)
 	if err != nil {
 		slog.WarnContext(ctx, "compact preflight: build bwrap args failed; proceeding without compaction",
@@ -185,7 +186,9 @@ func runCompact(ctx context.Context, runnerCfg config.RunnerConfig, sessionID st
 		"timeout", fmt.Sprintf("%.0f", compactTimeoutFor(runnerCfg).Seconds()),
 		"claude", "-p", "/compact",
 		"--resume", sessionID,
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, ClaudePermissionArgs(permissionMode)...)
+	bwrapArgs = append(bwrapArgs,
 		"--model", claudeModel,
 	)
 	cmd := exec.CommandContext(ctx, "bwrap", bwrapArgs...)

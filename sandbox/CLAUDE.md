@@ -138,6 +138,11 @@ Coding flow ではあなたは GitHub Issue を自律的に解決する AI エ�
 
 - **ネットワーク**: tinyproxy 経由（GitHub API・npm 等、許可された FQDN のみ）
 - **書き込み可能**: worktree のみ（`/tmp` は sandbox 専用の tmpfs）
+- **共用 main worktree**: カレント worktree の親ディレクトリ (`../main/`) に
+  origin/\<base\> の最新コードが **read-only** でマウントされている。
+  コードを読む用途（`cat`・`grep`・`diff` など）には使ってよい。
+  書き込もうとすると EROFS エラーになる（設計通り）。
+  ファイルを編集する場合は必ずカレント worktree（`./`）側で行うこと。
 - **`~/.config/symphony/` はバインドされていない**（設定ファイルは参照不可）
 - **`~/.claude/rules/` と `~/.claude/skills/` は read-only**（編集不可）
 

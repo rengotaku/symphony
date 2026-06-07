@@ -248,6 +248,45 @@ ON CONFLICT(thread_key, worktree_path) DO UPDATE SET
 	return nil
 }
 
+// GCCandidate is one row returned by ListGCCandidates: an active worktree
+// (with empty removed_at) with its highest-numbered linked PR (0 when none exist).
+type GCCandidate struct {
+	ThreadKey string
+	Path      string
+	Branch    string
+	PRNumber  int // 0 means no PR is linked
+}
+
+// ListGCCandidates returns all active worktrees (with empty removed_at) together
+// with the highest pr_number from bot_issue_prs for each thread (LEFT JOIN),
+// ordered by thread_key, path. PRNumber is 0 when no PR is linked.
+func (s *Store) ListGCCandidates(ctx context.Context) ([]GCCandidate, error) {
+	const q = `
+		SELECT w.thread_key, w.path, w.branch, COALESCE(p.pr_number, 0)
+		FROM bot_issue_worktrees w
+		LEFT JOIN (
+			SELECT thread_key, MAX(pr_number) AS pr_number
+			FROM bot_issue_prs
+			GROUP BY thread_key
+		) p ON w.thread_key = p.thread_key
+		WHERE w.removed_at = ''
+		ORDER BY w.thread_key, w.path`
+	rows, err := s.stateDB.QueryContext(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("query gc candidates: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []GCCandidate
+	for rows.Next() {
+		var c GCCandidate
+		if scanErr := rows.Scan(&c.ThreadKey, &c.Path, &c.Branch, &c.PRNumber); scanErr != nil {
+			return nil, fmt.Errorf("scan gc candidates: %w", scanErr)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // ListBotSessionsByThread returns a map of worktree_path → session_id for
 // all rows belonging to the given thread_key. Missing entries (worktrees
 // not yet recorded in bot_sessions) are absent from the map; callers

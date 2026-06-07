@@ -23,6 +23,7 @@ import (
 	"symphony/internal/daemonsock"
 	"symphony/internal/detectionevent"
 	"symphony/internal/eventlog"
+	"symphony/internal/githubapi"
 	"symphony/internal/headroom"
 	"symphony/internal/metrics"
 	"symphony/internal/observability"
@@ -326,6 +327,22 @@ func daemonCmd() *cobra.Command {
 			// logs WARN and the daemon keeps running without snapshots.
 			snapshotDone := startWorktreeSnapshotter(ctx, cmd, eventLog, cfg.ResolveWorkspaceDir(home))
 
+			// #641: periodic worktree GC scanner. Detects worktrees whose
+			// associated issue is closed (and PR merged) and removes them
+			// according to worktree_gc.mode (dry_run|delete). Initial
+			// default is dry_run so operators can observe candidates before
+			// enabling automatic deletion. Best-effort: a disabled or
+			// misconfigured GC scanner logs INFO and returns nil so the
+			// daemon shutdown sequence does not block on a never-closing channel.
+			gcDone := startWorktreeGC(ctx, cmd, store, cfg, ghclient.New(rec), sysRec, cfg.ResolveWorkspaceDir(home))
+
+			// #651: periodic shared-main updater. Walks workspaceDir for
+			// <repo>/main directories and runs `git fetch + reset --hard
+			// origin/<base>` every minute so Claude always sees recent code.
+			// Best-effort: fetch/reset errors emit WARN and the loop
+			// continues — the daemon must not crashloop on a flaky network.
+			mainUpdaterDone := startMainWorktreeUpdater(ctx, cmd, tokenSource, cfg.ResolveWorkspaceDir(home))
+
 			// #382: housekeeping goroutine sweeps the eventlog tree —
 			// gzip files older than `eventlogGzipAfterDays`, delete files
 			// older than `eventlogRetentionDays`. Best-effort: a config
@@ -348,6 +365,24 @@ func daemonCmd() *cobra.Command {
 						"project_url", p.ProjectURL,
 						"board_issue_url", p.BoardIssueURL,
 					)
+					// #663: per-project startup reaper — reap stale "In progress"
+					// items before the polling loop begins.
+					projectID := p.ProjectID
+					if projectID == "" {
+						projectID = cfg.GetString("project_id")
+					}
+					statusFieldID := p.StatusFieldID
+					if statusFieldID == "" {
+						statusFieldID = cfg.GetString("status_field_id")
+					}
+					bot.NewStartupReaper(
+						client, client,
+						bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
+						botPoster,
+						projectID,
+						statusFieldID,
+						cfg.GetStringSlice("bot.allowed_authors"),
+					).Run(ctx)
 				}
 				// Build the failed-reset handler once; it is shared across all
 				// project runtimes because the config keys it uses (gh_classic_token,
@@ -357,10 +392,20 @@ func daemonCmd() *cobra.Command {
 			} else {
 				poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 				poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
+				// #663: startup reaper — transition any stale "In progress" issues
+				// to Failed before the polling loop begins. Best-effort: errors are
+				// logged and the daemon continues regardless.
+				bot.NewStartupReaper(
+					client, client,
+					bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
+					botPoster,
+					cfg.GetString("project_id"),
+					cfg.GetString("status_field_id"),
+					cfg.GetStringSlice("bot.allowed_authors"),
+				).Run(ctx)
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.GetString("project_id"), cfg.GetDuration("poller.interval"))
 				runErr = poller.Run(ctx)
 			}
-
 			if botDone != nil {
 				<-botDone
 			}
@@ -369,6 +414,12 @@ func daemonCmd() *cobra.Command {
 			}
 			if snapshotDone != nil {
 				<-snapshotDone
+			}
+			if gcDone != nil {
+				<-gcDone
+			}
+			if mainUpdaterDone != nil {
+				<-mainUpdaterDone
 			}
 			if housekeeperDone != nil {
 				<-housekeeperDone
@@ -1530,6 +1581,130 @@ func daemonRepoOwnerLookup(ctx context.Context, store *metrics.Store) bot.RepoOw
 		o, ok := owners[repo]
 		return o, ok && o != ""
 	}
+}
+
+// startMainWorktreeUpdater spins up the periodic shared-main updater (#651).
+// It ticks every minute, walks workspaceDir for <repo>/main directories, and
+// runs UpdateMain on each one so Claude always sees recent code when entering a
+// sandbox. Best-effort: errors are warn-logged and the ticker continues — the
+// daemon must not crashloop on a flaky network or a missing token.
+//
+// Returns nil when tokenSource is nil (safety valve) so the daemon shutdown
+// sequence does not block on a channel that never closes.
+func startMainWorktreeUpdater(
+	ctx context.Context,
+	cmd *cobra.Command,
+	tokenSource bot.InstallationTokenSource,
+	workspaceDir string,
+) <-chan struct{} {
+	if tokenSource == nil {
+		slog.WarnContext(ctx, "worktree: startMainWorktreeUpdater: no token source, skipping",
+			"event", "worktree.main_updater_skipped")
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		const interval = time.Minute
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				entries, err := os.ReadDir(workspaceDir)
+				if err != nil {
+					slog.WarnContext(ctx, "worktree: startMainWorktreeUpdater: readdir failed",
+						"event", "worktree.main_updater_warn",
+						"dir", workspaceDir, "error", err)
+					continue
+				}
+				token, tokErr := tokenSource.InstallationToken(ctx)
+				if tokErr != nil {
+					slog.WarnContext(ctx, "worktree: startMainWorktreeUpdater: mint token failed",
+						"event", "worktree.main_updater_warn",
+						"error", tokErr)
+					continue
+				}
+				for _, entry := range entries {
+					if !entry.IsDir() {
+						continue
+					}
+					repo := entry.Name()
+					mainDir := filepath.Join(workspaceDir, repo, "main")
+					owner, ownerErr := worktree.RemoteOwner(ctx, mainDir)
+					if ownerErr != nil {
+						// Not a git dir or no remote — skip silently.
+						continue
+					}
+					_ = worktree.UpdateMain(ctx, owner, repo, workspaceDir, token)
+				}
+			}
+		}
+	}()
+	_ = cmd // reserved for future cobra-based flag lookups (mirrors peer funcs)
+	return done
+}
+
+// startWorktreeGC spins up the periodic worktree GC scanner (#641).
+// It runs every worktree_gc.interval (default 6h) and removes worktrees
+// whose associated issue is closed (and PR merged, when one exists).
+//
+// The initial default mode is dry_run: candidates are logged and recorded
+// as worktree.gc_skipped events without touching the filesystem. Operators
+// switch to mode=delete via config to enable actual removal.
+//
+// Returns nil (no-op) when worktree_gc.enabled is false so the daemon
+// startup sequence and shutdown sequence are unaffected.
+func startWorktreeGC(
+	ctx context.Context,
+	cmd *cobra.Command,
+	store *metrics.Store,
+	cfg *config.Config,
+	gh *ghclient.Client,
+	sysRec *sysevent.Recorder,
+	workspaceDir string,
+) <-chan struct{} {
+	gcCfg := cfg.WorktreeGC()
+	if !gcCfg.Enabled {
+		slog.InfoContext(ctx, "worktree gc disabled (worktree_gc.enabled=false)")
+		return nil
+	}
+
+	issueClient := githubapi.NewGHIssueStateClient(gh)
+	prClient := githubapi.NewGHPRStateClient(gh)
+	scanner := worktree.NewGCScanner(store, issueClient, prClient, sysRec, workspaceDir)
+
+	dryRun := gcCfg.Mode != "delete"
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(gcCfg.Interval)
+		defer ticker.Stop()
+
+		// Run once immediately on startup so the first cycle doesn't wait 6h.
+		slog.InfoContext(ctx, "worktree gc initial scan", "mode", gcCfg.Mode)
+		if err := worktree.RunWorktreeGCOnce(ctx, scanner, dryRun); err != nil && !errors.Is(err, context.Canceled) {
+			slog.WarnContext(ctx, "worktree gc scan failed", "err", err)
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				slog.InfoContext(ctx, "worktree gc periodic scan", "mode", gcCfg.Mode)
+				if err := worktree.RunWorktreeGCOnce(ctx, scanner, dryRun); err != nil && !errors.Is(err, context.Canceled) {
+					slog.WarnContext(ctx, "worktree gc scan failed", "err", err)
+				}
+			}
+		}
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony worktree gc started (mode=%s, interval=%s)\n", gcCfg.Mode, gcCfg.Interval)
+	return done
 }
 
 // buildPollerForDaemon wires a Poller around the provided collaborators.

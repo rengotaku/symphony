@@ -37,7 +37,9 @@ const (
 	PhaseAbandoned = "abandoned"
 	PhaseStartup   = "startup"
 
-	OpDaemonStartup = "daemon.startup"
+	OpDaemonStartup     = "daemon.startup"
+	OpWorktreeGCRemoved = "worktree.gc_removed"
+	OpWorktreeGCSkipped = "worktree.gc_skipped"
 )
 
 // botEventOps is the whitelist of ops whose ok/error events fan-out to
@@ -376,6 +378,30 @@ func (r *Recorder) RecordStartup(ctx context.Context, version string) {
 		Scope: ScopeDaemon,
 		Level: "INFO",
 		Attrs: attrs,
+	})
+}
+
+// RecordOK writes a single standalone ok event without a matching start. Use
+// for one-shot outcomes where the lifecycle Start/end pattern would be
+// misleading — e.g. GC scan results (gc_removed, gc_skipped).
+// attrs must be valid JSON; callers may pass "{}" for empty.
+func (r *Recorder) RecordOK(ctx context.Context, op, scope, targetRepo string, targetNumber *int64, durationMs int64, attrs string) {
+	if r == nil {
+		return
+	}
+	if attrs == "" {
+		attrs = "{}"
+	}
+	r.write(ctx, metrics.SysEventInsert{
+		Op:           op,
+		Phase:        PhaseOK,
+		OpID:         uuid.New().String(),
+		Scope:        scope,
+		TargetRepo:   targetRepo,
+		TargetNumber: targetNumber,
+		DurationMs:   durationMs,
+		Level:        "INFO",
+		Attrs:        attrs,
 	})
 }
 

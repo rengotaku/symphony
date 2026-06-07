@@ -457,6 +457,9 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		r.postPreClaudeFailureComment(ctx, item, "worktree_ensure_clone", ensureErr, attempt, jobHash)
 		return fmt.Errorf("ensure main worktree: %w", ensureErr)
 	}
+	// #651: update shared main to origin/<base> now that EnsureMain has
+	// confirmed it exists. Warn-and-continue on failure (DL#3).
+	_ = worktree.UpdateMain(ctx, owner, repo, r.cfg.ResolveWorkspaceDir(r.home), worktreeToken)
 	// For the impl phase, drop the qa pool (#232) and then archive any
 	// existing QA worktrees. The destroy must happen first so the long-
 	// running pool process releases file handles before the worktree
@@ -555,6 +558,10 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		switch {
 		case errors.Is(fetchErr, ErrEmptyIssueBody):
 			stage = "empty_issue_body"
+		case errors.Is(fetchErr, ErrContextFetch):
+			// #650: transient GitHub-API fetch failure → auto-retriable.
+			// Explicit (matches the default) to document the classification.
+			stage = "context_fetch"
 		case errors.Is(fetchErr, ErrSelfDeclareFailed):
 			stage = "self_declare_failed"
 		}
@@ -688,6 +695,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		ClaudeProjectsDir: claudeProjectsDir,
 		EventsLogPath:     eventsLogPath,
 		StopAttemptsPath:  stopAttemptsPath,
+		MainWorktreePath:  filepath.Join(r.cfg.ResolveWorkspaceDir(r.home), repo, "main"),
 	})
 
 	// 5b. Refresh Claude Code OAuth token on the host so the credentials
@@ -717,7 +725,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		claudeOpts.Model = implModel
 	}
 	if claudeOpts.SessionID != "" && claudeOpts.Resume {
-		if err := compactPreflight(ctx, r.cfg.Runner(), r.home, worktreePath, claudeOpts.SessionID, sbCfg); err != nil {
+		if err := compactPreflight(ctx, r.cfg.Runner(), r.home, worktreePath, claudeOpts.SessionID, sbCfg, ""); err != nil {
 			slog.WarnContext(ctx, "compact preflight failed; proceeding without compaction", "error", err)
 		}
 	}

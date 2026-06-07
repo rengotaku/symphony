@@ -1434,25 +1434,13 @@ func buildScope(items []Item) (scope map[ThreadKey]Item, repos []string) {
 // number does not appear in scope are dropped silently — they belong to
 // issues outside Backlog/In Review.
 func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]Item, tickWg *sync.WaitGroup) func() {
-	cursor, _, err := p.repos.Get(ctx, repo)
-	if err != nil {
-		slog.WarnContext(ctx, "bot repos get failed", "repo", repo, "error", err)
+	cs := newCursorStream(ctx, p, repo, "bot repos", repo)
+	if cs == nil {
 		return nil
 	}
 	allowedAuthors := resolveAllowedAuthors(p.cfg.GetStringSlice("bot.allowed_authors"), repoOwnerOf(repo))
 
-	since := cursor.LastPolledAt
-	// First-poll seeding: avoid scanning unbounded history. Issue #31
-	// inherits the same constraint as #18 — the bot must not fetch every
-	// past comment in the repo. Using time.Now() as the cursor means the
-	// next tick captures only future comments, the desired Q&A semantics.
-	firstPoll := since.IsZero()
-	pollStartedAt := time.Now().UTC()
-	if firstPoll {
-		since = pollStartedAt
-	}
-
-	res, err := p.comments.FetchRepoStream(ctx, repo, since, cursor.LastETag)
+	res, err := p.comments.FetchRepoStream(ctx, repo, cs.Since, cs.Cursor.LastETag)
 	if err != nil {
 		slog.WarnContext(ctx, "bot repo-stream fetch failed", "repo", repo, "error", err)
 		return nil
@@ -1461,18 +1449,9 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 		slog.DebugContext(ctx, "bot poll interval hint", "repo", repo, "x_poll_interval", res.PollInterval)
 	}
 
-	if res.NotModified {
-		// 304 means nothing new across this entire repo; advance
-		// last_polled_at so the next `since` window shrinks to the
-		// smallest possible diff. No Handle calls are submitted so we
-		// can advance the cursor immediately (no need for a closure).
-		cursor.LastPolledAt = pollStartedAt
-		if res.NewETag != "" {
-			cursor.LastETag = res.NewETag
-		}
-		if err := p.repos.Upsert(ctx, cursor); err != nil {
-			slog.WarnContext(ctx, "bot repos upsert failed", "repo", repo, "error", err)
-		}
+	// 304 means nothing new across this entire repo; advance last_polled_at
+	// so the next `since` window shrinks to the smallest possible diff.
+	if cs.HandleNotModified(ctx, res.NotModified, res.NewETag) {
 		return nil
 	}
 
@@ -1481,11 +1460,8 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 	// a dedup guard; advancing it on out-of-scope comments is correct
 	// because they cannot be re-dispatched even if the issue later moves
 	// into Backlog/In Review (their ID is below the new watermark).
-	maxID := cursor.LastSeenCommentID
 	for _, c := range res.Comments {
-		if c.ID > maxID {
-			maxID = c.ID
-		}
+		cs.UpdateMaxID(c.ID)
 	}
 
 	// #549 race recovery state, accumulated across this repo's comment loop:
@@ -1497,13 +1473,13 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 	//     window). We want to retry it on a later tick by keeping the
 	//     watermark below it.
 	// holdID == 0 means "no comment to hold".
-	dispatchedMaxID := cursor.LastSeenCommentID
+	dispatchedMaxID := cs.Cursor.LastSeenCommentID
 	var holdID int64
 	graceWindow := p.scopeMissingGraceWindow()
 	now := p.nowFn()
 
 	for _, c := range res.Comments {
-		if c.ID <= cursor.LastSeenCommentID {
+		if c.ID <= cs.Cursor.LastSeenCommentID {
 			continue
 		}
 		if c.IsBot() {
@@ -1611,7 +1587,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 					"repo", repo,
 					"issue_number", num,
 					"comment_id", c.ID,
-					"cursor_was", cursor.LastSeenCommentID,
+					"cursor_was", cs.Cursor.LastSeenCommentID,
 					"html_url", c.HTMLURL,
 					"author", login,
 				)
@@ -1633,7 +1609,7 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 					"repo", repo,
 					"issue_number", num,
 					"comment_id", c.ID,
-					"cursor_was", cursor.LastSeenCommentID,
+					"cursor_was", cs.Cursor.LastSeenCommentID,
 					"html_url", c.HTMLURL,
 					"author", login,
 				)
@@ -1683,33 +1659,18 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 	// to bot_project_items). holdID is only set when nothing newer was
 	// acted on this tick, so lowering the watermark cannot cause a
 	// double-dispatch of a newer comment. Without a hold the watermark
-	// advances to maxID exactly as before (#270 behaviour).
-	newWatermark := maxID
+	// advances to cs.MaxID exactly as before (#270 behaviour).
+	newWatermark := cs.MaxID
 	if holdID > 0 && holdID-1 < newWatermark {
 		newWatermark = holdID - 1
-		if newWatermark < cursor.LastSeenCommentID {
-			newWatermark = cursor.LastSeenCommentID
+		if newWatermark < cs.Cursor.LastSeenCommentID {
+			newWatermark = cs.Cursor.LastSeenCommentID
 		}
 		slog.InfoContext(ctx, "bot: #549 holding cursor below scope-missing comment for retry",
-			"repo", repo, "hold_comment_id", holdID, "new_watermark", newWatermark, "max_id", maxID)
+			"repo", repo, "hold_comment_id", holdID, "new_watermark", newWatermark, "max_id", cs.MaxID)
 	}
 
-	// Build the cursor state now (before returning the closure) so the closure
-	// captures fixed values. Repo field is preserved from the Get result.
-	newCursor := RepoCursor{
-		Repo:              cursor.Repo,
-		LastSeenCommentID: newWatermark,
-		LastPolledAt:      pollStartedAt,
-		LastETag:          cursor.LastETag,
-	}
-	if res.NewETag != "" {
-		newCursor.LastETag = res.NewETag
-	}
-	return func() {
-		if err := p.repos.Upsert(ctx, newCursor); err != nil {
-			slog.WarnContext(ctx, "bot repos upsert failed", "repo", repo, "error", err)
-		}
-	}
+	return cs.Commit(ctx, newWatermark, res.NewETag)
 }
 
 // pollPRReviewStream runs one diff-poll of a single repository's
@@ -1722,22 +1683,13 @@ func (p *Poller) pollRepo(ctx context.Context, repo string, scope map[ThreadKey]
 // repo. The two streams advance independently; the only shared state is
 // the per-tick prParentCache.
 func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[ThreadKey]Item, tickWg *sync.WaitGroup) func() {
-	cursorKey := repo + "#pulls"
-	cursor, _, err := p.repos.Get(ctx, cursorKey)
-	if err != nil {
-		slog.WarnContext(ctx, "bot pulls-stream repos get failed", "repo", repo, "error", err)
+	cs := newCursorStream(ctx, p, repo+"#pulls", "bot pulls-stream", repo)
+	if cs == nil {
 		return nil
 	}
 	allowedAuthors := resolveAllowedAuthors(p.cfg.GetStringSlice("bot.allowed_authors"), repoOwnerOf(repo))
 
-	since := cursor.LastPolledAt
-	firstPoll := since.IsZero()
-	pollStartedAt := time.Now().UTC()
-	if firstPoll {
-		since = pollStartedAt
-	}
-
-	res, err := p.prReviewComments.FetchPRReviewStream(ctx, repo, since, cursor.LastETag)
+	res, err := p.prReviewComments.FetchPRReviewStream(ctx, repo, cs.Since, cs.Cursor.LastETag)
 	if err != nil {
 		slog.WarnContext(ctx, "bot pulls-stream fetch failed", "repo", repo, "error", err)
 		return nil
@@ -1746,33 +1698,18 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		slog.DebugContext(ctx, "bot pulls-stream poll interval hint", "repo", repo, "x_poll_interval", res.PollInterval)
 	}
 
-	if res.NotModified {
-		// Advance cursor immediately — no Handle calls submitted.
-		notModCursor := RepoCursor{
-			Repo:              cursorKey,
-			LastSeenCommentID: cursor.LastSeenCommentID,
-			LastPolledAt:      pollStartedAt,
-			LastETag:          cursor.LastETag,
-		}
-		if res.NewETag != "" {
-			notModCursor.LastETag = res.NewETag
-		}
-		if err := p.repos.Upsert(ctx, notModCursor); err != nil {
-			slog.WarnContext(ctx, "bot pulls-stream repos upsert failed", "repo", repo, "error", err)
-		}
+	// Advance cursor immediately when there is nothing new — no Handle calls submitted.
+	if cs.HandleNotModified(ctx, res.NotModified, res.NewETag) {
 		return nil
 	}
 
-	maxID := cursor.LastSeenCommentID
 	for i := range res.Comments {
-		if id := res.Comments[i].ID; id > maxID {
-			maxID = id
-		}
+		cs.UpdateMaxID(res.Comments[i].ID)
 	}
 
 	for i := range res.Comments {
 		c := &res.Comments[i]
-		if c.ID <= cursor.LastSeenCommentID {
+		if c.ID <= cs.Cursor.LastSeenCommentID {
 			continue
 		}
 		if c.IsBot() {
@@ -1853,20 +1790,7 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 		}
 	}
 
-	newCursor := RepoCursor{
-		Repo:              cursorKey,
-		LastSeenCommentID: maxID,
-		LastPolledAt:      pollStartedAt,
-		LastETag:          cursor.LastETag,
-	}
-	if res.NewETag != "" {
-		newCursor.LastETag = res.NewETag
-	}
-	return func() {
-		if err := p.repos.Upsert(ctx, newCursor); err != nil {
-			slog.WarnContext(ctx, "bot pulls-stream repos upsert failed", "repo", repo, "error", err)
-		}
-	}
+	return cs.Commit(ctx, cs.MaxID, res.NewETag)
 }
 
 // pollPRReviewSubmissionStream fetches review submission bodies for every PR
@@ -1892,25 +1816,22 @@ func (p *Poller) pollPRReviewStream(ctx context.Context, repo string, scope map[
 // Empty bodies are automatically rejected by ParseMention so no explicit
 // check is needed (#137 論点 4).
 func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, scope map[ThreadKey]Item, tickWg *sync.WaitGroup) func() {
-	cursorKey := repo + "#reviews"
-	cursor, found, err := p.repos.Get(ctx, cursorKey)
-	if err != nil {
-		slog.WarnContext(ctx, "bot reviews-stream repos get failed", "repo", repo, "error", err)
+	cs := newCursorStream(ctx, p, repo+"#reviews", "bot reviews-stream", repo)
+	if cs == nil {
 		return nil
 	}
 	allowedAuthors := resolveAllowedAuthors(p.cfg.GetStringSlice("bot.allowed_authors"), repoOwnerOf(repo))
 
-	firstPoll := !found || cursor.LastPolledAt.IsZero()
-	pollStartedAt := time.Now().UTC()
+	// Unlike the other two streams, /pulls/{n}/reviews does not support
+	// ETag or since= filtering, so firstPoll also triggers when the cursor
+	// row has never been written (!cs.Found).
+	firstPoll := !cs.Found || cs.FirstPoll
 
 	prNumbers := collectPRNumbersFromScope(ctx, p.issuePRLister, repo, scope)
 	if len(prNumbers) == 0 && !firstPoll {
 		// Nothing in scope; no cursor advance needed.
 		return nil
 	}
-
-	maxID := cursor.LastSeenCommentID
-	dispatched := false
 
 	for _, prNumber := range prNumbers {
 		res, err := p.prReviewBodyFetcher.FetchPRReviews(ctx, repo, prNumber)
@@ -1921,9 +1842,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 		}
 
 		for i := range res.Reviews {
-			if id := res.Reviews[i].ID; id > maxID {
-				maxID = id
-			}
+			cs.UpdateMaxID(res.Reviews[i].ID)
 		}
 
 		if firstPoll {
@@ -1933,7 +1852,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 
 		for i := range res.Reviews {
 			r := &res.Reviews[i]
-			if r.ID <= cursor.LastSeenCommentID {
+			if r.ID <= cs.Cursor.LastSeenCommentID {
 				continue
 			}
 			if r.IsBot() {
@@ -1990,7 +1909,6 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 				SlashArgs:          slashArgs,
 				SlashBody:          slashBody,
 			}
-			dispatched = true
 			if !p.submitHandle(ctx, ev, tickWg) {
 				p.detection.RecordSkipReason(ctx, "issue_comment", rID, "shutdown")
 				// ctx cancelled; build cursor with what we have and return.
@@ -2000,17 +1918,7 @@ func (p *Poller) pollPRReviewSubmissionStream(ctx context.Context, repo string, 
 	}
 
 buildCursor:
-	_ = dispatched
-	newCursor := RepoCursor{
-		Repo:              cursorKey,
-		LastSeenCommentID: maxID,
-		LastPolledAt:      pollStartedAt,
-	}
-	return func() {
-		if err := p.repos.Upsert(ctx, newCursor); err != nil {
-			slog.WarnContext(ctx, "bot reviews-stream repos upsert failed", "repo", repo, "error", err)
-		}
-	}
+	return cs.Commit(ctx, cs.MaxID, "")
 }
 
 // resolveTopic maps an issue/PR comment to the (Thread, Source) pair the

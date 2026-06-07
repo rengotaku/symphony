@@ -65,25 +65,14 @@ $ARGUMENTS
 9. **Set blocked-by Relationships (optional)**:
    - 引数または issue 本文に `--blocked-by <issue#>` / `blocked-by #<issue#>` が含まれている場合は自動で設定する
    - 含まれていない場合は「この sub-issue は他の issue によってブロックされますか？（issue 番号をカンマ区切りで入力、不要なら Enter）」と確認する
-   - 指定された各 blocking issue に対して `addBlockedBy` mutation を実行する:
-     ```bash
-     NEW_NODE_ID=$(gh api repos/{owner}/{repo}/issues/<new_number> --jq '.node_id')
-     BLOCKING_NODE_ID=$(gh api repos/{owner}/{repo}/issues/<blocking_number> --jq '.node_id')
-     gh api graphql -f query='
-       mutation AddBlockedBy($issueId: ID!, $blockingIssueId: ID!) {
-         addBlockedBy(input: {
-           issueId: $issueId
-           blockingIssueId: $blockingIssueId
-         }) {
-           issue { number title }
-           blockingIssue { number title }
-         }
-       }
-     ' -f issueId="$NEW_NODE_ID" -f blockingIssueId="$BLOCKING_NODE_ID"
+   - **本ステップは Step 7 の sub-issue 作成成功後にのみ実行する**（作成失敗時は本ステップに進まない）
+   - 指定された各 blocking issue に対して `git.add-issue-relationship` スキルを内部的に呼び出す:
      ```
-   - 複数の blocking issue がある場合はそれぞれに対して繰り返す
-   - Relationship 設定後は「✓ #<new_number> is blocked by #<blocking_number>」と出力する
-   - エラーの場合はスキップせず原因を報告する（sub-issue 作成自体は完了しているため）
+     git.add-issue-relationship <new_number> blocked-by <blocking_number>
+     ```
+     複数の blocking issue がある場合はそれぞれに対して繰り返す（ループ）。
+   - Relationship 設定が成功した場合は「✓ #<new_number> is blocked by #<blocking_number>」と出力する
+   - `git.add-issue-relationship` がエラーを返した場合は、そのエラー出力を表示して報告するが、**sub-issue 作成自体は完了しているためロールバックせず Step 10 に進む**
 
 10. **Output result**:
     - 新 issue 番号と URL

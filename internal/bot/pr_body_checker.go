@@ -241,6 +241,8 @@ func (c *PRBodyChecker) runClaudeImpl(ctx context.Context, worktreePath, prompt 
 	rctx, cancel := context.WithTimeout(ctx, prBodyRepairTimeout)
 	defer cancel()
 
+	// pr_body_checker always uses bypassPermissions: no Issue context is
+	// available here (#624 scope: bypassPermissions fixed).
 	cmd := exec.CommandContext(rctx, "claude", "-p", "--dangerously-skip-permissions") //nolint:gosec // args are static, no user input
 	cmd.Dir = worktreePath
 	cmd.Stdin = strings.NewReader(prompt)

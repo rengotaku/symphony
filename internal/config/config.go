@@ -332,6 +332,31 @@ func (c *Config) Headroom() HeadroomConfig {
 	}
 }
 
+// WorktreeGCConfig holds settings for the periodic worktree GC scanner (#641).
+type WorktreeGCConfig struct {
+	Enabled  bool
+	Mode     string
+	Interval time.Duration
+}
+
+// WorktreeGC constructs a WorktreeGCConfig from the map values.
+// Unset mode defaults to "dry_run"; unset interval defaults to 6h.
+func (c *Config) WorktreeGC() WorktreeGCConfig {
+	mode := c.GetString("worktree_gc.mode")
+	if mode == "" {
+		mode = "dry_run"
+	}
+	interval := c.GetDuration("worktree_gc.interval")
+	if interval == 0 {
+		interval = 6 * time.Hour
+	}
+	return WorktreeGCConfig{
+		Enabled:  c.GetBool("worktree_gc.enabled"),
+		Mode:     mode,
+		Interval: interval,
+	}
+}
+
 // Runner constructs a RunnerConfig from the map values.
 func (c *Config) Runner() RunnerConfig {
 	return RunnerConfig{
