@@ -639,7 +639,7 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 		client, cfg,
 		nil, nil, nil, nil, nil, // repos, comments, sink, resolver, reviewComments
 		nil,      // reviewBodyFetcher
-		nil, // readyFlipDispatcher
+		nil,      // readyFlipDispatcher
 		nil, nil, // sysevRec, closeHandler
 		nil, nil, nil, // issuePRLister, projectItems, sweeper
 		rec,      // detectionRec

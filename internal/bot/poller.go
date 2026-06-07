@@ -143,8 +143,8 @@ type Poller struct {
 	// FetchItems costs ≤1 call per tick; refreshedScope holds the result
 	// (nil when the fetch failed or returned nothing). Both are reset by
 	// resetTickState.
-	refreshedScopeOnce    bool
-	refreshedScope        map[ThreadKey]Item
+	refreshedScopeOnce  bool
+	refreshedScope      map[ThreadKey]Item
 	readyFlipDispatcher ReadyFlipDispatcher
 	// Worker pool for concurrent mention dispatch (#138, decoupled in #408).
 	// workQueue is a bounded channel sized at workerCount * workQueueBufferRatio
