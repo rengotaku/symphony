@@ -119,6 +119,14 @@ type WorkSandboxConfig struct {
 	// bind, preserving the current inline-injection behavior for callers
 	// that don't yet plumb the directory through.
 	ContextDocsDir string
+
+	// MainWorktreePath is the host path of the shared read-only main worktree
+	// (`<workspaceDir>/<repo>/main`). When non-empty it is ro-bound at the
+	// same absolute path inside the sandbox so Claude can read the latest
+	// origin/main without write access (#651). When empty the path is derived
+	// from WorktreePath (parent dir + "main") if WorktreePath is set and the
+	// derived dir exists.
+	MainWorktreePath string
 }
 
 // BuildBwrapArgs is the exported wrapper around buildBwrapArgs. The bot pool
@@ -372,6 +380,22 @@ func buildBwrapArgs(cfg WorkSandboxConfig) ([]string, error) {
 		args = append(args, "--ro-bind", cfg.ContextDocsDir, cfg.ContextDocsDir)
 	}
 
+	// Shared main worktree (#651): ro-bind so Claude can read the latest
+	// origin/main without risk of corrupting the shared tree. Guest path is
+	// identical to the host path so `../main/` relative navigation from the
+	// feat worktree cwd works transparently. When MainWorktreePath is empty it
+	// is derived from WorktreePath (container dir + "main"); the bind is
+	// skipped when the directory does not exist on the host.
+	mainPath := cfg.MainWorktreePath
+	if mainPath == "" && cfg.WorktreePath != "" {
+		mainPath = filepath.Join(filepath.Dir(cfg.WorktreePath), "main")
+	}
+	if mainPath != "" {
+		if fi, fiErr := os.Lstat(mainPath); fiErr == nil && fi.IsDir() {
+			args = append(args, "--ro-bind", mainPath, mainPath)
+		}
+	}
+
 	// Read-only binds from config (DL13: symlinks resolved to real paths)
 	for _, rel := range cfg.RoBinds {
 		hostPath := filepath.Join(cfg.Home, rel)
@@ -576,6 +600,12 @@ type WorkSandboxInputs struct {
 	// ContextDocsDir is the host path of the per-parent-issue context
 	// docs directory. Empty skips the sandbox mount (#261).
 	ContextDocsDir string
+
+	// MainWorktreePath is the host path of the shared read-only main worktree
+	// (`<workspaceDir>/<repo>/main`). Propagated verbatim to
+	// WorkSandboxConfig.MainWorktreePath. When empty, buildBwrapArgs derives it
+	// from WorktreePath if the derived directory exists (#651).
+	MainWorktreePath string
 }
 
 // BuildWorkSandboxConfig assembles a WorkSandboxConfig from caller-side
@@ -607,6 +637,7 @@ func BuildWorkSandboxConfig(in WorkSandboxInputs) WorkSandboxConfig {
 		GitAuthorName:     in.GitAuthorName,
 		GitAuthorEmail:    in.GitAuthorEmail,
 		ContextDocsDir:    in.ContextDocsDir,
+		MainWorktreePath:  in.MainWorktreePath,
 	}
 	if in.Cfg != nil {
 		cfg.CacheDirs = in.Cfg.Sandbox().CacheDirs

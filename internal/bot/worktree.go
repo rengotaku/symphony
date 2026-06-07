@@ -415,7 +415,11 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		// Backlog: reuse an existing worktree when present, otherwise
 		// EnsureMain + AddWorktree. All three statuses share one worktree so
 		// the bot session persists across status transitions.
+		owner, _, _ := strings.Cut(key.NameWithOwner, "/")
 		if p, findErr := m.findExistingWorktree(repo, key.Number); findErr == nil {
+			// #651: update shared main to origin/<base> on resume path so
+			// Claude always sees current code when re-entering a Q&A session.
+			worktree.UpdateMain(ctx, owner, repo, m.workspaceDir, token)
 			path = p
 			break
 		}
@@ -423,13 +427,14 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		// This is reported as a separate "worktree ensure clone" stage so an
 		// operator can distinguish a clone failure (network/credentials) from
 		// a worktree-add failure (branch conflict, disk space).
-		owner, _, _ := strings.Cut(key.NameWithOwner, "/")
 		if ensureErr := m.ensureMain(ctx, owner, repo, worktree.AddOptions{
 			WorkspaceDir: m.workspaceDir,
 			Token:        token,
 		}); ensureErr != nil {
 			return "", fmt.Errorf("worktree ensure clone: %w", ensureErr)
 		}
+		// #651: update shared main after EnsureMain confirms it exists.
+		worktree.UpdateMain(ctx, owner, repo, m.workspaceDir, token)
 		issueURL := buildIssueURL(key)
 		addTarget := int64(key.Number)
 		sysevAddEnd := m.sysev.Start(ctx, "worktree.AddIssueWorktree", sysevent.ScopeIssue,

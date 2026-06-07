@@ -153,6 +153,12 @@ type BotRunOptions struct {
 	// RunFunc returned by WithHeadroomRunFunc so every legacy RunBot turn picks
 	// it up without touching each dispatcher.
 	HeadroomBaseURL string
+
+	// MainWorktreePath is the host path of the shared read-only main worktree
+	// (`<workspaceDir>/<repo>/main`). When non-empty it is ro-bound inside the
+	// sandbox so Claude can read the latest origin/main without write access
+	// (#651). Empty delegates derivation to buildBwrapArgs (container + "main").
+	MainWorktreePath string
 }
 
 // RunFunc is the signature shared by RunBot and the dispatcher-injected
@@ -418,6 +424,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		GitAuthorName:     opts.GitAuthorName,
 		GitAuthorEmail:    opts.GitAuthorEmail,
 		ContextDocsDir:    opts.ContextDocsDir,
+		MainWorktreePath:  opts.MainWorktreePath,
 	})
 
 	resolvedModel, err := resolveBotModel(opts.Cfg, opts.ModelAlias, opts.PoolPhase)
