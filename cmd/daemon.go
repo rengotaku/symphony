@@ -388,7 +388,7 @@ func daemonCmd() *cobra.Command {
 				// project runtimes because the config keys it uses (gh_classic_token,
 				// bot.allowed_authors) are global, not per-project.
 				multiResetHandler := bot.NewFailedResetRunner(cfg, botPoster, eventRec)
-				runErr = runProjectRuntimes(ctx, projectCfgs, cfg, client, r, state, eventRec, rlState, sysRec, retrySched, multiResetHandler)
+				runErr = runProjectRuntimes(ctx, projectCfgs, cfg, client, r, eventRec, rlState, sysRec, retrySched, multiResetHandler)
 			} else {
 				poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 				poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
@@ -1734,10 +1734,11 @@ func buildPollerForDaemon(
 }
 
 // runProjectRuntimes starts one per-project Poller goroutine for each entry in
-// projects. Global state (ratelimit.State, max_concurrent_runs) is shared across
-// all runtimes via the shared runner and rlState. A fatal error in one project's
-// runtime is logged and that goroutine exits; other runtimes continue running
-// (the shared ctx is not cancelled). Returns nil once all runtimes have stopped.
+// projects. Each project receives its own *symphony.State for per-project item
+// dedup, while a shared ConcurrencyTracker enforces the global max_concurrent_runs
+// limit across all projects. A fatal error in one project's runtime is logged and
+// that goroutine exits; other runtimes continue running (the shared ctx is not
+// cancelled). Returns nil once all runtimes have stopped.
 //
 // failedResetHandler is called when a polled item transitions to Failed status.
 // Pass nil to disable the reset behaviour (e.g. when the bot is not started).
@@ -1747,13 +1748,16 @@ func runProjectRuntimes(
 	globalCfg *config.Config,
 	client symphony.ProjectClient,
 	r symphony.Runner,
-	state *symphony.State,
 	eventRec symphony.EventLogger,
 	rlState *ratelimit.State,
 	sysRec *sysevent.Recorder,
 	sched *retry.Scheduler,
 	failedResetHandler symphony.FailedResetHandler,
 ) error {
+	// Shared global concurrency gate — all per-project pollers count against the
+	// same max_concurrent_runs limit so no single project starves the others.
+	tracker := symphony.NewConcurrencyTracker()
+
 	var wg sync.WaitGroup
 	for _, p := range projectCfgs {
 		p := p
@@ -1768,8 +1772,13 @@ func runProjectRuntimes(
 			statusFieldID = globalCfg.GetString("status_field_id")
 		}
 
+		// Per-project State ensures item-ID dedup is scoped to each project's
+		// own in-progress set; global concurrency is enforced via the tracker.
+		perProjState := symphony.NewState()
 		perProjCfg := globalCfg.CloneForProject(projectID, statusFieldID)
-		poller := buildPollerForDaemon(ctx, nil, perProjCfg, client, r, state, eventRec, rlState, sysRec, sched)
+		poller := buildPollerForDaemon(ctx, nil, perProjCfg, client, r, perProjState, eventRec, rlState, sysRec, sched).
+			WithProjectLabel(p.ProjectURL).
+			WithConcurrencyTracker(tracker)
 		if failedResetHandler != nil {
 			poller = poller.WithFailedResetHandler(failedResetHandler)
 		}
