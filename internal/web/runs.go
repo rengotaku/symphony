@@ -186,7 +186,7 @@ func (a *RunsAPI) activeWindow() time.Duration {
 func (a *RunsAPI) list(c *gin.Context) {
 	runs, err := a.scanActiveRuns()
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "SCAN_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeScanFailed, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": runs})
@@ -291,24 +291,24 @@ func allDigits(s string) bool {
 func (a *RunsAPI) logStream(c *gin.Context) {
 	runID := c.Param("run_id")
 	if !runIDRe.MatchString(runID) {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "run_id must match [A-Za-z0-9_-]+")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "run_id must match [A-Za-z0-9_-]+")
 		return
 	}
 	logPath, _ := a.resolveRunLog(runID)
 	if _, err := os.Stat(logPath); err != nil {
-		writeError(c, http.StatusNotFound, "NOT_FOUND", "run log not found")
+		WriteError(c, http.StatusNotFound, ErrCodeNotFound, "run log not found")
 		return
 	}
 
-	since, err := parsePositiveInt(c.Query("since"), 0, maxSinceLines)
+	since, err := ParsePositiveInt(c.Query("since"), 0, maxSinceLines)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "since must be a non-negative integer")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "since must be a non-negative integer")
 		return
 	}
 
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
-		writeError(c, http.StatusInternalServerError, "NO_FLUSHER", "response writer does not support flushing")
+		WriteError(c, http.StatusInternalServerError, ErrCodeNoFlusher, "response writer does not support flushing")
 		return
 	}
 
@@ -380,21 +380,21 @@ type Heartbeat struct {
 func (a *RunsAPI) heartbeat(c *gin.Context) {
 	runID := c.Param("run_id")
 	if !runIDRe.MatchString(runID) {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "run_id must match [A-Za-z0-9_-]+")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "run_id must match [A-Za-z0-9_-]+")
 		return
 	}
 	logPath, _ := a.resolveRunLog(runID)
 	hb, err := latestHeartbeat(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "run log not found")
+			WriteError(c, http.StatusNotFound, ErrCodeNotFound, "run log not found")
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 	if hb == nil {
-		writeError(c, http.StatusNotFound, "NOT_FOUND", "no heartbeat recorded yet")
+		WriteError(c, http.StatusNotFound, ErrCodeNotFound, "no heartbeat recorded yet")
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": hb})

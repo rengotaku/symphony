@@ -82,14 +82,14 @@ func (a *WorktreesGCAPI) candidates(c *gin.Context) {
 
 	candidates, err := a.Store.ListGCCandidates(ctx)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
 	// Fetch recent GC events (generous limit to cover all active worktrees).
 	events, _, err := a.Store.ListGCHistoryEvents(ctx, 500, 0)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
@@ -144,7 +144,7 @@ func (a *WorktreesGCAPI) scan(c *gin.Context) {
 		return
 	}
 	if err := a.Scanner(c.Request.Context()); err != nil {
-		writeError(c, http.StatusInternalServerError, "SCAN_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeScanFailed, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "triggered": true})
@@ -164,7 +164,7 @@ func (a *WorktreesGCAPI) history(c *gin.Context) {
 	if v := c.Query("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "limit must be a positive integer")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "limit must be a positive integer")
 			return
 		}
 		if n > 200 {
@@ -175,7 +175,7 @@ func (a *WorktreesGCAPI) history(c *gin.Context) {
 	if v := c.Query("offset"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "offset must be a non-negative integer")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "offset must be a non-negative integer")
 			return
 		}
 		offset = n
@@ -183,7 +183,7 @@ func (a *WorktreesGCAPI) history(c *gin.Context) {
 
 	rows, total, err := a.Store.ListGCHistoryEvents(c.Request.Context(), limit, offset)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 

@@ -161,12 +161,12 @@ func (a *IssuesAPI) list(c *gin.Context) {
 
 	total, err := a.Store.CountThreadSummaries(c.Request.Context())
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeListFailed, err.Error())
 		return
 	}
 	summaries, err := a.Store.ListThreadSummaries(c.Request.Context(), limit, offset)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeListFailed, err.Error())
 		return
 	}
 	out := make([]IssueSummary, 0, len(summaries))
@@ -184,7 +184,7 @@ func (a *IssuesAPI) list(c *gin.Context) {
 		}
 		latestPRs, prErr := a.Store.ListLatestIssuePRsByThreadKeys(c.Request.Context(), threadKeys)
 		if prErr != nil {
-			writeError(c, http.StatusInternalServerError, "LIST_FAILED", prErr.Error())
+			WriteError(c, http.StatusInternalServerError, ErrCodeListFailed, prErr.Error())
 			return
 		}
 		for i := range out {
@@ -212,13 +212,13 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	repo := strings.TrimSpace(c.Param("repo"))
 	numberStr := strings.TrimSpace(c.Param("number"))
 	if owner == "" || repo == "" || numberStr == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM",
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam,
 			"owner / repo / number are required")
 		return
 	}
 	number, err := strconv.Atoi(numberStr)
 	if err != nil || number <= 0 {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM",
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam,
 			"number must be a positive integer")
 		return
 	}
@@ -234,7 +234,7 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	if a.Store != nil {
 		raw, ok, err := a.Store.GetThreadSummary(c.Request.Context(), threadKey)
 		if err != nil {
-			writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
+			WriteError(c, http.StatusInternalServerError, ErrCodeDetailFailed, err.Error())
 			return
 		}
 		if ok {
@@ -260,13 +260,13 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	activeOnly := c.Query("archived") != "true"
 	worktrees, err := a.loadIssueWorktrees(c.Request.Context(), threadKey, activeOnly)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeDetailFailed, err.Error())
 		return
 	}
 
 	prs, err := a.loadIssuePRs(c.Request.Context(), threadKey, owner, repo)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeDetailFailed, err.Error())
 		return
 	}
 	if len(prs) > 0 {
@@ -275,7 +275,7 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	}
 
 	if !hadThread && len(worktrees) == 0 && len(prs) == 0 {
-		writeError(c, http.StatusNotFound, "NOT_FOUND",
+		WriteError(c, http.StatusNotFound, ErrCodeNotFound,
 			fmt.Sprintf("no bot thread, worktree or PR for %s", threadKey))
 		return
 	}
@@ -297,7 +297,7 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	if a.Log != nil {
 		raw, err := a.Log.ListBotEvents(c.Request.Context(), threadKey, eventsLimit+1)
 		if err != nil {
-			writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
+			WriteError(c, http.StatusInternalServerError, ErrCodeDetailFailed, err.Error())
 			return
 		}
 		eventsTruncated = len(raw) > eventsLimit
@@ -317,7 +317,7 @@ func (a *IssuesAPI) detail(c *gin.Context) {
 	} else if a.Store != nil {
 		raw, err := a.Store.ListBotEvents(c.Request.Context(), threadKey, eventsLimit+1)
 		if err != nil {
-			writeError(c, http.StatusInternalServerError, "DETAIL_FAILED", err.Error())
+			WriteError(c, http.StatusInternalServerError, ErrCodeDetailFailed, err.Error())
 			return
 		}
 		eventsTruncated = len(raw) > eventsLimit

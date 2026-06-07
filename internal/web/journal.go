@@ -129,7 +129,7 @@ func (a *JournalAPI) crashes(c *gin.Context) {
 	}
 	entries, warning, err := a.Reader.ReadEntries(c.Request.Context(), "", "", journalMaxEntries)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "JOURNAL_READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeJournalReadFailed, err.Error())
 		return
 	}
 	crashes, _ := buildCrashesAndSegments(entries)
@@ -145,19 +145,19 @@ func (a *JournalAPI) window(c *gin.Context) {
 	}
 	aroundStr := c.Query("around")
 	if aroundStr == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "around is required (RFC3339)")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "around is required (RFC3339)")
 		return
 	}
 	around, err := time.Parse(time.RFC3339, aroundStr)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "around must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "around must be RFC3339")
 		return
 	}
 	minutes := journalDefaultWindow
 	if v := c.Query("minutes"); v != "" {
 		n, pErr := strconv.Atoi(v)
 		if pErr != nil || n <= 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "minutes must be a positive integer")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "minutes must be a positive integer")
 			return
 		}
 		if n > journalMaxWindow {
@@ -170,7 +170,7 @@ func (a *JournalAPI) window(c *gin.Context) {
 
 	entries, warning, err := a.Reader.ReadEntries(c.Request.Context(), since, until, journalMaxEntries)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "JOURNAL_READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeJournalReadFailed, err.Error())
 		return
 	}
 	out := make([]JournalWindowEntry, 0, len(entries))
@@ -197,7 +197,7 @@ func (a *JournalAPI) segments(c *gin.Context) {
 	}
 	entries, warning, err := a.Reader.ReadEntries(c.Request.Context(), "", "", journalMaxEntries)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "JOURNAL_READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeJournalReadFailed, err.Error())
 		return
 	}
 	_, segs := buildCrashesAndSegments(entries)

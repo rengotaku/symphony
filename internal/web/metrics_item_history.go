@@ -116,7 +116,7 @@ func scanBotRunsForThread(logsDir, threadKey string) ([]HistoryRun, error) {
 func (a *MetricsAPI) itemHistory(c *gin.Context) {
 	itemID := c.Param("item_id")
 	if itemID == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "item_id is required")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "item_id is required")
 		return
 	}
 
@@ -140,7 +140,7 @@ func (a *MetricsAPI) itemHistory(c *gin.Context) {
 	//   [cap+1]   → truncation sentinel (if present, cap was exceeded)
 	allImplRows, err := a.Store.ListMetricsByItem(ctx, itemID, itemHistoryHardCap+2)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 

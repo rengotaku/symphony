@@ -77,9 +77,9 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 	}
 
 	if v := c.Query("min_lag_ms"); v != "" {
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n < 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "min_lag_ms must be a non-negative integer")
+		n, err := ParseNonNegativeInt64(v, 0)
+		if err != nil {
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "min_lag_ms must be a non-negative integer")
 			return
 		}
 		f.MinLagMs = n
@@ -87,7 +87,7 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 	if v := c.Query("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "limit must be a positive integer")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "limit must be a positive integer")
 			return
 		}
 		if n > maxDetectionEventsLimit {
@@ -96,9 +96,9 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 		f.Limit = n
 	}
 	if v := c.Query("offset"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "offset must be a non-negative integer")
+		n, err := ParsePositiveInt(v, 0, 0)
+		if err != nil {
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "offset must be a non-negative integer")
 			return
 		}
 		f.Offset = n
@@ -108,13 +108,13 @@ func (a *DetectionEventsAPI) list(c *gin.Context) {
 
 	total, err := a.Store.CountDetectionEvents(ctx, f)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
 	rows, err := a.Store.ListDetectionEvents(ctx, f)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 

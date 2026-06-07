@@ -73,7 +73,7 @@ func (a *RunsAPI) historyList(c *gin.Context) {
 	case "flow", "bot":
 		// ok
 	default:
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "kind must be flow|bot|all")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "kind must be flow|bot|all")
 		return
 	}
 
@@ -82,31 +82,31 @@ func (a *RunsAPI) historyList(c *gin.Context) {
 	repo := strings.TrimSpace(q.Get("repo"))
 	search := strings.TrimSpace(q.Get("q"))
 
-	from, err := parseRFC3339("from", q.Get("from"))
+	from, err := ParseRFC3339("from", q.Get("from"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "from must be RFC3339")
 		return
 	}
-	to, err := parseRFC3339("to", q.Get("to"))
+	to, err := ParseRFC3339("to", q.Get("to"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "to must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "to must be RFC3339")
 		return
 	}
 
-	limit, err := parsePositiveInt(q.Get("limit"), historyDefaultLimit, historyMaxLimit)
+	limit, err := ParsePositiveInt(q.Get("limit"), historyDefaultLimit, historyMaxLimit)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "limit must be a non-negative integer")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "limit must be a non-negative integer")
 		return
 	}
-	offset, err := parsePositiveInt(q.Get("offset"), 0, 0)
+	offset, err := ParsePositiveInt(q.Get("offset"), 0, 0)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "offset must be a non-negative integer")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "offset must be a non-negative integer")
 		return
 	}
 
 	all, err := a.scanHistoryRuns()
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "SCAN_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeScanFailed, err.Error())
 		return
 	}
 
@@ -369,10 +369,10 @@ func (a *RunsAPI) historyLog(c *gin.Context) {
 	path, _, err := a.resolveHistoryLog(id, ".log")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "run log not found")
+			WriteError(c, http.StatusNotFound, ErrCodeNotFound, "run log not found")
 			return
 		}
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", err.Error())
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, err.Error())
 		return
 	}
 	serveHistoryFile(c, path, "text/plain; charset=utf-8")
@@ -387,10 +387,10 @@ func (a *RunsAPI) historyEvents(c *gin.Context) {
 	path, _, err := a.resolveHistoryLog(id, "-events.jsonl")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "events log not found")
+			WriteError(c, http.StatusNotFound, ErrCodeNotFound, "events log not found")
 			return
 		}
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", err.Error())
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, err.Error())
 		return
 	}
 	c.Header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -398,7 +398,7 @@ func (a *RunsAPI) historyEvents(c *gin.Context) {
 
 	f, err := os.Open(path)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 	defer func() { _ = f.Close() }()
@@ -430,14 +430,14 @@ func (a *RunsAPI) historyEvents(c *gin.Context) {
 func serveHistoryFile(c *gin.Context, path, contentType string) {
 	f, err := os.Open(path)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 	size := info.Size()
@@ -457,11 +457,11 @@ func serveHistoryFile(c *gin.Context, path, contentType string) {
 	start, end, err := parseByteRange(rangeHeader, size)
 	if err != nil {
 		c.Header("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
-		writeError(c, http.StatusRequestedRangeNotSatisfiable, "INVALID_RANGE", err.Error())
+		WriteError(c, http.StatusRequestedRangeNotSatisfiable, "INVALID_RANGE", err.Error())
 		return
 	}
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 	length := end - start + 1

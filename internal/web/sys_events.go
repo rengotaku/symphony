@@ -83,7 +83,7 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 	if v := c.Query("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "limit must be a positive integer")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "limit must be a positive integer")
 			return
 		}
 		if n > maxSysEventsLimit {
@@ -92,9 +92,9 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 		limit = n
 	}
 	if v := c.Query("offset"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "offset must be a non-negative integer")
+		n, err := ParsePositiveInt(v, 0, 0)
+		if err != nil {
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "offset must be a non-negative integer")
 			return
 		}
 		offset = n
@@ -102,7 +102,7 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 	if v := c.Query("target_number"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n <= 0 {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "target_number must be a positive integer")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "target_number must be a positive integer")
 			return
 		}
 		targetNumber = &n
@@ -124,12 +124,12 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 		}
 		total, err := a.Log.CountSysEvents(ctx, f)
 		if err != nil {
-			writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+			WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 			return
 		}
 		rows, err := a.Log.ListSysEvents(ctx, f)
 		if err != nil {
-			writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+			WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 			return
 		}
 		out := make([]SysEventRow, 0, len(rows))
@@ -166,13 +166,13 @@ func (a *SysEventsAPI) list(c *gin.Context) {
 	}
 	total, err := a.Store.CountSysEvents(ctx, f)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
 	rows, err := a.Store.ListSysEvents(ctx, f)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
@@ -243,21 +243,21 @@ func (a *SysEventsAPI) summary(c *gin.Context) {
 
 	switch {
 	case fromRaw != "" && toRaw != "":
-		from, err := parseRFC3339("from", fromRaw)
+		from, err := ParseRFC3339("from", fromRaw)
 		if err != nil {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from must be RFC3339")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "from must be RFC3339")
 			return
 		}
-		to, err := parseRFC3339("to", toRaw)
+		to, err := ParseRFC3339("to", toRaw)
 		if err != nil {
-			writeError(c, http.StatusBadRequest, "INVALID_PARAM", "to must be RFC3339")
+			WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "to must be RFC3339")
 			return
 		}
 		since, _ = time.Parse(time.RFC3339, from)
 		until, _ = time.Parse(time.RFC3339, to)
 		windowLabel = from + ".." + to
 	case fromRaw != "" || toRaw != "":
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from and to must be provided together")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "from and to must be provided together")
 		return
 	default:
 		window := defaultSummaryWindow
@@ -283,13 +283,13 @@ func (a *SysEventsAPI) summary(c *gin.Context) {
 
 	rateLimits, err := a.Store.ListGitHubRateLimits(ctx)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
 	apiCalls, err := a.Store.SummarizeGitHubAPICalls(ctx, since, until)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
