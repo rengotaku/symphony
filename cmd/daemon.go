@@ -1300,30 +1300,6 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 		return nil, err
 	}
 
-	// #271: project status flipper shared between the BacklogRocket runner
-	// and the bot dispatcher's `/retry` slash command (Failed → Ready).
-	// Constructed here so DispatcherDeps.StatusFlipper has a wired
-	// implementation; previously this was nil and `/retry` short-circuited
-	// to a 😕 reaction on every mention.
-	statusFlipper := &projectStatusFlipper{
-		client:    botProjects,
-		projectID: cfg.GetString("project_id"),
-		fieldID:   cfg.GetString("status_field_id"),
-	}
-
-	// #429: project attacher adds newly created issues (from command-board
-	// turns) to the Projects v2 board and sets their Status to Backlog so
-	// the downstream automation pipeline can pick them up immediately.
-	// Uses the Classic PAT HTTP client for the REST node_id fetch and the
-	// botProjects GraphQL client for the two-step mutation, same as the
-	// statusFlipper above.
-	projectAttacher := &projectAttacherImpl{
-		client:    botProjects,
-		hc:        bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
-		projectID: cfg.GetString("project_id"),
-		fieldID:   cfg.GetString("status_field_id"),
-	}
-
 	// #410: Clarify runner is constructed before the dispatcher deps so
 	// `/clarify` mentions can be routed to it. Uses the classic token for
 	// GitHub REST reads (parent/sibling fetch) and the App installation
@@ -1351,7 +1327,10 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	if headroomMgr != nil {
 		botRunner = botRunner.WithRunFn(headroomRunFn)
 	}
-	deps := bot.DispatcherDeps{
+	// sharedDeps holds all project-agnostic dispatcher dependencies. The
+	// per-project fields (CommandBoardIssueNumbers, StatusFlipper,
+	// ProjectAttacher) are set per-project in the loop below (#622).
+	sharedDeps := bot.DispatcherDeps{
 		Sessions:          bot.NewSessionResolver(sessionMgr, threads),
 		SessionClearer:    sessionMgr,
 		Worktrees:         worktreeResolver,
@@ -1384,11 +1363,6 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 		// resolution as the WorktreeManager above so the dispatcher and
 		// the runner agree on where impl worktrees live.
 		WorkspaceDir: workspaceDir,
-		// #355: command-board issue numbers whose prompts receive the
-		// no-direct-PR footer. Loaded from SYMPHONY_BOT_COMMAND_BOARD_ISSUE_NUMBERS.
-		// Kept for back-compat; new operators rely on CommandBoardChecker
-		// (label-based, dynamic) instead.
-		CommandBoardIssueNumbers: cfg.Runner().BotCommandBoardIssueNumbers,
 		// #346: label-based command-board detection. Picks up issues
 		// labelled SYMPHONY_BOT_COMMAND_BOARD_LABEL (default
 		// "claude-command-board") at dispatch time so newly created
@@ -1403,10 +1377,6 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 		// accept retry mentions.
 		RetryStore:     store,
 		RetryScheduler: retrySched,
-		StatusFlipper:  statusFlipper,
-		// #429: automatically attach command-board–created issues to the
-		// Projects v2 board with Status=Backlog.
-		ProjectAttacher: projectAttacher,
 		// #517: wire detection recorder so the dispatcher records skip_reason
 		// for throttle-skipped and session-limit turns in the Detection Log.
 		Detection: detectionRec,
@@ -1418,14 +1388,14 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 		"status_flipper", "projects.Client",
 	)
 	if poolMgr != nil {
-		deps.Pool = poolMgr
-		deps.Breaker = poolBreaker
+		sharedDeps.Pool = poolMgr
+		sharedDeps.Breaker = poolBreaker
 		// #232 hook 1: wire the runner-side destroyer so the impl phase
 		// drops the qa pool before archiving the qa worktree (#220 order:
 		// destroy first so claude releases file handles before rename).
 		codingRunner.WithPoolDestroyer(&runnerPoolDestroyer{mgr: poolMgr})
 	}
-	sink := bot.NewDispatcher(deps)
+
 	// #37: enable PR-direct mentions. The same projects.Client that drives
 	// FetchItems also resolves a PR's parent Issue via raw GraphQL; the
 	// CommentClient gains a parallel /pulls/comments stream. Both paths are
@@ -1442,9 +1412,7 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// Backlog first (idempotent via RocketReadyWarnedMarker).
 	readyRocketRunner := bot.NewReadyRocketRunner(cfg, poster).
 		WithDetectionRecorder(detectionRec)
-	// #137: enable PR review submission body polling. The same CommentClient
-	// that drives /issues/comments and /pulls/comments also implements
-	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
+
 	// #232 hook 2: when the pool is enabled, wire the close handler so a
 	// CLOSED-state Issue tears down both phase pools and archives review
 	// worktrees. nil when pool is disabled — poller still filters closed
@@ -1460,35 +1428,107 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 			issueLinks:   store,
 		}
 	}
-	// #328: context doc sweeper. Generates context docs for items that
-	// have not yet had docs generated (e.g. Backlog-only parent issues).
-	contextDocSweeper := bot.NewContextDocSweeper(cfg, home)
 
-	// #350: In Review CI dispatcher. Checks CI status for In Review PRs and
-	// injects ci.pass when CI is failing so Claude fixes the build automatically.
-	// #516: WithQuotaReader wires warning_posted_at gate + back-off resumption
-	// using the same ThreadStore that drives the dispatcher's checkGuards.
-	inReviewCIRunner := bot.NewInReviewCIRunner(cfg, sink, &issuePRListerAdapter{store}).
-		WithQuotaReader(threads)
+	classicHC := bot.NewClassicTokenClient(cfg.GetString("gh_classic_token"))
 
-	// #520: PR body checker. Validates open In Review PR bodies on each daemon
-	// tick and repairs insufficient ones via claude -p in the existing worktree.
-	prBodyChecker := bot.NewPRBodyChecker(cfg, &issuePRListerAdapter{store}, store, workspaceDir)
+	// #622: resolve per-project configs. When projectCfgs is non-empty (multi-project
+	// mode) one bot poller is started per project, each with its own board issue
+	// number scope and per-project status flipper / attacher. Legacy single-project
+	// mode uses the global cfg as before.
+	projectCfgs := cfg.Projects()
+	var botPollerDones []<-chan struct{}
 
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, comments, readyFlipRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, detectionRec, inReviewCIRunner, threads, poster, poster, prBodyChecker)
-	if !started {
-		// Pool manager (if any) was spun up before the poller refused to
-		// start; drain it now so we don't leak the idle-sweep goroutine.
+	startPerProjectBot := func(perProjectCfg *config.Config, boardIssueURL, projectID, statusFieldID string, piStore bot.ProjectItemRepository) {
+		// Per-project status flipper for the `/retry` slash command.
+		perFlipper := &projectStatusFlipper{
+			client:    botProjects,
+			projectID: projectID,
+			fieldID:   statusFieldID,
+		}
+		// Per-project attacher for command-board–created issues.
+		perAttacher := &projectAttacherImpl{
+			client:    botProjects,
+			hc:        classicHC,
+			projectID: projectID,
+			fieldID:   statusFieldID,
+		}
+		// Derive command-board issue numbers from board_issue_url (#622).
+		// Fall back to the global env list so existing single-project
+		// operators keep working without config changes.
+		cmdBoardNums := cfg.Runner().BotCommandBoardIssueNumbers
+		if n, ok := bot.ParseBoardIssueNumber(boardIssueURL); ok {
+			cmdBoardNums = []int{n}
+		}
+
+		perDeps := sharedDeps
+		perDeps.CommandBoardIssueNumbers = cmdBoardNums
+		perDeps.StatusFlipper = perFlipper
+		perDeps.ProjectAttacher = perAttacher
+
+		perSink := bot.NewDispatcher(perDeps)
+
+		// #350: In Review CI dispatcher scoped to this project's sink.
+		perInReviewCIRunner := bot.NewInReviewCIRunner(perProjectCfg, perSink, &issuePRListerAdapter{store}).
+			WithQuotaReader(threads)
+
+		// #328: context doc sweeper scoped to this project.
+		perContextDocSweeper := bot.NewContextDocSweeper(perProjectCfg, home)
+
+		// #520: PR body checker scoped to this project.
+		perPRBodyChecker := bot.NewPRBodyChecker(perProjectCfg, &issuePRListerAdapter{store}, store, workspaceDir)
+
+		started, doneCh := bot.StartWithProjectItems(ctx, botProjects, perProjectCfg,
+			repoCursors, comments, perSink, prResolver, comments, comments,
+			readyFlipRunner, readyRocketRunner, sysRec, closeHandler,
+			&issuePRListerAdapter{store}, piStore,
+			perContextDocSweeper, detectionRec, perInReviewCIRunner,
+			threads, poster, poster, perPRBodyChecker)
+		if !started {
+			return
+		}
+		slog.InfoContext(ctx, "bot poller starting in parallel",
+			"project", projectID,
+			"board_issue_url", boardIssueURL,
+			"interval", cfg.GetDuration("bot.interval"),
+		)
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (project=%s, interval=%s)\n",
+			projectID, cfg.GetDuration("bot.interval"))
+		botPollerDones = append(botPollerDones, doneCh)
+	}
+
+	if len(projectCfgs) > 0 {
+		// Multi-project mode: start one bot poller per project (#622).
+		// Pass nil for the projectItems store so the shared bot_project_items
+		// table is not co-mingled across projects (each project's scope is
+		// already isolated via FetchItems(projectID)).
+		for _, p := range projectCfgs {
+			projectID := p.ProjectID
+			if projectID == "" {
+				projectID = cfg.GetString("project_id")
+			}
+			statusFieldID := p.StatusFieldID
+			if statusFieldID == "" {
+				statusFieldID = cfg.GetString("status_field_id")
+			}
+			perProjectCfg := cfg.CloneForProject(projectID, statusFieldID)
+			startPerProjectBot(perProjectCfg, p.BoardIssueURL, projectID, statusFieldID, nil)
+		}
+	} else {
+		// Single-project (legacy) mode: start one bot poller with global cfg.
+		// Pass projectItems so the DB-backed store is used as before (#622 back-compat).
+		startPerProjectBot(cfg, "", cfg.GetString("project_id"), cfg.GetString("status_field_id"), projectItems)
+	}
+
+	if len(botPollerDones) == 0 {
+		// No poller started (disabled or all refused to start).
 		if poolShutdown != nil {
 			poolShutdown()
 		}
 		return nil, nil
 	}
-	slog.InfoContext(ctx, "bot poller starting in parallel", "interval", cfg.GetDuration("bot.interval"), "project", cfg.GetString("project_id"))
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony bot poller started (interval=%s)\n", cfg.GetDuration("bot.interval"))
 
-	// #563: start the hourly backfill sweep now that the bot poller is
-	// confirmed running. The goroutine stops when ctx is cancelled so the
+	// #563: start the hourly backfill sweep now that at least one bot poller
+	// is confirmed running. The goroutine stops when ctx is cancelled so the
 	// daemon does not exit before an in-progress sweep completes.
 	sweeperDone := make(chan struct{})
 	go func() {
@@ -1497,11 +1537,13 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	}()
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony backfill sweeper started (interval=%s)\n", backfillSweepInterval)
 
-	// Chain pool shutdown and sweeper into a single done channel so the
-	// daemon's shutdown sequence waits for all background work to finish.
+	// Chain all poller done channels + pool shutdown + sweeper into one signal
+	// so the daemon's shutdown sequence waits for all background work to finish.
 	wrapped := make(chan struct{})
 	go func() {
-		<-done
+		for _, ch := range botPollerDones {
+			<-ch
+		}
 		if poolShutdown != nil {
 			poolShutdown()
 		}
