@@ -264,7 +264,7 @@ func TestStartupReaper_DoesNotTouchWorktrees(t *testing.T) {
 }
 
 // TestStartupReaper_CommentContent verifies that the posted comment
-// contains "daemon クラッシュ" context consistent with the FailedResetRunner wording.
+// contains "daemon クラッシュ" context.
 func TestStartupReaper_CommentContent(t *testing.T) {
 	fetcher := &fakeReaperFetcher{items: []projects.Item{reaperTestItem("item-1", "o/r", 7)}}
 	updater := &fakeReaperUpdater{}
@@ -277,7 +277,6 @@ func TestStartupReaper_CommentContent(t *testing.T) {
 	body := poster.posts[0]
 	// Must include daemon-crash context (distinguishes from normal Failed transition).
 	assert.Contains(t, body, "クラッシュ", "comment must mention daemon crash")
-	// Must include retry guidance consistent with existing FailedResetRunner message.
 	assert.Contains(t, body, "Failed", "comment must mention Failed status")
 	assert.Contains(t, body, "🚀 reaction を付け直", "comment must guide retry via reaction")
 }

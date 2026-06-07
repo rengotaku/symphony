@@ -31,14 +31,6 @@ type EventLogger interface {
 	RecordStatusTransition(ctx context.Context, nameWithOwner string, number int, from, to string)
 }
 
-// FailedResetHandler is called when an item transitions to Failed status.
-// It removes the 🚀 reaction and skip-tasks marker when the item was started
-// via the 🚀 fast-path, enabling the user to retry by re-applying the reaction.
-// nil is a valid no-op (used when metrics or bot is disabled).
-type FailedResetHandler interface {
-	ResetOnFailed(ctx context.Context, nameWithOwner string, issueNumber int) error
-}
-
 // Poller polls GitHub Projects v2 and dispatches ready items to the runner.
 type Poller struct {
 	client             ProjectClient
@@ -49,9 +41,8 @@ type Poller struct {
 	scheduler          *retry.Scheduler // nil means retry polling is disabled
 	events             EventLogger      // nil means do not persist transitions
 	rateLimitState     *ratelimit.State // nil means no rate-limit suppression
-	sysev              *sysevent.Recorder
-	failedResetHandler FailedResetHandler  // nil means no reaction reset on failure
-	projectLabel       string              // label for "project=" log field; "" → uses project_id from cfg
+	sysev        *sysevent.Recorder
+	projectLabel string              // label for "project=" log field; "" → uses project_id from cfg
 	tracker            *ConcurrencyTracker // global gate; nil → per-project State.Len()
 }
 
@@ -90,14 +81,6 @@ func (p *Poller) WithRateLimitState(s *ratelimit.State) *Poller {
 // WithSysEventRecorder wires the sysevent recorder for poller lifecycle events.
 func (p *Poller) WithSysEventRecorder(r *sysevent.Recorder) *Poller {
 	p.sysev = r
-	return p
-}
-
-// WithFailedResetHandler wires the handler that resets the 🚀 reaction and
-// skip-tasks marker when an item transitions to Failed. When nil (the default),
-// no reset is performed.
-func (p *Poller) WithFailedResetHandler(h FailedResetHandler) *Poller {
-	p.failedResetHandler = h
 	return p
 }
 
@@ -344,16 +327,6 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 			return
 		}
 		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusFailed)
-		if p.failedResetHandler != nil {
-			var rfe *runner.RunFailedError
-			if errors.As(runErr, &rfe) && retry.ClassifyCause(rfe.Cause).Class == retry.PolicyClassAuto {
-				slog.InfoContext(shutdownCtx, "poller: skipping failed reset: auto-retry cause",
-					"item", item.ID, "cause", rfe.Cause, "project", p.projectLog())
-			} else if resetErr := p.failedResetHandler.ResetOnFailed(shutdownCtx, item.NameWithOwner, item.Number); resetErr != nil {
-				slog.WarnContext(shutdownCtx, "poller: failed reset handler error",
-					"item", item.ID, "thread", item.NameWithOwner, "error", resetErr, "project", p.projectLog())
-			}
-		}
 		return
 	}
 

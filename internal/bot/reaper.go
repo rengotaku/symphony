@@ -56,8 +56,7 @@ func NewStartupReaper(
 }
 
 // reaperCrashComment is posted to each issue the reaper transitions to Failed.
-// The wording echoes the existing FailedResetRunner message and adds the
-// daemon-crash context per parent issue #613 논점 #4.
+// It provides daemon-crash context per parent issue #613 논점 #4.
 const reaperCrashComment = "daemon が予期せず終了（クラッシュ）したため、この issue は自動的に Failed に遷移しました。" +
 	"🚀 reaction を自動で外しました。再実行するには issue 本文に 🚀 reaction を付け直してください。"
 
@@ -96,7 +95,7 @@ func (r *StartupReaper) transitionOneFailed(ctx context.Context, item *projects.
 		return
 	}
 
-	// 2. Remove the first allowed 🚀 reaction (mirrors FailedResetRunner path at skip_tasks.go:342-354).
+	// 2. Remove the first allowed 🚀 reaction.
 	allowed := resolveAllowedAuthors(r.allowedAuthors, owner)
 	reactions, err := FetchIssueReactions(ctx, r.hc, owner, repo, item.Number)
 	if err != nil {
