@@ -22,6 +22,7 @@ import (
 	"symphony/internal/daemonsock"
 	"symphony/internal/detectionevent"
 	"symphony/internal/eventlog"
+	"symphony/internal/githubapi"
 	"symphony/internal/headroom"
 	"symphony/internal/metrics"
 	"symphony/internal/observability"
@@ -328,6 +329,15 @@ func daemonCmd() *cobra.Command {
 			// logs WARN and the daemon keeps running without snapshots.
 			snapshotDone := startWorktreeSnapshotter(ctx, cmd, eventLog, cfg.ResolveWorkspaceDir(home))
 
+			// #641: periodic worktree GC scanner. Detects worktrees whose
+			// associated issue is closed (and PR merged) and removes them
+			// according to worktree_gc.mode (dry_run|delete). Initial
+			// default is dry_run so operators can observe candidates before
+			// enabling automatic deletion. Best-effort: a disabled or
+			// misconfigured GC scanner logs INFO and returns nil so the
+			// daemon shutdown sequence does not block on a never-closing channel.
+			gcDone := startWorktreeGC(ctx, cmd, store, cfg, ghclient.New(rec), sysRec, cfg.ResolveWorkspaceDir(home))
+
 			// #382: housekeeping goroutine sweeps the eventlog tree —
 			// gzip files older than `eventlogGzipAfterDays`, delete files
 			// older than `eventlogRetentionDays`. Best-effort: a config
@@ -349,6 +359,9 @@ func daemonCmd() *cobra.Command {
 			}
 			if snapshotDone != nil {
 				<-snapshotDone
+			}
+			if gcDone != nil {
+				<-gcDone
 			}
 			if housekeeperDone != nil {
 				<-housekeeperDone
@@ -1510,6 +1523,66 @@ func daemonRepoOwnerLookup(ctx context.Context, store *metrics.Store) bot.RepoOw
 		o, ok := owners[repo]
 		return o, ok && o != ""
 	}
+}
+
+// startWorktreeGC spins up the periodic worktree GC scanner (#641).
+// It runs every worktree_gc.interval (default 6h) and removes worktrees
+// whose associated issue is closed (and PR merged, when one exists).
+//
+// The initial default mode is dry_run: candidates are logged and recorded
+// as worktree.gc_skipped events without touching the filesystem. Operators
+// switch to mode=delete via config to enable actual removal.
+//
+// Returns nil (no-op) when worktree_gc.enabled is false so the daemon
+// startup sequence and shutdown sequence are unaffected.
+func startWorktreeGC(
+	ctx context.Context,
+	cmd *cobra.Command,
+	store *metrics.Store,
+	cfg *config.Config,
+	gh *ghclient.Client,
+	sysRec *sysevent.Recorder,
+	workspaceDir string,
+) <-chan struct{} {
+	gcCfg := cfg.WorktreeGC()
+	if !gcCfg.Enabled {
+		slog.InfoContext(ctx, "worktree gc disabled (worktree_gc.enabled=false)")
+		return nil
+	}
+
+	issueClient := githubapi.NewGHIssueStateClient(gh)
+	prClient := githubapi.NewGHPRStateClient(gh)
+	scanner := worktree.NewGCScanner(store, issueClient, prClient, sysRec, workspaceDir)
+
+	dryRun := gcCfg.Mode != "delete"
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(gcCfg.Interval)
+		defer ticker.Stop()
+
+		// Run once immediately on startup so the first cycle doesn't wait 6h.
+		slog.InfoContext(ctx, "worktree gc initial scan", "mode", gcCfg.Mode)
+		if err := worktree.RunWorktreeGCOnce(ctx, scanner, dryRun); err != nil && !errors.Is(err, context.Canceled) {
+			slog.WarnContext(ctx, "worktree gc scan failed", "err", err)
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				slog.InfoContext(ctx, "worktree gc periodic scan", "mode", gcCfg.Mode)
+				if err := worktree.RunWorktreeGCOnce(ctx, scanner, dryRun); err != nil && !errors.Is(err, context.Canceled) {
+					slog.WarnContext(ctx, "worktree gc scan failed", "err", err)
+				}
+			}
+		}
+	}()
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony worktree gc started (mode=%s, interval=%s)\n", gcCfg.Mode, gcCfg.Interval)
+	return done
 }
 
 // buildPollerForDaemon wires a Poller around the provided collaborators.

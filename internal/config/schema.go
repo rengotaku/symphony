@@ -553,6 +553,26 @@ var Schema = map[string]FieldMeta{
 		Description: "GitHub label used for command-board detection.",
 	},
 
+	// ─── worktree_gc section ─────────────────────────────────────────────────
+	"worktree_gc.enabled": {
+		Type:        FieldTypeBool,
+		Default:     true,
+		EnvVar:      "SYMPHONY_WORKTREE_GC_ENABLED",
+		Description: "Enable the periodic worktree GC scanner. Default true; initial runs use mode=dry_run so no deletions occur until the operator switches to mode=delete.",
+	},
+	"worktree_gc.mode": {
+		Type:        FieldTypeString,
+		Default:     "dry_run",
+		EnvVar:      "SYMPHONY_WORKTREE_GC_MODE",
+		Description: "GC scanner operating mode: 'dry_run' logs candidates and records gc_skipped events without removing anything; 'delete' performs actual removal.",
+	},
+	"worktree_gc.interval": {
+		Type:        FieldTypeDuration,
+		Default:     6 * time.Hour,
+		EnvVar:      "SYMPHONY_WORKTREE_GC_INTERVAL",
+		Description: "How often the worktree GC scanner runs. Default 6h.",
+	},
+
 	// ─── runner.retry sub-section ────────────────────────────────────────────
 	"runner.retry.max_attempts": {
 		Type:        FieldTypeInt,
