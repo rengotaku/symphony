@@ -91,31 +91,6 @@ func TestPoller_Poll_CommandsInFilterWhenConfigured(t *testing.T) {
 		"Commands status must be requested at the GraphQL layer when configured")
 }
 
-// TestPoller_Tick_CommandsSkipsBacklogRocket verifies that Commands items do
-// NOT trigger the BacklogRocket dispatcher — the implementation flow
-// (skip-tasks marker insertion + Backlog→Ready flip) must NOT run for
-// command-board issues.
-func TestPoller_Tick_CommandsSkipsBacklogRocket(t *testing.T) {
-	cmdItem := projects.Item{
-		ID:             "PVTI_cmd_skip_bl",
-		URL:            "https://github.com/owner/repo/issues/326",
-		NameWithOwner:  "owner/repo",
-		Number:         326,
-		StatusOptionID: config.StatusCommands,
-	}
-	client := &fakeProjectClient{all: []projects.Item{cmdItem}}
-	dispatcher := &recordingBacklogRocketDispatcher{}
-
-	p := NewPoller(client, commandBoardTestConfig()).
-		WithBacklogRocketDispatcher(dispatcher)
-
-	require.NoError(t, p.tick(context.Background()))
-	p.inFlightWg.Wait()
-
-	assert.Empty(t, dispatcher.calls(),
-		"BacklogRocket must not fire for Commands-status items")
-}
-
 // TestPoller_Tick_CommandsSkipsReadyFlip verifies that Commands items do NOT
 // trigger the ReadyFlip dispatcher — they are not part of the Ready flow.
 func TestPoller_Tick_CommandsSkipsReadyFlip(t *testing.T) {

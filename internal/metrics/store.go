@@ -904,8 +904,8 @@ func (s *Store) HasBotEventForThread(ctx context.Context, threadKey string) (boo
 }
 
 // HasBotEventOfType reports whether at least one bot_events row with the given
-// event type exists for threadKey. Used by BacklogRocketRunner (#359) to
-// distinguish "marker added but flip not done" from "fully dispatched".
+// event type exists for threadKey. Used by EventRecorder.HasEventOfType to
+// distinguish already-dispatched items from pending ones.
 func (s *Store) HasBotEventOfType(ctx context.Context, threadKey, eventType string) (bool, error) {
 	if threadKey == "" || eventType == "" {
 		return false, nil

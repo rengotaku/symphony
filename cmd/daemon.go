@@ -1394,12 +1394,6 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	readyFlipRunner := bot.NewReadyFlipRunner(cfg, threads, poster).
 		WithEventRecorder(eventRec)
 
-	// #206: Backlog 🚀 reaction runner. Flips to Ready
-	// when an allowed user reacts with 🚀 on a Backlog issue body. Reuses the
-	// same project status flipper as `/retry`.
-	backlogRocketRunner := bot.NewBacklogRocketRunner(cfg, poster, statusFlipper).
-		WithEventRecorder(eventRec).
-		WithDetectionRecorder(detectionRec)
 	// #255: Ready 🚀 guide-comment runner. When an allowed user reacts with 🚀
 	// on a Ready issue, posts a one-time comment guiding them to move back to
 	// Backlog first (idempotent via RocketReadyWarnedMarker).
@@ -1438,7 +1432,7 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// tick and repairs insufficient ones via claude -p in the existing worktree.
 	prBodyChecker := bot.NewPRBodyChecker(cfg, &issuePRListerAdapter{store}, store, workspaceDir)
 
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, comments, readyFlipRunner, backlogRocketRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, eventRec, detectionRec, inReviewCIRunner, threads, poster, poster, prBodyChecker)
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, comments, readyFlipRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, detectionRec, inReviewCIRunner, threads, poster, poster, prBodyChecker)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.
