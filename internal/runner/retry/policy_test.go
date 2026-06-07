@@ -37,6 +37,17 @@ func TestClassifyCause_KnownAutoSentinels(t *testing.T) {
 	}
 }
 
+// TestClassifyCause_SelfDeclareFailedIsMention guards the #650 contrast: a
+// genuine self-declare content failure (empty/error/no-checkbox LLM output)
+// stays operator-actionable (Mention). Transient fetch failures must NOT use
+// this cause — they are reclassified as the auto-retriable "context_fetch"
+// (asserted in TestClassifyCause_KnownAutoSentinels).
+func TestClassifyCause_SelfDeclareFailedIsMention(t *testing.T) {
+	p := ClassifyCause("self_declare_failed")
+	assert.Equal(t, PolicyClassMention, p.Class,
+		"self_declare_failed must stay PolicyClassMention; network failures route to context_fetch instead")
+}
+
 // TestClassifyCause_UnknownCauseIsInfra verifies the fail-safe default:
 // an unknown cause returns PolicyClassInfra so new/misspelled causes are
 // never silently auto-retried.
