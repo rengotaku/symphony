@@ -75,9 +75,9 @@ type PRReviewCommenter interface {
 // ProjectItemRepository is the persistence layer for fetched Project v2
 // items (#316). The GitHub item poller goroutine writes to it on every
 // successful FetchItems response; the downstream goroutines (BacklogRocket,
-// ReadyRocket, ReadyFlip, comment polling) read from it
-// on their own ticker so a transient FetchItems failure cannot freeze
-// Dispatch. *ProjectItemStore satisfies this interface in production;
+// ReadyFlip, comment polling) read from it on their own ticker so a
+// transient FetchItems failure cannot freeze Dispatch.
+// *ProjectItemStore satisfies this interface in production;
 // tests substitute an in-memory implementation.
 type ProjectItemRepository interface {
 	Upsert(ctx context.Context, items []Item) error
@@ -199,10 +199,10 @@ type Poller struct {
 	prBodyCheckerInFlight map[string]bool
 	// #316: persistence-backed item store. When wired the GitHub item poller
 	// goroutine writes fetched items to bot_project_items on every successful
-	// Poll, and each downstream goroutine (BacklogRocket /
-	// ReadyRocket / ReadyFlip / comment polling) reads from the DB on its own
-	// independent ticker. A transient FetchItems failure no longer blocks
-	// dispatch because the DB is the single source of truth.
+	// Poll, and each downstream goroutine (BacklogRocket / ReadyFlip /
+	// comment polling) reads from the DB on its own independent ticker.
+	// A transient FetchItems failure no longer blocks dispatch because the
+	// DB is the single source of truth.
 	//
 	// When nil the poller falls back to the pre-#316 in-memory flow:
 	// FetchItems errors freeze item-driven processes but comment polling
@@ -218,6 +218,11 @@ type Poller struct {
 	// all in-scope items on each fetchInterval tick and generates context
 	// docs for items that do not have them yet (force=false).
 	contextDocSweeper *ContextDocSweeper
+	// #622: per-instance project ID for structured log field project=.
+	// Set from cfg.GetString("project_id") at construction and carried so
+	// every log line can identify which project's bot emitted it without
+	// a repeated cfg.GetString call.
+	projectID string
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -228,7 +233,7 @@ type Poller struct {
 // keeps existing #17 callers compiling and lets daemon.go opt in once the
 // bot's GitHub App http client is plumbed through.
 func NewPoller(client ProjectClient, cfg *config.Config) *Poller {
-	return &Poller{client: client, cfg: cfg, sink: LogSink{}, nowFn: time.Now}
+	return &Poller{client: client, cfg: cfg, sink: LogSink{}, nowFn: time.Now, projectID: cfg.GetString("project_id")}
 }
 
 // WithHintPosting enables 24h-throttled hint comments for unrecognized
@@ -701,11 +706,12 @@ func (p *Poller) tickFetchItems(ctx context.Context) {
 	fetched, err := p.Poll(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "bot poll: FetchItems failed; DB unchanged, downstream goroutines continue",
+			"project", p.projectID,
 			"error", err)
 		return
 	}
 	if err := p.projectItems.Upsert(ctx, fetched); err != nil {
-		slog.WarnContext(ctx, "bot poll: bot_project_items upsert failed", "error", err)
+		slog.WarnContext(ctx, "bot poll: bot_project_items upsert failed", "project", p.projectID, "error", err)
 		return
 	}
 	presentIDs := make([]string, 0, len(fetched))
@@ -713,9 +719,9 @@ func (p *Poller) tickFetchItems(ctx context.Context) {
 		presentIDs = append(presentIDs, it.ProjectItemID)
 	}
 	if err := p.projectItems.MarkRemoved(ctx, presentIDs); err != nil {
-		slog.WarnContext(ctx, "bot poll: bot_project_items mark-removed failed", "error", err)
+		slog.WarnContext(ctx, "bot poll: bot_project_items mark-removed failed", "project", p.projectID, "error", err)
 	}
-	slog.DebugContext(ctx, "bot poll fetched items", "count", len(fetched))
+	slog.DebugContext(ctx, "bot poll fetched items", "project", p.projectID, "count", len(fetched))
 }
 
 // tickReadyFlip is the Ready flip daemon goroutine (#316).
