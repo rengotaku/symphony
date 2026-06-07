@@ -532,9 +532,7 @@ func capComments(comments []ghComment, n int) []ghComment {
 // body directly as the implementation spec. The file intentionally omits past
 // discussion comments so the impl runner starts with a clean context.
 //
-// The 🚀 reaction is the single gate (BacklogRocketRunner flips Backlog → Ready);
-// no marker in the body is required. The self-declare Tasks phase (#485) runs
-// before impl starts.
+// The self-declare Tasks phase (#485) runs before impl starts.
 func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo string, issueNumber int, issueBody string, _ config.RunnerConfig) (string, error) {
 	spec := strings.TrimSpace(issueBody)
 	if spec == "" {

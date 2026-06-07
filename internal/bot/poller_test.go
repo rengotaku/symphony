@@ -465,103 +465,6 @@ func TestReadyFlipInFlightDedup(t *testing.T) {
 	assert.Len(t, dispatcher.started, 1, "in-flight dedup must suppress the second dispatch")
 }
 
-// TestBacklogAndReadyFlipBothDispatched verifies that both processBacklogRocketItems
-// and processReadyFlipItems dispatch their respective items within a single tick.
-// Both are now async (#300 / #257) so strict completion order is not asserted;
-// only that both dispatches happen.
-func TestBacklogAndReadyFlipBothDispatched(t *testing.T) {
-	backlogItem := projects.Item{
-		ID:             "PVTI_backlog_order",
-		URL:            "https://github.com/owner/repo/issues/50",
-		NameWithOwner:  "owner/repo",
-		Number:         50,
-		StatusOptionID: config.StatusBacklog,
-	}
-	readyItem := projects.Item{
-		ID:             "PVTI_ready_order",
-		URL:            "https://github.com/owner/repo/issues/51",
-		NameWithOwner:  "owner/repo",
-		Number:         51,
-		StatusOptionID: config.StatusReady,
-	}
-	client := &fakeProjectClient{all: []projects.Item{backlogItem, readyItem}}
-	cfg := botTestConfig()
-	cfg.Set("status_ready_id", config.StatusReady)
-
-	var mu sync.Mutex
-	var callOrder []string
-
-	backlogDisp := &fakeOrderedBacklogRocketDispatcher{
-		mu: &mu, order: &callOrder, name: "backlog",
-	}
-	readyDisp := &fakeOrderedReadyFlipDispatcher{
-		mu: &mu, order: &callOrder, name: "ready",
-	}
-
-	p := NewPoller(client, cfg).
-		WithBacklogRocketDispatcher(backlogDisp).
-		WithReadyFlipDispatcher(readyDisp)
-
-	require.NoError(t, p.tick(context.Background()))
-	p.inFlightWg.Wait()
-
-	mu.Lock()
-	order := append([]string(nil), callOrder...)
-	mu.Unlock()
-
-	require.Len(t, order, 2)
-	assert.ElementsMatch(t, []string{"backlog", "ready"}, order, "both dispatchers must be called within the tick")
-}
-
-// TestBacklogRocketInFlightDedup verifies that a second tick does not
-// double-dispatch a Backlog item whose goroutine is still in-flight (#300).
-func TestBacklogRocketInFlightDedup(t *testing.T) {
-	backlogItem := projects.Item{
-		ID:             "PVTI_backlog_dedup",
-		URL:            "https://github.com/owner/repo/issues/42",
-		NameWithOwner:  "owner/repo",
-		Number:         42,
-		StatusOptionID: config.StatusBacklog,
-	}
-	client := &fakeProjectClient{all: []projects.Item{backlogItem}}
-	cfg := botTestConfig()
-
-	unblock := make(chan struct{})
-	dispatcher := &fakeBlockingBacklogRocketDispatcher{
-		started: make(chan struct{}, 1),
-		unblock: unblock,
-	}
-
-	p := NewPoller(client, cfg).WithBacklogRocketDispatcher(dispatcher)
-
-	// tick 1 — goroutine starts but does not finish yet
-	require.NoError(t, p.tick(context.Background()))
-
-	// tick 2 — same item is in-flight; must NOT launch a second goroutine
-	require.NoError(t, p.tick(context.Background()))
-
-	// release the goroutine and wait for shutdown drain
-	close(unblock)
-	p.inFlightWg.Wait()
-
-	// only one Dispatch should have been started
-	assert.Len(t, dispatcher.started, 1, "in-flight dedup must suppress the second dispatch")
-}
-
-type fakeBlockingBacklogRocketDispatcher struct {
-	started chan struct{}
-	unblock chan struct{}
-}
-
-func (f *fakeBlockingBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item) error {
-	select {
-	case f.started <- struct{}{}:
-	default:
-	}
-	<-f.unblock
-	return nil
-}
-
 // TestTick_PollFailureContinuesCommentPolling verifies that comment polling
 // continues with the last-known scope when Poll fails, so @-mention detection
 // is not blocked when GraphQL ProjectV2 is temporarily down (#300).
@@ -710,32 +613,6 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 		"with same interval, fetch and comment_polling should tick at similar rates")
 }
 
-type fakeOrderedBacklogRocketDispatcher struct {
-	mu    *sync.Mutex
-	order *[]string
-	name  string
-}
-
-func (f *fakeOrderedBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item) error {
-	f.mu.Lock()
-	*f.order = append(*f.order, f.name)
-	f.mu.Unlock()
-	return nil
-}
-
-type fakeOrderedReadyFlipDispatcher struct {
-	mu    *sync.Mutex
-	order *[]string
-	name  string
-}
-
-func (f *fakeOrderedReadyFlipDispatcher) Dispatch(_ context.Context, _ Item) error {
-	f.mu.Lock()
-	*f.order = append(*f.order, f.name)
-	f.mu.Unlock()
-	return nil
-}
-
 // TestPoller_DetectionRecorderEnabled verifies that WithDetectionRecorder sets
 // the detection field and DetectionRecorderEnabled reports it correctly (#361).
 func TestPoller_DetectionRecorderEnabled(t *testing.T) {
@@ -760,12 +637,12 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 	started, done := StartWithProjectItems(
 		ctx,
 		client, cfg,
-		nil, nil, nil, nil, nil,
-		nil,
-		nil, nil, nil,
-		nil, nil,
-		nil, nil, nil,
-		nil, rec,
+		nil, nil, nil, nil, nil, // repos, comments, sink, resolver, reviewComments
+		nil,      // reviewBodyFetcher
+		nil, nil, // readyFlipDispatcher, readyRocketDispatcher
+		nil, nil, // sysevRec, closeHandler
+		nil, nil, nil, // issuePRLister, projectItems, sweeper
+		rec,      // detectionRec
 		nil,      // inReviewCIDispatcher
 		nil, nil, // silentDropStore, silentDropPoster (#481)
 		nil, // reactor (#501)

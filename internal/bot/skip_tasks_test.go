@@ -11,13 +11,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"symphony/internal/config"
-	"symphony/internal/detectionevent"
 	"symphony/internal/metrics"
 )
 
@@ -58,7 +56,7 @@ func TestHasAllowedRocketReaction(t *testing.T) {
 }
 
 // rocketTestEnv encapsulates a fake GitHub backend and tracks observed calls
-// so each test can assert on the side effects of BacklogRocketRunner.Dispatch.
+// so each test can assert on the side effects of FailedResetRunner.ResetOnFailed.
 type rocketTestEnv struct {
 	mu               sync.Mutex
 	reactions        []ghReaction
@@ -116,186 +114,6 @@ func (e *rocketTestEnv) httpClient() *http.Client {
 	return &http.Client{Transport: &rewriteToServer{target: e.srv.URL}}
 }
 
-// fakeProjectUpdater records FlipStatus calls.
-type fakeProjectUpdater struct {
-	mu    sync.Mutex
-	flips []fakeFlip
-	err   error
-}
-
-type fakeFlip struct {
-	itemID   string
-	optionID string
-}
-
-func (u *fakeProjectUpdater) FlipStatus(_ context.Context, itemID, optionID string) error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.flips = append(u.flips, fakeFlip{itemID: itemID, optionID: optionID})
-	return u.err
-}
-
-func newTestRocketRunner(t *testing.T, env *rocketTestEnv, poster CommentPoster, updater BacklogRocketProjectUpdater) *BacklogRocketRunner {
-	t.Helper()
-	cfg := func() *config.Config {
-		c := &config.Config{}
-		c.Set("gh_classic_token", "test-token")
-		c.Set("status_ready_id", "ready-id")
-		c.Set("bot.allowed_authors", []string{"alice"})
-		return c
-	}()
-	r := NewBacklogRocketRunner(cfg, poster, updater)
-	r.WithHTTPClient(env.httpClient())
-	return r
-}
-
-func rocketTestItem() Item {
-	return Item{
-		ProjectItemID:  "item-1",
-		URL:            "https://github.com/o/r/issues/7",
-		Title:          "feat: x",
-		StatusOptionID: config.StatusBacklog,
-		Thread:         ThreadKey{NameWithOwner: "o/r", Number: 7},
-	}
-}
-
-func TestBacklogRocketRunner_Dispatch_NoRocket(t *testing.T) {
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "heart", User: &commentUser{Login: "alice"}},
-	}, "# Title")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	err := r.Dispatch(context.Background(), rocketTestItem())
-	require.NoError(t, err)
-
-	assert.Equal(t, 0, env.patchCalls, "no PATCH when no rocket")
-	assert.Empty(t, updater.flips, "no flip when no rocket")
-	assert.Empty(t, poster.posts)
-}
-
-func TestBacklogRocketRunner_Dispatch_RocketFromNonAllowed(t *testing.T) {
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "stranger"}},
-	}, "# Title")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	err := r.Dispatch(context.Background(), rocketTestItem())
-	require.NoError(t, err)
-
-	assert.Equal(t, 0, env.patchCalls, "no PATCH when rocket is from non-allowed user")
-	assert.Empty(t, updater.flips)
-}
-
-// TestBacklogRocketRunner_Dispatch_HappyPath verifies that a 🚀 reaction
-// from an allowed user flips the item to Ready and posts an ack comment.
-// No body PATCH is performed (the skip-tasks marker is no longer added).
-func TestBacklogRocketRunner_Dispatch_HappyPath(t *testing.T) {
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "alice"}},
-	}, "# Title\n\nImplement feature X.")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	err := r.Dispatch(context.Background(), rocketTestItem())
-	require.NoError(t, err)
-
-	assert.Equal(t, 0, env.patchCalls, "no body PATCH: skip-tasks marker is no longer added")
-	assert.Equal(t, 0, env.getCalls, "no body GET: body is no longer fetched by BacklogRocketRunner")
-	require.Len(t, updater.flips, 1)
-	assert.Equal(t, "item-1", updater.flips[0].itemID)
-	assert.Equal(t, "ready-id", updater.flips[0].optionID)
-	// #257: ack comment is posted immediately on 🚀 detection.
-	require.Len(t, poster.posts, 1, "ack comment must be posted when 🚀 is detected")
-	assert.Contains(t, poster.posts[0], "受理")
-}
-
-// TestBacklogRocketRunner_Dispatch_Idempotent verifies that when the
-// bot.backlog_rocket.flip event is already recorded, Dispatch is a no-op.
-func TestBacklogRocketRunner_Dispatch_Idempotent(t *testing.T) {
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "alice"}},
-	}, "# Title\n\nDone.")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	events := newInMemoryEvents(t)
-	r.WithEventRecorder(events)
-	ctx := context.Background()
-	// Simulate: flip already recorded (fully done).
-	events.Record(ctx, rocketTestItem().Thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
-
-	err := r.Dispatch(ctx, rocketTestItem())
-	require.NoError(t, err)
-
-	assert.Equal(t, 0, env.patchCalls, "no PATCH when already flipped")
-	assert.Empty(t, updater.flips, "no flip when already flipped")
-	assert.Empty(t, poster.posts, "no ack when already flipped")
-}
-
-// TestBacklogRocketRunner_Dispatch_AckComment verifies that an ack comment is
-// posted immediately when a 🚀 reaction is detected (#257), before the status flip.
-func TestBacklogRocketRunner_Dispatch_AckComment(t *testing.T) {
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "alice"}},
-	}, "# Implement X")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	err := r.Dispatch(context.Background(), rocketTestItem())
-	require.NoError(t, err)
-
-	require.Len(t, poster.posts, 1, "exactly one ack comment must be posted")
-	assert.Contains(t, poster.posts[0], "受理", "ack comment must contain 受理")
-	assert.Contains(t, poster.posts[0], "処理中", "ack comment must tell user processing is underway")
-	assert.Contains(t, poster.posts[0], "<sub>session:", "ack comment must include session footer")
-}
-
-// TestBacklogRocketRunner_Dispatch_AckFooterDeterministic verifies that the
-// session footer in the ack comment is stable for the same item+reaction.
-func TestBacklogRocketRunner_Dispatch_AckFooterDeterministic(t *testing.T) {
-	reaction := ghReaction{ID: 42, Content: "rocket", User: &commentUser{Login: "alice"}}
-	env1 := newRocketTestEnv(t, []ghReaction{reaction}, "# Title")
-	env2 := newRocketTestEnv(t, []ghReaction{reaction}, "# Title")
-	poster1 := &fakePoster{}
-	poster2 := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-
-	r1 := newTestRocketRunner(t, env1, poster1, updater)
-	r2 := newTestRocketRunner(t, env2, poster2, updater)
-
-	ctx := context.Background()
-	require.NoError(t, r1.Dispatch(ctx, rocketTestItem()))
-	require.NoError(t, r2.Dispatch(ctx, rocketTestItem()))
-
-	require.Len(t, poster1.posts, 1)
-	require.Len(t, poster2.posts, 1)
-	assert.Equal(t, poster1.posts[0], poster2.posts[0], "same item+reaction must produce identical ack comment (deterministic footer)")
-}
-
-// TestBacklogRocketRunner_Dispatch_AckFailureDoesNotBlockFlip verifies that a
-// poster error when posting the ack comment does not prevent the status flip
-// from completing (#257).
-func TestBacklogRocketRunner_Dispatch_AckFailureDoesNotBlockFlip(t *testing.T) {
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "alice"}},
-	}, "# Implement X")
-	poster := &fakePoster{err: errors.New("network error")}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	err := r.Dispatch(context.Background(), rocketTestItem())
-	require.NoError(t, err, "ack post failure must not propagate as Dispatch error")
-
-	require.Len(t, updater.flips, 1, "status must still be flipped after ack failure")
-}
-
 // newInMemoryEvents opens an in-memory SQLite store and returns an EventRecorder
 // backed by it. The store is closed automatically via t.Cleanup.
 func newInMemoryEvents(t *testing.T) *EventRecorder {
@@ -304,114 +122,6 @@ func newInMemoryEvents(t *testing.T) *EventRecorder {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ms.Close() })
 	return NewEventRecorder(ms)
-}
-
-// TestBacklogRocketRunner_Dispatch_AllowsReDispatchAfterReset verifies that the
-// bot poller pre-check allows re-dispatch when bot.backlog_rocket.reset exists.
-// This tests the scenario: apply 🚀 → flip to Ready → run fails → reset →
-// move back to Backlog → apply 🚀 again → dispatch fires.
-func TestBacklogRocketRunner_Dispatch_AllowsReDispatchAfterReset(t *testing.T) {
-	// Scenario: reset happened (flip+reset events in DB). User re-applied 🚀
-	// and moved to Backlog. BacklogRocketRunner must dispatch.
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "alice"}},
-	}, "# Spec\n\nRedo the thing.")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	events := newInMemoryEvents(t)
-	r.WithEventRecorder(events)
-	ctx := context.Background()
-	thread := rocketTestItem().Thread
-
-	// Simulate prior dispatch and reset. After reset, the flip event is cleared
-	// by recording a reset event — the runner checks only for flip event.
-	events.Record(ctx, thread, "bot.backlog_rocket.flip", WithEventActor("bot"))
-	events.Record(ctx, thread, "bot.backlog_rocket.reset", WithEventActor("bot"))
-
-	// After reset, a new flip event has not been recorded, so Dispatch must run.
-	// But wait: the flip event from the prior run IS still in DB (events are
-	// append-only). We test re-dispatch after a subsequent 🚀 by clearing the DB
-	// and starting fresh — simulating a new DB state after a reset clears history.
-	// In production, the reset event allows the next dispatch to proceed because
-	// HasEventOfType("bot.backlog_rocket.flip") would see the prior flip.
-	// So we verify: with no new flip event yet (using a fresh events store),
-	// dispatch runs.
-	freshEvents := newInMemoryEvents(t)
-	freshEvents.Record(ctx, thread, "bot.backlog_rocket.reset", WithEventActor("bot"))
-	r.WithEventRecorder(freshEvents)
-
-	err := r.Dispatch(ctx, rocketTestItem())
-	require.NoError(t, err)
-
-	require.Len(t, updater.flips, 1, "status must be flipped to Ready after re-dispatch")
-	require.Len(t, poster.posts, 1, "ack comment must be posted")
-	assert.Contains(t, poster.posts[0], "受理")
-}
-
-// TestBacklogRocketRunner_Dispatch_FlipEventRecorded verifies that a
-// successful dispatch records the bot.backlog_rocket.flip event.
-func TestBacklogRocketRunner_Dispatch_FlipEventRecorded(t *testing.T) {
-	env := newRocketTestEnv(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "alice"}},
-	}, "# Spec\n\nDo the thing.")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	events := newInMemoryEvents(t)
-	r.WithEventRecorder(events)
-	ctx := context.Background()
-
-	err := r.Dispatch(ctx, rocketTestItem())
-	require.NoError(t, err)
-
-	hasFlip, evErr := events.HasEventOfType(ctx, rocketTestItem().Thread, "bot.backlog_rocket.flip")
-	require.NoError(t, evErr)
-	assert.True(t, hasFlip, "bot.backlog_rocket.flip event must be recorded after successful dispatch")
-}
-
-// TestBacklogRocketRunner_RecordReactions_SkipReasons verifies that recordReactions
-// sets the correct skip_reason for each reaction category (#449):
-//   - non-🚀 reaction → "not_rocket_reaction"
-//   - 🚀 from non-allowed user → "reactor_not_allowed"
-//   - first 🚀 from allowed user → empty (this is the dispatch trigger)
-//   - second 🚀 from allowed user → "duplicate_rocket"
-func TestBacklogRocketRunner_RecordReactions_SkipReasons(t *testing.T) {
-	now := time.Now()
-	env := newRocketTestEnv(t, []ghReaction{
-		{ID: 1, Content: "heart", User: &commentUser{Login: "alice"}, CreatedAt: now},
-		{ID: 2, Content: "rocket", User: &commentUser{Login: "stranger"}, CreatedAt: now},
-		{ID: 3, Content: "rocket", User: &commentUser{Login: "alice"}, CreatedAt: now},
-		{ID: 4, Content: "rocket", User: &commentUser{Login: "alice"}, CreatedAt: now},
-	}, "# Title\n\nSpec.")
-	poster := &fakePoster{}
-	updater := &fakeProjectUpdater{}
-	r := newTestRocketRunner(t, env, poster, updater)
-
-	ms, err := metrics.Open(":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ms.Close() })
-	rec := detectionevent.NewRecorder(ms)
-	r.WithDetectionRecorder(rec)
-
-	ctx := context.Background()
-	require.NoError(t, r.Dispatch(ctx, rocketTestItem()))
-
-	rows, listErr := ms.ListDetectionEvents(ctx, metrics.DetectionEventsFilter{Limit: 20})
-	require.NoError(t, listErr)
-	require.Len(t, rows, 4)
-
-	byID := make(map[string]metrics.DetectionEvent)
-	for _, row := range rows {
-		byID[row.ExternalID] = row
-	}
-
-	assert.Equal(t, "not_rocket_reaction", byID["1"].SkipReason, "non-rocket reaction")
-	assert.Equal(t, "reactor_not_allowed", byID["2"].SkipReason, "rocket from non-allowed user")
-	assert.Empty(t, byID["3"].SkipReason, "first allowed rocket: no skip reason (dispatch trigger)")
-	assert.Equal(t, "duplicate_rocket", byID["4"].SkipReason, "second allowed rocket")
 }
 
 // ---- FailedResetRunner tests ----

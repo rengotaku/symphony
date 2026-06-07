@@ -14,7 +14,7 @@ import (
 
 func newDocsHandler(t *testing.T, api *DocsAPI) http.Handler {
 	t.Helper()
-	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api)
+	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, nil)
 }
 
 // TestDocsAPI_GetTree_DirNotExists verifies that when docs/ does not exist,

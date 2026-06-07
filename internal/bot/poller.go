@@ -143,11 +143,10 @@ type Poller struct {
 	// FetchItems costs ≤1 call per tick; refreshedScope holds the result
 	// (nil when the fetch failed or returned nothing). Both are reset by
 	// resetTickState.
-	refreshedScopeOnce      bool
-	refreshedScope          map[ThreadKey]Item
-	readyFlipDispatcher     ReadyFlipDispatcher
-	backlogRocketDispatcher BacklogRocketDispatcher
-	readyRocketDispatcher   ReadyRocketDispatcher
+	refreshedScopeOnce    bool
+	refreshedScope        map[ThreadKey]Item
+	readyFlipDispatcher   ReadyFlipDispatcher
+	readyRocketDispatcher ReadyRocketDispatcher
 	// Worker pool for concurrent mention dispatch (#138, decoupled in #408).
 	// workQueue is a bounded channel sized at workerCount * workQueueBufferRatio
 	// so submitHandle can enqueue without blocking the detection loop in
@@ -189,11 +188,6 @@ type Poller struct {
 	// while its goroutine is still running.
 	readyFlipMu       sync.Mutex
 	readyFlipInFlight map[string]bool
-	// #300: in-flight set for async backlog-rocket goroutines. backlogRocketMu guards
-	// backlogRocketInFlight so concurrent ticks cannot double-dispatch the same item
-	// while its goroutine is still running.
-	backlogRocketMu       sync.Mutex
-	backlogRocketInFlight map[string]bool
 	// #350: in-flight set for async in-review-ci goroutines. inReviewCIDispatcher
 	// injects ci.pass when an In Review PR's CI is failing.
 	inReviewCIDispatcher InReviewCIDispatcher
@@ -225,10 +219,6 @@ type Poller struct {
 	// all in-scope items on each fetchInterval tick and generates context
 	// docs for items that do not have them yet (force=false).
 	contextDocSweeper *ContextDocSweeper
-	// #359: event recorder used by processBacklogRocketItems to pre-check
-	// whether a Backlog item has already been fully dispatched (flip event in DB)
-	// before launching a goroutine, avoiding redundant API calls across ticks.
-	backlogRocketEvents *EventRecorder
 }
 
 // NewPoller wires a Poller. Callers control lifecycle: call Run to enter
@@ -320,23 +310,6 @@ func (p *Poller) WithIssuePRLookup(lister IssuePRLister) *Poller {
 // the poller dispatches a daemon run for every item that transitions into Ready status.
 func (p *Poller) WithReadyFlipDispatcher(d ReadyFlipDispatcher) *Poller {
 	p.readyFlipDispatcher = d
-	return p
-}
-
-// WithBacklogRocketDispatcher wires the Backlog 🚀 reaction handler (#206).
-// When non-nil the poller dispatches a Phase 1 run for every Backlog item so
-// the runner can add the skip-tasks marker and flip status to Ready.
-func (p *Poller) WithBacklogRocketDispatcher(d BacklogRocketDispatcher) *Poller {
-	p.backlogRocketDispatcher = d
-	return p
-}
-
-// WithBacklogRocketEvents wires the event recorder used by processBacklogRocketItems
-// to skip Backlog items that have already been fully dispatched (#359). When
-// non-nil each tick checks for a bot.backlog_rocket.flip event before launching
-// a goroutine, preventing redundant API calls for already-completed items.
-func (p *Poller) WithBacklogRocketEvents(events *EventRecorder) *Poller {
-	p.backlogRocketEvents = events
 	return p
 }
 
@@ -698,7 +671,6 @@ func (p *Poller) runSplit(ctx context.Context, fetchInterval, reactionInterval t
 
 	spawnFetch("fetch_items", p.tickFetchItems)
 	spawnFetch("context_doc_sweep", p.tickContextDocSweep)
-	spawnReaction("backlog_rocket", p.tickBacklogRocket)
 	spawnReaction("ready_rocket", p.tickReadyRocket)
 	spawnReaction("ready_flip", p.tickReadyFlip)
 	spawnReaction("in_review_ci", p.tickInReviewCI)
@@ -755,22 +727,6 @@ func (p *Poller) tickFetchItems(ctx context.Context) {
 		slog.WarnContext(ctx, "bot poll: bot_project_items mark-removed failed", "error", err)
 	}
 	slog.DebugContext(ctx, "bot poll fetched items", "count", len(fetched))
-}
-
-// tickBacklogRocket is the Backlog 🚀 dispatcher goroutine (#316). Reading
-// from the DB means that even during a long FetchItems outage the rocket
-// reactions on Backlog items are still picked up — the root issue (#316)
-// of the original bug report.
-func (p *Poller) tickBacklogRocket(ctx context.Context) {
-	if p.backlogRocketDispatcher == nil {
-		return
-	}
-	items, err := p.projectItems.SelectByStatus(ctx, config.StatusBacklog)
-	if err != nil {
-		slog.WarnContext(ctx, "bot poll: backlog_rocket DB select failed", "error", err)
-		return
-	}
-	p.processBacklogRocketItems(ctx, items)
 }
 
 // tickReadyRocket is the Ready 🚀 guide-comment goroutine (#316).
@@ -1036,12 +992,6 @@ func (p *Poller) tick(ctx context.Context) error {
 	// from this tick's Poll (or the previous successful Poll's cache).
 	items := p.itemsForTick(ctx, fetched, pollErr)
 
-	// Dispatch Backlog 🚀 reaction handler (#206) asynchronously (#300). Each
-	// item runs in its own goroutine with in-flight dedup to prevent concurrent
-	// double-dispatch. Called before processReadyFlipItems so backlog goroutines
-	// are launched first. #257: processing order.
-	p.processBacklogRocketItems(ctx, items)
-
 	// Dispatch Ready 🚀 guide-comment handler (#255). Posts a one-time comment
 	// when an allowed user adds 🚀 on a Ready issue, guiding them to move back
 	// to Backlog first.
@@ -1181,74 +1131,6 @@ func (p *Poller) processReadyFlipItems(ctx context.Context, items []Item) {
 			}()
 			if err := p.readyFlipDispatcher.Dispatch(context.Background(), item); err != nil {
 				slog.WarnContext(context.Background(), "bot poller: ready flip dispatch failed",
-					"thread", item.Thread.String(), "item", item.ProjectItemID, "error", err)
-			}
-		}()
-	}
-}
-
-// processBacklogRocketItems dispatches the Phase 1 (#206) handler for each
-// Backlog item asynchronously (#300). Each item is launched in its own goroutine
-// so a slow API call for one item cannot delay the ack for another. An in-flight
-// set (backlogRocketInFlight) prevents the same item from being dispatched again
-// while its goroutine is still running. All goroutines are tracked via inFlightWg
-// so Run() can wait for them on graceful shutdown.
-func (p *Poller) processBacklogRocketItems(ctx context.Context, items []Item) {
-	if p.backlogRocketDispatcher == nil {
-		return
-	}
-	for _, it := range items {
-		if it.StatusOptionID != config.StatusBacklog {
-			continue
-		}
-		// #359: DB pre-check — skip items whose Backlog→Ready flip has already
-		// been recorded in bot_events. This prevents a goroutine from being
-		// launched for already-completed items across daemon restarts and on
-		// every subsequent tick after a successful dispatch.
-		// Exception (#533): when a bot.backlog_rocket.reset event is present,
-		// a failed run cleared the marker and reaction, so re-dispatch is allowed.
-		if p.backlogRocketEvents != nil {
-			flipped, err := p.backlogRocketEvents.HasEventOfType(ctx, it.Thread, "bot.backlog_rocket.flip")
-			if err != nil {
-				slog.WarnContext(ctx, "bot poller: backlog rocket event pre-check failed — will dispatch anyway",
-					"thread", it.Thread.String(), "item", it.ProjectItemID, "error", err)
-			} else if flipped {
-				reset, _ := p.backlogRocketEvents.HasEventOfType(ctx, it.Thread, "bot.backlog_rocket.reset")
-				if !reset {
-					slog.DebugContext(ctx, "bot poller: backlog rocket already dispatched (flip event in DB), skipping",
-						"thread", it.Thread.String(), "item", it.ProjectItemID)
-					continue
-				}
-				slog.DebugContext(ctx, "bot poller: backlog rocket reset event found — allowing re-dispatch",
-					"thread", it.Thread.String(), "item", it.ProjectItemID)
-			}
-		}
-		p.backlogRocketMu.Lock()
-		if p.backlogRocketInFlight == nil {
-			p.backlogRocketInFlight = make(map[string]bool)
-		}
-		if p.backlogRocketInFlight[it.ProjectItemID] {
-			p.backlogRocketMu.Unlock()
-			slog.DebugContext(ctx, "bot poller: backlog rocket already in-flight, skipping",
-				"thread", it.Thread.String(), "item", it.ProjectItemID)
-			continue
-		}
-		p.backlogRocketInFlight[it.ProjectItemID] = true
-		p.backlogRocketMu.Unlock()
-
-		slog.InfoContext(ctx, "bot poller: dispatching backlog rocket (async)",
-			"thread", it.Thread.String(), "item", it.ProjectItemID)
-		item := it
-		p.inFlightWg.Add(1)
-		go func() {
-			defer p.inFlightWg.Done()
-			defer func() {
-				p.backlogRocketMu.Lock()
-				delete(p.backlogRocketInFlight, item.ProjectItemID)
-				p.backlogRocketMu.Unlock()
-			}()
-			if err := p.backlogRocketDispatcher.Dispatch(context.Background(), item); err != nil {
-				slog.WarnContext(context.Background(), "bot poller: backlog rocket dispatch failed",
 					"thread", item.Thread.String(), "item", item.ProjectItemID, "error", err)
 			}
 		}()
@@ -2104,23 +1986,23 @@ func StartFull(ctx context.Context, client ProjectClient, cfg *config.Config, re
 // dispatches them as SourceKindPRReviewBody events. Pass nil to keep the
 // pre-#137 behaviour.
 func StartWithPRReviewBody(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher) (started bool, done <-chan struct{}) {
-	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, nil, nil, nil, nil, nil)
+	return StartWithPRReviewBodyAndReadyFlip(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, nil, nil, nil, nil)
 }
 
 // StartWithPRReviewBodyAndReadyFlip is the full-featured variant of StartWithPRReviewBody
 // (pre-#328, no context-doc sweeper). Use StartWithProjectItems directly to wire the sweeper.
-// that also wires the Ready flip daemon dispatcher (#159), Backlog 🚀 reaction
-// dispatcher (#206), Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
+// that also wires the Ready flip daemon dispatcher (#159),
+// Ready 🚀 guide-comment dispatcher (#255), sysevent recorder,
 // and #232 issue-close handler. Pass nil to disable any of them.
-func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
-	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, readyFlipDispatcher, backlogRocketDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler) (started bool, done <-chan struct{}) {
+	return StartWithProjectItems(ctx, client, cfg, repos, comments, sink, resolver, reviewComments, reviewBodyFetcher, readyFlipDispatcher, readyRocketDispatcher, sysevRec, closeHandler, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // StartWithProjectItems is the #316 variant that also wires the
 // bot_project_items persistence layer. When projectItems is non-nil the
 // poller splits its loop into independent goroutines so a transient
-// FetchItems failure no longer freezes per-status dispatch (BacklogRocket
-// etc). Pass nil to keep the pre-#316 behaviour.
+// FetchItems failure no longer freezes per-status dispatch.
+// Pass nil to keep the pre-#316 behaviour.
 //
 // issuePRLister (#311): when non-nil the review-submission poller resolves
 // in-scope Issue threads to their linked PRs via bot_issue_prs so @-mentions
@@ -2130,10 +2012,6 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // sweeper (#328): when non-nil the poller also runs a context-doc generation
 // goroutine on each fetchInterval tick, generating docs for items that do not
 // have them yet. Pass nil to disable the sweep.
-//
-// backlogRocketEvents (#359): when non-nil processBacklogRocketItems uses it
-// to pre-check the bot_events DB for a bot.backlog_rocket.flip record before
-// launching a goroutine for each Backlog item, skipping already-dispatched ones.
 //
 // detectionRec (#361): when non-nil the poller records comment/reaction
 // detection events into detection_events. Pass nil to disable recording.
@@ -2153,7 +2031,7 @@ func StartWithPRReviewBodyAndReadyFlip(ctx context.Context, client ProjectClient
 // #501 added reactor: when non-nil submitHandle fires AddMentionReaction
 // before enqueueing so users see 👀 immediately even when all workers are busy.
 // Pass nil to disable (legacy behaviour — reaction only fires inside Handle).
-func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, backlogRocketDispatcher BacklogRocketDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, backlogRocketEvents *EventRecorder, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor, prBodyChecker PRBodyCheckerDispatcher) (started bool, done <-chan struct{}) {
+func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *config.Config, repos RepoCursorStore, comments RepoCommenter, sink MentionSink, resolver PRResolver, reviewComments PRReviewCommenter, reviewBodyFetcher PRReviewBodyFetcher, readyFlipDispatcher ReadyFlipDispatcher, readyRocketDispatcher ReadyRocketDispatcher, sysevRec *sysevent.Recorder, closeHandler IssueCloseHandler, issuePRLister IssuePRLister, projectItems ProjectItemRepository, sweeper *ContextDocSweeper, detectionRec *detectionevent.Recorder, inReviewCIDispatcher InReviewCIDispatcher, silentDropStore SilentDropNoticeStore, silentDropPoster CommentPoster, reactor MentionReactor, prBodyChecker PRBodyCheckerDispatcher) (started bool, done <-chan struct{}) {
 	p := NewPoller(client, cfg)
 	if sysevRec != nil {
 		p.WithSysEventRecorder(sysevRec)
@@ -2176,9 +2054,6 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	if readyFlipDispatcher != nil {
 		p.WithReadyFlipDispatcher(readyFlipDispatcher)
 	}
-	if backlogRocketDispatcher != nil {
-		p.WithBacklogRocketDispatcher(backlogRocketDispatcher)
-	}
 	if readyRocketDispatcher != nil {
 		p.WithReadyRocketDispatcher(readyRocketDispatcher)
 	}
@@ -2190,9 +2065,6 @@ func StartWithProjectItems(ctx context.Context, client ProjectClient, cfg *confi
 	}
 	if sweeper != nil {
 		p.WithContextDocSweeper(sweeper)
-	}
-	if backlogRocketEvents != nil {
-		p.WithBacklogRocketEvents(backlogRocketEvents)
 	}
 	if inReviewCIDispatcher != nil {
 		p.WithInReviewCIDispatcher(inReviewCIDispatcher)

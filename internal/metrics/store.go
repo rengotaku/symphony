@@ -904,8 +904,8 @@ func (s *Store) HasBotEventForThread(ctx context.Context, threadKey string) (boo
 }
 
 // HasBotEventOfType reports whether at least one bot_events row with the given
-// event type exists for threadKey. Used by BacklogRocketRunner (#359) to
-// distinguish "marker added but flip not done" from "fully dispatched".
+// event type exists for threadKey. Used by EventRecorder.HasEventOfType to
+// distinguish already-dispatched items from pending ones.
 func (s *Store) HasBotEventOfType(ctx context.Context, threadKey, eventType string) (bool, error) {
 	if threadKey == "" || eventType == "" {
 		return false, nil
@@ -1363,6 +1363,51 @@ func (s *Store) CountSysEvents(ctx context.Context, f SysEventsFilter) (int64, e
 		return 0, fmt.Errorf("count sys_events: %w", err)
 	}
 	return n, nil
+}
+
+// ListGCHistoryEvents returns sys_events rows whose op is worktree.gc_removed
+// or worktree.gc_skipped, ordered by ts DESC, id DESC. Used by the
+// /api/worktrees/gc/history endpoint. Also used by /api/worktrees/gc/candidates
+// to derive per-worktree GC verdicts without calling the GitHub API.
+func (s *Store) ListGCHistoryEvents(ctx context.Context, limit, offset int) ([]SysEvent, int64, error) {
+	const baseWhere = " WHERE op IN ('worktree.gc_removed', 'worktree.gc_skipped')"
+
+	var total int64
+	if err := s.stateDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sys_events"+baseWhere).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count gc history: %w", err)
+	}
+
+	q := `SELECT id, ts, op, phase, op_id, scope, target_repo, target_number,
+	             duration_ms, level, error, attrs
+	      FROM sys_events` + baseWhere + ` ORDER BY ts DESC, id DESC`
+	var args []any
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+		if offset > 0 {
+			q += " OFFSET ?"
+			args = append(args, offset)
+		}
+	}
+
+	rows, err := s.stateDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list gc history events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []SysEvent
+	for rows.Next() {
+		var e SysEvent
+		if scanErr := rows.Scan(
+			&e.ID, &e.Ts, &e.Op, &e.Phase, &e.OpID, &e.Scope,
+			&e.TargetRepo, &e.TargetNumber, &e.DurationMs, &e.Level, &e.Error, &e.Attrs,
+		); scanErr != nil {
+			return nil, 0, fmt.Errorf("scan gc history event: %w", scanErr)
+		}
+		out = append(out, e)
+	}
+	return out, total, rows.Err()
 }
 
 func sysEventsWhere(f SysEventsFilter) (where string, args []any) {

@@ -45,7 +45,7 @@ func (h *qaHandler) PreRun(ctx context.Context, worktreePath string, opts claude
 	if opts.SessionID == "" || !opts.Resume {
 		return
 	}
-	if err := compactPreflight(ctx, h.r.cfg.Runner(), h.r.home, worktreePath, opts.SessionID, sbCfg); err != nil {
+	if err := compactPreflight(ctx, h.r.cfg.Runner(), h.r.home, worktreePath, opts.SessionID, sbCfg, ""); err != nil {
 		slog.WarnContext(ctx, "compact preflight failed; proceeding without compaction", "error", err)
 	}
 }

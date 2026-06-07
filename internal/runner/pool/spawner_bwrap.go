@@ -146,7 +146,12 @@ func (s *BwrapSpawner) modelForKey(key Key) (string, error) {
 // Spawn implements pool.Spawner. The returned Process is a long-running
 // bwrap+claude wrapped in pool.claudeProcess plus per-pool cleanup
 // (proxy.Stop, context file remove, log file close).
-func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
+//
+// hints.PrimingPrompt (#646) is folded into --append-system-prompt at exec
+// time so the new process holds prior thread context from turn 1 without
+// having to re-fetch from GitHub on every mention. Empty string means "no
+// priming" — identical to pre-#646 behavior.
+func (s *BwrapSpawner) Spawn(ctx context.Context, key Key, hints SpawnHints) (Process, error) {
 	worktreePath, err := s.cfg.Worktrees.Resolve(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("resolve worktree for %s: %w", key, err)
@@ -297,10 +302,12 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, runner.ClaudePermissionArgs("")...) // pool: always bypassPermissions (#624)
+	bwrapArgs = append(bwrapArgs,
 		"--model", resolvedModel,
 		"--session-id", sessionID,
-		"--append-system-prompt", runner.BuildAppendSystemPrompt(""),
+		"--append-system-prompt", runner.BuildAppendSystemPrompt(hints.PrimingPrompt),
 	)
 
 	cmd := exec.Command("bwrap", bwrapArgs...)
