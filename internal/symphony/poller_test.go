@@ -3,7 +3,6 @@ package symphony
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -692,135 +691,6 @@ func TestPoller_SameIssueNotPickedTwice(t *testing.T) {
 	assert.Len(t, r.calls, 1, "same item.ID must not be dispatched twice in one poll cycle")
 }
 
-// mockFailedResetHandler records every ResetOnFailed call.
-type mockFailedResetHandler struct {
-	mu    sync.Mutex
-	calls []string
-}
-
-func (h *mockFailedResetHandler) ResetOnFailed(_ context.Context, nameWithOwner string, issueNumber int) error {
-	h.mu.Lock()
-	h.calls = append(h.calls, fmt.Sprintf("%s#%d", nameWithOwner, issueNumber))
-	h.mu.Unlock()
-	return nil
-}
-
-func (h *mockFailedResetHandler) snapshot() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	out := make([]string, len(h.calls))
-	copy(out, h.calls)
-	return out
-}
-
-// TestRunItem_AutoRetryCause_SkipsResetOnFailed verifies that when Run returns a
-// RunFailedError with a PolicyClassAuto cause (rate_limit_exceeded, heartbeat_killed,
-// context_fetch, claude_auth_401), ResetOnFailed is NOT called so the 🚀 reaction
-// and skip-tasks marker are preserved for the auto-retry scheduler (#630).
-func TestRunItem_AutoRetryCause_SkipsResetOnFailed(t *testing.T) {
-	autoCauses := []string{"rate_limit_exceeded", "heartbeat_killed", "context_fetch", "claude_auth_401"}
-	for _, cause := range autoCauses {
-		t.Run(cause, func(t *testing.T) {
-			item := projects.Item{
-				ID:            "item-auto",
-				URL:           "https://github.com/owner/repo/issues/1",
-				NameWithOwner: "owner/repo",
-				Number:        1,
-				Title:         "task",
-			}
-			r := &mockRunner{err: &runner.RunFailedError{
-				Cause: cause,
-				Err:   errors.New("simulated auto-retry failure"),
-			}}
-			resetHandler := &mockFailedResetHandler{}
-			client := &mockClient{items: []projects.Item{item}}
-			poller := NewPoller(client, r, NewState(), testConfig()).
-				WithFailedResetHandler(resetHandler)
-
-			require.NoError(t, poller.poll(context.Background()))
-			poller.wg.Wait()
-
-			assert.Empty(t, resetHandler.snapshot(),
-				"cause=%s: ResetOnFailed must NOT be called for PolicyClassAuto", cause)
-		})
-	}
-}
-
-// TestRunItem_MentionCause_CallsResetOnFailed verifies that when Run returns a
-// RunFailedError with a PolicyClassMention cause, ResetOnFailed IS called.
-func TestRunItem_MentionCause_CallsResetOnFailed(t *testing.T) {
-	item := projects.Item{
-		ID:            "item-mention",
-		URL:           "https://github.com/owner/repo/issues/2",
-		NameWithOwner: "owner/repo",
-		Number:        2,
-		Title:         "task",
-	}
-	r := &mockRunner{err: &runner.RunFailedError{
-		Cause: "no_pr_created",
-		Err:   errors.New("no PR created"),
-	}}
-	resetHandler := &mockFailedResetHandler{}
-	client := &mockClient{items: []projects.Item{item}}
-	poller := NewPoller(client, r, NewState(), testConfig()).
-		WithFailedResetHandler(resetHandler)
-
-	require.NoError(t, poller.poll(context.Background()))
-	poller.wg.Wait()
-
-	assert.Equal(t, []string{"owner/repo#2"}, resetHandler.snapshot(),
-		"ResetOnFailed must be called once for PolicyClassMention cause")
-}
-
-// TestRunItem_InfraCause_CallsResetOnFailed verifies that when Run returns a
-// RunFailedError with a PolicyClassInfra cause, ResetOnFailed IS called.
-func TestRunItem_InfraCause_CallsResetOnFailed(t *testing.T) {
-	item := projects.Item{
-		ID:            "item-infra",
-		URL:           "https://github.com/owner/repo/issues/3",
-		NameWithOwner: "owner/repo",
-		Number:        3,
-		Title:         "task",
-	}
-	r := &mockRunner{err: &runner.RunFailedError{
-		Cause: "runtime_error",
-		Err:   errors.New("infra failure"),
-	}}
-	resetHandler := &mockFailedResetHandler{}
-	client := &mockClient{items: []projects.Item{item}}
-	poller := NewPoller(client, r, NewState(), testConfig()).
-		WithFailedResetHandler(resetHandler)
-
-	require.NoError(t, poller.poll(context.Background()))
-	poller.wg.Wait()
-
-	assert.Equal(t, []string{"owner/repo#3"}, resetHandler.snapshot(),
-		"ResetOnFailed must be called once for PolicyClassInfra cause")
-}
-
-// TestRunItem_GenericError_CallsResetOnFailed verifies that when Run returns a
-// plain error without RunFailedError, ResetOnFailed IS called (fail-safe default).
-func TestRunItem_GenericError_CallsResetOnFailed(t *testing.T) {
-	item := projects.Item{
-		ID:            "item-generic",
-		URL:           "https://github.com/owner/repo/issues/4",
-		NameWithOwner: "owner/repo",
-		Number:        4,
-		Title:         "task",
-	}
-	r := &mockRunner{err: errors.New("unexpected generic error")}
-	resetHandler := &mockFailedResetHandler{}
-	client := &mockClient{items: []projects.Item{item}}
-	poller := NewPoller(client, r, NewState(), testConfig()).
-		WithFailedResetHandler(resetHandler)
-
-	require.NoError(t, poller.poll(context.Background()))
-	poller.wg.Wait()
-
-	assert.Equal(t, []string{"owner/repo#4"}, resetHandler.snapshot(),
-		"ResetOnFailed must be called for plain errors (fail-safe)")
-}
-
 // TestPoller_ShutdownDrain verifies that cancelling ctx while runners are
 // in-flight causes poller.wg.Wait() to return once all goroutines complete.
 func TestPoller_ShutdownDrain(t *testing.T) {
@@ -913,111 +783,24 @@ func TestPoller_MaxConcurrentRuns_One_BackwardCompat(t *testing.T) {
 	close(blockCh)
 }
 
-// ---- Rollback and FailedReset integration tests (#533) ----
-
-// fakeFailedResetHandler records ResetOnFailed calls.
-type fakeFailedResetHandler struct {
-	mu    sync.Mutex
-	calls []string // "nameWithOwner#number"
-	err   error
-}
-
-func (f *fakeFailedResetHandler) ResetOnFailed(_ context.Context, nameWithOwner string, issueNumber int) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.calls = append(f.calls, fmt.Sprintf("%s#%d", nameWithOwner, issueNumber))
-	return f.err
-}
-
-// blockingAfterFirstRunner runs once (returning runErr or nil), then blocks
-// on blockCh for subsequent calls. This prevents re-dispatch during the
-// short test window while still allowing the first run to complete.
-type blockingAfterFirstRunner struct {
-	runErr  error
-	blockCh chan struct{}
-	ran     bool
-	mu      sync.Mutex
-}
-
-func newBlockingAfterFirstRunner(runErr error) *blockingAfterFirstRunner {
-	return &blockingAfterFirstRunner{runErr: runErr, blockCh: make(chan struct{})}
-}
-
-func (r *blockingAfterFirstRunner) Run(ctx context.Context, _ projects.Item, _ runner.RunOptions) error {
-	r.mu.Lock()
-	first := !r.ran
-	r.ran = true
-	r.mu.Unlock()
-	if first {
-		return r.runErr
-	}
-	// Subsequent calls block until context is cancelled.
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-// TestPoller_runItem_FailedCallsResetHandler verifies that when the runner
-// returns a non-rollback error, the item is set to Failed AND the
-// FailedResetHandler is called.
-func TestPoller_runItem_FailedCallsResetHandler(t *testing.T) {
+// TestPoller_runItem_FailedSetsStatus verifies that when the runner returns an
+// error, the item is transitioned to Failed status (InProgress→Failed transition
+// recorded). The FailedResetHandler mechanism was removed in #680.
+func TestPoller_runItem_FailedSetsStatus(t *testing.T) {
 	item := projects.Item{
-		ID:             "item1",
-		NameWithOwner:  "owner/repo",
-		Number:         42,
-		Title:          "feat: claude fails",
-		StatusOptionID: config.StatusReady,
+		ID:            "item1",
+		NameWithOwner: "owner/repo",
+		Number:        42,
+		Title:         "feat: claude fails",
 	}
 	client := &mockClient{items: []projects.Item{item}}
-	r := newBlockingAfterFirstRunner(errors.New("claude crashed"))
-	resetHandler := &fakeFailedResetHandler{}
+	r := &mockRunner{err: errors.New("claude crashed")}
+	poller := NewPoller(client, r, NewState(), testConfig())
 
-	state := NewState()
-	cfg := testConfig()
-	poller := NewPoller(client, r, state, cfg).
-		WithFailedResetHandler(resetHandler)
+	require.NoError(t, poller.poll(context.Background()))
+	poller.wg.Wait()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { _ = poller.Run(ctx); close(done) }()
-	time.Sleep(200 * time.Millisecond)
-	cancel()
-	<-done
-
-	assert.Len(t, resetHandler.calls, 1, "FailedResetHandler must be called once")
-	assert.Contains(t, resetHandler.calls[0], "owner/repo#42")
 	require.GreaterOrEqual(t, len(client.updateHistory), 2)
 	assert.Equal(t, config.StatusInProgress, client.updateHistory[0].optionID)
 	assert.Equal(t, config.StatusFailed, client.updateHistory[1].optionID)
-}
-
-// TestPoller_runItem_SuccessDoesNotCallResetHandler verifies that a successful
-// run does NOT call the FailedResetHandler.
-func TestPoller_runItem_SuccessDoesNotCallResetHandler(t *testing.T) {
-	item := projects.Item{
-		ID:             "item1",
-		NameWithOwner:  "owner/repo",
-		Number:         42,
-		Title:          "feat: success",
-		StatusOptionID: config.StatusReady,
-	}
-	client := &mockClient{items: []projects.Item{item}}
-	r := newBlockingAfterFirstRunner(nil) // nil = success
-	resetHandler := &fakeFailedResetHandler{}
-
-	state := NewState()
-	cfg := testConfig()
-	poller := NewPoller(client, r, state, cfg).
-		WithFailedResetHandler(resetHandler)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { _ = poller.Run(ctx); close(done) }()
-	time.Sleep(200 * time.Millisecond)
-	cancel()
-	<-done
-
-	assert.Empty(t, resetHandler.calls, "FailedResetHandler must NOT be called on success")
-	require.GreaterOrEqual(t, len(client.updateHistory), 2)
-	assert.Equal(t, config.StatusInProgress, client.updateHistory[0].optionID)
-	assert.Equal(t, config.StatusInReview, client.updateHistory[1].optionID)
 }

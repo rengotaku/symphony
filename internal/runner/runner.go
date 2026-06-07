@@ -26,9 +26,10 @@ import (
 )
 
 // RunFailedError is returned by Run when the runner fails with a known cause.
-// It carries the failure cause string so the poller can decide whether to call
-// FailedResetHandler.ResetOnFailed. The poller uses errors.As to extract it; a
-// missing RunFailedError means an unknown cause — treat as non-auto (infra).
+// It carries the failure cause string so the retry scheduler can classify it
+// into the appropriate retry policy class (auto, mention, infra). The poller
+// uses errors.As to extract it; a missing RunFailedError means an unknown
+// cause — treated as non-auto (infra) by the classifier.
 type RunFailedError struct {
 	Cause string
 	Err   error

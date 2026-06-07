@@ -384,14 +384,9 @@ func daemonCmd() *cobra.Command {
 						cfg.GetStringSlice("bot.allowed_authors"),
 					).Run(ctx)
 				}
-				// Build the failed-reset handler once; it is shared across all
-				// project runtimes because the config keys it uses (gh_classic_token,
-				// bot.allowed_authors) are global, not per-project.
-				multiResetHandler := bot.NewFailedResetRunner(cfg, botPoster, eventRec)
-				runErr = runProjectRuntimes(ctx, projectCfgs, cfg, client, r, eventRec, rlState, sysRec, retrySched, multiResetHandler)
+				runErr = runProjectRuntimes(ctx, projectCfgs, cfg, client, r, eventRec, rlState, sysRec, retrySched)
 			} else {
 				poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
-				poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
 				// #663: startup reaper — transition any stale "In progress" issues
 				// to Failed before the polling loop begins. Best-effort: errors are
 				// logged and the daemon continues regardless.
@@ -1777,9 +1772,6 @@ func buildPollerForDaemon(
 // limit across all projects. A fatal error in one project's runtime is logged and
 // that goroutine exits; other runtimes continue running (the shared ctx is not
 // cancelled). Returns nil once all runtimes have stopped.
-//
-// failedResetHandler is called when a polled item transitions to Failed status.
-// Pass nil to disable the reset behaviour (e.g. when the bot is not started).
 func runProjectRuntimes(
 	ctx context.Context,
 	projectCfgs []config.ProjectConfig,
@@ -1790,7 +1782,6 @@ func runProjectRuntimes(
 	rlState *ratelimit.State,
 	sysRec *sysevent.Recorder,
 	sched *retry.Scheduler,
-	failedResetHandler symphony.FailedResetHandler,
 ) error {
 	// Shared global concurrency gate — all per-project pollers count against the
 	// same max_concurrent_runs limit so no single project starves the others.
@@ -1817,9 +1808,6 @@ func runProjectRuntimes(
 		poller := buildPollerForDaemon(ctx, nil, perProjCfg, client, r, perProjState, eventRec, rlState, sysRec, sched).
 			WithProjectLabel(p.ProjectURL).
 			WithConcurrencyTracker(tracker)
-		if failedResetHandler != nil {
-			poller = poller.WithFailedResetHandler(failedResetHandler)
-		}
 		rt := symphony.NewProjectRuntime(p.ProjectURL, p.BoardIssueURL, poller)
 
 		wg.Add(1)

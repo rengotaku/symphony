@@ -648,7 +648,7 @@ func TestRunProjectRuntimes_TwoProjectsStartAndStop(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, client, r, nil, rlState, sysRec, sched, nil)
+		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, client, r, nil, rlState, sysRec, sched)
 	}()
 
 	// Allow the pollers to start and tick at least once.
@@ -712,7 +712,7 @@ func TestRunProjectRuntimes_SIGTERMStopsAll(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, &mockProjectClient{}, &mockDaemonRunner{}, nil, rlState, sysRec, sched, nil)
+		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, &mockProjectClient{}, &mockDaemonRunner{}, nil, rlState, sysRec, sched)
 	}()
 
 	// Give pollers time to start.
