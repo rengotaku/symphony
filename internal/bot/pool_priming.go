@@ -211,18 +211,18 @@ func FormatPriming(key pool.Key, issueBody string, comments []ghIssueComment, ma
 // when truncated. Counts runes (not bytes) so multibyte text — Japanese
 // comment bodies, in particular — measures correctly. Returns s unchanged
 // when within budget.
-func truncateBody(s string, max int) string {
-	if max <= 0 {
+func truncateBody(s string, limit int) string {
+	if limit <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= max {
+	if utf8.RuneCountInString(s) <= limit {
 		return s
 	}
 	// Walk the rune boundary so we don't slice in the middle of a multibyte
 	// sequence.
 	runes := 0
 	for i := range s {
-		if runes == max {
+		if runes == limit {
 			return s[:i] + primingTruncationMarker
 		}
 		runes++

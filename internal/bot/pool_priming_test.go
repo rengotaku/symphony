@@ -78,7 +78,8 @@ func TestFormatPriming_CommentsSortedAscendingAndCapped(t *testing.T) {
 func TestFormatPriming_TruncatesLongBodies(t *testing.T) {
 	key := pool.Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: pool.PhaseQA}
 	longBody := strings.Repeat("a", 5000)
-	got := FormatPriming(key, longBody, nil, 0, 0, 100) // issueBodyMaxChars=100
+	const issueBodyMax = 100
+	got := FormatPriming(key, longBody, nil, 0, 0, issueBodyMax)
 
 	if strings.Contains(got, strings.Repeat("a", 5000)) {
 		t.Errorf("priming did not truncate long body: %q", got)
