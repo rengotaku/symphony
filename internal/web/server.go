@@ -48,6 +48,8 @@ func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 		return err
 	}
 
+	worktreesGCAPI := openWorktreesGCAPI(api.store)
+
 	// #382: open the jsonl event log for read. A missing root is not an
 	// error — the daemon may not have written any events yet, and the
 	// reader falls back to SQLite for legacy queries.
@@ -91,7 +93,7 @@ func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI, docsAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI, docsAPI, worktreesGCAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}
@@ -220,6 +222,14 @@ func openWebEventLog() (*eventlog.Log, error) {
 	// event. NewLog itself only fails on a missing root parameter; the
 	// per-category dirs are lazy.
 	return eventlog.NewLog(root)
+}
+
+// openWorktreesGCAPI wires the GC read endpoints. The web process opens the DB
+// read-only, so Scanner is always nil here — the scan endpoint returns
+// ok=true,triggered=false. A nil store means the daemon has not yet written
+// any rows; handlers return empty data.
+func openWorktreesGCAPI(store *metrics.Store) *WorktreesGCAPI {
+	return &WorktreesGCAPI{Store: store, Scanner: nil}
 }
 
 // openWorktreesAPI wires the worktree HTTP surface (#100). The token

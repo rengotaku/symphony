@@ -13,9 +13,17 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { addWorktree, cloneWorktree, listWorktrees, removeWorktree } from "@/api";
+import {
+  addWorktree,
+  cloneWorktree,
+  listGCCandidates,
+  listGCHistory,
+  listWorktrees,
+  removeWorktree,
+  triggerGCScan,
+} from "@/api";
 import { formatAbsoluteTime } from "@/lib/format";
-import type { WorktreeRow } from "@/schemas";
+import type { GCCandidateRow, WorktreeRow } from "@/schemas";
 
 const QUERY_KEY = ["worktrees"];
 const PAGE_SIZE = 20;
@@ -42,11 +50,17 @@ function prNumberFromURL(url: string): string {
   return m ? m[1] : url;
 }
 
+const GC_QUERY_KEY = ["worktrees", "gc", "candidates"];
+
 export function WorktreesPage() {
   const queryClient = useQueryClient();
   const query = useQuery<WorktreeRow[]>({
     queryKey: QUERY_KEY,
     queryFn: () => listWorktrees(),
+  });
+  const gcQuery = useQuery({
+    queryKey: GC_QUERY_KEY,
+    queryFn: () => listGCCandidates(),
   });
 
   const [toast, setToast] = useState<Toast | null>(null);
@@ -71,6 +85,24 @@ export function WorktreesPage() {
     },
     onSettled: () => setPendingDelete(null),
   });
+
+  const scanMutation = useMutation({
+    mutationFn: () => triggerGCScan(),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: GC_QUERY_KEY });
+    },
+    onError: (err: Error) => {
+      announce({ kind: "error", message: err.message });
+    },
+  });
+
+  const gcCandidatesByPath = useMemo(() => {
+    const m = new Map<string, GCCandidateRow>();
+    for (const row of gcQuery.data?.data ?? []) {
+      m.set(row.path, row);
+    }
+    return m;
+  }, [gcQuery.data]);
 
   return (
     <div className="space-y-8">
@@ -106,7 +138,17 @@ export function WorktreesPage() {
       />
 
       <section className="space-y-2">
-        <h2 className="text-lg font-medium">Current worktrees</h2>
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-lg font-medium">Current worktrees</h2>
+        </div>
+        {gcQuery.data ? (
+          <GCSummaryChips
+            data={gcQuery.data.data}
+            mode={gcQuery.data.mode}
+            onScan={() => scanMutation.mutate()}
+            scanning={scanMutation.isPending}
+          />
+        ) : null}
         {query.isError ? (
           <Alert variant="destructive">
             <AlertTitle>Failed to load worktrees</AlertTitle>
@@ -138,9 +180,12 @@ export function WorktreesPage() {
             onRequestRemove={setPendingDelete}
             highlightedPath={highlightedPath}
             onHighlightConsumed={() => setHighlightedPath(null)}
+            gcCandidatesByPath={gcCandidatesByPath}
           />
         )}
       </section>
+
+      <GCHistorySection />
 
       {pendingDelete ? (
         <ConfirmRemoveModal
@@ -161,6 +206,7 @@ interface WorktreeTableProps {
   onRequestRemove: (row: WorktreeRow) => void;
   highlightedPath: string | null;
   onHighlightConsumed: () => void;
+  gcCandidatesByPath?: Map<string, GCCandidateRow>;
 }
 
 function WorktreeTable({
@@ -170,6 +216,7 @@ function WorktreeTable({
   onRequestRemove,
   highlightedPath,
   onHighlightConsumed,
+  gcCandidatesByPath,
 }: WorktreeTableProps) {
   const [userPage, setUserPage] = useState(1);
   const [filterIssueKey, setFilterIssueKey] = useState<string | null>(null);
@@ -263,6 +310,7 @@ function WorktreeTable({
               <TableHead className="w-28">Head</TableHead>
               <TableHead className="w-28">vs main</TableHead>
               <TableHead className="w-40">作成日</TableHead>
+              <TableHead className="w-20">GC</TableHead>
               <TableHead className="w-20" aria-label="actions" />
             </TableRow>
           </TableHeader>
@@ -273,6 +321,7 @@ function WorktreeTable({
                 issueNum !== null ? `${wt.owner ?? ""}/${wt.repo}#${issueNum}` : null;
               const dupCount = issueKey !== null ? (issueCount.get(issueKey) ?? 0) : 0;
 
+              const gcRow = gcCandidatesByPath?.get(wt.path);
               return (
                 <TableRow
                   key={wt.path}
@@ -280,7 +329,9 @@ function WorktreeTable({
                   className={
                     wt.path === highlightedPath
                       ? "bg-blue-50 dark:bg-blue-950/30 transition-colors duration-700"
-                      : undefined
+                      : gcRow?.badge === "GC候補"
+                        ? "bg-red-50 dark:bg-red-950/20"
+                        : undefined
                   }
                 >
                   <TableCell>{wt.repo}</TableCell>
@@ -346,6 +397,11 @@ function WorktreeTable({
                   </TableCell>
                   <TableCell className="text-xs">
                     {wt.created_at ? formatAbsoluteTime(wt.created_at) : "—"}
+                  </TableCell>
+                  <TableCell>
+                    {gcRow ? (
+                      <GCBadgeChip badge={gcRow.badge} reason={gcRow.reason} />
+                    ) : null}
                   </TableCell>
                   <TableCell>
                     <Button
@@ -569,6 +625,143 @@ interface ConfirmProps {
   onCancel: () => void;
   onConfirm: () => void;
   busy: boolean;
+}
+
+function GCBadgeChip({ badge, reason }: { badge: string; reason: string }) {
+  const styles: Record<string, string> = {
+    safe: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    stale: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    "GC候補": "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+    保護: "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+  };
+  const cls = styles[badge] ?? "";
+  return (
+    <span
+      title={reason}
+      className={`inline-flex rounded-md border px-1.5 py-0.5 text-[10px] font-semibold ${cls}`}
+    >
+      {badge}
+    </span>
+  );
+}
+
+function GCSummaryChips({
+  data,
+  mode,
+  onScan,
+  scanning,
+}: {
+  data: GCCandidateRow[];
+  mode: string;
+  onScan: () => void;
+  scanning: boolean;
+}) {
+  const counts: Record<string, number> = { safe: 0, stale: 0, "GC候補": 0, 保護: 0 };
+  for (const row of data) {
+    counts[row.badge] = (counts[row.badge] ?? 0) + 1;
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <span className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium text-muted-foreground">
+        全 {data.length}
+      </span>
+      <span className="inline-flex items-center rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+        safe {counts.safe}
+      </span>
+      <span className="inline-flex items-center rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+        stale {counts.stale}
+      </span>
+      <span className="inline-flex items-center rounded-md border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-xs font-medium text-red-700 dark:text-red-300">
+        GC候補 {counts["GC候補"]}
+      </span>
+      <span className="inline-flex items-center rounded-md border border-blue-500/40 bg-blue-500/10 px-2 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
+        保護 {counts["保護"]}
+      </span>
+      {mode === "auto_delete" ? (
+        <span className="inline-flex items-center rounded-md border border-red-500/60 bg-red-500/15 px-2 py-0.5 text-xs font-semibold text-red-700 dark:text-red-300">
+          auto_delete
+        </span>
+      ) : (
+        <span className="inline-flex items-center rounded-md border px-2 py-0.5 text-xs text-muted-foreground">
+          dry_run
+        </span>
+      )}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={scanning}
+        onClick={onScan}
+        className="ml-1 h-6 px-2 text-xs"
+      >
+        {scanning ? "スキャン中…" : "Dry-run スキャン"}
+      </Button>
+    </div>
+  );
+}
+
+function GCHistorySection() {
+  const [open, setOpen] = useState(false);
+  const historyQuery = useQuery({
+    queryKey: ["worktrees", "gc", "history"],
+    queryFn: () => listGCHistory({ limit: 50 }),
+    enabled: open,
+  });
+
+  return (
+    <details
+      open={open}
+      onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
+    >
+      <summary className="cursor-pointer select-none text-lg font-medium">
+        GC 履歴
+      </summary>
+      {open ? (
+        <div className="mt-2 space-y-2">
+          {historyQuery.isPending ? (
+            <p className="text-sm text-muted-foreground">Loading…</p>
+          ) : historyQuery.isError ? (
+            <Alert variant="destructive">
+              <AlertDescription>
+                {historyQuery.error instanceof Error
+                  ? historyQuery.error.message
+                  : "Failed to load GC history"}
+              </AlertDescription>
+            </Alert>
+          ) : historyQuery.data.data.length === 0 ? (
+            <p className="text-sm text-muted-foreground">GC 履歴はまだありません。</p>
+          ) : (
+            <div className="overflow-x-auto rounded-md border">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-44">ts</TableHead>
+                    <TableHead className="w-36">op</TableHead>
+                    <TableHead>target</TableHead>
+                    <TableHead>attrs</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {historyQuery.data.data.map((row, i) => (
+                    <TableRow key={i}>
+                      <TableCell className="font-mono text-xs">{row.ts}</TableCell>
+                      <TableCell className="font-mono text-xs">{row.op}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {row.target_repo}
+                        {row.target_number != null ? `#${row.target_number}` : ""}
+                      </TableCell>
+                      <TableCell className="break-all font-mono text-xs">
+                        {row.attrs}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </details>
+  );
 }
 
 function ConfirmRemoveModal({ row, onCancel, onConfirm, busy }: ConfirmProps) {

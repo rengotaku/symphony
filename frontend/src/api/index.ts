@@ -10,3 +10,4 @@ export * from "./docs";
 export * from "./detectionEvents";
 export * from "./githubApiCalls";
 export * from "./journal";
+export * from "./worktreesGC";
