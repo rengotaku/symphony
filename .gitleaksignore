@@ -1,0 +1,12 @@
+# Known false positives for the CI secret-scan (gitleaks) job.
+# Each entry is a gitleaks fingerprint: <commit>:<file>:<rule>:<line>.
+#
+# oauth.go: the public Claude OAuth *client ID* (a non-secret identifier
+# extracted from the Claude CLI binary, documented in the surrounding comment).
+ab444ab82a5ca22fe50775acdf88126005f94ce8:internal/runner/oauth.go:generic-api-key:17
+ab444ab82a5ca22fe50775acdf88126005f94ce8:internal/runner/oauth.go:generic-api-key:40
+# commenter_test.go: dummy fixture credentials used by unit tests, not real secrets.
+9241324c919e82aa0b2a036f2c367172dbb30022:internal/runner/commenter_test.go:aws-access-token:310
+9241324c919e82aa0b2a036f2c367172dbb30022:internal/runner/commenter_test.go:generic-api-key:302
+9241324c919e82aa0b2a036f2c367172dbb30022:internal/runner/commenter_test.go:generic-api-key:303
+9241324c919e82aa0b2a036f2c367172dbb30022:internal/runner/commenter_test.go:generic-api-key:304
