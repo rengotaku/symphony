@@ -249,7 +249,7 @@ ON CONFLICT(thread_key, worktree_path) DO UPDATE SET
 }
 
 // GCCandidate is one row returned by ListGCCandidates: an active worktree
-// (removed_at = '') with its highest-numbered linked PR (0 when none exist).
+// (with empty removed_at) with its highest-numbered linked PR (0 when none exist).
 type GCCandidate struct {
 	ThreadKey string
 	Path      string
@@ -257,7 +257,7 @@ type GCCandidate struct {
 	PRNumber  int // 0 means no PR is linked
 }
 
-// ListGCCandidates returns all active worktrees (removed_at = '') together
+// ListGCCandidates returns all active worktrees (with empty removed_at) together
 // with the highest pr_number from bot_issue_prs for each thread (LEFT JOIN),
 // ordered by thread_key, path. PRNumber is 0 when no PR is linked.
 func (s *Store) ListGCCandidates(ctx context.Context) ([]GCCandidate, error) {
