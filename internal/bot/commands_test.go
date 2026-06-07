@@ -79,6 +79,16 @@ func (f *fakeGitExec) Run(_ context.Context, workdir string, args ...string) (st
 	return r.out, r.err
 }
 
+// Calls returns a snapshot of recorded git calls under the lock. Use this in
+// goroutines (e.g. require.Never closures) to avoid data races with Run().
+func (f *fakeGitExec) Calls() []gitCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]gitCall, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
 // withFakeGit swaps the package-level gitExec for the duration of the test
 // and restores it via t.Cleanup. Tests that exercise codereset must use this
 // — calling defaultGitExec in CI would shell out to a real git that does
@@ -328,15 +338,15 @@ func TestDispatcher_Codereset_QueuedBehindHeldLock(t *testing.T) {
 
 	// While the lock is held, codereset must NOT have run yet.
 	require.Never(t, func() bool {
-		return len(fg.calls) > 0
+		return len(fg.Calls()) > 0
 	}, 100*time.Millisecond, 10*time.Millisecond,
 		"codereset must wait for the lock holder; git ops must not have started")
-	assert.Empty(t, fg.calls, "locked thread holds the queue; no git ops yet")
+	assert.Empty(t, fg.Calls(), "locked thread holds the queue; no git ops yet")
 
 	// Release the lock — codereset now drains the queue and runs.
 	mu.Unlock()
 	require.NoError(t, <-handleDone)
-	assert.NotEmpty(t, fg.calls, "codereset must run once the lock is released")
+	assert.NotEmpty(t, fg.Calls(), "codereset must run once the lock is released")
 }
 
 // TestFormatCoderesetFailure_Truncation verifies the failure formatter
