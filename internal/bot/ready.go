@@ -4,10 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net/http"
 
 	"symphony/internal/config"
-	"symphony/internal/runner"
 )
 
 // ReadyFlipDispatcher dispatches a daemon run for items that have just entered
@@ -23,14 +21,12 @@ type ReadyFlipStore interface {
 }
 
 // ReadyFlipRunner implements ReadyFlipDispatcher.
-// When an item enters Ready status it checks for an allowed 🚀 reaction on the
-// issue. If found, the symphony poller's impl runner handles execution and this
-// runner is a no-op. If no 🚀 reaction is found, it posts a guide comment.
+// When an item enters Ready status it records the transition so the symphony
+// poller's impl runner can handle execution. Re-entry is suppressed via
+// last_seen_status to prevent duplicate dispatches across poll ticks.
 type ReadyFlipRunner struct {
 	cfg    *config.Config
-	hc     *http.Client
 	store  ReadyFlipStore
-	poster CommentPoster
 	events *EventRecorder
 }
 
@@ -38,14 +34,10 @@ type ReadyFlipRunner struct {
 func NewReadyFlipRunner(
 	cfg *config.Config,
 	store ReadyFlipStore,
-	poster CommentPoster,
 ) *ReadyFlipRunner {
-	hc := &http.Client{Transport: &classicTokenTransport{token: cfg.GetString("gh_classic_token")}}
 	return &ReadyFlipRunner{
-		cfg:    cfg,
-		hc:     hc,
-		store:  store,
-		poster: poster,
+		cfg:   cfg,
+		store: store,
 	}
 }
 
@@ -57,7 +49,7 @@ func (r *ReadyFlipRunner) WithEventRecorder(ev *EventRecorder) *ReadyFlipRunner 
 
 // Dispatch implements ReadyFlipDispatcher.
 func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
-	owner, repo, ok := splitNameWithOwner(item.Thread.NameWithOwner)
+	_, _, ok := splitNameWithOwner(item.Thread.NameWithOwner)
 	if !ok {
 		return fmt.Errorf("ready flip: invalid NameWithOwner %q", item.Thread.NameWithOwner)
 	}
@@ -81,25 +73,5 @@ func (r *ReadyFlipRunner) Dispatch(ctx context.Context, item Item) error {
 			"item", item.ProjectItemID, "error", setErr)
 	}
 
-	// Check for 🚀 authorization. If a 🚀 reaction is present, the
-	// BacklogRocketRunner already handled the Backlog→Ready transition; defer
-	// impl to the symphony poller (context_fetcher reads the body directly).
-	allowed := resolveAllowedAuthors(r.cfg.GetStringSlice("bot.allowed_authors"), owner)
-	reactions, reactErr := FetchIssueReactions(ctx, r.hc, owner, repo, item.Thread.Number)
-	if reactErr != nil {
-		slog.WarnContext(ctx, "ready flip: fetch reactions failed",
-			"item", item.ProjectItemID, "error", reactErr)
-	} else if HasAllowedRocketReaction(reactions, allowed) {
-		slog.InfoContext(ctx, "ready flip: 🚀 reaction detected, deferring to symphony poller",
-			"item", item.ProjectItemID, "thread", item.Thread.String(), "event", "bot.ready_flip.skip_rocket")
-		r.events.Record(ctx, item.Thread, "bot.ready_flip.skip_rocket", WithEventActor("system"))
-		return nil
-	}
-
-	readySessionID := runner.HashSessionID(fmt.Sprintf("ready_flip:%s", item.Thread.String()))
-	msg := runner.AppendSessionFooter("🚀 reaction が見つかりません。issue 本文に 🚀 reaction を付けてから **Backlog** → **Ready** の順で遷移してください。", readySessionID)
-	if postErr := r.poster.Post(ctx, item.Thread, msg); postErr != nil {
-		slog.WarnContext(ctx, "ready flip: post warning failed", "item", item.ProjectItemID, "error", postErr)
-	}
 	return nil
 }
