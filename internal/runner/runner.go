@@ -725,7 +725,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		claudeOpts.Model = implModel
 	}
 	if claudeOpts.SessionID != "" && claudeOpts.Resume {
-		if err := compactPreflight(ctx, r.cfg.Runner(), r.home, worktreePath, claudeOpts.SessionID, sbCfg); err != nil {
+		if err := compactPreflight(ctx, r.cfg.Runner(), r.home, worktreePath, claudeOpts.SessionID, sbCfg, ""); err != nil {
 			slog.WarnContext(ctx, "compact preflight failed; proceeding without compaction", "error", err)
 		}
 	}

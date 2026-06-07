@@ -159,6 +159,11 @@ type BotRunOptions struct {
 	// sandbox so Claude can read the latest origin/main without write access
 	// (#651). Empty delegates derivation to buildBwrapArgs (container + "main").
 	MainWorktreePath string
+
+	// PermissionMode selects the claude CLI permission flags (#624).
+	// "" (empty) → --dangerously-skip-permissions (default, back-compat).
+	// "auto" → --permission-mode auto.
+	PermissionMode string
 }
 
 // RunFunc is the signature shared by RunBot and the dispatcher-injected
@@ -480,7 +485,9 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 		// counts so the bot's cost-cap guard (#21) can accumulate spend
 		// per thread without spinning up the full stream-json watchdog.
 		"--output-format", "json",
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, ClaudePermissionArgs(opts.PermissionMode)...)
+	bwrapArgs = append(bwrapArgs,
 		"--model", resolvedModel,
 	)
 	if opts.Resume {
@@ -595,7 +602,9 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 		"--output-format", "stream-json",
 		"--verbose",                  // required by claude CLI when --print is combined with stream-json
 		"--include-partial-messages", // SSE chunks keep lastActivity fresh during long assistant generation
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, ClaudePermissionArgs(opts.PermissionMode)...)
+	bwrapArgs = append(bwrapArgs,
 		"--model", resolvedModel,
 	)
 	if opts.Resume {
