@@ -274,6 +274,25 @@ func (c *Config) All() map[string]any {
 	return out
 }
 
+// CloneForProject returns a shallow copy of the Config with project_id and
+// status_field_id overridden to the given values. The projects slice is shared
+// (not deep-copied) since it is read-only after construction.
+// Used by the multi-project daemon to give each per-project Poller its own
+// effective config without modifying the global one.
+func (c *Config) CloneForProject(projectID, statusFieldID string) *Config {
+	raw := make(map[string]any, len(c.raw))
+	for k, v := range c.raw {
+		raw[k] = v
+	}
+	if projectID != "" {
+		raw["project_id"] = projectID
+	}
+	if statusFieldID != "" {
+		raw["status_field_id"] = statusFieldID
+	}
+	return &Config{raw: raw, devMode: c.devMode, projects: c.projects}
+}
+
 // Set writes a value into the raw map. Intended for use in tests.
 // Production code should use Load to populate the Config.
 func (c *Config) Set(key string, value any) {
