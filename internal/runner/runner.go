@@ -459,7 +459,7 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	}
 	// #651: update shared main to origin/<base> now that EnsureMain has
 	// confirmed it exists. Warn-and-continue on failure (DL#3).
-	worktree.UpdateMain(ctx, owner, repo, r.cfg.ResolveWorkspaceDir(r.home), worktreeToken)
+	_ = worktree.UpdateMain(ctx, owner, repo, r.cfg.ResolveWorkspaceDir(r.home), worktreeToken)
 	// For the impl phase, drop the qa pool (#232) and then archive any
 	// existing QA worktrees. The destroy must happen first so the long-
 	// running pool process releases file handles before the worktree

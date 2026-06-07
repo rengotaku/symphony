@@ -1590,7 +1590,7 @@ func startMainWorktreeUpdater(
 						// Not a git dir or no remote — skip silently.
 						continue
 					}
-					worktree.UpdateMain(ctx, owner, repo, workspaceDir, token)
+					_ = worktree.UpdateMain(ctx, owner, repo, workspaceDir, token)
 				}
 			}
 		}

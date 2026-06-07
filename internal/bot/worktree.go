@@ -419,7 +419,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		if p, findErr := m.findExistingWorktree(repo, key.Number); findErr == nil {
 			// #651: update shared main to origin/<base> on resume path so
 			// Claude always sees current code when re-entering a Q&A session.
-			worktree.UpdateMain(ctx, owner, repo, m.workspaceDir, token)
+			_ = worktree.UpdateMain(ctx, owner, repo, m.workspaceDir, token)
 			path = p
 			break
 		}
@@ -434,7 +434,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 			return "", fmt.Errorf("worktree ensure clone: %w", ensureErr)
 		}
 		// #651: update shared main after EnsureMain confirms it exists.
-		worktree.UpdateMain(ctx, owner, repo, m.workspaceDir, token)
+		_ = worktree.UpdateMain(ctx, owner, repo, m.workspaceDir, token)
 		issueURL := buildIssueURL(key)
 		addTarget := int64(key.Number)
 		sysevAddEnd := m.sysev.Start(ctx, "worktree.AddIssueWorktree", sysevent.ScopeIssue,
