@@ -1340,7 +1340,7 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 
 	// #361/#517: detection_events recorder. Records comment/reaction detection
 	// lag for the /detection-log UI. Shared across all components that observe
-	// GitHub events (Poller, BacklogRocketRunner, ReadyRocketRunner, Dispatcher).
+	// GitHub events (Poller, BacklogRocketRunner, Dispatcher).
 	detectionRec := detectionevent.NewRecorder(store)
 
 	sessionMgr := bot.NewSessionManager(threads)
@@ -1433,15 +1433,9 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	prResolver := bot.NewPRParentResolver(botProjects)
 
 	// #159: Ready flip daemon runner. Dispatched when an item enters Ready status.
-	// Defers to symphony poller when 🚀 reaction is present; posts a guide comment otherwise.
-	readyFlipRunner := bot.NewReadyFlipRunner(cfg, threads, poster).
+	// Manual Backlog→Ready transitions are the authorised route; no 🚀 guard applied.
+	readyFlipRunner := bot.NewReadyFlipRunner(cfg, threads).
 		WithEventRecorder(eventRec)
-
-	// #255: Ready 🚀 guide-comment runner. When an allowed user reacts with 🚀
-	// on a Ready issue, posts a one-time comment guiding them to move back to
-	// Backlog first (idempotent via RocketReadyWarnedMarker).
-	readyRocketRunner := bot.NewReadyRocketRunner(cfg, poster).
-		WithDetectionRecorder(detectionRec)
 	// #137: enable PR review submission body polling. The same CommentClient
 	// that drives /issues/comments and /pulls/comments also implements
 	// FetchPRReviews for /pulls/{n}/reviews — no extra credential needed.
@@ -1475,7 +1469,7 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// tick and repairs insufficient ones via claude -p in the existing worktree.
 	prBodyChecker := bot.NewPRBodyChecker(cfg, &issuePRListerAdapter{store}, store, workspaceDir)
 
-	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, comments, readyFlipRunner, readyRocketRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, detectionRec, inReviewCIRunner, threads, poster, poster, prBodyChecker)
+	started, done := bot.StartWithProjectItems(ctx, botProjects, cfg, repoCursors, comments, sink, prResolver, comments, comments, readyFlipRunner, sysRec, closeHandler, &issuePRListerAdapter{store}, projectItems, contextDocSweeper, detectionRec, inReviewCIRunner, threads, poster, poster, prBodyChecker)
 	if !started {
 		// Pool manager (if any) was spun up before the poller refused to
 		// start; drain it now so we don't leak the idle-sweep goroutine.
