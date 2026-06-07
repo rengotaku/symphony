@@ -571,60 +571,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		}
 	}
 
-	// #326: /clear resets the thread's Claude session so the next mention
-	// starts a blank conversation. Host-side only — no sandbox, no claude,
-	// no guard/cost-cap machinery (same rationale as /codereset).
-	if ev.SlashCmd == "clear" {
-		return d.handleClear(ctx, ev)
-	}
-
-	// #78: slash-command early-route. `/codereset` is a host-side worktree
-	// reset — it does NOT spawn a sandbox or call claude (やってはいけ
-	// ないこと #1) and it does NOT participate in guard / cost-cap /
-	// session machinery (DoD: 回数制限なし). Route before the Q&A
-	// pipeline so codereset stays a pure side effect.
-	if ev.SlashCmd == "codereset" {
-		return d.handleCodereset(ctx, ev)
-	}
-
-	// #410: /clarify — manual specification review. Host-side only path:
-	// no guard / cost-cap (clarify uses an isolated metrics row with
-	// issue_kind = "clarify"), no status flip. Status-independent, so it
-	// runs from Backlog / Discussion / etc. without the prior auto-trigger.
-	if ev.SlashCmd == "clarify" {
-		if d.clarifyDispatcher == nil {
-			err := fmt.Errorf("clarify dispatcher not configured")
-			d.postFallback(ctx, ev, "clarify dispatch", err, "")
-			return fmt.Errorf("clarify %s: %w", ev.Thread.String(), err)
-		}
-		return d.clarifyDispatcher.Dispatch(ctx, ev)
-	}
-
-	// #464: /nissue — creates a new GitHub Issue from the thread context.
-	// Host-side orchestration only: no guard / cost-cap accounting (same
-	// policy as /clarify). Status-independent — works from any thread status.
-	if ev.SlashCmd == "nissue" {
-		if d.nissueDispatcher == nil {
-			err := fmt.Errorf("nissue dispatcher not configured")
-			d.postFallback(ctx, ev, "nissue dispatch", err, "")
-			return fmt.Errorf("nissue %s: %w", ev.Thread.String(), err)
-		}
-		return d.nissueDispatcher.Dispatch(ctx, ev)
-	}
-
-	// #195: retry slash command early-route. `/retry` flips the item status Failed → Ready.
-	// This MUST run before quotaModeFromStatus because StatusFailed is not a mapped
-	// quota mode and would cause a hard error below. Cooldown uses the QuotaModeQA bucket.
-	//
-	// #252: `/retry force` is a separate recovery path — it archives the
-	// per-issue worktrees (including dirty ones) before the status flip so
-	// `worktree_qa_dirty` and friends can be cleared from GitHub without
-	// the user shelling into the daemon host.
-	if ev.SlashCmd == "retry" {
-		if strings.EqualFold(strings.TrimSpace(ev.SlashArgs), "force") {
-			return d.handleRetryForce(ctx, ev)
-		}
-		return d.handleRetry(ctx, ev)
+	if handled, err := d.dispatchSlashCommand(ctx, ev); handled {
+		return err
 	}
 
 	// #77: mode/role dispatch is gone — Streaming (vs simple wall-clock)
@@ -868,6 +816,54 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		WithEventBody(out.Reply),
 	)
 	return nil
+}
+
+// dispatchSlashCommand routes a slash command to its handler and reports
+// whether the command was recognised. If ev.SlashCmd is empty or does not
+// match any known command, handled is false and err is nil — the caller
+// must continue to the normal Q&A / pool path.
+func (d *Dispatcher) dispatchSlashCommand(ctx context.Context, ev MentionEvent) (handled bool, err error) {
+	switch ev.SlashCmd {
+	case "clear":
+		// #326: /clear resets the thread's Claude session so the next mention
+		// starts a blank conversation. Host-side only — no sandbox, no claude,
+		// no guard/cost-cap machinery (same rationale as /codereset).
+		return true, d.handleClear(ctx, ev)
+
+	case "codereset":
+		// #78: host-side worktree reset — does NOT spawn a sandbox or call
+		// claude and does NOT participate in guard / cost-cap / session
+		// machinery (DoD: 回数制限なし). Routed before the Q&A pipeline so
+		// codereset stays a pure side effect.
+		return true, d.handleCodereset(ctx, ev)
+
+	case "clarify":
+		// #410: manual specification review. Host-side only path: no guard /
+		// cost-cap, no status flip. Status-independent.
+		return true, d.handleClarify(ctx, ev)
+
+	case "nissue":
+		// #464: creates a new GitHub Issue from the thread context.
+		// Host-side orchestration only: no guard / cost-cap accounting.
+		// Status-independent — works from any thread status.
+		return true, d.handleNIssue(ctx, ev)
+
+	case "retry":
+		// #195: /retry flips the item status Failed → Ready. Must run before
+		// quotaModeFromStatus because StatusFailed is not a mapped quota mode.
+		// Cooldown uses the QuotaModeQA bucket.
+		//
+		// #252: /retry force archives per-issue worktrees (including dirty ones)
+		// before the status flip so worktree_qa_dirty and friends can be
+		// cleared from GitHub without the user shelling into the daemon host.
+		if strings.EqualFold(strings.TrimSpace(ev.SlashArgs), "force") {
+			return true, d.handleRetryForce(ctx, ev)
+		}
+		return true, d.handleRetry(ctx, ev)
+
+	default:
+		return false, nil
+	}
 }
 
 // runSlashBodyQA runs ev.SlashBody as a standalone Q&A turn before the
