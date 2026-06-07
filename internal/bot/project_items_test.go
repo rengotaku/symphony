@@ -338,4 +338,3 @@ func TestTick_FetchItemsSuccessUpsertsAndMarksRemoved(t *testing.T) {
 	require.Len(t, got, 1, "PVTI_first must have been marked removed")
 	assert.Equal(t, "PVTI_second", got[0].ProjectItemID)
 }
-

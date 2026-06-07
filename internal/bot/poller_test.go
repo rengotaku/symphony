@@ -613,19 +613,6 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 		"with same interval, fetch and comment_polling should tick at similar rates")
 }
 
-type fakeOrderedReadyFlipDispatcher struct {
-	mu    *sync.Mutex
-	order *[]string
-	name  string
-}
-
-func (f *fakeOrderedReadyFlipDispatcher) Dispatch(_ context.Context, _ Item) error {
-	f.mu.Lock()
-	*f.order = append(*f.order, f.name)
-	f.mu.Unlock()
-	return nil
-}
-
 // TestPoller_DetectionRecorderEnabled verifies that WithDetectionRecorder sets
 // the detection field and DetectionRecorderEnabled reports it correctly (#361).
 func TestPoller_DetectionRecorderEnabled(t *testing.T) {
@@ -651,15 +638,15 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 		ctx,
 		client, cfg,
 		nil, nil, nil, nil, nil, // repos, comments, sink, resolver, reviewComments
-		nil,                      // reviewBodyFetcher
-		nil, nil,                 // readyFlipDispatcher, readyRocketDispatcher
-		nil, nil,                 // sysevRec, closeHandler
-		nil, nil, nil,            // issuePRLister, projectItems, sweeper
-		rec,                      // detectionRec
-		nil,                      // inReviewCIDispatcher
-		nil, nil,                 // silentDropStore, silentDropPoster (#481)
-		nil,                      // reactor (#501)
-		nil,                      // prBodyChecker (#520)
+		nil,      // reviewBodyFetcher
+		nil, nil, // readyFlipDispatcher, readyRocketDispatcher
+		nil, nil, // sysevRec, closeHandler
+		nil, nil, nil, // issuePRLister, projectItems, sweeper
+		rec,      // detectionRec
+		nil,      // inReviewCIDispatcher
+		nil, nil, // silentDropStore, silentDropPoster (#481)
+		nil, // reactor (#501)
+		nil, // prBodyChecker (#520)
 	)
 	assert.True(t, started, "bot always starts after #553")
 	if done != nil {

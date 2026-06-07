@@ -78,7 +78,6 @@ func HasAllowedRocketReaction(reactions []ghReaction, allowedAuthors []string) b
 	return firstAllowedRocketReaction(reactions, allowedAuthors) != nil
 }
 
-
 // DeleteIssueReaction removes a single reaction from a GitHub issue body.
 func DeleteIssueReaction(ctx context.Context, hc *http.Client, owner, repo string, number int, reactionID int64) error {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/issues/%d/reactions/%d",
@@ -230,4 +229,3 @@ func (r *FailedResetRunner) ResetOnFailed(ctx context.Context, nameWithOwner str
 	)
 	return nil
 }
-
