@@ -96,4 +96,3 @@ func DeleteIssueReaction(ctx context.Context, hc *http.Client, owner, repo strin
 	}
 	return nil
 }
-

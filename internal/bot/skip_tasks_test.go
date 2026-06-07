@@ -46,7 +46,6 @@ func TestHasAllowedRocketReaction(t *testing.T) {
 	})
 }
 
-
 // TestDeleteIssueReaction_HappyPath verifies the API call shape.
 func TestDeleteIssueReaction_HappyPath(t *testing.T) {
 	var called bool

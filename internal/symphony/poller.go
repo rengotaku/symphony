@@ -33,17 +33,17 @@ type EventLogger interface {
 
 // Poller polls GitHub Projects v2 and dispatches ready items to the runner.
 type Poller struct {
-	client             ProjectClient
-	runner             Runner
-	state              *State
-	cfg                *config.Config
-	wg                 sync.WaitGroup
-	scheduler          *retry.Scheduler // nil means retry polling is disabled
-	events             EventLogger      // nil means do not persist transitions
-	rateLimitState     *ratelimit.State // nil means no rate-limit suppression
-	sysev        *sysevent.Recorder
-	projectLabel string              // label for "project=" log field; "" → uses project_id from cfg
-	tracker            *ConcurrencyTracker // global gate; nil → per-project State.Len()
+	client         ProjectClient
+	runner         Runner
+	state          *State
+	cfg            *config.Config
+	wg             sync.WaitGroup
+	scheduler      *retry.Scheduler // nil means retry polling is disabled
+	events         EventLogger      // nil means do not persist transitions
+	rateLimitState *ratelimit.State // nil means no rate-limit suppression
+	sysev          *sysevent.Recorder
+	projectLabel   string              // label for "project=" log field; "" → uses project_id from cfg
+	tracker        *ConcurrencyTracker // global gate; nil → per-project State.Len()
 }
 
 func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config) *Poller {
