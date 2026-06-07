@@ -282,6 +282,8 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		ResumeFallback:            in.ResumeFallback,
 		DisableEditing:            in.DisableEditing,
 		DisableEditingParentIssue: in.DisableEditingParentIssue,
+		// #651: main worktree path is the sibling of the feat worktree.
+		MainWorktreePath: filepath.Join(filepath.Dir(in.WorktreePath), "main"),
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,

@@ -338,6 +338,13 @@ func daemonCmd() *cobra.Command {
 			// daemon shutdown sequence does not block on a never-closing channel.
 			gcDone := startWorktreeGC(ctx, cmd, store, cfg, ghclient.New(rec), sysRec, cfg.ResolveWorkspaceDir(home))
 
+			// #651: periodic shared-main updater. Walks workspaceDir for
+			// <repo>/main directories and runs `git fetch + reset --hard
+			// origin/<base>` every minute so Claude always sees recent code.
+			// Best-effort: fetch/reset errors emit WARN and the loop
+			// continues — the daemon must not crashloop on a flaky network.
+			mainUpdaterDone := startMainWorktreeUpdater(ctx, cmd, tokenSource, cfg.ResolveWorkspaceDir(home))
+
 			// #382: housekeeping goroutine sweeps the eventlog tree —
 			// gzip files older than `eventlogGzipAfterDays`, delete files
 			// older than `eventlogRetentionDays`. Best-effort: a config
@@ -362,6 +369,9 @@ func daemonCmd() *cobra.Command {
 			}
 			if gcDone != nil {
 				<-gcDone
+			}
+			if mainUpdaterDone != nil {
+				<-mainUpdaterDone
 			}
 			if housekeeperDone != nil {
 				<-housekeeperDone
@@ -1523,6 +1533,70 @@ func daemonRepoOwnerLookup(ctx context.Context, store *metrics.Store) bot.RepoOw
 		o, ok := owners[repo]
 		return o, ok && o != ""
 	}
+}
+
+// startMainWorktreeUpdater spins up the periodic shared-main updater (#651).
+// It ticks every minute, walks workspaceDir for <repo>/main directories, and
+// runs UpdateMain on each one so Claude always sees recent code when entering a
+// sandbox. Best-effort: errors are warn-logged and the ticker continues — the
+// daemon must not crashloop on a flaky network or a missing token.
+//
+// Returns nil when tokenSource is nil (safety valve) so the daemon shutdown
+// sequence does not block on a channel that never closes.
+func startMainWorktreeUpdater(
+	ctx context.Context,
+	cmd *cobra.Command,
+	tokenSource bot.InstallationTokenSource,
+	workspaceDir string,
+) <-chan struct{} {
+	if tokenSource == nil {
+		slog.WarnContext(ctx, "worktree: startMainWorktreeUpdater: no token source, skipping",
+			"event", "worktree.main_updater_skipped")
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		const interval = time.Minute
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				entries, err := os.ReadDir(workspaceDir)
+				if err != nil {
+					slog.WarnContext(ctx, "worktree: startMainWorktreeUpdater: readdir failed",
+						"event", "worktree.main_updater_warn",
+						"dir", workspaceDir, "error", err)
+					continue
+				}
+				token, tokErr := tokenSource.InstallationToken(ctx)
+				if tokErr != nil {
+					slog.WarnContext(ctx, "worktree: startMainWorktreeUpdater: mint token failed",
+						"event", "worktree.main_updater_warn",
+						"error", tokErr)
+					continue
+				}
+				for _, entry := range entries {
+					if !entry.IsDir() {
+						continue
+					}
+					repo := entry.Name()
+					mainDir := filepath.Join(workspaceDir, repo, "main")
+					owner, ownerErr := worktree.RemoteOwner(ctx, mainDir)
+					if ownerErr != nil {
+						// Not a git dir or no remote — skip silently.
+						continue
+					}
+					_ = worktree.UpdateMain(ctx, owner, repo, workspaceDir, token)
+				}
+			}
+		}
+	}()
+	_ = cmd // reserved for future cobra-based flag lookups (mirrors peer funcs)
+	return done
 }
 
 // startWorktreeGC spins up the periodic worktree GC scanner (#641).

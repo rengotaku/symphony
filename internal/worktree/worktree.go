@@ -239,6 +239,96 @@ func Prune(ctx context.Context, repoDir, trigger string) error {
 	return err
 }
 
+// UpdateMain brings the shared main worktree up to date with origin/<base>.
+// It runs `git fetch origin <base>` followed by `git reset --hard
+// origin/<base>`. On any failure it logs a warning and returns nil
+// (warn-and-continue policy, #651 DL#3). Token hygiene matches EnsureMain:
+// the token is injected via a 0600 tmp gitconfig and never embedded in the
+// origin URL or argv. If main does not exist yet the function is a no-op.
+func UpdateMain(ctx context.Context, owner, repo, workspaceDir, token string) error {
+	mainDir := filepath.Join(workspaceDir, repo, "main")
+	if !isGitDir(mainDir) {
+		slog.WarnContext(ctx, "worktree: UpdateMain: main not found, skipping",
+			"event", "worktree.main_update_skipped",
+			"repo", repo, "dir", mainDir)
+		return nil
+	}
+
+	unlock := defaultLocks.lock(owner + "/" + repo)
+	defer unlock()
+
+	base, err := defaultBranch(ctx, mainDir)
+	if err != nil {
+		slog.WarnContext(ctx, "worktree: UpdateMain: resolve default branch failed",
+			"event", "worktree.main_update_warn",
+			"repo", repo, "error", err)
+		return nil
+	}
+
+	if fetchErr := fetchOrigin(ctx, mainDir, base, token); fetchErr != nil {
+		slog.WarnContext(ctx, "worktree: UpdateMain: fetch failed",
+			"event", "worktree.main_update_warn",
+			"repo", repo, "base", base, "error", fetchErr)
+		return nil
+	}
+
+	if resetErr := runGit(ctx, mainDir, nil, "reset", "--hard", "origin/"+base); resetErr != nil {
+		slog.WarnContext(ctx, "worktree: UpdateMain: reset failed",
+			"event", "worktree.main_update_warn",
+			"repo", repo, "base", base, "error", resetErr)
+		return nil
+	}
+
+	sha, _ := headSHA(ctx, mainDir)
+	slog.InfoContext(ctx, "main updated to "+sha,
+		"event", "worktree.main_updated",
+		"repo", repo, "sha", sha)
+	return nil
+}
+
+// headSHA returns the current HEAD commit hash of the git repo at dir.
+func headSHA(ctx context.Context, dir string) (string, error) {
+	var buf bytes.Buffer
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD")
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("rev-parse HEAD: %w", err)
+	}
+	return strings.TrimSpace(buf.String()), nil
+}
+
+// RemoteOwner returns the GitHub owner (first path segment after the host)
+// by reading the `origin` remote URL from mainDir. Returns an error if the
+// remote cannot be resolved or does not look like a GitHub HTTPS/SSH URL.
+// Used by the daemon's main-worktree updater to derive the owner for the
+// repo-level lock without an additional database lookup.
+func RemoteOwner(ctx context.Context, mainDir string) (string, error) {
+	var buf bytes.Buffer
+	cmd := exec.CommandContext(ctx, "git", "-C", mainDir, "remote", "get-url", "origin")
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("get remote origin url: %w", err)
+	}
+	raw := strings.TrimSpace(buf.String())
+	// https://github.com/<owner>/<repo>.git
+	if after, ok := strings.CutPrefix(raw, "https://github.com/"); ok {
+		owner, _, _ := strings.Cut(after, "/")
+		if owner != "" {
+			return owner, nil
+		}
+	}
+	// git@github.com:<owner>/<repo>.git
+	if after, ok := strings.CutPrefix(raw, "git@github.com:"); ok {
+		owner, _, _ := strings.Cut(after, "/")
+		if owner != "" {
+			return owner, nil
+		}
+	}
+	return "", fmt.Errorf("worktree: cannot parse GitHub owner from remote URL: %s", raw)
+}
+
 // Fetch runs `git fetch origin <branch>` from repoDir with the
 // installation token injected via extraHeader so callers (bot
 // /codereset, ad-hoc tooling) do not have to know about the tmp
