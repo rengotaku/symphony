@@ -266,11 +266,11 @@ func (f *multiProjectFakeCommenter) FetchRepoStream(_ context.Context, repo stri
 	return &FetchResult{
 		Comments: []Comment{
 			{
-				ID:      1001,
-				Body:    f.mentionBody,
-				HTMLURL: "https://github.com/" + repo + "/issues/" + formatInt(f.mentionIssueNum) + "#issuecomment-1001",
+				ID:       1001,
+				Body:     f.mentionBody,
+				HTMLURL:  "https://github.com/" + repo + "/issues/" + formatInt(f.mentionIssueNum) + "#issuecomment-1001",
 				IssueURL: issueAPIURL,
-				User:    &CommentUser{Login: f.mentionAuthor, Type: "User"},
+				User:     &CommentUser{Login: f.mentionAuthor, Type: "User"},
 			},
 		},
 	}, nil
