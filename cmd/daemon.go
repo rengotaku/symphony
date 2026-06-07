@@ -358,9 +358,9 @@ func daemonCmd() *cobra.Command {
 			// one ProjectRuntime goroutine per project. Legacy single-project
 			// config falls back to the original single-poller path.
 			var runErr error
-			if projects := cfg.Projects(); len(projects) > 0 {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started in multi-project mode (projects=%d, interval=%s)\n", len(projects), cfg.GetDuration("poller.interval"))
-				for _, p := range projects {
+			if projectCfgs := cfg.Projects(); len(projectCfgs) > 0 {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started in multi-project mode (projects=%d, interval=%s)\n", len(projectCfgs), cfg.GetDuration("poller.interval"))
+				for _, p := range projectCfgs {
 					slog.InfoContext(ctx, "daemon: multiplexing project",
 						"project_url", p.ProjectURL,
 						"board_issue_url", p.BoardIssueURL,
@@ -388,7 +388,7 @@ func daemonCmd() *cobra.Command {
 				// project runtimes because the config keys it uses (gh_classic_token,
 				// bot.allowed_authors) are global, not per-project.
 				multiResetHandler := bot.NewFailedResetRunner(cfg, botPoster, eventRec)
-				runErr = runProjectRuntimes(ctx, projects, cfg, client, r, state, eventRec, rlState, sysRec, retrySched, multiResetHandler)
+				runErr = runProjectRuntimes(ctx, projectCfgs, cfg, client, r, state, eventRec, rlState, sysRec, retrySched, multiResetHandler)
 			} else {
 				poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
 				poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
@@ -1742,7 +1742,7 @@ func buildPollerForDaemon(
 // Pass nil to disable the reset behaviour (e.g. when the bot is not started).
 func runProjectRuntimes(
 	ctx context.Context,
-	projects []config.ProjectConfig,
+	projectCfgs []config.ProjectConfig,
 	globalCfg *config.Config,
 	client symphony.ProjectClient,
 	r symphony.Runner,
@@ -1754,7 +1754,7 @@ func runProjectRuntimes(
 	failedResetHandler symphony.FailedResetHandler,
 ) error {
 	var wg sync.WaitGroup
-	for _, p := range projects {
+	for _, p := range projectCfgs {
 		p := p
 
 		// Resolve per-project IDs, falling back to global config when not set.

@@ -609,22 +609,6 @@ func (m *mockDaemonRunner) Run(_ context.Context, _ projects.Item, _ runner.RunO
 	return nil
 }
 
-// newMultiProjectConfig returns a *config.Config with two [[projects]] entries
-// wired for testing runProjectRuntimes.
-func newMultiProjectConfig(t *testing.T, projects []config.ProjectConfig) *config.Config {
-	t.Helper()
-	cfg := &config.Config{}
-	cfg.Set("poller.interval", 50*time.Millisecond)
-	cfg.Set("project_id", "global-proj-id")
-	cfg.Set("status_field_id", "global-field-id")
-	cfg.Set("symphony.max_concurrent_runs", 1)
-	cfg.Set("gh_classic_token", "tok")
-	for _, p := range projects {
-		_ = p // projects are passed through cfg.Projects() which is read from the slice
-	}
-	return cfg
-}
-
 // TestRunProjectRuntimes_TwoProjectsStartAndStop verifies that when two projects
 // are configured, runProjectRuntimes starts both pollers and they all stop
 // cleanly when the context is cancelled.
