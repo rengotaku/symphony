@@ -130,43 +130,6 @@ type TokenAgg struct {
 	CacheWrite   int64
 }
 
-func listWhere(f ListFilter) (where string, args []any) {
-	var clauses []string
-	if f.Repo != "" {
-		clauses = append(clauses, "repo = ?")
-		args = append(args, f.Repo)
-	}
-	if f.IssueKind != "" {
-		clauses = append(clauses, "issue_kind = ?")
-		args = append(args, f.IssueKind)
-	}
-	if f.Model != "" {
-		clauses = append(clauses, "model = ?")
-		args = append(args, f.Model)
-	}
-	if f.From != "" {
-		clauses = append(clauses, "started_at >= ?")
-		args = append(args, f.From)
-	}
-	if f.To != "" {
-		clauses = append(clauses, "started_at < ?")
-		args = append(args, f.To)
-	}
-	if len(clauses) == 0 {
-		return "", args
-	}
-	return "WHERE " + strings.Join(clauses, " AND "), args
-}
-
-func aggWhere(f AggregateFilter) (where string, args []any) {
-	return listWhere(ListFilter{
-		Repo:      f.Repo,
-		IssueKind: f.IssueKind,
-		Model:     f.Model,
-		From:      f.From,
-		To:        f.To,
-	})
-}
 
 const listSelectCols = `item_id, issue_url, repo, issue_kind, model,
     input_tokens, output_tokens, cache_read, cache_write,
