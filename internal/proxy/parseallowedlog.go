@@ -1,11 +1,12 @@
 package proxy
 
 import (
-	"bufio"
 	"os"
 	"regexp"
 	"sort"
 	"time"
+
+	"symphony/internal/eventlog"
 )
 
 // AllowedDomain is a single FQDN that traversed the proxy successfully,
@@ -67,8 +68,7 @@ func ParseAllowedDomains(logPath string) ([]AllowedDomain, error) {
 	counts := map[string]int{}
 	lastSeen := map[string]time.Time{}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20)
+	scanner := eventlog.NewLineScanner(f, 1<<20, 1<<20)
 	for scanner.Scan() {
 		line := scanner.Text()
 		var host string

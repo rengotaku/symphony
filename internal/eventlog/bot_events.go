@@ -1,9 +1,7 @@
 package eventlog
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -189,31 +187,16 @@ func (l *Log) LastBotEventAt(ctx context.Context, threadKey string) (string, err
 // already partitions per thread, but a stray cross-thread write would
 // be silently filtered.
 func readBotEventsFile(path, threadKey string) ([]BotEventRecord, error) {
-	r, closer, err := openJSONLReader(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = closer.Close() }()
-
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var out []BotEventRecord
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var rec BotEventRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			continue
-		}
+	err := scanJSONL(path, func(rec BotEventRecord) error {
 		if rec.ThreadKey != threadKey {
-			continue
+			return nil
 		}
 		out = append(out, rec)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("eventlog: scan %s: %w", path, err)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -222,67 +205,38 @@ func readBotEventsFile(path, threadKey string) ([]BotEventRecord, error) {
 // returns true as soon as the first matching record is encountered.
 // When eventType is empty, any record for threadKey matches.
 func scanBotEventsFile(path, threadKey, eventType string) (bool, error) {
-	r, closer, err := openJSONLReader(path)
+	found := false
+	err := scanJSONL(path, func(rec BotEventRecord) error {
+		if rec.ThreadKey != threadKey {
+			return nil
+		}
+		if eventType != "" && rec.Event != eventType {
+			return nil
+		}
+		found = true
+		return errStopScan
+	})
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = closer.Close() }()
-
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var rec BotEventRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			continue
-		}
-		if rec.ThreadKey != threadKey {
-			continue
-		}
-		if eventType != "" && rec.Event != eventType {
-			continue
-		}
-		return true, nil
-	}
-	if err := scanner.Err(); err != nil {
-		return false, fmt.Errorf("eventlog: scan %s: %w", path, err)
-	}
-	return false, nil
+	return found, nil
 }
 
 // maxBotEventAtInFile returns the lexicographic max `At` for records
 // matching threadKey, or "" when none match. Used by LastBotEventAt.
 func maxBotEventAtInFile(path, threadKey string) (string, error) {
-	r, closer, err := openJSONLReader(path)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = closer.Close() }()
-
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var newest string
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var rec BotEventRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			continue
-		}
+	err := scanJSONL(path, func(rec BotEventRecord) error {
 		if rec.ThreadKey != threadKey {
-			continue
+			return nil
 		}
 		if rec.At > newest {
 			newest = rec.At
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("eventlog: scan %s: %w", path, err)
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	return newest, nil
 }
