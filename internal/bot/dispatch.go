@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -239,6 +240,10 @@ type Dispatcher struct {
 	// issue and applies discussion-only mode (tool block + prompt footer).
 	// Nil disables parent-issue detection.
 	parentIssueChecker ParentIssueChecker
+	// #624: optional — when non-nil the dispatcher resolves the permission
+	// mode for each thread via its claude:auto-mode label. Nil means
+	// bypassPermissions unconditionally.
+	permissionModeResolver PermissionModeResolver
 	// #517: optional — when non-nil the dispatcher records skip_reason on
 	// detection_events rows for throttle-skipped and session-limit turns.
 	// Nil-safe: a nil *detectionevent.Recorder is always a no-op.
@@ -357,6 +362,12 @@ type DispatcherDeps struct {
 	// DisableEditingParentIssue + noDirectImplementationFooter. Nil disables
 	// the feature; production wiring passes NewParentIssueLabelChecker.
 	ParentIssueChecker ParentIssueChecker
+	// #624: optional — when non-nil the dispatcher resolves each thread's
+	// permission mode via the claude:auto-mode label. Nil means
+	// bypassPermissions for all runs. Production wiring passes
+	// NewPermissionModeLabelResolver; env SYMPHONY_AUTO_MODE_DISABLED=1
+	// overrides the resolved mode to "" unconditionally.
+	PermissionModeResolver PermissionModeResolver
 	// #517: optional — detection_events recorder. When non-nil the dispatcher
 	// records skip_reason for throttle-skipped and session-limit turns so the
 	// Detection Log UI can distinguish "real completion" from garbage turns.
@@ -403,6 +414,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		commandBoardChecker:      deps.CommandBoardChecker,
 		projectAttacher:          deps.ProjectAttacher,
 		parentIssueChecker:       deps.ParentIssueChecker,
+		permissionModeResolver:   deps.PermissionModeResolver,
 		detection:                deps.Detection,
 	}
 }
@@ -684,11 +696,16 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		prompt += noDirectImplementationFooter
 	}
 
+	// #624: resolve permission mode from issue label. SYMPHONY_AUTO_MODE_DISABLED
+	// env acts as a kill-switch: forces bypassPermissions even when the label is set.
+	permissionMode := resolvePermissionMode(ctx, d.permissionModeResolver, ev.Thread)
+
 	var appendSystemPrompt string
 
 	runnerTarget := int64(ev.Thread.Number)
 	sysevRunnerEnd := d.sysev.Start(ctx, "runner.Run", sysevent.ScopeIssue,
-		ev.Thread.NameWithOwner, &runnerTarget, nil)
+		ev.Thread.NameWithOwner, &runnerTarget,
+		map[string]any{"permission_mode": permissionModeLogValue(permissionMode)})
 	out, err := d.runner.Run(ctx, BotRunInput{
 		Thread:             ev.Thread,
 		WorktreePath:       worktreePath,
@@ -700,6 +717,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		AppendSystemPrompt: appendSystemPrompt,
 		// #503: parent-issue discussion-only mode.
 		DisableEditingParentIssue: isParentIssue,
+		// #624: permission mode from label.
+		PermissionMode: permissionMode,
 	})
 	sysevRunnerEnd(err)
 	if err != nil {
@@ -1091,6 +1110,9 @@ func (d *Dispatcher) dispatchViaPool(
 		prompt += noDirectImplementationFooter
 	}
 
+	// #624: resolve permission mode for the fallback path (closure captures).
+	poolPermissionMode := resolvePermissionMode(ctx, d.permissionModeResolver, ev.Thread)
+
 	source := ev.ResolvedSource()
 
 	// Closure captures the bot-side dependencies the on-demand resume path
@@ -1134,6 +1156,8 @@ func (d *Dispatcher) dispatchViaPool(
 			// #503: route parent-issue mentions into discussion-only mode.
 			// Takes precedence over DisableEditing when both are true.
 			DisableEditingParentIssue: isParentIssue,
+			// #624: permission mode from label (resolved before closure).
+			PermissionMode: poolPermissionMode,
 		})
 		if runErr != nil {
 			return pool.Result{Err: runErr, ErrorStage: pool.ErrorStageRunner}, runErr
@@ -1143,7 +1167,8 @@ func (d *Dispatcher) dispatchViaPool(
 
 	runnerTarget := int64(ev.Thread.Number)
 	sysevEnd := d.sysev.Start(ctx, "pool.DispatchWithFallback", sysevent.ScopeIssue,
-		ev.Thread.NameWithOwner, &runnerTarget, nil)
+		ev.Thread.NameWithOwner, &runnerTarget,
+		map[string]any{"permission_mode": permissionModeLogValue(poolPermissionMode)})
 	dispatchStart := d.now()
 	res, src, dispErr := d.pool.DispatchWithFallback(ctx, poolKey, prompt, fallback, pool.DispatchHooks{
 		Breaker: d.breaker,
@@ -1744,4 +1769,26 @@ func isRawAPIError(text string) bool {
 	// have headings, prose, or code fences before any quoted error text, so
 	// anchoring to the start reliably distinguishes the two cases.
 	return strings.HasPrefix(strings.TrimSpace(text), "Failed to authenticate. API Error:")
+}
+
+// resolvePermissionMode returns the claude permission mode for a thread.
+// SYMPHONY_AUTO_MODE_DISABLED=1 acts as a kill-switch: forces "" (bypassPermissions)
+// regardless of the label (#624).
+func resolvePermissionMode(ctx context.Context, resolver PermissionModeResolver, thread ThreadKey) string {
+	if os.Getenv("SYMPHONY_AUTO_MODE_DISABLED") == "1" {
+		return ""
+	}
+	if resolver == nil {
+		return ""
+	}
+	return resolver.Resolve(ctx, thread)
+}
+
+// permissionModeLogValue converts the internal mode string into a human-readable
+// value for sysevent logs ("auto" or "bypass").
+func permissionModeLogValue(mode string) string {
+	if mode == PermissionModeAuto {
+		return "auto"
+	}
+	return "bypass"
 }

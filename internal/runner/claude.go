@@ -153,7 +153,9 @@ func runClaude(ctx context.Context, runnerCfg config.RunnerConfig, worktreePath,
 		"--output-format", "stream-json",
 		"--verbose",                  // required by claude CLI when --print is combined with stream-json
 		"--include-partial-messages", // emit SSE chunks as stream_event; keeps lastActivity fresh during long assistant message generation
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, ClaudePermissionArgs("")...) // coding flow: always bypassPermissions
+	bwrapArgs = append(bwrapArgs,
 		"--model", model,
 	)
 	if opts.SessionID != "" {

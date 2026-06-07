@@ -78,6 +78,12 @@ type BotRunInput struct {
 	// discussion-only mode using parentIssueDisallowedTools. Takes
 	// precedence over DisableEditing when both are true.
 	DisableEditingParentIssue bool
+
+	// PermissionMode selects the claude CLI permission flags (#624).
+	// "" (empty) → --dangerously-skip-permissions (default, back-compat).
+	// "auto" → --permission-mode auto.
+	// Derived from the issue's claude:auto-mode label by the dispatcher.
+	PermissionMode string
 }
 
 // BotRunOutput is what the dispatcher needs back from a Q&A run: the reply
@@ -284,6 +290,8 @@ func (r *BotRunner) Run(ctx context.Context, in BotRunInput) (BotRunOutput, erro
 		DisableEditingParentIssue: in.DisableEditingParentIssue,
 		// #651: main worktree path is the sibling of the feat worktree.
 		MainWorktreePath: filepath.Join(filepath.Dir(in.WorktreePath), "main"),
+		// #624: pass issue-level permission mode through to the runner.
+		PermissionMode: in.PermissionMode,
 	})
 	out := BotRunOutput{
 		Reply:        res.Reply,

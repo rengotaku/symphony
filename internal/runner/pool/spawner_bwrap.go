@@ -297,7 +297,9 @@ func (s *BwrapSpawner) Spawn(ctx context.Context, key Key) (Process, error) {
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, runner.ClaudePermissionArgs("")...) // pool: always bypassPermissions (#624)
+	bwrapArgs = append(bwrapArgs,
 		"--model", resolvedModel,
 		"--session-id", sessionID,
 		"--append-system-prompt", runner.BuildAppendSystemPrompt(""),
