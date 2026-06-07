@@ -1,17 +1,9 @@
 package eventlog
 
 import (
-	"bufio"
-	"compress/gzip"
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -154,38 +146,20 @@ func (l *Log) scanSysEvents(ctx context.Context, f SysEventsFilter, countOnly bo
 // matching records. The count is the post-filter match count so
 // CountSysEvents agrees with len(ListSysEvents) for the same filter.
 func readSysEventsFile(path string, f SysEventsFilter, countOnly bool) ([]SysEventRecord, int64, error) {
-	r, closer, err := openJSONLReader(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = closer.Close() }()
-
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var out []SysEventRecord
 	var n int64
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var rec SysEventRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// Skip malformed line rather than aborting the scan — a
-			// partial write at crash time should not deny the whole
-			// day's data to readers.
-			continue
-		}
+	err := scanJSONL(path, func(rec SysEventRecord) error {
 		if !sysEventMatches(rec, f) {
-			continue
+			return nil
 		}
 		n++
 		if !countOnly {
 			out = append(out, rec)
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, 0, fmt.Errorf("eventlog: scan %s: %w", path, err)
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 	return out, n, nil
 }
@@ -284,173 +258,8 @@ func (l *Log) MarkAbandonedSysEvents(ctx context.Context) (int64, error) {
 // through fn. Used by MarkAbandonedSysEvents where building the full
 // slice into memory is wasteful.
 func iterateSysEvents(path string, fn func(SysEventRecord)) error {
-	r, closer, err := openJSONLReader(path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = closer.Close() }()
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var rec SysEventRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			continue
-		}
+	return scanJSONL(path, func(rec SysEventRecord) error {
 		fn(rec)
-	}
-	return scanner.Err()
+		return nil
+	})
 }
-
-// listDateFiles returns the matching jsonl/jsonl.gz files in dir, in
-// ascending date order. since/until (RFC3339) are pre-filtered at the
-// file-name level with a one-day slack on each side so a daemon whose
-// clock drifted across UTC midnight between Ts assignment and file
-// open never misses a record. Content filtering in sysEventMatches
-// applies the precise predicate.
-func listDateFiles(dir, since, until string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("eventlog: read %s: %w", dir, err)
-	}
-	sinceDate, untilDate := datePruneBounds(since, until)
-	var paths []string
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		date, ok := dateFromName(name)
-		if !ok {
-			continue
-		}
-		if sinceDate != "" && date < sinceDate {
-			continue
-		}
-		if untilDate != "" && date > untilDate {
-			continue
-		}
-		paths = append(paths, filepath.Join(dir, name))
-	}
-	sort.Strings(paths)
-	return paths, nil
-}
-
-// datePruneBounds returns the file-name date window to keep when
-// pre-filtering, widened by one day on each side to absorb UTC
-// midnight skew. Empty inputs are passed through unchanged.
-func datePruneBounds(since, until string) (sinceDate, untilDate string) {
-	if since != "" {
-		sinceDate = shiftDateString(since[:min(10, len(since))], -1)
-	}
-	if until != "" {
-		untilDate = shiftDateString(until[:min(10, len(until))], +1)
-	}
-	return sinceDate, untilDate
-}
-
-// shiftDateString shifts a `YYYY-MM-DD` string by deltaDays. Invalid
-// inputs are returned unchanged so a malformed bound disables pruning
-// rather than truncating it.
-func shiftDateString(date string, deltaDays int) string {
-	t, err := time.Parse("2006-01-02", date)
-	if err != nil {
-		return date
-	}
-	return t.AddDate(0, 0, deltaDays).Format("2006-01-02")
-}
-
-// listRecentSysEventFiles returns at most n most-recent jsonl files
-// (excluding gz). Used for the bounded MarkAbandonedSysEvents scan.
-func listRecentSysEventFiles(dir string, n int) ([]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("eventlog: read %s: %w", dir, err)
-	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if !strings.HasSuffix(e.Name(), ".jsonl") {
-			continue
-		}
-		names = append(names, e.Name())
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
-	if len(names) > n {
-		names = names[:n]
-	}
-	// Restore ascending order so callers can replay in time order.
-	sort.Strings(names)
-	out := make([]string, len(names))
-	for i, name := range names {
-		out[i] = filepath.Join(dir, name)
-	}
-	return out, nil
-}
-
-// dateFromName extracts YYYY-MM-DD from a `YYYY-MM-DD.jsonl[.gz]`
-// filename. Returns ok=false for anything else so housekeeping leftovers
-// (READMEs, lockfiles) are ignored without aborting the scan.
-func dateFromName(name string) (string, bool) {
-	if len(name) < 16 { // 10 + ".jsonl"
-		return "", false
-	}
-	if name[4] != '-' || name[7] != '-' {
-		return "", false
-	}
-	date := name[:10]
-	rest := name[10:]
-	if rest != ".jsonl" && rest != ".jsonl.gz" {
-		return "", false
-	}
-	return date, true
-}
-
-// openJSONLReader opens a jsonl or jsonl.gz file and returns a Reader
-// alongside the underlying io.Closer chain so callers can defer a
-// single close.
-func openJSONLReader(path string) (io.Reader, io.Closer, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("eventlog: open %s: %w", path, err)
-	}
-	if strings.HasSuffix(path, ".gz") {
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			_ = f.Close()
-			return nil, nil, fmt.Errorf("eventlog: gzip %s: %w", path, err)
-		}
-		return gz, &chainCloser{gz: gz, f: f}, nil
-	}
-	return f, f, nil
-}
-
-// chainCloser closes the gzip layer first, then the underlying file.
-type chainCloser struct {
-	gz io.Closer
-	f  io.Closer
-}
-
-func (c *chainCloser) Close() error {
-	gzErr := c.gz.Close()
-	fErr := c.f.Close()
-	if gzErr != nil {
-		return gzErr
-	}
-	return fErr
-}
-
-// ErrNotFound is returned when a callback expects a record that does
-// not exist in the jsonl stream.
-var ErrNotFound = errors.New("eventlog: record not found")

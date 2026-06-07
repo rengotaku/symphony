@@ -50,7 +50,9 @@ type Poller struct {
 	events             EventLogger      // nil means do not persist transitions
 	rateLimitState     *ratelimit.State // nil means no rate-limit suppression
 	sysev              *sysevent.Recorder
-	failedResetHandler FailedResetHandler // nil means no reaction reset on failure
+	failedResetHandler FailedResetHandler  // nil means no reaction reset on failure
+	projectLabel       string              // label for "project=" log field; "" → uses project_id from cfg
+	tracker            *ConcurrencyTracker // global gate; nil → per-project State.Len()
 }
 
 func NewPoller(client ProjectClient, r Runner, state *State, cfg *config.Config) *Poller {
@@ -99,6 +101,55 @@ func (p *Poller) WithFailedResetHandler(h FailedResetHandler) *Poller {
 	return p
 }
 
+// WithProjectLabel sets the human-readable project identifier emitted as
+// "project" in every structured log line. Multi-project mode passes the
+// project URL; single-project mode leaves it empty (falls back to project_id).
+func (p *Poller) WithProjectLabel(label string) *Poller {
+	p.projectLabel = label
+	return p
+}
+
+// WithConcurrencyTracker wires the global concurrency gate shared across all
+// per-project Pollers. When set, poll() checks the tracker's total in-flight
+// count against max_concurrent_runs instead of the per-project State.Len().
+func (p *Poller) WithConcurrencyTracker(t *ConcurrencyTracker) *Poller {
+	p.tracker = t
+	return p
+}
+
+// projectLog returns the value for the "project" structured log field.
+// Returns the explicit label when set, otherwise the project_id from config.
+func (p *Poller) projectLog() string {
+	if p.projectLabel != "" {
+		return p.projectLabel
+	}
+	return p.cfg.GetString("project_id")
+}
+
+// inFlightLen returns the number of in-flight items used to gate dispatch.
+// When a ConcurrencyTracker is wired it counts across all projects (global);
+// otherwise it falls back to the per-project State (single-project / legacy).
+func (p *Poller) inFlightLen() int {
+	if p.tracker != nil {
+		return p.tracker.Len()
+	}
+	return p.state.Len()
+}
+
+// trackAcquire increments the global tracker when wired.
+func (p *Poller) trackAcquire() {
+	if p.tracker != nil {
+		p.tracker.inc()
+	}
+}
+
+// trackRelease decrements the global tracker when wired.
+func (p *Poller) trackRelease() {
+	if p.tracker != nil {
+		p.tracker.dec()
+	}
+}
+
 // SchedulerEnabled reports whether the retry scheduler is wired.
 // A false return means processFailedForRetry will be skipped every poll cycle.
 func (p *Poller) SchedulerEnabled() bool { return p.scheduler != nil }
@@ -116,25 +167,27 @@ func (p *Poller) recordTransition(ctx context.Context, item projects.Item, from,
 // Run starts the polling loop and blocks until ctx is cancelled.
 // It waits for any in-flight runners to finish before returning.
 func (p *Poller) Run(ctx context.Context) error {
-	slog.InfoContext(ctx, "poller started", "interval", p.cfg.GetDuration("poller.interval"), "project", p.cfg.GetString("project_id"))
+	slog.InfoContext(ctx, "poller started",
+		"interval", p.cfg.GetDuration("poller.interval"),
+		"project", p.projectLog())
 	ticker := time.NewTicker(p.cfg.GetDuration("poller.interval"))
 	defer ticker.Stop()
 
 	// Poll immediately on startup.
 	if err := p.poll(ctx); err != nil {
-		slog.ErrorContext(ctx, "poll error", "error", err)
+		slog.ErrorContext(ctx, "poll error", "error", err, "project", p.projectLog())
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			slog.InfoContext(ctx, "poller stopping, draining in-flight runners")
+			slog.InfoContext(ctx, "poller stopping, draining in-flight runners", "project", p.projectLog())
 			p.wg.Wait()
-			slog.InfoContext(ctx, "poller stopped")
+			slog.InfoContext(ctx, "poller stopped", "project", p.projectLog())
 			return nil
 		case <-ticker.C:
 			if err := p.poll(ctx); err != nil {
-				slog.ErrorContext(ctx, "poll error", "error", err)
+				slog.ErrorContext(ctx, "poll error", "error", err, "project", p.projectLog())
 			}
 		}
 	}
@@ -165,7 +218,8 @@ func (p *Poller) poll(ctx context.Context) error {
 		if skip, reason, until := p.rateLimitState.ShouldSkipDispatch(time.Now()); skip {
 			slog.InfoContext(ctx, "[rate_limit] dispatch suppressed, skipping new pickup",
 				"reason", reason,
-				"until", until.Format(time.RFC3339))
+				"until", until.Format(time.RFC3339),
+				"project", p.projectLog())
 			return nil
 		}
 	}
@@ -178,15 +232,16 @@ func (p *Poller) poll(ctx context.Context) error {
 	}
 
 	for _, item := range items {
-		if p.state.Len() >= p.maxConcurrent() {
-			slog.DebugContext(ctx, "max concurrency reached, skipping", "item", item.ID)
+		if p.inFlightLen() >= p.maxConcurrent() {
+			slog.DebugContext(ctx, "max concurrency reached, skipping", "item", item.ID, "project", p.projectLog())
 			break
 		}
 		if !p.state.TryAcquire(item) {
 			continue
 		}
+		p.trackAcquire()
 
-		slog.InfoContext(ctx, "dispatching item", "id", item.ID, "title", item.Title, "url", item.URL)
+		slog.InfoContext(ctx, "dispatching item", "id", item.ID, "title", item.Title, "url", item.URL, "project", p.projectLog())
 
 		itemNum := int64(item.Number)
 		sysevUpdEnd := p.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
@@ -195,7 +250,8 @@ func (p *Poller) poll(ctx context.Context) error {
 		sysevUpdEnd(updErr)
 		if updErr != nil {
 			p.state.Release(item.ID)
-			slog.ErrorContext(ctx, "failed to update status to in-progress", "item", item.ID, "error", updErr)
+			p.trackRelease()
+			slog.ErrorContext(ctx, "failed to update status to in-progress", "item", item.ID, "error", updErr, "project", p.projectLog())
 			continue
 		}
 		p.recordTransition(ctx, item, config.StatusReady, config.StatusInProgress)
@@ -220,27 +276,27 @@ func (p *Poller) processFailedForRetry(ctx context.Context) error {
 	for _, item := range failedItems {
 		decision, err := p.scheduler.DecideRetry(ctx, item.ID, now)
 		if err != nil {
-			slog.ErrorContext(ctx, "retry decision error", "item", item.ID, "error", err)
+			slog.ErrorContext(ctx, "retry decision error", "item", item.ID, "error", err, "project", p.projectLog())
 			continue
 		}
 		if !decision.ShouldRetry {
-			slog.DebugContext(ctx, "retry denied", "item", item.ID, "reason", decision.DenyReason)
+			slog.DebugContext(ctx, "retry denied", "item", item.ID, "reason", decision.DenyReason, "project", p.projectLog())
 			continue
 		}
 		if now.Before(decision.NextRetryAt) {
 			slog.DebugContext(ctx, "retry not yet due", "item", item.ID,
-				"nextRetryAt", decision.NextRetryAt.Format(time.RFC3339))
+				"nextRetryAt", decision.NextRetryAt.Format(time.RFC3339), "project", p.projectLog())
 			continue
 		}
 		slog.InfoContext(ctx, "re-queuing failed item for auto retry",
-			"item", item.ID, "cause", decision.PrevCause, "nextAttempt", decision.NextAttempt)
+			"item", item.ID, "cause", decision.PrevCause, "nextAttempt", decision.NextAttempt, "project", p.projectLog())
 		requeueNum := int64(item.Number)
 		sysevRequeueEnd := p.sysev.Start(ctx, "projects.UpdateStatus", sysevent.ScopeIssue,
 			item.NameWithOwner, &requeueNum, nil)
 		updateErr := p.client.UpdateStatus(ctx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusReady)
 		sysevRequeueEnd(updateErr)
 		if updateErr != nil {
-			slog.ErrorContext(ctx, "failed to re-queue item", "item", item.ID, "error", updateErr)
+			slog.ErrorContext(ctx, "failed to re-queue item", "item", item.ID, "error", updateErr, "project", p.projectLog())
 			continue
 		}
 		p.recordTransition(ctx, item, config.StatusFailed, config.StatusReady)
@@ -266,6 +322,7 @@ func (p *Poller) resolveRunOptions(ctx context.Context, itemID string) runner.Ru
 func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.RunOptions) {
 	defer p.wg.Done()
 	defer p.state.Release(item.ID)
+	defer p.trackRelease()
 
 	runErr := p.runner.Run(ctx, item, opts)
 
@@ -277,13 +334,13 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 			return
 		}
-		slog.ErrorContext(ctx, "runner failed", "item", item.ID, "error", runErr)
+		slog.ErrorContext(ctx, "runner failed", "item", item.ID, "error", runErr, "project", p.projectLog())
 		sysevFailEnd := p.sysev.Start(shutdownCtx, "projects.UpdateStatus", sysevent.ScopeIssue,
 			item.NameWithOwner, &runItemNum, nil)
 		updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusFailed)
 		sysevFailEnd(updateErr)
 		if updateErr != nil {
-			slog.ErrorContext(ctx, "failed to update status to failed", "item", item.ID, "error", updateErr)
+			slog.ErrorContext(ctx, "failed to update status to failed", "item", item.ID, "error", updateErr, "project", p.projectLog())
 			return
 		}
 		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusFailed)
@@ -291,10 +348,10 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 			var rfe *runner.RunFailedError
 			if errors.As(runErr, &rfe) && retry.ClassifyCause(rfe.Cause).Class == retry.PolicyClassAuto {
 				slog.InfoContext(shutdownCtx, "poller: skipping failed reset: auto-retry cause",
-					"item", item.ID, "cause", rfe.Cause)
+					"item", item.ID, "cause", rfe.Cause, "project", p.projectLog())
 			} else if resetErr := p.failedResetHandler.ResetOnFailed(shutdownCtx, item.NameWithOwner, item.Number); resetErr != nil {
 				slog.WarnContext(shutdownCtx, "poller: failed reset handler error",
-					"item", item.ID, "thread", item.NameWithOwner, "error", resetErr)
+					"item", item.ID, "thread", item.NameWithOwner, "error", resetErr, "project", p.projectLog())
 			}
 		}
 		return
@@ -305,11 +362,11 @@ func (p *Poller) runItem(ctx context.Context, item projects.Item, opts runner.Ru
 	updateErr := p.client.UpdateStatus(shutdownCtx, p.cfg.GetString("project_id"), item.ID, p.cfg.GetString("status_field_id"), config.StatusInReview)
 	sysevReviewEnd(updateErr)
 	if updateErr != nil {
-		slog.ErrorContext(ctx, "failed to update status to in-review", "item", item.ID, "error", updateErr)
+		slog.ErrorContext(ctx, "failed to update status to in-review", "item", item.ID, "error", updateErr, "project", p.projectLog())
 	} else {
 		p.recordTransition(shutdownCtx, item, config.StatusInProgress, config.StatusInReview)
 	}
-	slog.InfoContext(ctx, "item completed", "id", item.ID, "title", item.Title)
+	slog.InfoContext(ctx, "item completed", "id", item.ID, "title", item.Title, "project", p.projectLog())
 }
 
 // Once fetches Ready items and optionally processes them. With dryRun=true it only lists.

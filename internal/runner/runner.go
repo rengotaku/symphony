@@ -387,8 +387,8 @@ func (r *Runner) reuseExistingImplWorktree(ctx context.Context, threadTag, repo 
 
 // Run executes one item end-to-end:
 //  1. Classify issue type (skip / feat / fix / docs)
-//  2. Create worktree via `wt tree add`
-//  3. Fetch issue context (comments + related issues/PRs) into a temp file
+//  2. Create worktree (phase-specific prep via handler, then AddIssueWorktree)
+//  3. Fetch issue context (handler selects impl vs QA context)
 //  4. Render prompt from WORKFLOW.md (with no_pr_created prepend when applicable)
 //  5. Start a per-item tinyproxy on an ephemeral port (isolated deny log)
 //  6. Run `claude -p` inside a bubblewrap sandbox with 30 min timeout
@@ -404,26 +404,11 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	jobStartedAt := time.Now()
 	jobHash := HashJobID(item.ID, attempt, jobStartedAt)
 	threadTag := fmt.Sprintf("%s#%d", item.NameWithOwner, item.Number)
-	slog.InfoContext(ctx, "runner start",
-		"id", item.ID,
-		"thread", threadTag,
-		"event", "runner.start",
-		"title", item.Title,
-		"attempt", attempt,
-	)
-
 	owner, repo := splitNameWithOwner(item.NameWithOwner)
+	slog.InfoContext(ctx, "runner start",
+		"id", item.ID, "thread", threadTag,
+		"event", "runner.start", "title", item.Title, "attempt", attempt)
 
-	// Trigger a best-effort backfill asynchronously whenever a PhaseImpl run
-	// completes (success or failure). The goroutine uses an independent timeout
-	// context so a cancelled runner ctx does not abort the in-flight scan. The
-	// defer fires on all return paths including pre-claude failures, ensuring no
-	// worktree created or recreated during this run is missed (#563).
-	if opts.Phase == PhaseImpl {
-		defer r.triggerBackfillAsync()
-	}
-
-	// 1. Classify
 	taskType, err := workflow.Classify(item.Title)
 	if err != nil {
 		return fmt.Errorf("classify %q: %w", item.Title, err)
@@ -433,72 +418,95 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		return nil
 	}
 
-	// 2. Create worktree via internal/worktree (#102). Mint the
-	// installation token first so it can be injected into the resolver's
-	// `git clone` / `git fetch` calls as an `http.extraHeader` written to
-	// a 0600 tmp gitconfig. The token never lands in argv (`ps aux`) nor
-	// in the on-disk `origin` URL, and the tmp file is removed by the
-	// time AddIssueWorktree returns.
-	//
-	// Three stages are surfaced as separate fallback stages so an operator
-	// triaging a failure can tell a stale private key (install_token) from
-	// a missing/bad clone (worktree_ensure_clone) from a branch conflict or
-	// disk-space issue (worktree).
+	h := r.newPhaseHandler(opts)
+	defer h.OnStart(ctx)()
+
+	st, err := r.setupBeforeClaude(ctx, h, item, opts, owner, repo, threadTag, taskType, attempt, jobHash)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(st.contextFile) }()
+
+	pm, err := r.setupProxy(ctx, item, attempt, jobHash, st)
+	if err != nil {
+		return err
+	}
+	defer pm.Stop()
+
+	sbCfg, err := r.setupSandboxConfig(ctx, item, attempt, jobHash, repo, st, pm)
+	if err != nil {
+		return err
+	}
+
+	claudeOpts, err := h.ClaudeOptions(ctx, item.NameWithOwner, item.Number, st.worktreePath)
+	if err != nil {
+		return err
+	}
+	h.PreRun(ctx, st.worktreePath, claudeOpts, sbCfg)
+	if n := countClaudeProcesses(ctx); n > 0 {
+		slog.WarnContext(ctx, "other claude processes detected, may compete for rate limit quota", "count", n)
+	}
+
+	rlNotify := r.buildRateLimitNotify()
+	res, runErr := r.runClaudeWithRetry(ctx, item, st, sbCfg, claudeOpts, rlNotify)
+	finishedAt := time.Now()
+
+	if runErr != nil {
+		slog.ErrorContext(ctx, "claude failed",
+			"id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", st.logPath)
+		r.postCommentWithTemplate(ctx, item, commentKindFailure, commentArgs{ExitCode: res.exitCode, Cause: res.cause, RateLimitWaits: res.rateLimitWaits, ModifiedFiles: res.modifiedFiles, Attempt: attempt, SessionID: claudeOpts.SessionID})
+		if failedPRURL, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, st.worktreePath); failedPRURL != "" {
+			r.recordIssuePR(ctx, item, failedPRURL)
+		}
+		r.recordRun(ctx, item, taskType, res, attempt, st.startedAt, finishedAt, "", st.worktreePath, runErr)
+		return &RunFailedError{Cause: string(res.cause), Err: runErr}
+	}
+
+	return r.handleSuccessPath(ctx, item, taskType, res, opts, attempt, st, finishedAt, claudeOpts.SessionID)
+}
+
+// setupBeforeClaude orchestrates all pre-claude setup: worktree, context fetch,
+// prompt rendering, and log-path initialisation. It calls the phase handler for
+// phase-specific steps (worktree prep, context fetch method).
+func (r *Runner) setupBeforeClaude(
+	ctx context.Context,
+	h phaseHandler,
+	item projects.Item,
+	opts RunOptions,
+	owner, repo, threadTag string,
+	taskType workflow.TaskType,
+	attempt int,
+	jobHash string,
+) (*runSetup, error) {
+	// 2a. Mint installation token and ensure the main worktree exists.
 	worktreeToken, mintErr := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
 	if mintErr != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "install_token", Err: mintErr, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("mint installation token for worktree resolve: %w", mintErr)
+		return nil, fmt.Errorf("mint installation token for worktree resolve: %w", mintErr)
 	}
-	ensureOpts := worktree.AddOptions{
+	if ensureErr := worktree.EnsureMain(ctx, owner, repo, worktree.AddOptions{
 		WorkspaceDir: r.cfg.ResolveWorkspaceDir(r.home),
 		Token:        worktreeToken,
-	}
-	if ensureErr := worktree.EnsureMain(ctx, owner, repo, ensureOpts); ensureErr != nil {
+	}); ensureErr != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "worktree_ensure_clone", Err: ensureErr, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("ensure main worktree: %w", ensureErr)
+		return nil, fmt.Errorf("ensure main worktree: %w", ensureErr)
 	}
-	// #651: update shared main to origin/<base> now that EnsureMain has
-	// confirmed it exists. Warn-and-continue on failure (DL#3).
+	// #651: update shared main to origin/<base>. Warn-and-continue on failure (DL#3).
 	_ = worktree.UpdateMain(ctx, owner, repo, r.cfg.ResolveWorkspaceDir(r.home), worktreeToken)
-	// For the impl phase, drop the qa pool (#232) and then archive any
-	// existing QA worktrees. The destroy must happen first so the long-
-	// running pool process releases file handles before the worktree
-	// rename — see #220 design comment about ordering. Dirty worktrees are
-	// a hard fail (user must clean up before proceeding); clean ones are
-	// renamed to _archives/<basename>_archive_qa_<ts> (#324).
-	//
-	// #493: Before archiving, check whether a prior failed impl run already
-	// opened a PR for this issue. If so, reuse that branch's worktree to
-	// prevent a second PR from being created on retry.
-	var worktreePath, branchName string
-	if opts.Phase == PhaseImpl {
-		r.destroyQAPoolBestEffort(ctx, owner, repo, item.Number)
 
-		worktreePath, branchName = r.reuseExistingImplWorktree(ctx, threadTag, repo, item, worktreeToken)
-		if worktreePath != "" {
-			slog.InfoContext(ctx, "worktree reused from existing PR branch",
-				"thread", threadTag,
-				"event", "runner.worktree_reused",
-				"path", worktreePath,
-				"branch", branchName,
-				"owner", owner,
-				"repo", repo,
-			)
-			r.recordIssueWorktreeLink(ctx, threadTag, worktreePath, branchName)
-		} else {
-			dirtyPaths, archiveErr := worktree.ArchiveQAWorktrees(ctx, r.cfg.ResolveWorkspaceDir(r.home), repo, item.Number)
-			if archiveErr != nil {
-				r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "worktree_qa_archive", Err: archiveErr, Attempt: attempt, SessionID: jobHash})
-				return fmt.Errorf("archive QA worktrees: %w", archiveErr)
-			}
-			if len(dirtyPaths) > 0 {
-				slog.WarnContext(ctx, "QA worktrees were dirty; skipping archive and continuing impl",
-					"dirty_paths", dirtyPaths)
-				r.postDirtyQAWorktreeComment(ctx, item, dirtyPaths, opts.MentionURL)
-			}
+	// 2b. Phase-specific pre-worktree steps (pool destroy, QA archive, reuse).
+	worktreePath, branchName, prepErr := h.PrepareWorktree(ctx, owner, repo, item, worktreeToken)
+	if prepErr != nil {
+		stage := "worktree_prepare"
+		var pe *preClaudeErr
+		if errors.As(prepErr, &pe) {
+			stage = pe.stage
 		}
+		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: stage, Err: prepErr, Attempt: attempt, SessionID: jobHash})
+		return nil, prepErr
 	}
 
+	// 2c. Common AddIssueWorktree path when the handler did not provide a reused worktree.
 	if worktreePath == "" {
 		var wtErr error
 		worktreePath, branchName, wtErr = worktree.AddIssueWorktree(ctx, worktree.AddOptions{
@@ -509,74 +517,36 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 		})
 		if wtErr != nil {
 			r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "worktree", Err: wtErr, Attempt: attempt, SessionID: jobHash})
-			return wtErr
+			return nil, wtErr
 		}
 		r.recordIssueWorktreeLink(ctx, threadTag, worktreePath, branchName)
 	}
 	slog.InfoContext(ctx, "worktree ready",
-		"thread", threadTag,
-		"event", "runner.worktree_created",
-		"path", worktreePath,
-		"branch", branchName,
-		"owner", owner,
-		"repo", repo,
-	)
+		"thread", threadTag, "event", "runner.worktree_created",
+		"path", worktreePath, "branch", branchName, "owner", owner, "repo", repo)
 
-	// Post startup comment so branch is traceable from the issue even on retry.
-	// Uses GHBotToken when configured so the comment is authored by the bot
-	// account (symphony-bot-rengotaku) rather than the repo owner (#471).
+	// Post startup comment so the branch is traceable from the issue on retry (#471).
 	if branchName != "" {
 		if postErr := newIssueCommenter(r.cfg.StartCommentToken(), r.rateLimitSink, jobHash).postComment(
-			ctx, owner, repo, item.Number,
-			formatStartComment(branchName),
+			ctx, owner, repo, item.Number, formatStartComment(branchName),
 		); postErr != nil {
 			slog.WarnContext(ctx, "post start comment failed", "error", postErr)
 		}
 	}
 
-	// 3. Fetch issue context into a temp file.
-	// For impl phase: only issue body + Tasks comment (no discussion history).
-	// For QA phase: full comments + related issues/PRs.
-	// Context file is required; failure aborts the run so Claude always has full context.
-	fetcher := newContextFetcher(r.cfg.GetString("gh_classic_token"), r.rateLimitSink)
-	if opts.Phase == PhaseImpl {
-		// Wire the self-declare runner so WriteImplContext can generate the
-		// self-declared task list for the skip-tasks fast path (#485).
-		sd := newBotSelfDeclarer(r.cfg, r.home, r.logDir, worktreePath, r.tokenSrc, r.headroom)
-		fetcher = fetcher.withSelfDeclarer(sd)
-	}
-	var contextFile string
-	var fetchErr error
+	// 3. Fetch issue context (impl: body + Tasks comment; QA: full history).
 	preClaudeStartedAt := time.Now()
-	if opts.Phase == PhaseImpl {
-		contextFile, fetchErr = fetcher.WriteImplContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner())
-	} else {
-		contextFile, fetchErr = fetcher.WriteContext(ctx, owner, repo, item.Number, item.Body, r.cfg.Runner())
-	}
+	contextFile, fetchErr := h.WriteContext(ctx, owner, repo, item.Number, item.Body, worktreePath)
 	if fetchErr != nil {
-		stage := "context_fetch"
-		switch {
-		case errors.Is(fetchErr, ErrEmptyIssueBody):
-			stage = "empty_issue_body"
-		case errors.Is(fetchErr, ErrContextFetch):
-			// #650: transient GitHub-API fetch failure → auto-retriable.
-			// Explicit (matches the default) to document the classification.
-			stage = "context_fetch"
-		case errors.Is(fetchErr, ErrSelfDeclareFailed):
-			stage = "self_declare_failed"
-		}
+		stage := contextFetchStage(fetchErr)
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: stage, Err: fetchErr, Attempt: attempt, SessionID: jobHash})
 		r.recordPreClaudeFailure(ctx, item, taskType, stage, attempt, preClaudeStartedAt, time.Now(), worktreePath)
-		return &RunFailedError{Cause: stage, Err: fmt.Errorf("fetch issue context: %w", fetchErr)}
+		return nil, &RunFailedError{Cause: stage, Err: fmt.Errorf("fetch issue context: %w", fetchErr)}
 	}
 	slog.InfoContext(ctx, "issue context written",
-		"thread", threadTag,
-		"event", "runner.context_written",
-		"path", contextFile,
-	)
-	defer func() { _ = os.Remove(contextFile) }()
+		"thread", threadTag, "event", "runner.context_written", "path", contextFile)
 
-	// 4. Render prompt
+	// 4. Render prompt.
 	prompt, err := workflow.Render(workflow.Load(), taskType, workflow.Data{
 		IssueTitle:   item.Title,
 		IssueBody:    item.Body,
@@ -589,243 +559,235 @@ func (r *Runner) Run(ctx context.Context, item projects.Item, opts RunOptions) e
 	})
 	if err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "prompt_render", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("render prompt: %w", err)
+		return nil, fmt.Errorf("render prompt: %w", err)
 	}
-
-	// Prepend commit reminder when retrying after a no_pr_created failure.
 	if opts.PrevCause == string(killCauseNoPR) && attempt >= 2 {
 		prompt = NoPRCreatedPrepend + prompt
 	}
 
-	// 5. Start per-item tinyproxy. Ephemeral port + isolated log file so each
-	// run's allow-list denials can be attributed unambiguously to this item,
-	// even if multiple items run concurrently in the future.
-	startedAt := time.Now()
+	// 5. Compute log paths. startedAt is captured here so log filenames and
+	// run timing share the same wall-clock origin.
 	// attempt >= 2 appends "_attempt-N" to the item ID so retried runs get
 	// distinct log file stems. attempt=1 uses the plain item ID for backward
-	// compatibility with existing log parsers and history scans.
+	// compatibility with existing log parsers.
+	st := &runSetup{
+		worktreePath: worktreePath,
+		branchName:   branchName,
+		contextFile:  contextFile,
+		prompt:       prompt,
+		startedAt:    time.Now(),
+	}
 	runIDBase := item.ID
 	if attempt >= 2 {
 		runIDBase = item.ID + "_attempt-" + strconv.Itoa(attempt)
 	}
-	logBase := filepath.Join(r.logDir, "logs",
-		runIDBase+"-"+strconv.FormatInt(startedAt.Unix(), 10))
-	logPath := logBase + ".log"
-	debugPath := logBase + "-debug.txt"
-	proxyLogPath := logBase + "-proxy.log"
-	eventsLogPath := logBase + "-events.jsonl"
+	st.logBase = filepath.Join(r.logDir, "logs",
+		runIDBase+"-"+strconv.FormatInt(st.startedAt.Unix(), 10))
+	st.logPath = st.logBase + ".log"
+	st.debugPath = st.logBase + "-debug.txt"
+	st.proxyLogPath = st.logBase + "-proxy.log"
+	st.eventsLogPath = st.logBase + "-events.jsonl"
+	st.stopAttemptsPath = st.logBase + "-stop-attempts.txt"
 
 	// 空ファイルを作成して bwrap が --bind できる状態にする。
-	// hook script は run 中にここへ直接追記するため、run 後のコピーは不要。
-	if err := os.MkdirAll(filepath.Dir(eventsLogPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(st.eventsLogPath), 0o700); err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "setup_log_dir", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("mkdir log dir: %w", err)
+		return nil, fmt.Errorf("mkdir log dir: %w", err)
 	}
-	if err := os.WriteFile(eventsLogPath, nil, 0o600); err != nil {
+	if err := os.WriteFile(st.eventsLogPath, nil, 0o600); err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "setup_log_dir", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("create events log: %w", err)
+		return nil, fmt.Errorf("create events log: %w", err)
 	}
-
 	// stop-ci-check hook が CI リトライカウントを読み書きするファイル。
-	// run 開始時に 0 で初期化することで前回 run の状態が持ち越されない。
-	stopAttemptsPath := logBase + "-stop-attempts.txt"
-	if err := os.WriteFile(stopAttemptsPath, []byte("0"), 0o600); err != nil {
+	if err := os.WriteFile(st.stopAttemptsPath, []byte("0"), 0o600); err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "setup_log_dir", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("create stop attempts file: %w", err)
+		return nil, fmt.Errorf("create stop attempts file: %w", err)
 	}
+	return st, nil
+}
 
+// contextFetchStage maps a context-fetch error to its canonical stage label.
+func contextFetchStage(err error) string {
+	switch {
+	case errors.Is(err, ErrEmptyIssueBody):
+		return "empty_issue_body"
+	case errors.Is(err, ErrSelfDeclareFailed):
+		return "self_declare_failed"
+	default:
+		// ErrContextFetch (#650) and unknown errors are both auto-retriable.
+		return "context_fetch"
+	}
+}
+
+// setupProxy starts the per-item tinyproxy and returns the manager.
+func (r *Runner) setupProxy(ctx context.Context, item projects.Item, attempt int, jobHash string, st *runSetup) (*proxy.Manager, error) {
 	hosts, err := proxy.LoadAllowList()
 	if err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "proxy", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("load allow list: %w", err)
+		return nil, fmt.Errorf("load allow list: %w", err)
 	}
-	pm, err := proxy.New(proxy.Options{LogPath: proxyLogPath, Kind: "flow", RunLogPath: logPath})
+	pm, err := proxy.New(proxy.Options{LogPath: st.proxyLogPath, Kind: "flow", RunLogPath: st.logPath})
 	if err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "proxy", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("create proxy: %w", err)
+		return nil, fmt.Errorf("create proxy: %w", err)
 	}
 	if err := pm.Start(ctx, hosts); err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "proxy", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("start proxy: %w", err)
+		return nil, fmt.Errorf("start proxy: %w", err)
 	}
-	defer pm.Stop()
 	slog.InfoContext(ctx, "proxy started", "port", pm.Port(), "log", pm.LogPath())
+	return pm, nil
+}
 
-	// #76: mint the sandbox GH_TOKEN from the GitHub App installation token
-	// just before launch, with a 10-minute freshness floor so a long claude
-	// run (`make ci`, big `git push`) does not race the token's 1-hour TTL.
-	// #264: when SYMPHONY_SANDBOX_BOT_PAT is configured, use the
-	// long-lived Fine-grained PAT for the sandbox's GH_TOKEN instead so
-	// even a 30-minute claude run does not race the installation token's
-	// ~1h TTL on its `git push` / `gh api` tail. The daemon still mints
-	// installation tokens for worktree clone/fetch via http.extraHeader.
+// setupSandboxConfig mints the sandbox GH_TOKEN, verifies PAT push scope,
+// creates the claude-projects dir, builds WorkSandboxConfig, and refreshes
+// the OAuth token so the RO-mounted credentials file outlives the run.
+func (r *Runner) setupSandboxConfig(
+	ctx context.Context,
+	item projects.Item,
+	attempt int,
+	jobHash string,
+	repo string,
+	st *runSetup,
+	pm *proxy.Manager,
+) (WorkSandboxConfig, error) {
+	owner, _ := splitNameWithOwner(item.NameWithOwner)
+
+	// #76/#264: mint installation token with 10-min freshness floor.
 	installationToken, err := r.tokenSrc.InstallationTokenWithMinTTL(ctx, codingInstallTokenMinTTL)
 	if err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "install_token", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("mint sandbox installation token: %w", err)
+		return WorkSandboxConfig{}, fmt.Errorf("mint sandbox installation token: %w", err)
 	}
 	sandboxGHToken := SelectSandboxGHToken(r.cfg, installationToken)
 
-	// #278: pre-flight — verify PAT push scope before starting a long claude run.
-	// Only active when SYMPHONY_SANDBOX_BOT_PAT is set; no-op otherwise.
+	// #278: verify PAT push scope before starting a long claude run.
 	if err := sandboxauth.VerifyPushScope(ctx, r.cfg.GetString("bot.sandbox_pat"), owner, repo); err != nil {
 		slog.ErrorContext(ctx, "sandbox PAT scope insufficient",
 			"owner", owner, "repo", repo, "required_scope", "contents:write", "error", err)
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "sandbox_pat_scope_insufficient", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("sandbox PAT push scope pre-flight: %w", err)
+		return WorkSandboxConfig{}, fmt.Errorf("sandbox PAT push scope pre-flight: %w", err)
 	}
 
-	// #77: coding and bot flows both call BuildWorkSandboxConfig so they
-	// can never drift on bind layout. ClaudeProjectsDir is bound for
-	// coding too — claude resume across runs is harmless in the coding
-	// path and keeps the layout symmetric with the bot flow.
-	claudeProjectsDir := claudeProjectsDirFor(r.home, worktreePath)
+	// #77: coding and bot flows both call BuildWorkSandboxConfig.
+	claudeProjectsDir := claudeProjectsDirFor(r.home, st.worktreePath)
 	if err := os.MkdirAll(claudeProjectsDir, 0o700); err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "setup_log_dir", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("mkdir claude projects dir: %w", err)
+		return WorkSandboxConfig{}, fmt.Errorf("mkdir claude projects dir: %w", err)
 	}
 	sbCfg := BuildWorkSandboxConfig(WorkSandboxInputs{
 		Cfg:               r.cfg,
 		Home:              r.home,
-		WorktreePath:      worktreePath,
+		WorktreePath:      st.worktreePath,
 		SandboxGHToken:    sandboxGHToken,
 		ProxyEnvVars:      pm.EnvVars(),
 		HeadroomBaseURL:   HeadroomBaseURL(r.headroom),
-		ContextFile:       contextFile,
+		ContextFile:       st.contextFile,
 		ClaudeProjectsDir: claudeProjectsDir,
-		EventsLogPath:     eventsLogPath,
-		StopAttemptsPath:  stopAttemptsPath,
+		EventsLogPath:     st.eventsLogPath,
+		StopAttemptsPath:  st.stopAttemptsPath,
 		MainWorktreePath:  filepath.Join(r.cfg.ResolveWorkspaceDir(r.home), repo, "main"),
 	})
 
-	// 5b. Refresh Claude Code OAuth token on the host so the credentials
-	// mounted read-only into the sandbox will outlive the run. Without this,
-	// an expired access token cannot be refreshed inside the sandbox (the
-	// credentials file is RO-mounted) and the run dies with HTTP 401 before
-	// any tool_use. See issue #14.
+	// #14: refresh OAuth token on the host so the RO-mounted credentials
+	// file outlives the run.
 	if err := r.ensureFreshOAuth(ctx); err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "oauth_refresh", Err: err, Attempt: attempt, SessionID: jobHash})
-		return fmt.Errorf("refresh oauth credentials: %w", err)
+		return WorkSandboxConfig{}, fmt.Errorf("refresh oauth credentials: %w", err)
 	}
+	return sbCfg, nil
+}
 
-	// 6. Run claude in sandbox.
-	//
-	// Impl phase (#175): always issues a fresh --session-id UUID; never
-	// --resumes the Q&A session, so compactPreflight is skipped.
-	//
-	// QA phase (#89): if a bot mention has already opened a session in this
-	// worktree, the flow runs `--resume <sid>` with a /compact preflight when
-	// the inherited context exceeds CompactThresholdTokens.
-	claudeOpts := r.resolveClaudeRunOptions(ctx, item.NameWithOwner, item.Number, worktreePath, opts.Phase)
-	if opts.Phase == PhaseImpl && r.cfg != nil {
-		implModel, merr := ResolvePoolPhaseModel(r.cfg, "impl")
-		if merr != nil {
-			return fmt.Errorf("resolve model for impl phase: %w", merr)
-		}
-		claudeOpts.Model = implModel
-	}
-	if claudeOpts.SessionID != "" && claudeOpts.Resume {
-		if err := compactPreflight(ctx, r.cfg.Runner(), r.home, worktreePath, claudeOpts.SessionID, sbCfg, ""); err != nil {
-			slog.WarnContext(ctx, "compact preflight failed; proceeding without compaction", "error", err)
-		}
-	}
-	if n := countClaudeProcesses(ctx); n > 0 {
-		slog.WarnContext(ctx, "other claude processes detected, may compete for rate limit quota", "count", n)
-	}
+// runClaudeWithRetry runs claude and retries on 401 auth errors (#158).
+// max 2 retries; each retry sleeps 5 s then resumes the same session.
+// Retry is skipped when a PR was already created to avoid re-running after
+// a successful push that raced the token refresh.
+func (r *Runner) runClaudeWithRetry(
+	ctx context.Context,
+	item projects.Item,
+	st *runSetup,
+	sbCfg WorkSandboxConfig,
+	claudeOpts claudeRunOptions,
+	rlNotify func(string, time.Time),
+) (claudeOutput, error) {
+	res, runErr := runClaude(ctx, r.cfg.Runner(), st.worktreePath, st.prompt, st.logPath, st.debugPath, sbCfg, claudeOpts, rlNotify)
 
-	// Build the rate-limit notify callback once per Run so both the initial
-	// call and any 401 retry share the same function closure.
-	rlNotify := r.buildRateLimitNotify()
-
-	res, runErr := runClaude(ctx, r.cfg.Runner(), worktreePath, prompt, logPath, debugPath, sbCfg, claudeOpts, rlNotify)
-	finishedAt := time.Now()
-
-	// 401 retry loop: token refresh race recovery (#158).
-	// max 2 retries; each retry sleeps 5 s then resumes the same session.
-	// Skip retry when a PR was already created to avoid re-running after
-	// a successful push that raced the token refresh.
 	const auth401RetryMax = 2
-	for auth401Retry := 0; auth401Retry < auth401RetryMax && runErr != nil && res.cause == killCauseClaudeAuth401; auth401Retry++ {
+	for retry := 0; retry < auth401RetryMax && runErr != nil && res.cause == killCauseClaudeAuth401; retry++ {
 		resumeSessionID := res.sessionID
 		if resumeSessionID == "" {
 			resumeSessionID = claudeOpts.SessionID
 		}
 		if resumeSessionID == "" {
 			slog.WarnContext(ctx, "runner: 401 detected but no session_id available for --resume, skipping retry",
-				"id", item.ID, "retry_attempt", auth401Retry+1)
+				"id", item.ID, "retry_attempt", retry+1)
 			break
 		}
-		existingPR, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, worktreePath)
-		if existingPR != "" {
+		if existingPR, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, st.worktreePath); existingPR != "" {
 			slog.InfoContext(ctx, "runner: 401 detected but PR already created, skipping resume retry",
-				"id", item.ID, "pr", existingPR, "retry_attempt", auth401Retry+1)
+				"id", item.ID, "pr", existingPR, "retry_attempt", retry+1)
 			break
 		}
 		slog.WarnContext(ctx, "runner: 401 auth error, sleeping before --resume retry",
-			"id", item.ID, "session", resumeSessionID, "retry_attempt", auth401Retry+1)
+			"id", item.ID, "session", resumeSessionID, "retry_attempt", retry+1)
 		time.Sleep(5 * time.Second)
-		retryLogBase := logBase + fmt.Sprintf("_auth401retry%d", auth401Retry+1)
+		retryLogBase := st.logBase + fmt.Sprintf("_auth401retry%d", retry+1)
 		retryOpts := claudeRunOptions{SessionID: resumeSessionID, Resume: true}
-		res, runErr = runClaude(ctx, r.cfg.Runner(), worktreePath, prompt,
+		res, runErr = runClaude(ctx, r.cfg.Runner(), st.worktreePath, st.prompt,
 			retryLogBase+".log", retryLogBase+"-debug.txt", sbCfg, retryOpts, rlNotify)
-		finishedAt = time.Now()
 	}
+	return res, runErr
+}
 
-	if runErr != nil {
-		slog.ErrorContext(ctx, "claude failed", "id", item.ID, "exit", res.exitCode, "cause", res.cause, "log", logPath)
-		r.postCommentWithTemplate(ctx, item, commentKindFailure, commentArgs{ExitCode: res.exitCode, Cause: res.cause, RateLimitWaits: res.rateLimitWaits, ModifiedFiles: res.modifiedFiles, Attempt: attempt, SessionID: claudeOpts.SessionID})
-		// Backfill: claude may have pushed a branch and created a PR before failing.
-		// Record it so bot_issue_prs is populated even on failed runs (#498).
-		if failedPRURL, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, worktreePath); failedPRURL != "" {
-			r.recordIssuePR(ctx, item, failedPRURL)
-		}
-		r.recordRun(ctx, item, taskType, res, attempt, startedAt, finishedAt, "", worktreePath, runErr)
-		return &RunFailedError{Cause: string(res.cause), Err: runErr}
-	}
-
-	// 7. Find PR and validate base (DL18)
-	prURL, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, worktreePath)
+// handleSuccessPath handles the post-claude success flow: PR validation,
+// success comment, issue-PR link persistence, and closing-reference check.
+func (r *Runner) handleSuccessPath(
+	ctx context.Context,
+	item projects.Item,
+	taskType workflow.TaskType,
+	res claudeOutput,
+	opts RunOptions,
+	attempt int,
+	st *runSetup,
+	finishedAt time.Time,
+	sessionID string,
+) error {
+	// 7. Find PR and validate base (DL18).
+	prURL, _ := findPRURL(ctx, r.ghClient, item.NameWithOwner, st.worktreePath)
 	if prURL == "" {
-		// No PR was created despite a successful claude run — treat as failure.
-		// This prevents issues from silently transitioning to "In review" without a PR.
 		noPRErr := fmt.Errorf("no PR created after run")
 		slog.ErrorContext(ctx, "no PR found after run", "id", item.ID)
-		r.postCommentWithTemplate(ctx, item, commentKindFailure, commentArgs{ExitCode: 1, Cause: killCauseNoPR, RateLimitWaits: res.rateLimitWaits, ModifiedFiles: res.modifiedFiles, Attempt: attempt, SessionID: claudeOpts.SessionID})
+		r.postCommentWithTemplate(ctx, item, commentKindFailure, commentArgs{ExitCode: 1, Cause: killCauseNoPR, RateLimitWaits: res.rateLimitWaits, ModifiedFiles: res.modifiedFiles, Attempt: attempt, SessionID: sessionID})
 		noPRRes := res
 		noPRRes.cause = killCauseNoPR
-		r.recordRun(ctx, item, taskType, noPRRes, attempt, startedAt, finishedAt, "", worktreePath, noPRErr)
+		r.recordRun(ctx, item, taskType, noPRRes, attempt, st.startedAt, finishedAt, "", st.worktreePath, noPRErr)
 		return &RunFailedError{Cause: string(killCauseNoPR), Err: noPRErr}
 	}
-
 	if validateErr := validatePRBase(ctx, r.ghClient, prURL); validateErr != nil {
 		closePR(ctx, r.ghClient, prURL)
 		slog.ErrorContext(ctx, "invalid PR base, closed PR", "url", prURL, "error", validateErr)
-		r.postCommentWithTemplate(ctx, item, commentKindFailure, commentArgs{ExitCode: 1, Cause: killCauseRuntime, RateLimitWaits: res.rateLimitWaits, ModifiedFiles: res.modifiedFiles, Attempt: attempt, SessionID: claudeOpts.SessionID})
+		r.postCommentWithTemplate(ctx, item, commentKindFailure, commentArgs{ExitCode: 1, Cause: killCauseRuntime, RateLimitWaits: res.rateLimitWaits, ModifiedFiles: res.modifiedFiles, Attempt: attempt, SessionID: sessionID})
 		rtRes := res
 		rtRes.cause = killCauseRuntime
-		r.recordRun(ctx, item, taskType, rtRes, attempt, startedAt, finishedAt, prURL, worktreePath, validateErr)
+		r.recordRun(ctx, item, taskType, rtRes, attempt, st.startedAt, finishedAt, prURL, st.worktreePath, validateErr)
 		return &RunFailedError{Cause: string(killCauseRuntime), Err: validateErr}
 	}
 	slog.InfoContext(ctx, "PR created", "url", prURL)
-	r.postCommentWithTemplate(ctx, item, commentKindSuccess, commentArgs{PrURL: prURL, Attempt: attempt, SessionID: claudeOpts.SessionID})
+	r.postCommentWithTemplate(ctx, item, commentKindSuccess, commentArgs{PrURL: prURL, Attempt: attempt, SessionID: sessionID})
 	r.recordIssuePR(ctx, item, prURL)
 
-	// 8. Check that the PR has a closing issue reference (Closes #N).
-	// If missing, append `Closes #<item.Number>` to the PR body so GitHub auto-closes
-	// the issue on merge, then post a report comment. If the auto-link fails
-	// (e.g. permission denied), fall back to the legacy manual-hint warning.
-	// This step is non-fatal: the run still succeeds either way.
+	// 8. Ensure PR has a closing issue reference (Closes #N). Non-fatal.
 	if !prClosesIssue(ctx, r.ghClient, prURL) {
 		if linkedN, linkErr := linkPRToIssue(ctx, r.ghClient, prURL, item.Number); linkErr == nil {
-			r.postCommentWithTemplate(ctx, item, commentKindLinkReport, commentArgs{PrURL: prURL, IssueNumber: linkedN, ReplyToURL: opts.MentionURL, SessionID: claudeOpts.SessionID})
+			r.postCommentWithTemplate(ctx, item, commentKindLinkReport, commentArgs{PrURL: prURL, IssueNumber: linkedN, ReplyToURL: opts.MentionURL, SessionID: sessionID})
 		} else {
 			slog.WarnContext(ctx, "runner: auto-link failed, posting manual hint",
 				"pr", prURL, "issue", item.Number, "error", linkErr)
-			r.postCommentWithTemplate(ctx, item, commentKindWarning, commentArgs{PrURL: prURL, Message: "PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。", ReplyToURL: opts.MentionURL, SessionID: claudeOpts.SessionID})
+			r.postCommentWithTemplate(ctx, item, commentKindWarning, commentArgs{PrURL: prURL, Message: "PR の closingIssuesReferences が空です。手動で `Closes #N` を追記してください。", ReplyToURL: opts.MentionURL, SessionID: sessionID})
 		}
 	}
 
-	r.recordRun(ctx, item, taskType, res, attempt, startedAt, finishedAt, prURL, worktreePath, nil)
+	r.recordRun(ctx, item, taskType, res, attempt, st.startedAt, finishedAt, prURL, st.worktreePath, nil)
 	slog.InfoContext(ctx, "runner finished", "id", item.ID, "pr", prURL)
 	return nil
 }
