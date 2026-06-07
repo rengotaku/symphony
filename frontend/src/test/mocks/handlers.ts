@@ -347,6 +347,10 @@ export const mockConfigStatus = {
 };
 
 export const handlers = [
+  http.get(`${API_BASE}/api/buildinfo`, () =>
+    HttpResponse.json({ commit: "dev", built_at: "", version: "dev" })
+  ),
+
   http.get(`${API_BASE}/api/docs`, () => HttpResponse.json(mockDocsTree)),
 
   http.get(`${API_BASE}/api/docs/file`, ({ request }) => {

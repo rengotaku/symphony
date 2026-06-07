@@ -21,7 +21,7 @@ export function Layout() {
   const shortCommit =
     buildInfo && buildInfo.commit !== "dev"
       ? buildInfo.commit.slice(0, 7)
-      : buildInfo?.commit ?? "";
+      : (buildInfo?.commit ?? "");
 
   return (
     <div className="flex min-h-screen flex-col bg-background">
