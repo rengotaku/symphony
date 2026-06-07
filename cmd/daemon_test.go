@@ -643,13 +643,12 @@ func TestRunProjectRuntimes_TwoProjectsStartAndStop(t *testing.T) {
 
 	client := &mockProjectClient{}
 	r := &mockDaemonRunner{}
-	state := symphony.NewState()
 	rlState := ratelimit.NewState(time.Minute, 100, 5*time.Second, 30*time.Second)
 	sysRec := sysevent.NewRecorder(store)
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, client, r, state, nil, rlState, sysRec, sched, nil)
+		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, client, r, nil, rlState, sysRec, sched, nil)
 	}()
 
 	// Allow the pollers to start and tick at least once.
@@ -708,13 +707,12 @@ func TestRunProjectRuntimes_SIGTERMStopsAll(t *testing.T) {
 		}
 	}
 
-	state := symphony.NewState()
 	rlState := ratelimit.NewState(time.Minute, 100, 5*time.Second, 30*time.Second)
 	sysRec := sysevent.NewRecorder(store)
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, &mockProjectClient{}, &mockDaemonRunner{}, state, nil, rlState, sysRec, sched, nil)
+		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, &mockProjectClient{}, &mockDaemonRunner{}, nil, rlState, sysRec, sched, nil)
 	}()
 
 	// Give pollers time to start.
