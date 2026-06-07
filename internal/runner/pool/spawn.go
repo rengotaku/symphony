@@ -136,15 +136,37 @@ type CloseReport struct {
 	Err error
 }
 
+// SpawnHints carries optional per-spawn context the Manager passes to the
+// Spawner. All fields are zero-valued by default; a Spawner that ignores
+// hints behaves identically to a pre-hints implementation.
+//
+// #646: PrimingPrompt is the "thread context" injection point. The Manager
+// computes it via PrimingProvider before each Spawn so a freshly-spawned
+// pool process can be primed with prior thread state (recent comments,
+// issue body) and not lose continuity across pool process boundaries.
+type SpawnHints struct {
+	// PrimingPrompt is text the Spawner should fold into the new process's
+	// system prompt (e.g. --append-system-prompt for the bwrap+claude
+	// spawner) so the long-running process holds prior thread context from
+	// turn 1. Empty string means "no priming"; the Spawner must treat that
+	// as a no-op, identical to the pre-#646 default. (#646)
+	PrimingPrompt string
+}
+
 // Spawner constructs a new Process for a given pool key. PoolManager calls
 // it on the first GetOrWarm for a key (or after a Destroy + GetOrWarm
 // cycle). Implementations are responsible for resolving the worktree path,
 // sticky session id, and bwrap mount layout for the (owner, repo, issue,
 // phase) tuple.
 //
+// hints carries optional per-spawn context (e.g. priming text from #646).
+// A Spawner that ignores hints behaves identically to a pre-hints
+// implementation; the Manager fills hints best-effort and never blocks
+// dispatch on a hint-build failure.
+//
 // The real implementation (bwrap + claude long-running with stream-json
 // I/O) is wired in #221 / dispatch integration PR. Unit tests in this
 // package use a fake Spawner.
 type Spawner interface {
-	Spawn(ctx context.Context, key Key) (Process, error)
+	Spawn(ctx context.Context, key Key, hints SpawnHints) (Process, error)
 }

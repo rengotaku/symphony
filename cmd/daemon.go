@@ -1040,6 +1040,7 @@ func startPoolManagerIfEnabled(
 	ctx context.Context,
 	daemonCfg *config.Config,
 	home string,
+	hc *http.Client,
 	worktreeMgr *bot.WorktreeManager,
 	tokenSource bot.InstallationTokenSource,
 	metricsRecorder pool.MetricsRecorder,
@@ -1108,6 +1109,12 @@ func startPoolManagerIfEnabled(
 		MaxProcessAge:     time.Duration(daemonCfg.Runner().PoolMaxProcessAgeMin) * time.Minute,
 		IdleSweepInterval: 30 * time.Second,
 		Metrics:           metricsRecorder,
+		// #646: thread-context priming. Snapshots issue body + latest N
+		// comments at every Spawn and bakes them into --append-system-prompt
+		// so the long-running process survives boundary crossings
+		// (max-process-age rotation, mode-switch restart, idle eviction,
+		// crash respawn) with prior thread context intact.
+		Priming: bot.NewIssuePrimingProvider(hc, 0, 0, 0),
 	}
 	mgr := pool.NewManager(mgrCfg, spawner)
 	breaker := pool.NewBreaker(pool.BreakerConfig{
@@ -1252,7 +1259,7 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 	// the dispatcher then keeps every mention on the legacy on-demand
 	// RunBot flow. The shutdown closure is invoked after the poller
 	// returns so in-flight turns can drain.
-	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, worktreeMgr, tokenSource, poolMetrics, sysRec, headroomMgr)
+	poolMgr, poolBreaker, poolShutdown, err := startPoolManagerIfEnabled(ctx, cfg, home, hc, worktreeMgr, tokenSource, poolMetrics, sysRec, headroomMgr)
 	if err != nil {
 		return nil, err
 	}

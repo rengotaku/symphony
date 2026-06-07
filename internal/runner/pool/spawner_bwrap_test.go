@@ -150,7 +150,7 @@ func TestBwrapSpawner_SpawnCallsOAuthRefresh(t *testing.T) {
 	s, err := NewBwrapSpawner(c)
 	require.NoError(t, err)
 
-	_, spawnErr := s.Spawn(context.Background(), Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: PhaseQA})
+	_, spawnErr := s.Spawn(context.Background(), Key{Owner: "o", Repo: "r", IssueNumber: 1, Phase: PhaseQA}, SpawnHints{})
 	require.Error(t, spawnErr, "Spawn must fail after worktree resolve error")
 	assert.Contains(t, spawnErr.Error(), "resolve worktree",
 		"error must originate from the worktree resolver, not from oauth refresh")

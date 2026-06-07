@@ -14,6 +14,7 @@ import (
 type fakeSpawner struct {
 	mu       sync.Mutex
 	calls    []Key
+	hints    []SpawnHints
 	procs    map[Key]*fakeProcess
 	spawnErr error
 }
@@ -22,10 +23,11 @@ func newFakeSpawner() *fakeSpawner {
 	return &fakeSpawner{procs: map[Key]*fakeProcess{}}
 }
 
-func (s *fakeSpawner) Spawn(_ context.Context, key Key) (Process, error) {
+func (s *fakeSpawner) Spawn(_ context.Context, key Key, hints SpawnHints) (Process, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, key)
+	s.hints = append(s.hints, hints)
 	if s.spawnErr != nil {
 		return nil, s.spawnErr
 	}
@@ -33,6 +35,17 @@ func (s *fakeSpawner) Spawn(_ context.Context, key Key) (Process, error) {
 	fp.worktreePath = "/fake/worktrees/" + key.String()
 	s.procs[key] = fp
 	return fp, nil
+}
+
+// hintsAt returns the SpawnHints recorded at the i-th Spawn call (0-indexed).
+// Tests use this to verify #646 priming threading without sharing the mutex.
+func (s *fakeSpawner) hintsAt(i int) SpawnHints {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i < 0 || i >= len(s.hints) {
+		return SpawnHints{}
+	}
+	return s.hints[i]
 }
 
 func (s *fakeSpawner) procFor(key Key) *fakeProcess {
