@@ -349,6 +349,18 @@ func daemonCmd() *cobra.Command {
 			// Mark boot as stable 30 seconds after the main polling loop starts.
 			time.AfterFunc(config.BootSuccessDelay, config.MarkBootSuccess)
 
+			// #663: startup reaper — transition any stale "In progress" issues
+			// to Failed before the polling loop begins. Best-effort: errors are
+			// logged and the daemon continues regardless.
+			bot.NewStartupReaper(
+				client, client,
+				bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
+				botPoster,
+				cfg.GetString("project_id"),
+				cfg.GetString("status_field_id"),
+				cfg.GetStringSlice("bot.allowed_authors"),
+			).Run(ctx)
+
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.GetString("project_id"), cfg.GetDuration("poller.interval"))
 			runErr := poller.Run(ctx)
 			if botDone != nil {
