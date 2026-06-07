@@ -10,6 +10,12 @@ type ProjectConfig struct {
 	ProjectURL    string   // project_url (required when using projects:[] form)
 	BoardIssueURL string   // board_issue_url (optional)
 	Repos         []string // repos (optional allowlist)
+	// ProjectID is the GitHub Projects v2 node ID (e.g. "PVT_kwHOADGAFs4BWfYu").
+	// Optional: when empty the daemon falls back to the global project_id config key.
+	ProjectID string // project_id (optional per-project override)
+	// StatusFieldID is the Status field node ID for the project.
+	// Optional: when empty the daemon falls back to the global status_field_id config key.
+	StatusFieldID string // status_field_id (optional per-project override)
 }
 
 // Projects returns the list of project configurations parsed from the TOML file.
@@ -100,6 +106,22 @@ func parseProjectEntry(raw map[string]any) (ProjectConfig, error) {
 			return ProjectConfig{}, fmt.Errorf("board_issue_url must be a string, got %T", v)
 		}
 		pc.BoardIssueURL = s
+	}
+
+	if v, ok := raw["project_id"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return ProjectConfig{}, fmt.Errorf("project_id must be a string, got %T", v)
+		}
+		pc.ProjectID = s
+	}
+
+	if v, ok := raw["status_field_id"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return ProjectConfig{}, fmt.Errorf("status_field_id must be a string, got %T", v)
+		}
+		pc.StatusFieldID = s
 	}
 
 	if v, ok := raw["repos"]; ok {

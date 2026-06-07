@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -281,12 +282,9 @@ func daemonCmd() *cobra.Command {
 				"window_secs", cfg.Runner().Retry.WindowSecs,
 				"max_per_window", cfg.Runner().Retry.MaxPerWindow,
 			)
-			poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
-
 			// #533: Wire failed-reset handler.
 			// The poster uses the same authenticated hc as the bot subsystem.
 			botPoster := bot.NewIssueResponseClient(hc)
-			poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
 
 			botDone, err := startBot(ctx, cmd, store, hc, tokenSource, eventRec, sysRec, r, retrySched, rec, headroomMgr)
 			if err != nil {
@@ -356,20 +354,58 @@ func daemonCmd() *cobra.Command {
 			// Mark boot as stable 30 seconds after the main polling loop starts.
 			time.AfterFunc(config.BootSuccessDelay, config.MarkBootSuccess)
 
-			// #663: startup reaper — transition any stale "In progress" issues
-			// to Failed before the polling loop begins. Best-effort: errors are
-			// logged and the daemon continues regardless.
-			bot.NewStartupReaper(
-				client, client,
-				bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
-				botPoster,
-				cfg.GetString("project_id"),
-				cfg.GetString("status_field_id"),
-				cfg.GetStringSlice("bot.allowed_authors"),
-			).Run(ctx)
-
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.GetString("project_id"), cfg.GetDuration("poller.interval"))
-			runErr := poller.Run(ctx)
+			// #620: multi-project mode — when projects[] is configured, start
+			// one ProjectRuntime goroutine per project. Legacy single-project
+			// config falls back to the original single-poller path.
+			var runErr error
+			if projectCfgs := cfg.Projects(); len(projectCfgs) > 0 {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started in multi-project mode (projects=%d, interval=%s)\n", len(projectCfgs), cfg.GetDuration("poller.interval"))
+				for _, p := range projectCfgs {
+					slog.InfoContext(ctx, "daemon: multiplexing project",
+						"project_url", p.ProjectURL,
+						"board_issue_url", p.BoardIssueURL,
+					)
+					// #663: per-project startup reaper — reap stale "In progress"
+					// items before the polling loop begins.
+					projectID := p.ProjectID
+					if projectID == "" {
+						projectID = cfg.GetString("project_id")
+					}
+					statusFieldID := p.StatusFieldID
+					if statusFieldID == "" {
+						statusFieldID = cfg.GetString("status_field_id")
+					}
+					bot.NewStartupReaper(
+						client, client,
+						bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
+						botPoster,
+						projectID,
+						statusFieldID,
+						cfg.GetStringSlice("bot.allowed_authors"),
+					).Run(ctx)
+				}
+				// Build the failed-reset handler once; it is shared across all
+				// project runtimes because the config keys it uses (gh_classic_token,
+				// bot.allowed_authors) are global, not per-project.
+				multiResetHandler := bot.NewFailedResetRunner(cfg, botPoster, eventRec)
+				runErr = runProjectRuntimes(ctx, projectCfgs, cfg, client, r, state, eventRec, rlState, sysRec, retrySched, multiResetHandler)
+			} else {
+				poller := buildPollerForDaemon(ctx, store, cfg, client, r, state, eventRec, rlState, sysRec, retrySched)
+				poller = poller.WithFailedResetHandler(bot.NewFailedResetRunner(cfg, botPoster, eventRec))
+				// #663: startup reaper — transition any stale "In progress" issues
+				// to Failed before the polling loop begins. Best-effort: errors are
+				// logged and the daemon continues regardless.
+				bot.NewStartupReaper(
+					client, client,
+					bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
+					botPoster,
+					cfg.GetString("project_id"),
+					cfg.GetString("status_field_id"),
+					cfg.GetStringSlice("bot.allowed_authors"),
+				).Run(ctx)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.GetString("project_id"), cfg.GetDuration("poller.interval"))
+				runErr = poller.Run(ctx)
+			}
 			if botDone != nil {
 				<-botDone
 			}
@@ -1695,4 +1731,63 @@ func buildPollerForDaemon(
 		WithEventLogger(eventRec).
 		WithRateLimitState(rlState).
 		WithSysEventRecorder(sysRec)
+}
+
+// runProjectRuntimes starts one per-project Poller goroutine for each entry in
+// projects. Global state (ratelimit.State, max_concurrent_runs) is shared across
+// all runtimes via the shared runner and rlState. A fatal error in one project's
+// runtime is logged and that goroutine exits; other runtimes continue running
+// (the shared ctx is not cancelled). Returns nil once all runtimes have stopped.
+//
+// failedResetHandler is called when a polled item transitions to Failed status.
+// Pass nil to disable the reset behaviour (e.g. when the bot is not started).
+func runProjectRuntimes(
+	ctx context.Context,
+	projectCfgs []config.ProjectConfig,
+	globalCfg *config.Config,
+	client symphony.ProjectClient,
+	r symphony.Runner,
+	state *symphony.State,
+	eventRec symphony.EventLogger,
+	rlState *ratelimit.State,
+	sysRec *sysevent.Recorder,
+	sched *retry.Scheduler,
+	failedResetHandler symphony.FailedResetHandler,
+) error {
+	var wg sync.WaitGroup
+	for _, p := range projectCfgs {
+		p := p
+
+		// Resolve per-project IDs, falling back to global config when not set.
+		projectID := p.ProjectID
+		if projectID == "" {
+			projectID = globalCfg.GetString("project_id")
+		}
+		statusFieldID := p.StatusFieldID
+		if statusFieldID == "" {
+			statusFieldID = globalCfg.GetString("status_field_id")
+		}
+
+		perProjCfg := globalCfg.CloneForProject(projectID, statusFieldID)
+		poller := buildPollerForDaemon(ctx, nil, perProjCfg, client, r, state, eventRec, rlState, sysRec, sched)
+		if failedResetHandler != nil {
+			poller = poller.WithFailedResetHandler(failedResetHandler)
+		}
+		rt := symphony.NewProjectRuntime(p.ProjectURL, p.BoardIssueURL, poller)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := rt.Run(ctx); err != nil {
+				slog.ErrorContext(ctx, "project runtime exited with error",
+					"event", "daemon.project_runtime.fatal",
+					"project_url", rt.ProjectURL(),
+					"err", err,
+				)
+			}
+		}()
+	}
+
+	wg.Wait()
+	return nil
 }
