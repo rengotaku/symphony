@@ -49,7 +49,7 @@ func (a *DocsAPI) getTree(c *gin.Context) {
 			c.JSON(http.StatusOK, DocsTreeResponse{Nodes: []DocsTreeNode{}})
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeListFailed, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, DocsTreeResponse{Nodes: nodes})
@@ -116,50 +116,50 @@ func buildDocsTree(fsys fs.FS, relBase string) ([]DocsTreeNode, error) {
 func (a *DocsAPI) getFile(c *gin.Context) {
 	relPath := c.Query("path")
 	if relPath == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "path is required")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "path is required")
 		return
 	}
 
 	// Reject absolute paths.
 	if strings.HasPrefix(relPath, "/") {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "path must be relative")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "path must be relative")
 		return
 	}
 	// Reject backslash separators (Windows-style traversal attempts).
 	if strings.Contains(relPath, "\\") {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "path must not contain backslashes")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "path must not contain backslashes")
 		return
 	}
 	// Only .md files are served.
 	if strings.ToLower(path.Ext(relPath)) != ".md" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "path must have .md extension")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "path must have .md extension")
 		return
 	}
 
 	// Clean the path and reject any traversal that escapes the docs root.
 	clean := path.Clean(relPath)
 	if clean == ".." || strings.HasPrefix(clean, "../") {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "invalid file path")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "invalid file path")
 		return
 	}
 
 	fi, err := fs.Stat(a.FS, clean)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "file not found")
+			WriteError(c, http.StatusNotFound, ErrCodeNotFound, "file not found")
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 	if fi.IsDir() {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "path is a directory, not a file")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "path is a directory, not a file")
 		return
 	}
 
 	content, err := fs.ReadFile(a.FS, clean)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 

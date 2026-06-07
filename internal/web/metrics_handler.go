@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"strconv"
-	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -104,64 +102,31 @@ func toAggRows(in []metrics.TokenAgg) []AggRow {
 	return out
 }
 
-// parseRFC3339 validates that s is a non-empty RFC3339 timestamp. Returns
-// the original string on success (we store as text, no conversion needed)
-// or an error suitable for a 400 response.
-func parseRFC3339(name, s string) (string, error) {
-	if s == "" {
-		return "", nil
-	}
-	if _, err := time.Parse(time.RFC3339, s); err != nil {
-		return "", err
-	}
-	return s, nil
-}
-
-func parsePositiveInt(s string, fallback, maxValue int) (int, error) {
-	if s == "" {
-		return fallback, nil
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil {
-		return 0, err
-	}
-	if n < 0 {
-		return 0, errors.New("must be >= 0")
-	}
-	if maxValue > 0 && n > maxValue {
-		n = maxValue
-	}
-	return n, nil
-}
-
-func writeError(c *gin.Context, status int, code, msg string) {
-	c.JSON(status, gin.H{"error": gin.H{"code": code, "message": msg}})
-}
 
 func (a *MetricsAPI) list(c *gin.Context) {
 	q := c.Request.URL.Query()
 
-	from, err := parseRFC3339("from", q.Get("from"))
+	from, err := ParseRFC3339("from", q.Get("from"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "from must be RFC3339")
 		return
 	}
-	to, err := parseRFC3339("to", q.Get("to"))
+	to, err := ParseRFC3339("to", q.Get("to"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "to must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "to must be RFC3339")
 		return
 	}
-	limit, err := parsePositiveInt(q.Get("limit"), defaultListLimit, maxListLimit)
+	limit, err := ParsePositiveInt(q.Get("limit"), defaultListLimit, maxListLimit)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "limit must be a non-negative integer")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "limit must be a non-negative integer")
 		return
 	}
 	if limit == 0 {
 		limit = defaultListLimit
 	}
-	offset, err := parsePositiveInt(q.Get("offset"), 0, 0)
+	offset, err := ParsePositiveInt(q.Get("offset"), 0, 0)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "offset must be a non-negative integer")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "offset must be a non-negative integer")
 		return
 	}
 
@@ -181,12 +146,12 @@ func (a *MetricsAPI) list(c *gin.Context) {
 	ctx := c.Request.Context()
 	rows, err := a.Store.ListMetrics(ctx, f)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 	total, err := a.Store.CountMetrics(ctx, f)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
@@ -203,22 +168,22 @@ func (a *MetricsAPI) list(c *gin.Context) {
 func (a *MetricsAPI) detail(c *gin.Context) {
 	itemID := c.Param("item_id")
 	if itemID == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "item_id is required")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "item_id is required")
 		return
 	}
 
 	if a.Store == nil {
-		writeError(c, http.StatusNotFound, "NOT_FOUND", "metrics db not initialized")
+		WriteError(c, http.StatusNotFound, ErrCodeNotFound, "metrics db not initialized")
 		return
 	}
 
 	row, err := a.Store.GetMetric(c.Request.Context(), itemID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "metric not found")
+			WriteError(c, http.StatusNotFound, ErrCodeNotFound, "metric not found")
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
@@ -247,18 +212,18 @@ func (a *MetricsAPI) aggregate(c *gin.Context) {
 	switch groupBy {
 	case "day", "model", "repo":
 	default:
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "groupBy must be one of: day, model, repo")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "groupBy must be one of: day, model, repo")
 		return
 	}
 
-	from, err := parseRFC3339("from", q.Get("from"))
+	from, err := ParseRFC3339("from", q.Get("from"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "from must be RFC3339")
 		return
 	}
-	to, err := parseRFC3339("to", q.Get("to"))
+	to, err := ParseRFC3339("to", q.Get("to"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "to must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "to must be RFC3339")
 		return
 	}
 
@@ -285,7 +250,7 @@ func (a *MetricsAPI) aggregate(c *gin.Context) {
 		rows, err = a.Store.AggregateByRepo(ctx, f)
 	}
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 
