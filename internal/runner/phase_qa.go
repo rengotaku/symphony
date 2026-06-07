@@ -21,7 +21,7 @@ func (h *qaHandler) OnStart(_ context.Context) func() {
 
 // PrepareWorktree is a no-op for PhaseQA: the QA path has no pre-worktree
 // pool destroy or archive steps. The caller proceeds directly to AddIssueWorktree.
-func (h *qaHandler) PrepareWorktree(_ context.Context, _, _ string, _ projects.Item, _ string) (string, string, error) {
+func (h *qaHandler) PrepareWorktree(_ context.Context, _, _ string, _ projects.Item, _ string) (path, branch string, err error) {
 	return "", "", nil
 }
 

@@ -32,7 +32,7 @@ func (h *implHandler) OnStart(_ context.Context) func() {
 // Returns (path, branch, nil) when step 2 finds a reusable worktree,
 // bypassing AddIssueWorktree. Returns ("", "", nil) to signal the caller
 // should proceed with the normal AddIssueWorktree path.
-func (h *implHandler) PrepareWorktree(ctx context.Context, owner, repo string, item projects.Item, worktreeToken string) (string, string, error) {
+func (h *implHandler) PrepareWorktree(ctx context.Context, owner, repo string, item projects.Item, worktreeToken string) (path, branch string, err error) {
 	threadTag := fmt.Sprintf("%s#%d", item.NameWithOwner, item.Number)
 	h.r.destroyQAPoolBestEffort(ctx, owner, repo, item.Number)
 

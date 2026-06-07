@@ -20,7 +20,7 @@ type phaseHandler interface {
 	// bypassing AddIssueWorktree; ("", "", nil) signals the caller to
 	// proceed with the standard AddIssueWorktree path. Errors should be
 	// wrapped in *preClaudeErr to carry the failure stage label.
-	PrepareWorktree(ctx context.Context, owner, repo string, item projects.Item, worktreeToken string) (string, string, error)
+	PrepareWorktree(ctx context.Context, owner, repo string, item projects.Item, worktreeToken string) (path, branch string, err error)
 
 	// WriteContext writes the phase-appropriate issue context file and
 	// returns its host path.
