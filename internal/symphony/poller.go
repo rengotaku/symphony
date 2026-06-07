@@ -50,8 +50,8 @@ type Poller struct {
 	events             EventLogger      // nil means do not persist transitions
 	rateLimitState     *ratelimit.State // nil means no rate-limit suppression
 	sysev              *sysevent.Recorder
-	failedResetHandler FailedResetHandler // nil means no reaction reset on failure
-	projectLabel       string             // label for "project=" log field; "" → uses project_id from cfg
+	failedResetHandler FailedResetHandler  // nil means no reaction reset on failure
+	projectLabel       string              // label for "project=" log field; "" → uses project_id from cfg
 	tracker            *ConcurrencyTracker // global gate; nil → per-project State.Len()
 }
 
