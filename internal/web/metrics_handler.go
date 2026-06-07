@@ -102,7 +102,6 @@ func toAggRows(in []metrics.TokenAgg) []AggRow {
 	return out
 }
 
-
 func (a *MetricsAPI) list(c *gin.Context) {
 	q := c.Request.URL.Query()
 
