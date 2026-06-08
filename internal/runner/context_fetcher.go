@@ -39,7 +39,7 @@ var ErrSelfDeclareFailed = errors.New("self-declared tasks generation failed")
 // ErrSelfDeclareFailed: a network blip while fetching Q&A comments is an
 // infrastructure error, not a self-declare content failure, so it must map to
 // the auto-retriable "context_fetch" cause (PolicyClassAuto) rather than
-// "self_declare_failed" (PolicyClassMention, which requires manual 🚀 re-apply)
+// "self_declare_failed" (PolicyClassMention, which requires manual Backlog→Ready retry)
 // (#650).
 var ErrContextFetch = errors.New("context fetch failed")
 
@@ -536,7 +536,7 @@ func capComments(comments []ghComment, n int) []ghComment {
 func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo string, issueNumber int, issueBody string, _ config.RunnerConfig) (string, error) {
 	spec := strings.TrimSpace(issueBody)
 	if spec == "" {
-		return "", fmt.Errorf("%w; add the spec to the issue body and re-apply 🚀 reaction", ErrEmptyIssueBody)
+		return "", fmt.Errorf("%w; add the spec to the issue body and move Status to Ready", ErrEmptyIssueBody)
 	}
 	// Self-declare Tasks phase (#485): generate task list before impl starts.
 	selfDeclaredTasks, sdErr := f.generateSelfDeclaredTasks(ctx, owner, repo, issueNumber, spec)

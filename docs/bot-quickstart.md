@@ -14,17 +14,16 @@
 - `:model` と `/command` は独立して省略可。
 - エイリアス・モデル名・コマンド名が不正な場合は **サイレント無視**（bot は反応しない）。
 
-## 実装を起動する — 🚀 リアクション
+## 実装を起動する — Status を Ready に動かす
 
-Issue の実装を開始するには、**issue body に 🚀 リアクションを付ける**のが標準フローです。
+Issue の実装を開始するには、Project の Status を **Ready** に手動で動かすのが標準フローです。
 
 ### 標準フロー
 
 1. issue を Backlog に登録する
 2. 必要に応じて `@symphony` で Q&A・仕様議論を行う
-3. 実装の準備ができたら **issue body に 🚀 リアクションを付ける**
-4. bot が issue body に `<!-- symphony:skip-tasks -->` を自動追記し、Project status を **Backlog → Ready** に遷移する
-5. runner が自動的に Tasks 自己宣言フェーズを経て実装を開始する（In progress → In review → Done）
+3. 実装の準備ができたら **Project の Status を Ready に手動で動かす**
+4. runner が自動的に Tasks 自己宣言フェーズを経て実装を開始する（In progress → In review → Done）
 
 ### Tasks 自己宣言フェーズ
 
@@ -41,12 +40,12 @@ Tasks 自己宣言フェーズで以下のいずれかに該当すると、Proje
 
 | パターン | 原因 |
 |---------|-----|
-| A-1 | issue 本文が空（`<!-- symphony:skip-tasks -->` マーカーのみで内容がない） |
+| A-1 | issue 本文が空 |
 | A-2 | Claude が空レスポンスを返した |
 | A-3 | Claude API がエラーを返した |
 | A-4 | Claude のレスポンスにタスク項目（`- [ ]`）が含まれていない |
 
-Failed になった場合は、issue 本文に仕様を追記したうえで `@symphony /retry` を使って再走できます。
+Failed になった場合は、issue 本文に仕様を追記したうえで Status を **Backlog** に戻し、再度 **Ready** に動かして再試行してください。
 
 ## Slash command 早見表
 
@@ -62,14 +61,13 @@ Failed になった場合は、issue 本文に仕様を追記したうえで `@s
 |----------|------|
 | 👀 | mention を拾った / 処理中 |
 | 😕 | cooldown / 競合処理中のため skip |
-| 🚀 | issue body につけると Tasks フェーズをスキップして直接実装（Backlog → Ready） |
 
 ## Status フロー
 
 ```
-Backlog ──[🚀 リアクション]──▶ Ready → In progress → In review → Done
-    │                                                              │
-    └──▶ Discussion ──▶ (手動で Ready に昇格後、🚀) ──▶ ...      └──▶ Failed
+Backlog ──[手動で Status を Ready に]──▶ Ready → In progress → In review → Done
+    │                                                                       │
+    └──▶ Discussion ──▶ (手動で Ready に) ──▶ ...                         └──▶ Failed
 ```
 
 | Status | 意味 |

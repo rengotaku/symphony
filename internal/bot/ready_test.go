@@ -45,8 +45,8 @@ func readyFlipTestItem() Item {
 }
 
 // TestReadyFlipRunner_Dispatch_Passthrough verifies that a manual Backlog→Ready
-// transition (no 🚀 reaction check) completes without error and updates
-// last_seen_status. This is the authorised route after rocket guard removal.
+// transition completes without error and updates
+// last_seen_status. Manual Ready transition is the authorised route.
 func TestReadyFlipRunner_Dispatch_Passthrough(t *testing.T) {
 	r, store := newTestReadyFlipRunner(t)
 	item := readyFlipTestItem()

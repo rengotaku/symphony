@@ -9,8 +9,8 @@ import (
 
 // ProjectItemStore persists the latest known Project v2 items into the
 // bot_project_items SQLite table introduced by #316. The table is the
-// single source of truth for downstream goroutines (BacklogRocket /
-// ReadyFlip / comment polling) so a transient FetchItems (GraphQL)
+// single source of truth for downstream goroutines (ReadyFlip /
+// comment polling) so a transient FetchItems (GraphQL)
 // failure no longer freezes Dispatch.
 //
 // Schema lives in internal/metrics. This struct only owns row-level CRUD,

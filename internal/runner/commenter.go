@@ -217,11 +217,11 @@ func stageToSummary(stage string) string {
 	case "context_fetch":
 		return "Issue コンテキスト取得に失敗しました"
 	case "tasks_marker_missing":
-		return "🚀 reaction なしで Ready に遷移したため Backlog に戻しました"
+		return "Backlog に戻しました（手動で Status を Ready に動かしてください）"
 	case "empty_issue_body":
-		return "Issue 本文が空のため実装をスキップしました（🚀 fast path）"
+		return "Issue 本文が空のため実装をスキップしました"
 	case "self_declare_failed":
-		return "🚀 fast path の Tasks 自己宣言フェーズでエラーが発生しました"
+		return "Tasks 自己宣言フェーズでエラーが発生しました"
 	case "prompt_render":
 		return "prompt のレンダリングに失敗しました"
 	case "proxy":
