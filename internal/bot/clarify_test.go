@@ -63,6 +63,10 @@ func clarifyTestConfig() *config.Config {
 		c := &config.Config{}
 		c.Set("gh_classic_token", "classic-token")
 		c.Set("bot.models", map[string]string{"sonnet": "claude-sonnet-4-6"})
+		c.Set("status_backlog_id", config.StatusBacklog)
+		c.Set("status_in_review_id", config.StatusInReview)
+		c.Set("status_failed_id", config.StatusFailed)
+		c.Set("status_discussion_id", config.StatusDiscussion)
 		return c
 	}()
 }

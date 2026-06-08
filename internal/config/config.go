@@ -274,21 +274,37 @@ func (c *Config) All() map[string]any {
 	return out
 }
 
-// CloneForProject returns a shallow copy of the Config with project_id and
-// status_field_id overridden to the given values. The projects slice is shared
-// (not deep-copied) since it is read-only after construction.
+// CloneForProject returns a shallow copy of the Config with per-project overrides
+// applied from pc. Only non-empty fields in pc override the global value; empty
+// fields fall back to the global config (schema default or env var).
+// The projects slice is shared (not deep-copied) since it is read-only after construction.
 // Used by the multi-project daemon to give each per-project Poller its own
 // effective config without modifying the global one.
-func (c *Config) CloneForProject(projectID, statusFieldID string) *Config {
+func (c *Config) CloneForProject(pc ProjectConfig) *Config {
 	raw := make(map[string]any, len(c.raw))
 	for k, v := range c.raw {
 		raw[k] = v
 	}
-	if projectID != "" {
-		raw["project_id"] = projectID
+	overrides := []struct {
+		key string
+		val string
+	}{
+		{"project_id", pc.ProjectID},
+		{"status_field_id", pc.StatusFieldID},
+		{"status_backlog_id", pc.StatusBacklogID},
+		{"status_discussion_id", pc.StatusDiscussionID},
+		{"status_tasks_id", pc.StatusTasksID},
+		{"status_ready_id", pc.StatusReadyID},
+		{"status_in_progress_id", pc.StatusInProgressID},
+		{"status_in_review_id", pc.StatusInReviewID},
+		{"status_done_id", pc.StatusDoneID},
+		{"status_failed_id", pc.StatusFailedID},
+		{"status_command_board_id", pc.StatusCommandBoardID},
 	}
-	if statusFieldID != "" {
-		raw["status_field_id"] = statusFieldID
+	for _, o := range overrides {
+		if o.val != "" {
+			raw[o.key] = o.val
+		}
 	}
 	return &Config{raw: raw, devMode: c.devMode, projects: c.projects}
 }

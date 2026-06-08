@@ -99,6 +99,12 @@ func botTestConfig() *config.Config {
 		c.Set("bot.interval", 100*time.Millisecond)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		c.Set("bot.allowed_authors", []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"})
+		// Core status IDs that the bot always needs. Additional optional IDs
+		// (status_tasks_id, status_ready_id, status_command_board_id) are
+		// NOT set here so tests can verify unconfigured-state behaviour.
+		c.Set("status_backlog_id", config.StatusBacklog)
+		c.Set("status_in_review_id", config.StatusInReview)
+		c.Set("status_failed_id", config.StatusFailed)
 		c.Set("status_discussion_id", config.StatusDiscussion)
 		return c
 	}()

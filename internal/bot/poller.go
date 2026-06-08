@@ -464,7 +464,7 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 // filter definition.
 func (p *Poller) fetchRawItems(ctx context.Context) ([]projects.Item, error) {
 	filter := nonEmpty(
-		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
+		p.cfg.GetString("status_backlog_id"), p.cfg.GetString("status_in_review_id"), p.cfg.GetString("status_failed_id"),
 		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
 		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
 	)
@@ -1022,7 +1022,7 @@ func (p *Poller) itemsForTick(ctx context.Context, fetched []Item, pollErr error
 // statuses) are pruned so the SQL IN-clause stays free of empty tokens.
 func (p *Poller) allConfiguredStatusIDs() []string {
 	return nonEmpty(
-		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
+		p.cfg.GetString("status_backlog_id"), p.cfg.GetString("status_in_review_id"), p.cfg.GetString("status_failed_id"),
 		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
 		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
 	)
@@ -1119,7 +1119,7 @@ func (p *Poller) tickInReviewCI(ctx context.Context) {
 	if p.inReviewCIDispatcher == nil {
 		return
 	}
-	items, err := p.projectItems.SelectByStatus(ctx, config.StatusInReview)
+	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.GetString("status_in_review_id"))
 	if err != nil {
 		slog.WarnContext(ctx, "bot poll: in_review_ci DB select failed", "error", err)
 		return
@@ -1137,7 +1137,7 @@ func (p *Poller) processInReviewCIItems(ctx context.Context, items []Item) {
 		return
 	}
 	for _, it := range items {
-		if it.StatusOptionID != config.StatusInReview {
+		if it.StatusOptionID != p.cfg.GetString("status_in_review_id") {
 			continue
 		}
 		p.inReviewCIMu.Lock()
@@ -1178,7 +1178,7 @@ func (p *Poller) tickPRBodyCheck(ctx context.Context) {
 	if p.prBodyChecker == nil || p.projectItems == nil {
 		return
 	}
-	items, err := p.projectItems.SelectByStatus(ctx, config.StatusInReview)
+	items, err := p.projectItems.SelectByStatus(ctx, p.cfg.GetString("status_in_review_id"))
 	if err != nil {
 		slog.WarnContext(ctx, "bot poll: pr_body_check DB select failed", "error", err)
 		return
@@ -1194,7 +1194,7 @@ func (p *Poller) processPRBodyCheckItems(ctx context.Context, items []Item) {
 		return
 	}
 	for _, it := range items {
-		if it.StatusOptionID != config.StatusInReview {
+		if it.StatusOptionID != p.cfg.GetString("status_in_review_id") {
 			continue
 		}
 		p.prBodyCheckerMu.Lock()
