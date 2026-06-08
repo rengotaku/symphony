@@ -506,8 +506,12 @@ describe("Projects section", () => {
     renderPage();
     await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
 
-    expect(screen.getByDisplayValue("https://github.com/orgs/acme/projects/1")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("https://github.com/acme/repo/issues/5")).toBeInTheDocument();
+    expect(
+      screen.getByDisplayValue("https://github.com/orgs/acme/projects/1")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByDisplayValue("https://github.com/acme/repo/issues/5")
+    ).toBeInTheDocument();
     expect(screen.getByDisplayValue("acme/repo")).toBeInTheDocument();
   });
 
@@ -639,9 +643,7 @@ describe("Projects section", () => {
     await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
 
     await user.click(screen.getByRole("button", { name: /add project/i }));
-    await user.click(
-      screen.getByRole("button", { name: /^add projects\[0\]\.repos$/i })
-    );
+    await user.click(screen.getByRole("button", { name: /^add projects\[0\]\.repos$/i }));
 
     const repoInput = screen.getByRole("textbox", {
       name: /projects\[0\]\.repos\[0\]/i,

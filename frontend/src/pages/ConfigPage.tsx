@@ -318,7 +318,13 @@ function isRecentRollback(ts: string): boolean {
 }
 
 function emptyProjectEntry(): ProjectEntry {
-  return { project_url: "", board_issue_url: "", repos: [], project_id: "", status_field_id: "" };
+  return {
+    project_url: "",
+    board_issue_url: "",
+    repos: [],
+    project_id: "",
+    status_field_id: "",
+  };
 }
 
 function initProjects(values: ConfigValues): ProjectEntry[] {
@@ -692,7 +698,10 @@ function ProjectCard({
       </div>
 
       <div className="space-y-1">
-        <label htmlFor={`project-url-${index}`} className="block text-sm font-medium leading-none">
+        <label
+          htmlFor={`project-url-${index}`}
+          className="block text-sm font-medium leading-none"
+        >
           project_url
           <span className="ml-1 text-red-500">*</span>
         </label>
@@ -710,10 +719,15 @@ function ProjectCard({
       </div>
 
       <div className="space-y-1">
-        <label htmlFor={`board-issue-url-${index}`} className="block text-sm font-medium leading-none">
+        <label
+          htmlFor={`board-issue-url-${index}`}
+          className="block text-sm font-medium leading-none"
+        >
           board_issue_url
         </label>
-        <p className="text-xs text-muted-foreground">Command Board として使う Issue の URL (任意)</p>
+        <p className="text-xs text-muted-foreground">
+          Command Board として使う Issue の URL (任意)
+        </p>
         <Input
           id={`board-issue-url-${index}`}
           aria-label={`projects[${index}].board_issue_url`}
@@ -727,7 +741,9 @@ function ProjectCard({
 
       <div className="space-y-1">
         <span className="block text-sm font-medium leading-none">repos</span>
-        <p className="text-xs text-muted-foreground">この Project が対象とする repo (owner/repo 形式、任意)</p>
+        <p className="text-xs text-muted-foreground">
+          この Project が対象とする repo (owner/repo 形式、任意)
+        </p>
         <div aria-label={`projects[${index}].repos`}>
           <StringListInput
             fieldKey={`projects[${index}].repos`}
