@@ -2,12 +2,8 @@ package bot
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 
@@ -63,52 +59,6 @@ func (u *fakeReaperUpdater) UpdateStatus(_ context.Context, projectID, itemID, f
 	return u.err
 }
 
-// reaperGitHubServer is a fake GitHub REST API for reaction fetch/delete ops.
-type reaperGitHubServer struct {
-	mu               sync.Mutex
-	reactions        []ghReaction
-	reactionsGETs    int
-	reactionsDeletes []int64
-	failDeleteOn     int64 // reaction ID to fail on DELETE; 0 = never
-	srv              *httptest.Server
-}
-
-func newReaperGitHubServer(t *testing.T, reactions []ghReaction) *reaperGitHubServer {
-	t.Helper()
-	s := &reaperGitHubServer{reactions: reactions}
-	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reactions"):
-			s.reactionsGETs++
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(s.reactions)
-		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/reactions/"):
-			parts := strings.Split(r.URL.Path, "/")
-			var id int64
-			if len(parts) > 0 {
-				_, _ = fmt.Sscan(parts[len(parts)-1], &id)
-			}
-			if s.failDeleteOn != 0 && id == s.failDeleteOn {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			s.reactionsDeletes = append(s.reactionsDeletes, id)
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(s.srv.Close)
-	return s
-}
-
-func (s *reaperGitHubServer) httpClient() *http.Client {
-	return &http.Client{Transport: &rewriteToServer{target: s.srv.URL}}
-}
-
 func reaperTestItem(id, nameWithOwner string, number int) projects.Item {
 	return projects.Item{
 		ID:            id,
@@ -122,15 +72,12 @@ func reaperTestItem(id, nameWithOwner string, number int) projects.Item {
 func newTestReaper(
 	fetcher *fakeReaperFetcher,
 	updater *fakeReaperUpdater,
-	srv *reaperGitHubServer,
 	poster CommentPoster,
 ) *StartupReaper {
 	return NewStartupReaper(
 		fetcher, updater,
-		srv.httpClient(),
 		poster,
 		"proj-1", "field-1",
-		[]string{"alice"},
 	)
 }
 
@@ -139,26 +86,22 @@ func TestStartupReaper_ZeroItems(t *testing.T) {
 	fetcher := &fakeReaperFetcher{items: nil}
 	updater := &fakeReaperUpdater{}
 	poster := &fakePoster{}
-	srv := newReaperGitHubServer(t, nil)
 
-	newTestReaper(fetcher, updater, srv, poster).Run(context.Background())
+	newTestReaper(fetcher, updater, poster).Run(context.Background())
 
 	assert.Equal(t, 1, fetcher.calls, "FetchItems called exactly once")
 	assert.Empty(t, updater.calls, "no UpdateStatus when 0 items")
 	assert.Empty(t, poster.posts, "no comment when 0 items")
-	assert.Equal(t, 0, srv.reactionsGETs, "no reaction fetch when 0 items")
 }
 
 // TestStartupReaper_HappyPath verifies the golden path: status → Failed,
-// 🚀 reaction deleted, retry comment posted exactly once.
+// retry comment posted exactly once.
 func TestStartupReaper_HappyPath(t *testing.T) {
-	rxn := ghReaction{ID: 42, Content: RocketReaction, User: &commentUser{Login: "alice"}}
 	fetcher := &fakeReaperFetcher{items: []projects.Item{reaperTestItem("item-1", "o/r", 7)}}
 	updater := &fakeReaperUpdater{}
 	poster := &fakePoster{}
-	srv := newReaperGitHubServer(t, []ghReaction{rxn})
 
-	newTestReaper(fetcher, updater, srv, poster).Run(context.Background())
+	newTestReaper(fetcher, updater, poster).Run(context.Background())
 
 	// Status must flip to Failed.
 	require.Len(t, updater.calls, 1)
@@ -166,14 +109,9 @@ func TestStartupReaper_HappyPath(t *testing.T) {
 	assert.Equal(t, "field-1", updater.calls[0].fieldID)
 	assert.Equal(t, config.StatusFailed, updater.calls[0].optionID)
 
-	// 🚀 reaction must be deleted exactly once.
-	assert.Equal(t, []int64{42}, srv.reactionsDeletes)
-
-	// Exactly 1 comment must be posted with the right content.
+	// Exactly 1 comment must be posted.
 	require.Len(t, poster.posts, 1, "exactly 1 retry comment")
 	assert.Contains(t, poster.posts[0], "daemon", "comment mentions daemon")
-	assert.Contains(t, poster.posts[0], "🚀 reaction", "comment mentions reaction")
-	assert.Contains(t, poster.posts[0], "付け直", "comment includes retry guidance")
 }
 
 // TestStartupReaper_FetchItemsError verifies that a FetchItems error is logged
@@ -182,65 +120,43 @@ func TestStartupReaper_FetchItemsError(t *testing.T) {
 	fetcher := &fakeReaperFetcher{err: errors.New("network error")}
 	updater := &fakeReaperUpdater{}
 	poster := &fakePoster{}
-	srv := newReaperGitHubServer(t, nil)
 
-	newTestReaper(fetcher, updater, srv, poster).Run(context.Background())
+	newTestReaper(fetcher, updater, poster).Run(context.Background())
 
 	assert.Empty(t, updater.calls, "no status update when fetch fails")
 	assert.Empty(t, poster.posts, "no comment when fetch fails")
 }
 
 // TestStartupReaper_UpdateStatusError verifies that an UpdateStatus error is
-// logged but processing continues: reaction is deleted and comment is posted.
+// logged but processing continues: comment is still posted.
 func TestStartupReaper_UpdateStatusError_ContinuesCleanup(t *testing.T) {
-	rxn := ghReaction{ID: 99, Content: RocketReaction, User: &commentUser{Login: "alice"}}
 	fetcher := &fakeReaperFetcher{items: []projects.Item{reaperTestItem("item-1", "o/r", 7)}}
 	updater := &fakeReaperUpdater{err: errors.New("flip failed")}
 	poster := &fakePoster{}
-	srv := newReaperGitHubServer(t, []ghReaction{rxn})
 
-	newTestReaper(fetcher, updater, srv, poster).Run(context.Background())
+	newTestReaper(fetcher, updater, poster).Run(context.Background())
 
 	require.Len(t, updater.calls, 1, "UpdateStatus attempted")
-	// Reaction and comment processed despite UpdateStatus error.
-	assert.Equal(t, []int64{99}, srv.reactionsDeletes, "reaction deleted even when UpdateStatus fails")
+	// Comment posted despite UpdateStatus error.
 	require.Len(t, poster.posts, 1, "comment posted even when UpdateStatus fails")
 }
 
 // TestStartupReaper_MultipleItems_PartialFailure verifies that when one item's
 // UpdateStatus fails, the reaper continues and processes the remaining items.
 func TestStartupReaper_MultipleItems_PartialFailure(t *testing.T) {
-	rxn := ghReaction{ID: 1, Content: RocketReaction, User: &commentUser{Login: "alice"}}
 	fetcher := &fakeReaperFetcher{items: []projects.Item{
 		reaperTestItem("item-1", "o/r", 7),
 		reaperTestItem("item-2", "o/r", 8),
 	}}
 	updater := &fakeReaperUpdater{failOn: "item-1"}
 	poster := &fakePoster{}
-	srv := newReaperGitHubServer(t, []ghReaction{rxn})
 
-	newTestReaper(fetcher, updater, srv, poster).Run(context.Background())
+	newTestReaper(fetcher, updater, poster).Run(context.Background())
 
 	// Both items must have UpdateStatus attempted.
 	require.Len(t, updater.calls, 2, "both items attempted")
 	// Both items must get a comment despite the first item's UpdateStatus failure.
 	require.Len(t, poster.posts, 2, "comment posted for each item")
-}
-
-// TestStartupReaper_NoRocketReaction verifies that when no 🚀 reaction exists
-// the reaper skips deletion but still posts the retry comment.
-func TestStartupReaper_NoRocketReaction_CommentStillPosted(t *testing.T) {
-	fetcher := &fakeReaperFetcher{items: []projects.Item{reaperTestItem("item-1", "o/r", 7)}}
-	updater := &fakeReaperUpdater{}
-	poster := &fakePoster{}
-	srv := newReaperGitHubServer(t, []ghReaction{
-		{ID: 10, Content: "heart", User: &commentUser{Login: "alice"}},
-	})
-
-	newTestReaper(fetcher, updater, srv, poster).Run(context.Background())
-
-	assert.Empty(t, srv.reactionsDeletes, "no delete when no 🚀 reaction")
-	require.Len(t, poster.posts, 1, "comment still posted when no reaction found")
 }
 
 // TestStartupReaper_DoesNotTouchWorktrees verifies at the call-graph level that
@@ -249,13 +165,11 @@ func TestStartupReaper_NoRocketReaction_CommentStillPosted(t *testing.T) {
 // reaper leaves worktrees intact for post-mortem debugging.
 func TestStartupReaper_DoesNotTouchWorktrees(t *testing.T) {
 	r := &StartupReaper{
-		fetcher:        &fakeReaperFetcher{},
-		updater:        &fakeReaperUpdater{},
-		hc:             &http.Client{},
-		poster:         &fakePoster{},
-		projectID:      "p",
-		fieldID:        "f",
-		allowedAuthors: nil,
+		fetcher:   &fakeReaperFetcher{},
+		updater:   &fakeReaperUpdater{},
+		poster:    &fakePoster{},
+		projectID: "p",
+		fieldID:   "f",
 	}
 	// If StartupReaper ever gains a worktree-related field (e.g. worktreeMgr),
 	// the struct literal above will fail to compile unless that field is also
@@ -264,19 +178,18 @@ func TestStartupReaper_DoesNotTouchWorktrees(t *testing.T) {
 }
 
 // TestStartupReaper_CommentContent verifies that the posted comment
-// contains "daemon クラッシュ" context.
+// contains daemon-crash context.
 func TestStartupReaper_CommentContent(t *testing.T) {
 	fetcher := &fakeReaperFetcher{items: []projects.Item{reaperTestItem("item-1", "o/r", 7)}}
 	updater := &fakeReaperUpdater{}
 	poster := &fakePoster{}
-	srv := newReaperGitHubServer(t, nil) // no reactions
 
-	newTestReaper(fetcher, updater, srv, poster).Run(context.Background())
+	newTestReaper(fetcher, updater, poster).Run(context.Background())
 
 	require.Len(t, poster.posts, 1)
 	body := poster.posts[0]
 	// Must include daemon-crash context (distinguishes from normal Failed transition).
 	assert.Contains(t, body, "クラッシュ", "comment must mention daemon crash")
 	assert.Contains(t, body, "Failed", "comment must mention Failed status")
-	assert.Contains(t, body, "🚀 reaction を付け直", "comment must guide retry via reaction")
+	assert.Contains(t, body, "Ready", "comment must guide retry via status change")
 }
