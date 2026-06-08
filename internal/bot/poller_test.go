@@ -470,7 +470,7 @@ func TestReadyFlipInFlightDedup(t *testing.T) {
 // is not blocked when GraphQL ProjectV2 is temporarily down (#300).
 //
 // #316: tick() no longer propagates the Poll error to its caller. Per the
-// refactor, downstream processes (BacklogRocket / comment
+// refactor, downstream processes (ReadyFlip / comment
 // polling / etc.) must continue against the DB (or in-memory cache when no
 // store is wired) regardless of whether FetchItems succeeded, so callers
 // cannot key off the error to know "did the GraphQL call work" — they

@@ -74,8 +74,8 @@ type PRReviewCommenter interface {
 
 // ProjectItemRepository is the persistence layer for fetched Project v2
 // items (#316). The GitHub item poller goroutine writes to it on every
-// successful FetchItems response; the downstream goroutines (BacklogRocket,
-// ReadyFlip, comment polling) read from it on their own ticker so a
+// successful FetchItems response; the downstream goroutines (ReadyFlip,
+// comment polling) read from it on their own ticker so a
 // transient FetchItems failure cannot freeze Dispatch.
 // *ProjectItemStore satisfies this interface in production;
 // tests substitute an in-memory implementation.
@@ -199,7 +199,7 @@ type Poller struct {
 	prBodyCheckerInFlight map[string]bool
 	// #316: persistence-backed item store. When wired the GitHub item poller
 	// goroutine writes fetched items to bot_project_items on every successful
-	// Poll, and each downstream goroutine (BacklogRocket / ReadyFlip /
+	// Poll, and each downstream goroutine (ReadyFlip /
 	// comment polling) reads from the DB on its own independent ticker.
 	// A transient FetchItems failure no longer blocks dispatch because the
 	// DB is the single source of truth.
@@ -424,7 +424,7 @@ func (p *Poller) WithContextDocSweeper(s *ContextDocSweeper) *Poller {
 // can be recorded; they also participate in the comment-polling scope so
 // clarification mentions are dispatched. Commands items (#354) participate
 // in comment polling only — mentions are processed but the implementation
-// flow (BacklogRocket / Tasks / Ready flip) intentionally skips them so
+// flow (Tasks / Ready flip) intentionally skips them so
 // permanent command-board issues stay quiet outside of explicit mentions.
 // Items whose content has no repo/number coordinates (DraftIssue or
 // unexpected schema rows) are dropped defensively.
@@ -551,8 +551,8 @@ func (p *Poller) refreshedScopeForTick(ctx context.Context) map[ThreadKey]Item {
 // #316: when projectItems is wired the loop is split into independent
 // goroutines — one fetches from GitHub and writes the DB, the rest each
 // poll the DB for their own slice of statuses. A transient FetchItems
-// failure therefore cannot freeze BacklogRocket dispatch (or any other
-// per-status process) because each goroutine reads the DB independently.
+// failure therefore cannot freeze any per-status process because each
+// goroutine reads the DB independently.
 //
 // When projectItems is nil the loop falls back to the legacy single-tick
 // driver so pre-#316 callers (and unit tests built around p.tick) keep
@@ -640,8 +640,8 @@ func (p *Poller) runLegacy(ctx context.Context, interval time.Duration) {
 // pool) so the dedup invariants from #257/#300 still hold across the split.
 //
 // fetchInterval controls how often fetch_items hits GitHub Projects v2.
-// reactionInterval controls the DB item pollers (backlog_rocket,
-// ready_rocket, ready_flip, comment_polling) which only do SQLite SELECTs and
+// reactionInterval controls the DB item pollers (ready_flip,
+// comment_polling) which only do SQLite SELECTs and
 // can safely run at a shorter interval without affecting the GraphQL rate limit.
 // When BotReactionInterval/BotFetchInterval are unset, Run passes the same
 // value for both so the pre-#321/#320 behaviour is preserved.
@@ -937,9 +937,8 @@ func (p *Poller) submitHandle(ctx context.Context, ev MentionEvent, tickWg *sync
 // Contract changes from pre-#316:
 //   - FetchItems errors no longer propagate. They are logged at warn level
 //     and the DB-backed items (or the cached lastKnownItems when no DB store
-//     is wired) drive the rest of the tick. This guarantees that Backlog
-//     rocket and the other per-status processes keep running through a
-//     transient GraphQL outage.
+//     is wired) drive the rest of the tick. This guarantees that per-status
+//     processes keep running through a transient GraphQL outage.
 //   - When projectItems is wired the items consumed by every process come
 //     from bot_project_items, not the Poll response. The Poll response only
 //     drives the upsert/mark-removed pair.

@@ -798,7 +798,6 @@ not authoritative.
 |----------|-----------|---------|---------|
 | 👀 (`eyes`) | bot | Mention received at `Handle()` entry, before guard checks (`AddMentionReaction` in `internal/bot/commenter.go`). Covers Issue conversation, PR conversation, PR review-line. **Fail-stop**: POST failure aborts the mention. | "拾われた / 処理中" — the bot received the mention. On cooldown drop, 😕 is also added alongside this 👀. |
 | 😕 (`confused`) | bot | Mention silently dropped (`AddCooldownReaction` in `internal/bot/commenter.go`). Three causes share this signal: (1) `[bot] cooldown` short-burst window (#87), (2) in-process per-thread mutex already held by a concurrent mention (#93), (3) `/retry` rejected on `infra`-class failures or unknown causes. For causes (1) and (2), 👀 is already present — the comment shows **👀 + 😕** together (#491). **Best-effort**: POST failure is logged at WARN; the drop proceeds regardless. | "聞こえたけど、いまは応答しない" — the bot saw the mention but is not replying. Wait for the cooldown to elapse, or fix the underlying cause and move the item to **Ready** manually. |
-| 🚀 (`rocket`) | **human** | Read by `HasAllowedRocketReaction` in `internal/bot/skip_tasks.go` on the **issue body** to opt the item into the Backlog Phase 1 fast-path (#206). | "この issue を進めて" — opt-in marker. Only reactions from `SYMPHONY_BOT_ALLOWED_AUTHORS` count. The bot never posts 🚀 itself. |
 
 Reactions the bot does **not** post: `+1`, `-1`, `laugh`, `hooray`,
 `heart`. If you see these on a bot-authored comment, a human reacted to

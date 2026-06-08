@@ -875,7 +875,7 @@ func TestGetWithRetry_TimeoutSurfacesError(t *testing.T) {
 // #650: a transient fetch failure during the self-declare Q&A fetch must be
 // classified as ErrContextFetch (auto-retriable context_fetch), NOT
 // ErrSelfDeclareFailed (mention-only). This is the core fix that stops the
-// recurring manual-🚀 loop.
+// recurring manual Backlog→Ready retry loop.
 func TestWriteImplContext_FetchFailure_ClassifiedAsContextFetch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError) // comments fetch fails persistently
