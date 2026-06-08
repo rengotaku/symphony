@@ -23,6 +23,14 @@ export const activeRunsResponseSchema = z.object({
   data: z.array(activeRunSchema),
 });
 
+export const runInputResponseSchema = z.object({
+  data: z.object({
+    input: z.string(),
+  }),
+});
+
+export type RunInputResponse = z.infer<typeof runInputResponseSchema>;
+
 export type ActiveRunsResponse = z.infer<typeof activeRunsResponseSchema>;
 
 export const heartbeatSchema = z.object({

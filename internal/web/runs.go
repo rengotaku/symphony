@@ -103,6 +103,7 @@ func (a *RunsAPI) register(r *gin.Engine) {
 	g.GET("", a.list)
 	g.GET("/:run_id/log", a.logStream)
 	g.GET("/:run_id/heartbeat", a.heartbeat)
+	g.GET("/:run_id/input", a.input)
 
 	// /api/runs/history* lives under the same RunsAPI so it shares the
 	// LogsDir resolution and clock. Defined in runs_history.go (#86).
@@ -131,6 +132,7 @@ type ActiveRun struct {
 type runSidecar struct {
 	Kind    string `json:"kind,omitempty"`
 	LogPath string `json:"log_path,omitempty"`
+	Input   string `json:"input,omitempty"`
 }
 
 // readRunSidecar returns the parsed <stem>.run.json next to a .conf and a
@@ -398,6 +400,23 @@ func (a *RunsAPI) heartbeat(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": hb})
+}
+
+// input is GET /api/runs/:run_id/input. Returns the full prompt text
+// recorded in the run's sidecar file (#703). Returns 404 when the sidecar
+// is absent or contains no input field (legacy runs pre-#703).
+func (a *RunsAPI) input(c *gin.Context) {
+	runID := c.Param("run_id")
+	if !runIDRe.MatchString(runID) {
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "run_id must match [A-Za-z0-9_-]+")
+		return
+	}
+	sc, ok := readRunSidecar(a.RunDir, runID)
+	if !ok || sc.Input == "" {
+		WriteError(c, http.StatusNotFound, ErrCodeNotFound, "no input recorded for this run")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"input": sc.Input}})
 }
 
 // latestHeartbeat scans logPath for the most recent JSON object with

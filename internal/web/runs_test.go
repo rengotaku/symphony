@@ -642,6 +642,64 @@ func TestRuns_List_Attempt1_AttemptField_Is1(t *testing.T) {
 	assert.Equal(t, float64(1), got["attempt"])
 }
 
+// writeRunSidecarFile materialises a <runID>.run.json in runDir with the
+// given kind, logPath, and input. Used by /input endpoint tests.
+func writeRunSidecarFile(t *testing.T, runDir, runID, kind, logPath, input string) {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"kind":     kind,
+		"log_path": logPath,
+		"input":    input,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(runDir, runID+".run.json"), body, 0o600))
+}
+
+func TestRuns_Input_ReturnsPrompt(t *testing.T) {
+	now := time.Date(2026, 6, 8, 7, 30, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+	runID := "PVTI_abc-1778444770"
+	writeRunFiles(t, runDir, logsDir, runID, now.Add(-30*time.Second), "")
+	prompt := "You are a great developer. Please implement issue #703."
+	writeRunSidecarFile(t, runDir, runID, "flow", filepath.Join(logsDir, runID+".log"), prompt)
+
+	h := Routes(staticStub(), nil, api, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	rec := mustGET(t, h, "/api/runs/"+runID+"/input")
+	require.Equal(t, http.StatusOK, rec.Code)
+	data := decode(t, rec)["data"].(map[string]any)
+	assert.Equal(t, prompt, data["input"])
+}
+
+func TestRuns_Input_NoSidecar_Returns404(t *testing.T) {
+	now := time.Date(2026, 6, 8, 7, 30, 0, 0, time.UTC)
+	api, _, _ := runsSetup(t, now)
+
+	h := Routes(staticStub(), nil, api, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	rec := mustGET(t, h, "/api/runs/PVTI_missing-100/input")
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestRuns_Input_EmptyInput_Returns404(t *testing.T) {
+	now := time.Date(2026, 6, 8, 7, 30, 0, 0, time.UTC)
+	api, runDir, logsDir := runsSetup(t, now)
+	runID := "PVTI_noinput-100"
+	writeRunFiles(t, runDir, logsDir, runID, now.Add(-30*time.Second), "")
+	// sidecar exists but no input field (legacy run)
+	writeRunSidecarFile(t, runDir, runID, "flow", filepath.Join(logsDir, runID+".log"), "")
+
+	h := Routes(staticStub(), nil, api, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	rec := mustGET(t, h, "/api/runs/"+runID+"/input")
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestRuns_Input_InvalidRunID_Returns400(t *testing.T) {
+	now := time.Date(2026, 6, 8, 7, 30, 0, 0, time.UTC)
+	api, _, _ := runsSetup(t, now)
+	h := Routes(staticStub(), nil, api, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	rec := mustGET(t, h, "/api/runs/PVTI.bad-1/input")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
 // roundtripHeartbeat is a sanity helper: round-trips an event JSON through
 // the API to confirm the wire shape matches what runner/claude.go emits.
 func TestRuns_Heartbeat_WireMatchesRunnerEmitFormat(t *testing.T) {
