@@ -212,3 +212,268 @@ func TestConfigAPI_PostConfig_BackupFail(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, origContent, got, "config.toml must not be modified when backup fails")
 }
+
+// ── Projects tests ────────────────────────────────────────────────────────────
+
+// TestConfigAPI_GetConfig_IncludesProjects verifies that GET /api/config returns
+// "projects" as a JSON array (empty when no projects are configured).
+func TestConfigAPI_GetConfig_IncludesProjects(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	api, _, _ := newTestConfigAPI(t)
+	r := testRouter(api)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/config", http.NoBody)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var result map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&result))
+
+	proj, ok := result["projects"]
+	require.True(t, ok, "response must contain 'projects' key")
+	arr, ok := proj.([]any)
+	require.True(t, ok, "'projects' must be a JSON array, got %T", proj)
+	assert.Len(t, arr, 0, "no projects configured → empty array")
+}
+
+// TestConfigAPI_GetConfig_IncludesProjects_FromTOML verifies that GET /api/config
+// returns the [[projects]] entries from config.toml.
+func TestConfigAPI_GetConfig_IncludesProjects_FromTOML(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `[[projects]]
+project_url = "https://github.com/orgs/acme/projects/1"
+board_issue_url = "https://github.com/acme/repo/issues/5"
+repos = ["acme/repo"]
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+
+	api, _, _ := newTestConfigAPI(t)
+	r := testRouter(api)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/config", http.NoBody)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var result map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&result))
+
+	arr, ok := result["projects"].([]any)
+	require.True(t, ok, "'projects' must be a JSON array")
+	require.Len(t, arr, 1)
+
+	entry, ok := arr[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "https://github.com/orgs/acme/projects/1", entry["project_url"])
+	assert.Equal(t, "https://github.com/acme/repo/issues/5", entry["board_issue_url"])
+	repos, ok := entry["repos"].([]any)
+	require.True(t, ok)
+	assert.Equal(t, []any{"acme/repo"}, repos)
+}
+
+// TestConfigAPI_PostConfig_WithProjects verifies the round-trip:
+// POST with projects → config.toml has [[projects]], load returns correct values.
+func TestConfigAPI_PostConfig_WithProjects(t *testing.T) {
+	t.Setenv("GH_CLASSIC_TOKEN", "ghp_test-token")
+	t.Setenv("SYMPHONY_BOT_NAME", "test-bot")
+
+	api, dir, exitCh := newTestConfigAPI(t)
+
+	input := map[string]any{
+		"gh_classic_token": "ghp_test-token",
+		"projects": []any{
+			map[string]any{
+				"project_url":     "https://github.com/orgs/acme/projects/1",
+				"board_issue_url": "https://github.com/acme/repo/issues/5",
+				"repos":           []any{"acme/repo"},
+			},
+			map[string]any{
+				"project_url": "https://github.com/orgs/acme/projects/2",
+			},
+		},
+	}
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+
+	r := testRouter(api)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Wait for exit.
+	select {
+	case code := <-exitCh:
+		assert.Equal(t, 0, code)
+	case <-time.After(time.Second):
+		t.Fatal("os.Exit was not called within 1s")
+	}
+
+	// Verify config.toml was written with [[projects]].
+	configPath := filepath.Join(dir, "config.toml")
+	raw, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	content := string(raw)
+	assert.Contains(t, content, "[[projects]]")
+	assert.Contains(t, content, "https://github.com/orgs/acme/projects/1")
+	assert.Contains(t, content, "https://github.com/orgs/acme/projects/2")
+	assert.Contains(t, content, "acme/repo")
+}
+
+// TestConfigAPI_PostConfig_Projects_EmptyURL_Rejected verifies that a project entry
+// with an empty project_url is rejected with 400.
+func TestConfigAPI_PostConfig_Projects_EmptyURL_Rejected(t *testing.T) {
+	api, _, _ := newTestConfigAPI(t)
+
+	input := map[string]any{
+		"projects": []any{
+			map[string]any{
+				"project_url": "",
+			},
+		},
+	}
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+
+	r := testRouter(api)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "project_url")
+}
+
+// TestConfigAPI_PostConfig_Projects_MissingURL_Rejected verifies that a project entry
+// without project_url is rejected with 400.
+func TestConfigAPI_PostConfig_Projects_MissingURL_Rejected(t *testing.T) {
+	api, _, _ := newTestConfigAPI(t)
+
+	input := map[string]any{
+		"projects": []any{
+			map[string]any{
+				"board_issue_url": "https://github.com/acme/repo/issues/1",
+			},
+		},
+	}
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+
+	r := testRouter(api)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "project_url")
+}
+
+// TestConfigAPI_PostConfig_Projects_EmptyArray_NoProjectsKey verifies that
+// an empty projects array results in no [[projects]] section in the TOML.
+func TestConfigAPI_PostConfig_Projects_EmptyArray_NoProjectsKey(t *testing.T) {
+	t.Setenv("GH_CLASSIC_TOKEN", "ghp_test-token")
+	t.Setenv("SYMPHONY_BOT_NAME", "test-bot")
+
+	api, dir, exitCh := newTestConfigAPI(t)
+
+	input := map[string]any{
+		"gh_classic_token": "ghp_test-token",
+		"projects":         []any{},
+	}
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+
+	r := testRouter(api)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	select {
+	case <-exitCh:
+	case <-time.After(time.Second):
+		t.Fatal("os.Exit was not called within 1s")
+	}
+
+	// config.toml must NOT have [[projects]] when list is empty.
+	configPath := filepath.Join(dir, "config.toml")
+	raw, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "[[projects]]", "empty projects list must not produce [[projects]] in TOML")
+}
+
+// TestConfigAPI_PostConfig_Projects_NotArray_Rejected verifies that sending a non-array
+// value for "projects" is rejected with 400.
+func TestConfigAPI_PostConfig_Projects_NotArray_Rejected(t *testing.T) {
+	api, _, _ := newTestConfigAPI(t)
+
+	input := map[string]any{
+		"projects": "not-an-array",
+	}
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+
+	r := testRouter(api)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+// TestConfigAPI_PostConfig_Projects_FlatKeysUnchanged verifies that existing
+// flat config keys still work correctly when projects are also present.
+func TestConfigAPI_PostConfig_Projects_FlatKeysUnchanged(t *testing.T) {
+	t.Setenv("GH_CLASSIC_TOKEN", "ghp_test-token")
+	t.Setenv("SYMPHONY_BOT_NAME", "test-bot")
+
+	api, dir, exitCh := newTestConfigAPI(t)
+
+	input := map[string]any{
+		"gh_classic_token": "ghp_test-token",
+		"bot.interval":     "2m",
+		"projects": []any{
+			map[string]any{
+				"project_url": "https://github.com/orgs/acme/projects/1",
+			},
+		},
+	}
+	body, err := json.Marshal(input)
+	require.NoError(t, err)
+
+	r := testRouter(api)
+	req := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+
+	select {
+	case <-exitCh:
+	case <-time.After(time.Second):
+		t.Fatal("os.Exit was not called within 1s")
+	}
+
+	configPath := filepath.Join(dir, "config.toml")
+	raw, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	content := string(raw)
+
+	// Both flat keys and projects must be present.
+	assert.Contains(t, content, "interval")
+	assert.Contains(t, content, "[[projects]]")
+	assert.Contains(t, content, "acme/projects/1")
+}

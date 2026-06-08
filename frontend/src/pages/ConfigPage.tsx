@@ -8,6 +8,7 @@ import type {
   ConfigSchemaResponse,
   ConfigStatus,
   ConfigValues,
+  ProjectEntry,
   SchemaField,
 } from "@/schemas/config";
 
@@ -316,6 +317,52 @@ function isRecentRollback(ts: string): boolean {
   return !isNaN(t) && Date.now() - t < 5 * 60 * 1000;
 }
 
+function emptyProjectEntry(): ProjectEntry {
+  return {
+    project_url: "",
+    board_issue_url: "",
+    repos: [],
+    project_id: "",
+    status_field_id: "",
+  };
+}
+
+function initProjects(values: ConfigValues): ProjectEntry[] {
+  const raw = values["projects"];
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  return raw.map((item: unknown) => {
+    const p = item as Record<string, unknown>;
+    return {
+      project_url: typeof p.project_url === "string" ? p.project_url : "",
+      board_issue_url: typeof p.board_issue_url === "string" ? p.board_issue_url : "",
+      repos: Array.isArray(p.repos) ? (p.repos as string[]) : [],
+      project_id: typeof p.project_id === "string" ? p.project_id : "",
+      status_field_id: typeof p.status_field_id === "string" ? p.status_field_id : "",
+    };
+  });
+}
+
+function validateProjectsData(projects: ProjectEntry[]): Record<number, string> {
+  const errors: Record<number, string> = {};
+  for (let i = 0; i < projects.length; i++) {
+    if (!projects[i].project_url.trim()) {
+      errors[i] = "project_url は必須です";
+    }
+  }
+  return errors;
+}
+
+function buildProjectsPayload(projects: ProjectEntry[]): Record<string, unknown>[] {
+  return projects.map((p) => {
+    const entry: Record<string, unknown> = { project_url: p.project_url };
+    if (p.board_issue_url) entry.board_issue_url = p.board_issue_url;
+    if (p.repos.length > 0) entry.repos = p.repos;
+    if (p.project_id) entry.project_id = p.project_id;
+    if (p.status_field_id) entry.status_field_id = p.status_field_id;
+    return entry;
+  });
+}
+
 // ── Sub-components ───────────────────────────────────────────────────────────
 
 function StringListInput({
@@ -622,6 +669,135 @@ function FieldInput({
   );
 }
 
+function ProjectCard({
+  index,
+  entry,
+  error,
+  onChange,
+  onDelete,
+}: {
+  index: number;
+  entry: ProjectEntry;
+  error?: string;
+  onChange: (updated: ProjectEntry) => void;
+  onDelete: () => void;
+}) {
+  return (
+    <div className="rounded-md border p-4 space-y-3" aria-label={`project-card-${index}`}>
+      <div className="flex items-center justify-between">
+        <span className="text-sm font-medium">Project {index + 1}</span>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-label={`delete project ${index}`}
+          onClick={onDelete}
+        >
+          削除
+        </Button>
+      </div>
+
+      <div className="space-y-1">
+        <label
+          htmlFor={`project-url-${index}`}
+          className="block text-sm font-medium leading-none"
+        >
+          project_url
+          <span className="ml-1 text-red-500">*</span>
+        </label>
+        <p className="text-xs text-muted-foreground">GitHub Projects v2 の URL</p>
+        <Input
+          id={`project-url-${index}`}
+          aria-label={`projects[${index}].project_url`}
+          type="text"
+          value={entry.project_url}
+          onChange={(e) => onChange({ ...entry, project_url: e.target.value })}
+          placeholder="https://github.com/orgs/owner/projects/1"
+          className="max-w-lg"
+        />
+        {error && <p className="text-xs text-red-500">{error}</p>}
+      </div>
+
+      <div className="space-y-1">
+        <label
+          htmlFor={`board-issue-url-${index}`}
+          className="block text-sm font-medium leading-none"
+        >
+          board_issue_url
+        </label>
+        <p className="text-xs text-muted-foreground">
+          Command Board として使う Issue の URL (任意)
+        </p>
+        <Input
+          id={`board-issue-url-${index}`}
+          aria-label={`projects[${index}].board_issue_url`}
+          type="text"
+          value={entry.board_issue_url}
+          onChange={(e) => onChange({ ...entry, board_issue_url: e.target.value })}
+          placeholder="https://github.com/owner/repo/issues/1"
+          className="max-w-lg"
+        />
+      </div>
+
+      <div className="space-y-1">
+        <span className="block text-sm font-medium leading-none">repos</span>
+        <p className="text-xs text-muted-foreground">
+          この Project が対象とする repo (owner/repo 形式、任意)
+        </p>
+        <div aria-label={`projects[${index}].repos`}>
+          <StringListInput
+            fieldKey={`projects[${index}].repos`}
+            items={entry.repos}
+            onChange={(next) => onChange({ ...entry, repos: next })}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProjectsSection({
+  projects,
+  errors,
+  onChange,
+}: {
+  projects: ProjectEntry[];
+  errors: Record<number, string>;
+  onChange: (next: ProjectEntry[]) => void;
+}) {
+  return (
+    <section className="space-y-4" aria-label="projects-section">
+      <h2 className="border-b pb-1 text-lg font-medium">Projects</h2>
+      <p className="text-xs text-muted-foreground">
+        GitHub Projects v2 の設定。複数プロジェクトを追加できます。
+      </p>
+      <div className="space-y-4">
+        {projects.map((p, i) => (
+          <ProjectCard
+            key={i}
+            index={i}
+            entry={p}
+            error={errors[i]}
+            onChange={(updated) =>
+              onChange(projects.map((ep, ei) => (ei === i ? updated : ep)))
+            }
+            onDelete={() => onChange(projects.filter((_, ei) => ei !== i))}
+          />
+        ))}
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        aria-label="add project"
+        onClick={() => onChange([...projects, emptyProjectEntry()])}
+      >
+        + Project を追加
+      </Button>
+    </section>
+  );
+}
+
 function RestartingModal() {
   return (
     <div
@@ -675,6 +851,8 @@ function ConfigForm({
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitPhase, setSubmitPhase] = useState<SubmitPhase>("idle");
+  const [projects, setProjects] = useState<ProjectEntry[]>(() => initProjects(values));
+  const [projectErrors, setProjectErrors] = useState<Record<number, string>>({});
   const abortRef = useRef(false);
 
   const groups = groupFields(schema);
@@ -714,9 +892,12 @@ function ConfigForm({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
 
-    const errors = validateFormData(schema, formData);
-    if (Object.keys(errors).length > 0) {
-      setFieldErrors(errors);
+    const schemaErrors = validateFormData(schema, formData);
+    const projErrors = validateProjectsData(projects);
+
+    if (Object.keys(schemaErrors).length > 0 || Object.keys(projErrors).length > 0) {
+      setFieldErrors(schemaErrors);
+      setProjectErrors(projErrors);
       return;
     }
 
@@ -725,6 +906,9 @@ function ConfigForm({
 
     try {
       const payload = buildPayload(schema, formData);
+      if (projects.length > 0) {
+        payload["projects"] = buildProjectsPayload(projects);
+      }
       await postConfig(payload);
       setSubmitPhase("restarting");
       await pollUntilRestart();
@@ -769,6 +953,15 @@ function ConfigForm({
       )}
 
       <form onSubmit={handleSubmit} className="space-y-10">
+        <ProjectsSection
+          projects={projects}
+          errors={projectErrors}
+          onChange={(next) => {
+            setProjects(next);
+            setProjectErrors({});
+          }}
+        />
+
         {groups.map((group) => (
           <section key={group.id} className="space-y-6">
             <h2 className="border-b pb-1 text-lg font-medium">{group.label}</h2>
