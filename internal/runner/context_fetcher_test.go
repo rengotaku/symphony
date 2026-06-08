@@ -369,7 +369,7 @@ func TestWriteImplContext_BodyAsSpec(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: selfDeclaredTasksReply}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	// No skip-tasks marker — plain issue body.
+	// Plain issue body.
 	issueBody := "Implement feature X.\n\n## Background\nFoo bar."
 
 	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 42, issueBody, defaultCfg())

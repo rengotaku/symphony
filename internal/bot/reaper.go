@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"log/slog"
-	"net/http"
 
 	"symphony/internal/config"
 	"symphony/internal/projects"
@@ -26,39 +25,33 @@ type startupReaperStatusUpdater interface {
 // polling loop from starting. The reaper never touches worktrees, branches,
 // or runner-pool entries — those are intentionally left for post-mortem debugging.
 type StartupReaper struct {
-	fetcher        startupReaperItemFetcher
-	updater        startupReaperStatusUpdater
-	hc             *http.Client // classic-token HTTP client for reaction operations
-	poster         CommentPoster
-	projectID      string
-	fieldID        string
-	allowedAuthors []string
+	fetcher   startupReaperItemFetcher
+	updater   startupReaperStatusUpdater
+	poster    CommentPoster
+	projectID string
+	fieldID   string
 }
 
 // NewStartupReaper wires the reaper with its dependencies.
 func NewStartupReaper(
 	fetcher startupReaperItemFetcher,
 	updater startupReaperStatusUpdater,
-	hc *http.Client,
 	poster CommentPoster,
 	projectID, fieldID string,
-	allowedAuthors []string,
 ) *StartupReaper {
 	return &StartupReaper{
-		fetcher:        fetcher,
-		updater:        updater,
-		hc:             hc,
-		poster:         poster,
-		projectID:      projectID,
-		fieldID:        fieldID,
-		allowedAuthors: allowedAuthors,
+		fetcher:   fetcher,
+		updater:   updater,
+		poster:    poster,
+		projectID: projectID,
+		fieldID:   fieldID,
 	}
 }
 
 // reaperCrashComment is posted to each issue the reaper transitions to Failed.
-// It provides daemon-crash context per parent issue #613 논점 #4.
+// It provides daemon-crash context per parent issue #613.
 const reaperCrashComment = "daemon が予期せず終了（クラッシュ）したため、この issue は自動的に Failed に遷移しました。" +
-	"🚀 reaction を自動で外しました。再実行するには issue 本文に 🚀 reaction を付け直してください。"
+	"再実行するには issue のステータスを Ready に変更してください。"
 
 // Run performs the one-shot startup scan. It never returns a non-nil error —
 // all failures are logged so the daemon continues to its polling loop regardless.
@@ -89,28 +82,7 @@ func (r *StartupReaper) transitionOneFailed(ctx context.Context, item *projects.
 		slog.InfoContext(ctx, "startup reaper: transitioned to Failed", logArgs...)
 	}
 
-	owner, repo, ok := splitNameWithOwner(item.NameWithOwner)
-	if !ok {
-		slog.WarnContext(ctx, "startup reaper: invalid NameWithOwner", logArgs...)
-		return
-	}
-
-	// 2. Remove the first allowed 🚀 reaction.
-	allowed := resolveAllowedAuthors(r.allowedAuthors, owner)
-	reactions, err := FetchIssueReactions(ctx, r.hc, owner, repo, item.Number)
-	if err != nil {
-		slog.WarnContext(ctx, "startup reaper: fetch reactions failed", append(logArgs, "err", err)...)
-	} else if trigger := firstAllowedRocketReaction(reactions, allowed); trigger != nil {
-		if delErr := DeleteIssueReaction(ctx, r.hc, owner, repo, item.Number, trigger.ID); delErr != nil {
-			slog.WarnContext(ctx, "startup reaper: delete reaction failed",
-				append(logArgs, "reaction_id", trigger.ID, "err", delErr)...)
-		} else {
-			slog.InfoContext(ctx, "startup reaper: 🚀 reaction deleted",
-				append(logArgs, "reaction_id", trigger.ID)...)
-		}
-	}
-
-	// 3. Post retry guidance comment — exactly 1 per issue.
+	// 2. Post retry guidance comment — exactly 1 per issue.
 	if postErr := r.poster.Post(ctx, thread, reaperCrashComment); postErr != nil {
 		slog.WarnContext(ctx, "startup reaper: post comment failed", append(logArgs, "err", postErr)...)
 	}

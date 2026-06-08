@@ -22,15 +22,6 @@ const (
 	// SkipReasonShutdown: event dropped during graceful daemon shutdown.
 	SkipReasonShutdown = "shutdown"
 
-	// SkipReasonNotRocketReaction: reaction emoji was not 🚀.
-	SkipReasonNotRocketReaction = "not_rocket_reaction"
-
-	// SkipReasonReactorNotAllowed: 🚀 reactor is not in the allowed-users list.
-	SkipReasonReactorNotAllowed = "reactor_not_allowed"
-
-	// SkipReasonDuplicateRocket: 🚀 reaction for this issue already processed.
-	SkipReasonDuplicateRocket = "duplicate_rocket"
-
 	// SkipReasonThrottleSkipped: checkGuards returned gateOK=false due to
 	// ThrottleSkipTurnCap — the per-window turn cap was reached (#517).
 	SkipReasonThrottleSkipped = "throttle_skipped"

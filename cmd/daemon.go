@@ -377,11 +377,9 @@ func daemonCmd() *cobra.Command {
 					}
 					bot.NewStartupReaper(
 						client, client,
-						bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
 						botPoster,
 						projectID,
 						statusFieldID,
-						cfg.GetStringSlice("bot.allowed_authors"),
 					).Run(ctx)
 				}
 				runErr = runProjectRuntimes(ctx, projectCfgs, cfg, client, r, eventRec, rlState, sysRec, retrySched)
@@ -392,11 +390,9 @@ func daemonCmd() *cobra.Command {
 				// logged and the daemon continues regardless.
 				bot.NewStartupReaper(
 					client, client,
-					bot.NewClassicTokenClient(cfg.GetString("gh_classic_token")),
 					botPoster,
 					cfg.GetString("project_id"),
 					cfg.GetString("status_field_id"),
-					cfg.GetStringSlice("bot.allowed_authors"),
 				).Run(ctx)
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started (project=%s, interval=%s)\n", cfg.GetString("project_id"), cfg.GetDuration("poller.interval"))
 				runErr = poller.Run(ctx)
