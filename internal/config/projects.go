@@ -160,6 +160,32 @@ func adaptLegacyProject(tomlMap map[string]any) ProjectConfig {
 	return pc
 }
 
+// ProjectsToRaw converts a slice of ProjectConfig to a []map[string]any suitable
+// for TOML array-of-tables encoding ([[projects]]) and JSON serialization.
+// A nil input is treated as an empty slice (returns empty non-nil slice).
+func ProjectsToRaw(projects []ProjectConfig) []map[string]any {
+	out := make([]map[string]any, 0, len(projects))
+	for _, p := range projects {
+		entry := map[string]any{
+			"project_url": p.ProjectURL,
+		}
+		if p.BoardIssueURL != "" {
+			entry["board_issue_url"] = p.BoardIssueURL
+		}
+		if len(p.Repos) > 0 {
+			entry["repos"] = p.Repos
+		}
+		if p.ProjectID != "" {
+			entry["project_id"] = p.ProjectID
+		}
+		if p.StatusFieldID != "" {
+			entry["status_field_id"] = p.StatusFieldID
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // ValidateProjects checks that the projects list is non-empty and that every entry
 // has a project_url. All problems are collected and returned together.
 //

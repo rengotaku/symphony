@@ -338,6 +338,7 @@ export const mockConfigValues = {
   "runner.max_concurrent_runs": 3,
   "bot.models": { opus: "claude-opus-4-7", sonnet: "claude-sonnet-4-6" },
   "bot.mention_aliases": ["symphony"],
+  projects: [] as unknown[],
 };
 
 export const mockConfigStatus = {
