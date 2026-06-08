@@ -4,6 +4,7 @@ import {
   activeRunsResponseSchema,
   heartbeatResponseSchema,
   historyRunsResponseSchema,
+  runInputResponseSchema,
   type ActiveRun,
   type Heartbeat,
   type HistoryRun,
@@ -20,6 +21,13 @@ export async function getRunHeartbeat(runId: string): Promise<Heartbeat> {
     .get(`api/runs/${encodeURIComponent(runId)}/heartbeat`)
     .json();
   return heartbeatResponseSchema.parse(json).data;
+}
+
+export async function getRunInput(runId: string): Promise<string> {
+  const json = await apiClient
+    .get(`api/runs/${encodeURIComponent(runId)}/input`)
+    .json();
+  return runInputResponseSchema.parse(json).data.input;
 }
 
 export function runLogStreamURL(runId: string, since = 0): string {

@@ -3,7 +3,7 @@ import { http, HttpResponse } from "msw";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClientProvider } from "@tanstack/react-query";
 
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { createTestQueryClient } from "@/test/test-utils";
 import { server } from "@/test/mocks/server";
 import { RunsLivePage } from "./RunsLivePage";
@@ -129,5 +129,71 @@ describe("RunsLivePage", () => {
     renderPage();
     await screen.findByText("PVTI_abc-1778444770");
     expect(screen.queryByLabelText(/attempt \d/i)).not.toBeInTheDocument();
+  });
+
+  it("shows Input toggle button per run row", async () => {
+    renderPage();
+    await screen.findByText("PVTI_abc-1778444770");
+    expect(screen.getByRole("button", { name: /input/i })).toBeInTheDocument();
+  });
+
+  it("opens input panel on toggle and shows prompt text", async () => {
+    const prompt = "You are a great developer. Please implement issue #703.";
+    server.use(
+      http.get(`${API_BASE}/api/runs/:runId/input`, () =>
+        HttpResponse.json({ data: { input: prompt } })
+      )
+    );
+    renderPage();
+    await screen.findByText("PVTI_abc-1778444770");
+
+    const toggleBtn = screen.getByRole("button", { name: /input/i });
+    fireEvent.click(toggleBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(prompt)).toBeInTheDocument();
+    });
+  });
+
+  it("collapses input panel on second toggle", async () => {
+    const prompt = "Some prompt text here.";
+    server.use(
+      http.get(`${API_BASE}/api/runs/:runId/input`, () =>
+        HttpResponse.json({ data: { input: prompt } })
+      )
+    );
+    renderPage();
+    await screen.findByText("PVTI_abc-1778444770");
+
+    const toggleBtn = screen.getByRole("button", { name: /input/i });
+    fireEvent.click(toggleBtn);
+    await waitFor(() => {
+      expect(screen.getByText(prompt)).toBeInTheDocument();
+    });
+
+    fireEvent.click(toggleBtn);
+    await waitFor(() => {
+      expect(screen.queryByText(prompt)).not.toBeInTheDocument();
+    });
+  });
+
+  it("shows 'No input recorded' when API returns 404", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/runs/:runId/input`, () =>
+        HttpResponse.json(
+          { error: { code: "NOT_FOUND", message: "no input recorded for this run" } },
+          { status: 404 }
+        )
+      )
+    );
+    renderPage();
+    await screen.findByText("PVTI_abc-1778444770");
+
+    const toggleBtn = screen.getByRole("button", { name: /input/i });
+    fireEvent.click(toggleBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/no input recorded/i)).toBeInTheDocument();
+    });
   });
 });

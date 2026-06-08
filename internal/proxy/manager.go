@@ -56,6 +56,10 @@ type Options struct {
 	// puts logs under <LogsDir>/bot/<run_id>.log). Empty → sidecar
 	// omits the field and /api/runs falls back to the legacy convention.
 	RunLogPath string
+	// Input is the full prompt text passed to Claude at run start (#703).
+	// Stored in the sidecar so /api/runs/:id/input can surface it in the
+	// web UI. Empty → sidecar omits the field.
+	Input string
 }
 
 // Manager manages the tinyproxy process lifecycle.
@@ -69,6 +73,7 @@ type Manager struct {
 	sidecarFile string
 	kind        string
 	runLogPath  string
+	input       string
 	allowAll    bool
 	cmd         *exec.Cmd
 	exitCh      chan error // receives cmd.Wait() result; set in Start
@@ -90,6 +95,7 @@ func New(opts Options) (*Manager, error) {
 		allowAll:   opts.AllowAll,
 		kind:       opts.Kind,
 		runLogPath: opts.RunLogPath,
+		input:      opts.Input,
 	}
 	if opts.LogPath != "" {
 		m.logPath = opts.LogPath
@@ -165,7 +171,7 @@ func (m *Manager) Start(ctx context.Context, hosts []string) error {
 	// scanActiveRuns can rely on a single discovery path; the legacy
 	// fallback in /api/runs only kicks in for .conf files left behind by
 	// previous symphony versions that did not write a sidecar.
-	if err := writeRunSidecar(m.sidecarFile, runSidecar{Kind: m.kind, LogPath: m.runLogPath}); err != nil {
+	if err := writeRunSidecar(m.sidecarFile, runSidecar{Kind: m.kind, LogPath: m.runLogPath, Input: m.input}); err != nil {
 		return err
 	}
 
@@ -229,6 +235,7 @@ func writeFilter(path string, hosts []string) error {
 type runSidecar struct {
 	Kind    string `json:"kind,omitempty"`
 	LogPath string `json:"log_path,omitempty"`
+	Input   string `json:"input,omitempty"`
 }
 
 func writeRunSidecar(path string, data runSidecar) error {

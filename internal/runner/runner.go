@@ -627,7 +627,7 @@ func (r *Runner) setupProxy(ctx context.Context, item projects.Item, attempt int
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "proxy", Err: err, Attempt: attempt, SessionID: jobHash})
 		return nil, fmt.Errorf("load allow list: %w", err)
 	}
-	pm, err := proxy.New(proxy.Options{LogPath: st.proxyLogPath, Kind: "flow", RunLogPath: st.logPath})
+	pm, err := proxy.New(proxy.Options{LogPath: st.proxyLogPath, Kind: "flow", RunLogPath: st.logPath, Input: st.prompt})
 	if err != nil {
 		r.postCommentWithTemplate(ctx, item, commentKindPreClaudeFailure, commentArgs{Stage: "proxy", Err: err, Attempt: attempt, SessionID: jobHash})
 		return nil, fmt.Errorf("create proxy: %w", err)
