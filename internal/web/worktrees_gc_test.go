@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -412,4 +413,101 @@ func TestGCBadgeFor_DaemonIssueOpen(t *testing.T) {
 	ev := &metrics.SysEvent{Op: sysevent.OpWorktreeGCSkipped, Attrs: `{"reason":"issue_open"}`}
 	badge, _ := gcBadgeFor("daemon", ev)
 	assert.Equal(t, "safe", badge)
+}
+
+// ── remove-all ────────────────────────────────────────────────────────────────
+
+func TestWorktreesGCAPI_RemoveAll_DryRunMode(t *testing.T) {
+	h := newGCHandler(&WorktreesGCAPI{Store: &fakeGCStore{}, Mode: "dry_run"})
+	body := `{"paths":["/some/path"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/gc/remove-all", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Contains(t, rec.Body.String(), ErrCodeAutoDeleteRequired)
+}
+
+func TestWorktreesGCAPI_RemoveAll_DefaultMode_IsNotAutoDelete(t *testing.T) {
+	// Mode="" defaults to dry_run.
+	h := newGCHandler(&WorktreesGCAPI{Store: &fakeGCStore{}, Mode: ""})
+	body := `{"paths":["/some/path"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/gc/remove-all", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestWorktreesGCAPI_RemoveAll_EmptyPaths(t *testing.T) {
+	ws := t.TempDir()
+	h := newGCHandler(&WorktreesGCAPI{Store: &fakeGCStore{}, Mode: "auto_delete", WorkspaceDir: ws})
+	body := `{"paths":[]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/gc/remove-all", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), ErrCodeInvalidBody)
+}
+
+func TestWorktreesGCAPI_RemoveAll_InvalidBody(t *testing.T) {
+	ws := t.TempDir()
+	h := newGCHandler(&WorktreesGCAPI{Store: &fakeGCStore{}, Mode: "auto_delete", WorkspaceDir: ws})
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/gc/remove-all", strings.NewReader("not-json"))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestWorktreesGCAPI_RemoveAll_PathOutsideWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	h := newGCHandler(&WorktreesGCAPI{Store: &fakeGCStore{}, Mode: "auto_delete", WorkspaceDir: ws})
+	outsidePath := t.TempDir() // a completely different temp dir
+	body := `{"paths":["` + outsidePath + `"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/gc/remove-all", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp struct {
+		Removed []gcBulkRemoveRemovedItem `json:"removed"`
+		Failed  []gcBulkRemoveFailedItem  `json:"failed"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Empty(t, resp.Removed)
+	require.Len(t, resp.Failed, 1)
+	assert.Equal(t, outsidePath, resp.Failed[0].Path)
+	assert.NotEmpty(t, resp.Failed[0].Error)
+}
+
+func TestWorktreesGCAPI_RemoveAll_FailedRemoveStillReturns200(t *testing.T) {
+	ws := t.TempDir()
+	// Create a path inside workspace that is not a git worktree → worktree.Remove will fail.
+	notAWorktree := filepath.Join(ws, "repo", "feat-issue-1-abc")
+	require.NoError(t, os.MkdirAll(notAWorktree, 0o755))
+
+	h := newGCHandler(&WorktreesGCAPI{Store: &fakeGCStore{}, Mode: "auto_delete", WorkspaceDir: ws})
+	body := `{"paths":["` + notAWorktree + `"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/worktrees/gc/remove-all", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp struct {
+		Removed []gcBulkRemoveRemovedItem `json:"removed"`
+		Failed  []gcBulkRemoveFailedItem  `json:"failed"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	// worktree.Remove fails because the path is not a git worktree.
+	assert.Empty(t, resp.Removed)
+	require.Len(t, resp.Failed, 1)
+	assert.Equal(t, notAWorktree, resp.Failed[0].Path)
 }

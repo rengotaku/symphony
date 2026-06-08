@@ -39,3 +39,20 @@ export const gcScanResponseSchema = z.object({
   message: z.string().optional(),
 });
 export type GCScanResponse = z.infer<typeof gcScanResponseSchema>;
+
+export const gcRemoveAllRemovedItemSchema = z.object({
+  path: z.string(),
+});
+export type GCRemoveAllRemovedItem = z.infer<typeof gcRemoveAllRemovedItemSchema>;
+
+export const gcRemoveAllFailedItemSchema = z.object({
+  path: z.string(),
+  error: z.string(),
+});
+export type GCRemoveAllFailedItem = z.infer<typeof gcRemoveAllFailedItemSchema>;
+
+export const gcRemoveAllResponseSchema = z.object({
+  removed: z.array(gcRemoveAllRemovedItemSchema),
+  failed: z.array(gcRemoveAllFailedItemSchema),
+});
+export type GCRemoveAllResponse = z.infer<typeof gcRemoveAllResponseSchema>;

@@ -581,6 +581,177 @@ describe("WorktreesPage", () => {
     expect(screen.queryByText("safe")).toBeNull();
   });
 
+  // ── GC status filter ──────────────────────────────────────────────────────
+
+  it("GC候補 chip filters worktrees to only GC候補 rows", async () => {
+    const user = userEvent.setup();
+    // default mock: feat/issue-9-abc123 is GC候補, the rest are not in candidates
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+
+    // Click the GC候補 chip (button with "GC候補 1" text)
+    const chip = await screen.findByRole("button", { name: /^GC候補/ });
+    await user.click(chip);
+
+    // Status filter banner should appear
+    await waitFor(() => {
+      expect(screen.getByText(/Status フィルタ中/)).toBeInTheDocument();
+    });
+
+    // Only the GC候補 row (feat/issue-9-abc123) should be visible
+    expect(screen.getByText("feat/issue-9-abc123")).toBeInTheDocument();
+  });
+
+  it("clicking active GC候補 chip again clears status filter", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+
+    const chip = await screen.findByRole("button", { name: /^GC候補/ });
+    await user.click(chip); // activate
+    await waitFor(() =>
+      expect(screen.getByText(/Status フィルタ中/)).toBeInTheDocument()
+    );
+
+    await user.click(chip); // deactivate
+    await waitFor(() => expect(screen.queryByText(/Status フィルタ中/)).toBeNull());
+  });
+
+  it("全 chip clears status filter", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+
+    const gcChip = await screen.findByRole("button", { name: /^GC候補/ });
+    await user.click(gcChip); // activate GC filter
+    await waitFor(() =>
+      expect(screen.getByText(/Status フィルタ中/)).toBeInTheDocument()
+    );
+
+    const allChip = await screen.findByRole("button", { name: /^全/ });
+    await user.click(allChip); // clear
+    await waitFor(() => expect(screen.queryByText(/Status フィルタ中/)).toBeNull());
+  });
+
+  it("does not show bulk delete button in dry_run mode", async () => {
+    const user = userEvent.setup();
+    // default mock uses dry_run mode
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+
+    const chip = await screen.findByRole("button", { name: /^GC候補/ });
+    await user.click(chip);
+
+    // No bulk delete button should appear in dry_run mode
+    expect(screen.queryByRole("button", { name: /一括削除/ })).toBeNull();
+  });
+
+  it("shows bulk delete button in auto_delete mode when GC候補 filter active", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/api/worktrees/gc/candidates`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              path: "/ws/symphony/symphony--feat-issue-9-abc123",
+              branch: "feat/issue-9-abc123",
+              thread_key: "rengotaku/symphony#9",
+              badge: "GC候補",
+              reason: "dry_run",
+            },
+          ],
+          mode: "auto_delete",
+        })
+      )
+    );
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+
+    const chip = await screen.findByRole("button", { name: /^GC候補/ });
+    await user.click(chip);
+
+    // Bulk delete button should appear
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /GC候補を一括削除/ })
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("clicking bulk delete button shows confirmation modal", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/api/worktrees/gc/candidates`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              path: "/ws/symphony/symphony--feat-issue-9-abc123",
+              branch: "feat/issue-9-abc123",
+              thread_key: "rengotaku/symphony#9",
+              badge: "GC候補",
+              reason: "dry_run",
+            },
+          ],
+          mode: "auto_delete",
+        })
+      )
+    );
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+
+    const chip = await screen.findByRole("button", { name: /^GC候補/ });
+    await user.click(chip);
+
+    const bulkBtn = await screen.findByRole("button", { name: /GC候補を一括削除/ });
+    await user.click(bulkBtn);
+
+    // Confirmation modal should appear
+    await waitFor(() => {
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      expect(screen.getByText("GC候補を一括削除?")).toBeInTheDocument();
+    });
+  });
+
+  it("calls POST /api/worktrees/gc/remove-all on bulk delete confirm", async () => {
+    const user = userEvent.setup();
+    let removeAllCalled = false;
+    server.use(
+      http.get(`${API_BASE}/api/worktrees/gc/candidates`, () =>
+        HttpResponse.json({
+          data: [
+            {
+              path: "/ws/symphony/symphony--feat-issue-9-abc123",
+              branch: "feat/issue-9-abc123",
+              thread_key: "rengotaku/symphony#9",
+              badge: "GC候補",
+              reason: "dry_run",
+            },
+          ],
+          mode: "auto_delete",
+        })
+      ),
+      http.post(`${API_BASE}/api/worktrees/gc/remove-all`, () => {
+        removeAllCalled = true;
+        return HttpResponse.json({
+          removed: [{ path: "/ws/symphony/symphony--feat-issue-9-abc123" }],
+          failed: [],
+        });
+      })
+    );
+    renderPage();
+    await screen.findByText("feat/issue-9-abc123");
+
+    const chip = await screen.findByRole("button", { name: /^GC候補/ });
+    await user.click(chip);
+    const bulkBtn = await screen.findByRole("button", { name: /GC候補を一括削除/ });
+    await user.click(bulkBtn);
+
+    const confirmBtn = await screen.findByRole("button", { name: /1 件削除/ });
+    await user.click(confirmBtn);
+
+    await waitFor(() => expect(removeAllCalled).toBe(true));
+  });
+
   // ── GC history section ─────────────────────────────────────────────────────
 
   it("renders collapsible GC 履歴 section", async () => {
