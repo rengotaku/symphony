@@ -193,4 +193,3 @@ func TestStartupReaper_CommentContent(t *testing.T) {
 	assert.Contains(t, body, "Failed", "comment must mention Failed status")
 	assert.Contains(t, body, "Ready", "comment must guide retry via status change")
 }
-
