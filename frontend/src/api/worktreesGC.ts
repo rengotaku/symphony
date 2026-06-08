@@ -2,9 +2,11 @@ import { apiClient } from "./client";
 import {
   gcCandidatesResponseSchema,
   gcHistoryResponseSchema,
+  gcRemoveAllResponseSchema,
   gcScanResponseSchema,
   type GCCandidatesResponse,
   type GCHistoryResponse,
+  type GCRemoveAllResponse,
   type GCScanResponse,
 } from "@/schemas";
 
@@ -33,4 +35,11 @@ export async function listGCHistory(
   const path = qs ? `api/worktrees/gc/history?${qs}` : "api/worktrees/gc/history";
   const json = await apiClient.get(path).json();
   return gcHistoryResponseSchema.parse(json);
+}
+
+export async function removeAllGCCandidates(paths: string[]): Promise<GCRemoveAllResponse> {
+  const json = await apiClient
+    .post("api/worktrees/gc/remove-all", { json: { paths } })
+    .json();
+  return gcRemoveAllResponseSchema.parse(json);
 }

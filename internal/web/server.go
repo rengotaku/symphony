@@ -228,8 +228,17 @@ func openWebEventLog() (*eventlog.Log, error) {
 // read-only, so Scanner is always nil here — the scan endpoint returns
 // ok=true,triggered=false. A nil store means the daemon has not yet written
 // any rows; handlers return empty data.
+// WorkspaceDir is wired so the remove-all endpoint can validate and delete paths.
 func openWorktreesGCAPI(store *metrics.Store) *WorktreesGCAPI {
-	return &WorktreesGCAPI{Store: store, Scanner: nil}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return &WorktreesGCAPI{Store: store, Scanner: nil}
+	}
+	return &WorktreesGCAPI{
+		Store:        store,
+		Scanner:      nil,
+		WorkspaceDir: config.LoadWorkspaceDir(home),
+	}
 }
 
 // openWorktreesAPI wires the worktree HTTP surface (#100). The token

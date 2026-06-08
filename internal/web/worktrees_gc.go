@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -27,17 +28,20 @@ type gcStore interface {
 
 // WorktreesGCAPI handles /api/worktrees/gc/* endpoints:
 //
-//   - GET  /api/worktrees/gc/candidates — per-worktree GC verdict badges
-//   - POST /api/worktrees/gc/scan       — trigger a dry-run GC scan
-//   - GET  /api/worktrees/gc/history    — paginated gc_removed/gc_skipped events
+//   - GET  /api/worktrees/gc/candidates   — per-worktree GC verdict badges
+//   - POST /api/worktrees/gc/scan         — trigger a dry-run GC scan
+//   - GET  /api/worktrees/gc/history      — paginated gc_removed/gc_skipped events
+//   - POST /api/worktrees/gc/remove-all   — bulk delete GC candidate worktrees
 //
 // Store may be nil (daemon not yet running); handlers return empty data.
 // Scanner may be nil (web process cannot write sys_events); scan returns ok but triggered=false.
 // Mode is "dry_run" (default) or "auto_delete".
+// WorkspaceDir is required for remove-all; empty WorkspaceDir causes 400 on all paths.
 type WorktreesGCAPI struct {
-	Store   gcStore
-	Scanner GCScannerFunc
-	Mode    string
+	Store        gcStore
+	Scanner      GCScannerFunc
+	Mode         string
+	WorkspaceDir string
 }
 
 func (a *WorktreesGCAPI) register(r *gin.Engine) {
@@ -45,6 +49,7 @@ func (a *WorktreesGCAPI) register(r *gin.Engine) {
 	g.GET("/candidates", a.candidates)
 	g.POST("/scan", a.scan)
 	g.GET("/history", a.history)
+	g.POST("/remove-all", a.removeAll)
 }
 
 // gcCandidateRow is the JSON shape for one GC candidate entry.
@@ -263,4 +268,69 @@ func splitGCThreadKey(threadKey string) (nameWithOwner string, issueNumber int) 
 		return "", 0
 	}
 	return threadKey[:idx], n
+}
+
+// gcBulkRemoveRequest is the body of POST /api/worktrees/gc/remove-all.
+type gcBulkRemoveRequest struct {
+	Paths []string `json:"paths"`
+}
+
+// gcBulkRemoveRemovedItem is one successfully removed worktree path.
+type gcBulkRemoveRemovedItem struct {
+	Path string `json:"path"`
+}
+
+// gcBulkRemoveFailedItem is one worktree path that could not be removed.
+type gcBulkRemoveFailedItem struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+// removeAll handles POST /api/worktrees/gc/remove-all.
+//
+// Only available in auto_delete mode; dry_run returns 409.
+// Each path is validated against WorkspaceDir before removal.
+// Partial failures are reported in the "failed" array; the handler
+// still returns 200 so the caller can inspect which paths succeeded.
+func (a *WorktreesGCAPI) removeAll(c *gin.Context) {
+	if a.gcMode() != "auto_delete" {
+		WriteError(c, http.StatusConflict, ErrCodeAutoDeleteRequired,
+			"GC bulk delete requires auto_delete mode; current mode is "+a.gcMode())
+		return
+	}
+
+	var req gcBulkRemoveRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidBody, "paths is required")
+		return
+	}
+	if len(req.Paths) == 0 {
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidBody, "paths must be non-empty")
+		return
+	}
+
+	removed := make([]gcBulkRemoveRemovedItem, 0, len(req.Paths))
+	failed := make([]gcBulkRemoveFailedItem, 0)
+
+	for _, p := range req.Paths {
+		target, err := filepath.Abs(p)
+		if err != nil {
+			failed = append(failed, gcBulkRemoveFailedItem{Path: p, Error: err.Error()})
+			continue
+		}
+		if err := assertUnderWorkspace(target, a.WorkspaceDir); err != nil {
+			failed = append(failed, gcBulkRemoveFailedItem{Path: p, Error: err.Error()})
+			continue
+		}
+		if err := worktree.Remove(c.Request.Context(), target); err != nil {
+			failed = append(failed, gcBulkRemoveFailedItem{Path: p, Error: err.Error()})
+			continue
+		}
+		removed = append(removed, gcBulkRemoveRemovedItem{Path: p})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"removed": removed,
+		"failed":  failed,
+	})
 }

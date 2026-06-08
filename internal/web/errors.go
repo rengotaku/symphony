@@ -20,8 +20,9 @@ const (
 	ErrCodeCloneFailed       = "CLONE_FAILED"
 	ErrCodeCancelled         = "CANCELLED"
 	ErrCodeAddFailed         = "ADD_FAILED"
-	ErrCodeRemoveFailed      = "REMOVE_FAILED"
-	ErrCodeDetailFailed      = "DETAIL_FAILED"
+	ErrCodeRemoveFailed          = "REMOVE_FAILED"
+	ErrCodeDetailFailed          = "DETAIL_FAILED"
+	ErrCodeAutoDeleteRequired    = "AUTO_DELETE_REQUIRED"
 )
 
 func WriteError(c *gin.Context, status int, code, msg string) {
