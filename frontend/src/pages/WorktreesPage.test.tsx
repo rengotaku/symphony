@@ -609,12 +609,12 @@ describe("WorktreesPage", () => {
 
     const chip = await screen.findByRole("button", { name: /^GC候補/ });
     await user.click(chip); // activate
-    await waitFor(() => expect(screen.getByText(/Status フィルタ中/)).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText(/Status フィルタ中/)).toBeInTheDocument()
+    );
 
     await user.click(chip); // deactivate
-    await waitFor(() =>
-      expect(screen.queryByText(/Status フィルタ中/)).toBeNull()
-    );
+    await waitFor(() => expect(screen.queryByText(/Status フィルタ中/)).toBeNull());
   });
 
   it("全 chip clears status filter", async () => {
@@ -624,7 +624,9 @@ describe("WorktreesPage", () => {
 
     const gcChip = await screen.findByRole("button", { name: /^GC候補/ });
     await user.click(gcChip); // activate GC filter
-    await waitFor(() => expect(screen.getByText(/Status フィルタ中/)).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getByText(/Status フィルタ中/)).toBeInTheDocument()
+    );
 
     const allChip = await screen.findByRole("button", { name: /^全/ });
     await user.click(allChip); // clear

@@ -109,9 +109,7 @@ export function WorktreesPage() {
 
   const gcCandidatePaths = useMemo(
     () =>
-      (gcQuery.data?.data ?? [])
-        .filter((r) => r.badge === "GC候補")
-        .map((r) => r.path),
+      (gcQuery.data?.data ?? []).filter((r) => r.badge === "GC候補").map((r) => r.path),
     [gcQuery.data]
   );
 
@@ -121,7 +119,10 @@ export function WorktreesPage() {
       const removedCount = result.removed.length;
       const failedCount = result.failed.length;
       if (failedCount === 0) {
-        announce({ kind: "success", message: `${removedCount} 件の GC候補を削除しました` });
+        announce({
+          kind: "success",
+          message: `${removedCount} 件の GC候補を削除しました`,
+        });
       } else {
         announce({
           kind: "error",
@@ -359,8 +360,10 @@ function WorktreeTable({
         <div className="flex items-center gap-2 rounded-md border border-sky-500/40 bg-sky-500/5 px-3 py-1.5 text-sm">
           <span className="text-muted-foreground">
             Status フィルタ中:{" "}
-            <span className="font-semibold text-sky-700 dark:text-sky-300">{statusFilter}</span>
-            {" "}— {filteredRows.length} 件
+            <span className="font-semibold text-sky-700 dark:text-sky-300">
+              {statusFilter}
+            </span>{" "}
+            — {filteredRows.length} 件
           </span>
         </div>
       ) : null}
@@ -942,7 +945,12 @@ interface ConfirmBulkRemoveProps {
   busy: boolean;
 }
 
-function ConfirmBulkRemoveModal({ count, onCancel, onConfirm, busy }: ConfirmBulkRemoveProps) {
+function ConfirmBulkRemoveModal({
+  count,
+  onCancel,
+  onConfirm,
+  busy,
+}: ConfirmBulkRemoveProps) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"

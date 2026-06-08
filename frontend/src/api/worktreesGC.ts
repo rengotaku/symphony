@@ -37,7 +37,9 @@ export async function listGCHistory(
   return gcHistoryResponseSchema.parse(json);
 }
 
-export async function removeAllGCCandidates(paths: string[]): Promise<GCRemoveAllResponse> {
+export async function removeAllGCCandidates(
+  paths: string[]
+): Promise<GCRemoveAllResponse> {
   const json = await apiClient
     .post("api/worktrees/gc/remove-all", { json: { paths } })
     .json();
