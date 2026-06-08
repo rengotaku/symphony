@@ -738,12 +738,12 @@ func TestRunProjectRuntimes_PerProjectIDsUsed(t *testing.T) {
 	global.Set("project_id", "global-id")
 	global.Set("status_field_id", "global-field")
 
-	cloned := global.CloneForProject("per-project-id", "per-field")
+	cloned := global.CloneForProject(config.ProjectConfig{ProjectID: "per-project-id", StatusFieldID: "per-field"})
 	assert.Equal(t, "per-project-id", cloned.GetString("project_id"))
 	assert.Equal(t, "per-field", cloned.GetString("status_field_id"))
 
 	// Fallback: empty overrides keep global values.
-	fallback := global.CloneForProject("", "")
+	fallback := global.CloneForProject(config.ProjectConfig{})
 	assert.Equal(t, "global-id", fallback.GetString("project_id"))
 	assert.Equal(t, "global-field", fallback.GetString("status_field_id"))
 }

@@ -360,7 +360,8 @@ func daemonCmd() *cobra.Command {
 			var runErr error
 			if projectCfgs := cfg.Projects(); len(projectCfgs) > 0 {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "symphony daemon started in multi-project mode (projects=%d, interval=%s)\n", len(projectCfgs), cfg.GetDuration("poller.interval"))
-				for _, p := range projectCfgs {
+				for i := range projectCfgs {
+					p := &projectCfgs[i]
 					slog.InfoContext(ctx, "daemon: multiplexing project",
 						"project_url", p.ProjectURL,
 						"board_issue_url", p.BoardIssueURL,
@@ -1486,7 +1487,8 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 		// Pass nil for the projectItems store so the shared bot_project_items
 		// table is not co-mingled across projects (each project's scope is
 		// already isolated via FetchItems(projectID)).
-		for _, p := range projectCfgs {
+		for i := range projectCfgs {
+			p := &projectCfgs[i]
 			projectID := p.ProjectID
 			if projectID == "" {
 				projectID = cfg.GetString("project_id")
@@ -1495,7 +1497,7 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 			if statusFieldID == "" {
 				statusFieldID = cfg.GetString("status_field_id")
 			}
-			perProjectCfg := cfg.CloneForProject(projectID, statusFieldID)
+			perProjectCfg := cfg.CloneForProject(*p)
 			startPerProjectBot(perProjectCfg, p.BoardIssueURL, projectID, statusFieldID, nil)
 		}
 	} else {
@@ -1784,23 +1786,13 @@ func runProjectRuntimes(
 	tracker := symphony.NewConcurrencyTracker()
 
 	var wg sync.WaitGroup
-	for _, p := range projectCfgs {
-		p := p
-
-		// Resolve per-project IDs, falling back to global config when not set.
-		projectID := p.ProjectID
-		if projectID == "" {
-			projectID = globalCfg.GetString("project_id")
-		}
-		statusFieldID := p.StatusFieldID
-		if statusFieldID == "" {
-			statusFieldID = globalCfg.GetString("status_field_id")
-		}
+	for i := range projectCfgs {
+		p := &projectCfgs[i]
 
 		// Per-project State ensures item-ID dedup is scoped to each project's
 		// own in-progress set; global concurrency is enforced via the tracker.
 		perProjState := symphony.NewState()
-		perProjCfg := globalCfg.CloneForProject(projectID, statusFieldID)
+		perProjCfg := globalCfg.CloneForProject(*p)
 		poller := buildPollerForDaemon(ctx, nil, perProjCfg, client, r, perProjState, eventRec, rlState, sysRec, sched).
 			WithProjectLabel(p.ProjectURL).
 			WithConcurrencyTracker(tracker)

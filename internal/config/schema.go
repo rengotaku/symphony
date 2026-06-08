@@ -91,6 +91,36 @@ var Schema = map[string]FieldMeta{
 		EnvVar:      "SYMPHONY_STATUS_READY_ID",
 		Description: "Project v2 Status option ID for Ready.",
 	},
+	"status_backlog_id": {
+		Type:        FieldTypeString,
+		Default:     "132beccd",
+		EnvVar:      "SYMPHONY_STATUS_BACKLOG_ID",
+		Description: "Project v2 Status option ID for Backlog.",
+	},
+	"status_in_progress_id": {
+		Type:        FieldTypeString,
+		Default:     "9df55632",
+		EnvVar:      "SYMPHONY_STATUS_IN_PROGRESS_ID",
+		Description: "Project v2 Status option ID for In progress.",
+	},
+	"status_in_review_id": {
+		Type:        FieldTypeString,
+		Default:     "5f7caced",
+		EnvVar:      "SYMPHONY_STATUS_IN_REVIEW_ID",
+		Description: "Project v2 Status option ID for In review.",
+	},
+	"status_done_id": {
+		Type:        FieldTypeString,
+		Default:     "efec2bce",
+		EnvVar:      "SYMPHONY_STATUS_DONE_ID",
+		Description: "Project v2 Status option ID for Done.",
+	},
+	"status_failed_id": {
+		Type:        FieldTypeString,
+		Default:     "4d0d86c3",
+		EnvVar:      "SYMPHONY_STATUS_FAILED_ID",
+		Description: "Project v2 Status option ID for Failed.",
+	},
 	"status_command_board_id": {
 		Type:        FieldTypeString,
 		Default:     "e205d492",
