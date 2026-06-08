@@ -27,7 +27,9 @@ function RunInputPanel({ runId, onClose }: { runId: string; onClose: () => void 
     );
   } else if (query.isError || query.data == null) {
     content = (
-      <span className="text-xs text-muted-foreground">No input recorded for this run.</span>
+      <span className="text-xs text-muted-foreground">
+        No input recorded for this run.
+      </span>
     );
   } else {
     content = (

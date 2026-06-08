@@ -24,9 +24,7 @@ export async function getRunHeartbeat(runId: string): Promise<Heartbeat> {
 }
 
 export async function getRunInput(runId: string): Promise<string> {
-  const json = await apiClient
-    .get(`api/runs/${encodeURIComponent(runId)}/input`)
-    .json();
+  const json = await apiClient.get(`api/runs/${encodeURIComponent(runId)}/input`).json();
   return runInputResponseSchema.parse(json).data.input;
 }
 
