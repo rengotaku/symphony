@@ -3,7 +3,13 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getConfig, getConfigSchema, getConfigStatus, postConfig, postProjectFromURL } from "@/api/config";
+import {
+  getConfig,
+  getConfigSchema,
+  getConfigStatus,
+  postConfig,
+  postProjectFromURL,
+} from "@/api/config";
 import type {
   ConfigSchemaResponse,
   ConfigStatus,
@@ -860,7 +866,11 @@ function AddProjectModal({
   onSuccess,
 }: {
   onClose: () => void;
-  onSuccess: (project: { project_url: string; project_id: string; status_field_id: string }) => void;
+  onSuccess: (project: {
+    project_url: string;
+    project_id: string;
+    status_field_id: string;
+  }) => void;
 }) {
   const [url, setUrl] = useState("");
   const [error, setError] = useState<string | null>(null);

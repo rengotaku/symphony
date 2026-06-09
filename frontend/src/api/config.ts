@@ -33,7 +33,9 @@ export async function getConfigStatus(): Promise<ConfigStatus> {
   return configStatusSchema.parse(json);
 }
 
-export async function postProjectFromURL(projectURL: string): Promise<AddProjectResponse> {
+export async function postProjectFromURL(
+  projectURL: string
+): Promise<AddProjectResponse> {
   const json = await apiClient
     .post("api/config/projects", { json: { project_url: projectURL } })
     .json();

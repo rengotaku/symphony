@@ -42,14 +42,15 @@ func defaultDiscoveredProject() *projects.DiscoveredProject {
 }
 
 // newTestConfigProjectsAPI creates a ConfigProjectsAPI backed by a temp dir.
-func newTestConfigProjectsAPI(t *testing.T, d ProjectDiscoverer) (*ConfigProjectsAPI, string) {
+func newTestConfigProjectsAPI(t *testing.T, d ProjectDiscoverer) (api *ConfigProjectsAPI, dir string) {
 	t.Helper()
-	dir := t.TempDir()
-	return &ConfigProjectsAPI{
+	dir = t.TempDir()
+	api = &ConfigProjectsAPI{
 		ConfigPath: filepath.Join(dir, "config.toml"),
 		SockPath:   filepath.Join(dir, "daemon.sock"), // non-existent → fast fail
 		Discoverer: d,
-	}, dir
+	}
+	return api, dir
 }
 
 func testProjectsRouter(api *ConfigProjectsAPI) *gin.Engine {
@@ -363,4 +364,3 @@ func TestConfigProjectsAPI_AppendsValidTOML(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, "PVT_kwHO_TEST123", entries[0]["project_id"])
 }
-

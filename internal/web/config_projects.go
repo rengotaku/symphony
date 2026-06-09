@@ -177,17 +177,15 @@ func (a *ConfigProjectsAPI) atomicAppend(projectURL, projectID, statusFieldID st
 
 	block := formatProjectBlock(projectURL, projectID, statusFieldID)
 
-	var content []byte
+	var sb strings.Builder
 	if len(existing) > 0 {
-		if strings.HasSuffix(string(existing), "\n") {
-			content = append(existing, []byte(block)...)
-		} else {
-			content = append(existing, '\n')
-			content = append(content, []byte(block)...)
+		sb.Write(existing)
+		if !strings.HasSuffix(string(existing), "\n") {
+			sb.WriteByte('\n')
 		}
-	} else {
-		content = []byte(block)
 	}
+	sb.WriteString(block)
+	content := []byte(sb.String())
 
 	dir := filepath.Dir(a.ConfigPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -221,9 +219,9 @@ func (a *ConfigProjectsAPI) atomicAppend(projectURL, projectID, statusFieldID st
 func formatProjectBlock(projectURL, projectID, statusFieldID string) string {
 	var sb strings.Builder
 	sb.WriteString("[[projects]]\n")
-	sb.WriteString(fmt.Sprintf("project_url = %q\n", projectURL))
-	sb.WriteString(fmt.Sprintf("project_id = %q\n", projectID))
-	sb.WriteString(fmt.Sprintf("status_field_id = %q\n", statusFieldID))
+	fmt.Fprintf(&sb, "project_url = %q\n", projectURL)
+	fmt.Fprintf(&sb, "project_id = %q\n", projectID)
+	fmt.Fprintf(&sb, "status_field_id = %q\n", statusFieldID)
 	return sb.String()
 }
 
