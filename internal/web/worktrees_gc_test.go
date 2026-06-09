@@ -52,7 +52,7 @@ func (f *fakeGCStore) ListGCHistoryEvents(_ context.Context, limit, offset int) 
 }
 
 func newGCHandler(api *WorktreesGCAPI) http.Handler {
-	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api)
+	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, api, nil)
 }
 
 // writeMetaFile writes a .symphony-meta.json with the given created_by value.

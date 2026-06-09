@@ -14,7 +14,7 @@ import (
 
 func newContextDocsHandler(t *testing.T, api *ContextDocsAPI) http.Handler {
 	t.Helper()
-	return Routes(staticStub(), nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil, nil)
+	return Routes(staticStub(), nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // TestContextDocsAPI_ListFiles_DirNotExists verifies that when the context doc

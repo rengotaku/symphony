@@ -30,7 +30,7 @@ func seedGitHubAPICalls(t *testing.T, calls []metrics.GitHubAPICall) *metrics.St
 
 func TestGitHubAPICallsAggregate_NilStore_Returns200Empty(t *testing.T) {
 	api := &GitHubAPICallsAPI{Store: nil}
-	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil)
+	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/github-api-calls/aggregate")
 	assert.Equal(t, http.StatusOK, rec.Code)
@@ -53,7 +53,7 @@ func TestGitHubAPICallsAggregate_GroupsByDay(t *testing.T) {
 	}
 	store := seedGitHubAPICalls(t, calls)
 	api := &GitHubAPICallsAPI{Store: store}
-	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil)
+	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/github-api-calls/aggregate")
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -79,7 +79,7 @@ func TestGitHubAPICallsAggregate_FiltersByDateRange(t *testing.T) {
 	}
 	store := seedGitHubAPICalls(t, calls)
 	api := &GitHubAPICallsAPI{Store: store}
-	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil)
+	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/github-api-calls/aggregate?from=2026-05-11T00:00:00Z&to=2026-05-12T00:00:00Z")
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -92,7 +92,7 @@ func TestGitHubAPICallsAggregate_FiltersByDateRange(t *testing.T) {
 
 func TestGitHubAPICallsAggregate_InvalidFrom_Returns400(t *testing.T) {
 	api := &GitHubAPICallsAPI{Store: nil}
-	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil)
+	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/github-api-calls/aggregate?from=not-a-date")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
@@ -101,7 +101,7 @@ func TestGitHubAPICallsAggregate_InvalidFrom_Returns400(t *testing.T) {
 func TestGitHubAPICallsAggregate_EmptyDB_Returns200EmptyArray(t *testing.T) {
 	store := seedGitHubAPICalls(t, nil)
 	api := &GitHubAPICallsAPI{Store: store}
-	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil)
+	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil)
 
 	rec := mustGET(t, h, "/api/github-api-calls/aggregate")
 	require.Equal(t, http.StatusOK, rec.Code)
