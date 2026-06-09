@@ -405,6 +405,17 @@ export const handlers = [
     HttpResponse.json({ status: "ok", restarting: true })
   ),
 
+  http.post(`${API_BASE}/api/config/projects`, () =>
+    HttpResponse.json({
+      status: "ok",
+      project: {
+        project_url: "https://github.com/orgs/myorg/projects/1",
+        project_id: "PVT_kwHO_TEST123",
+        status_field_id: "PVTSSF_field1",
+      },
+    })
+  ),
+
   http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: mockActiveRuns })),
 
   http.get(`${API_BASE}/api/worktrees`, ({ request }) => {

@@ -3,9 +3,11 @@ import {
   configSchemaResponseSchema,
   configValuesSchema,
   configStatusSchema,
+  addProjectResponseSchema,
   type ConfigSchemaResponse,
   type ConfigValues,
   type ConfigStatus,
+  type AddProjectResponse,
 } from "@/schemas/config";
 
 export async function getConfigSchema(): Promise<ConfigSchemaResponse> {
@@ -29,4 +31,11 @@ export async function postConfig(
 export async function getConfigStatus(): Promise<ConfigStatus> {
   const json = await apiClient.get("api/config/status").json();
   return configStatusSchema.parse(json);
+}
+
+export async function postProjectFromURL(projectURL: string): Promise<AddProjectResponse> {
+  const json = await apiClient
+    .post("api/config/projects", { json: { project_url: projectURL } })
+    .json();
+  return addProjectResponseSchema.parse(json);
 }

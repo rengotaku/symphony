@@ -34,12 +34,18 @@ type ConfigAPI struct {
 	// exitFunc is called with os.Exit semantics after the response is flushed.
 	// Nil defaults to os.Exit. Inject a no-op in tests.
 	exitFunc func(int)
+	// Projects handles POST /api/config/projects (add project from URL).
+	// Nil disables the endpoint.
+	Projects *ConfigProjectsAPI
 }
 
 func (a *ConfigAPI) register(r *gin.Engine) {
 	g := r.Group("/api/config")
 	g.GET("", a.getConfig)
 	g.POST("", a.postConfig)
+	if a.Projects != nil {
+		g.POST("/projects", a.Projects.postAddProject)
+	}
 }
 
 func (a *ConfigAPI) doExit(code int) {

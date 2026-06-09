@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getConfig, getConfigSchema, getConfigStatus, postConfig } from "@/api/config";
+import { getConfig, getConfigSchema, getConfigStatus, postConfig, postProjectFromURL } from "@/api/config";
 import type {
   ConfigSchemaResponse,
   ConfigStatus,
@@ -765,6 +765,24 @@ function ProjectsSection({
   errors: Record<number, string>;
   onChange: (next: ProjectEntry[]) => void;
 }) {
+  const [showAddModal, setShowAddModal] = useState(false);
+
+  function handleAddFromURL(discovered: {
+    project_url: string;
+    project_id: string;
+    status_field_id: string;
+  }) {
+    const newEntry: ProjectEntry = {
+      project_url: discovered.project_url,
+      board_issue_url: "",
+      repos: [],
+      project_id: discovered.project_id,
+      status_field_id: discovered.status_field_id,
+    };
+    onChange([...projects, newEntry]);
+    setShowAddModal(false);
+  }
+
   return (
     <section className="space-y-4" aria-label="projects-section">
       <h2 className="border-b pb-1 text-lg font-medium">Projects</h2>
@@ -785,15 +803,32 @@ function ProjectsSection({
           />
         ))}
       </div>
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        aria-label="add project"
-        onClick={() => onChange([...projects, emptyProjectEntry()])}
-      >
-        + Project を追加
-      </Button>
+      <div className="flex items-center gap-2">
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-label="add project"
+          onClick={() => onChange([...projects, emptyProjectEntry()])}
+        >
+          + Project を追加
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-label="add project from url"
+          onClick={() => setShowAddModal(true)}
+        >
+          + URL から追加
+        </Button>
+      </div>
+      {showAddModal && (
+        <AddProjectModal
+          onClose={() => setShowAddModal(false)}
+          onSuccess={handleAddFromURL}
+        />
+      )}
     </section>
   );
 }
@@ -813,6 +848,93 @@ function RestartingModal() {
         <p className="text-sm text-muted-foreground">
           サーバーを再起動しています。自動的にリロードされます。
         </p>
+      </div>
+    </div>
+  );
+}
+
+// AddProjectModal opens a small dialog to discover a project from its URL and
+// append it to config.toml via POST /api/config/projects.
+function AddProjectModal({
+  onClose,
+  onSuccess,
+}: {
+  onClose: () => void;
+  onSuccess: (project: { project_url: string; project_id: string; status_field_id: string }) => void;
+}) {
+  const [url, setUrl] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const result = await postProjectFromURL(trimmed);
+      onSuccess(result.project);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unknown error");
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-project-title"
+    >
+      <div className="w-full max-w-lg space-y-4 rounded-md border bg-background p-6 shadow-lg">
+        <h3 id="add-project-title" className="text-lg font-semibold">
+          Project を追加 (URL から)
+        </h3>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-1">
+            <label
+              htmlFor="add-project-url"
+              className="block text-sm font-medium leading-none"
+            >
+              Project URL
+              <span className="ml-1 text-red-500">*</span>
+            </label>
+            <p className="text-xs text-muted-foreground">
+              例: https://github.com/orgs/owner/projects/1
+            </p>
+            <Input
+              id="add-project-url"
+              aria-label="add-project-url"
+              type="text"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="https://github.com/orgs/owner/projects/1"
+              className="max-w-full"
+              disabled={isSubmitting}
+            />
+          </div>
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onClose}
+              disabled={isSubmitting}
+            >
+              キャンセル
+            </Button>
+            <Button type="submit" disabled={isSubmitting || !url.trim()}>
+              {isSubmitting ? "追加中..." : "追加"}
+            </Button>
+          </div>
+        </form>
       </div>
     </div>
   );
