@@ -145,7 +145,7 @@ The currently supported commands are:
 | Command | What it does |
 |---------|--------------|
 | `/codereset` | Runs `git fetch origin <base>` + `git reset --hard origin/<base>` + `git clean -fdx` in the thread's worktree, then posts a success / failure comment. `<base>` is resolved dynamically from `origin/HEAD` so `master`-default repos work without configuration. Host-side `exec` only — no sandbox, no claude. No rate limit (誤爆しても再実行で復旧できるため). The author allowlist still applies (off-list invocations are silent-dropped). |
-| `/clarify` | Runs the spec-review Claude pass for the thread's issue (formerly the Status-triggered First thing flow, #410). Status-independent — works from Backlog / Discussion / etc. Always uses opus and records metrics under `issue_kind = "clarify"` so the Q&A turn quota is unaffected. Never flips Project Status. See [`/clarify` 仕様レビュー](#clarify-仕様レビュー-410) below. |
+| `/clarify` | Runs the spec-review Claude pass for the thread's issue (formerly the Status-triggered First thing flow, #410). Status-independent — works from Backlog or any other status. Always uses opus and records metrics under `issue_kind = "clarify"` so the Q&A turn quota is unaffected. Never flips Project Status. See [`/clarify` 仕様レビュー](#clarify-仕様レビュー-410) below. |
 
 `/codereset` is best understood as "drop everything I told the bot to
 do in this worktree": uncommitted edits the bot or the user staged
@@ -707,8 +707,7 @@ array for piping into a longer-term aggregator.
 
 `/clarify` は **明示的にユーザーが起動する** スラッシュコマンドで、issue
 本文の仕様レビュー（曖昧表現・未確定 marker・親子矛盾の検出）を Claude
-に依頼する。Status とは無関係に動作するので、Backlog でも Discussion
-でも実行できる。
+に依頼する。Status とは無関係に動作するので、どの Status でも実行できる。
 
 > 旧 "First thing 自動検証" (#124) は Project v2 Status `First thing`
 > への遷移を契機に発火していたが、暗黙的トリガーで意図せず走るケースが
@@ -747,8 +746,7 @@ array for piping into a longer-term aggregator.
    - **Post** — `🤔 /clarify 仕様レビュー (model: <alias>, attempt: 1)`
      を見出しに結果コメントを投稿する。Claude が決断ポイント 0 件と判
      定した場合は `仕様判断ポイントは検出されませんでした。` を返す。
-3. Status は **絶対に変更しない**。`/clarify` は Backlog でも Discussion
-   でも同じ振る舞いで、終了後も元の Status に残る。
+3. Status は **絶対に変更しない**。`/clarify` はどの Status でも同じ振る舞いで、終了後も元の Status に残る。
 
 ### エラー処理
 

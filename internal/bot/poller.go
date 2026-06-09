@@ -465,7 +465,6 @@ func (p *Poller) Poll(ctx context.Context) ([]Item, error) {
 func (p *Poller) fetchRawItems(ctx context.Context) ([]projects.Item, error) {
 	filter := nonEmpty(
 		p.cfg.GetString("status_backlog_id"), p.cfg.GetString("status_in_review_id"), p.cfg.GetString("status_failed_id"),
-		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
 		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
 	)
 	sysevEnd := p.sysev.StartHeartbeat(ctx, "projects.FetchItems", sysevent.ScopeDaemon, "")
@@ -1023,7 +1022,6 @@ func (p *Poller) itemsForTick(ctx context.Context, fetched []Item, pollErr error
 func (p *Poller) allConfiguredStatusIDs() []string {
 	return nonEmpty(
 		p.cfg.GetString("status_backlog_id"), p.cfg.GetString("status_in_review_id"), p.cfg.GetString("status_failed_id"),
-		p.cfg.GetString("status_tasks_id"), p.cfg.GetString("status_discussion_id"),
 		p.cfg.GetString("status_ready_id"), p.cfg.GetString("status_command_board_id"),
 	)
 }

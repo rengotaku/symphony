@@ -182,11 +182,10 @@ func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManag
 		orphanCommentCooldown: defaultOrphanCommentCooldown,
 		orphanClock:           time.Now,
 	}
-	bdc := &backlogDiscussionCommandsResolver{m: m}
+	bdc := &backlogCommandsResolver{m: m}
 	m.resolvers = map[string]worktreeStatusResolver{
-		config.StatusBacklog:    bdc,
-		config.StatusDiscussion: bdc,
-		config.StatusCommands:   bdc,
+		config.StatusBacklog:  bdc,
+		config.StatusCommands: bdc,
 		config.StatusInReview:   &inReviewResolver{m: m},
 		config.StatusInProgress: &inProgressResolver{m: m},
 	}
@@ -283,17 +282,16 @@ func (m *WorktreeManager) WithIssueLinkRecorder(r IssueLinkRecorder) *WorktreeMa
 
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
-// Under #89's unification, Backlog, Discussion, Commands, and In Review
-// threads share the same `<repo>--feat-issue-<N>-<hash>` worktree. The
-// manager always globs first and only delegates to the WorktreeAdder on a
-// Backlog/Discussion miss — In Review without an existing worktree is an
-// error (the flow runner should have created it by the time the issue is on
-// the review lane).
+// Under #89's unification, Backlog, Commands, and In Review threads share the
+// same `<repo>--feat-issue-<N>-<hash>` worktree. The manager always globs
+// first and only delegates to the WorktreeAdder on a Backlog miss — In Review
+// without an existing worktree is an error (the flow runner should have
+// created it by the time the issue is on the review lane).
 //
-// status must be one of config.StatusBacklog / config.StatusDiscussion /
-// config.StatusCommands / config.StatusInReview; other values are rejected
-// so the bot poller cannot accidentally create worktrees for items it should
-// not be acting on. prNumber is recorded in the row but is otherwise
+// status must be one of config.StatusBacklog / config.StatusCommands /
+// config.StatusInReview; other values are rejected so the bot poller cannot
+// accidentally create worktrees for items it should not be acting on.
+// prNumber is recorded in the row but is otherwise
 // informational at this layer.
 //
 // token is the GitHub App installation token; the dispatcher mints it with
@@ -320,7 +318,7 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 	}
 	resolver, ok := m.resolvers[status]
 	if !ok {
-		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / Discussion / Commands / In Review / In Progress)", status)
+		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / Commands / In Review / In Progress)", status)
 	}
 	path, err := resolver.Resolve(ctx, key, token)
 	if err != nil {

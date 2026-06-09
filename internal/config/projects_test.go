@@ -310,8 +310,6 @@ func TestExtractProjectsFromToml_PerProjectStatusOptionIDs(t *testing.T) {
 			map[string]any{
 				"project_url":             "https://github.com/orgs/rengotaku/projects/1",
 				"status_backlog_id":       "backlog-proj1",
-				"status_discussion_id":    "discussion-proj1",
-				"status_tasks_id":         "tasks-proj1",
 				"status_ready_id":         "ready-proj1",
 				"status_in_progress_id":   "inprogress-proj1",
 				"status_in_review_id":     "inreview-proj1",
@@ -326,8 +324,6 @@ func TestExtractProjectsFromToml_PerProjectStatusOptionIDs(t *testing.T) {
 	require.Len(t, projects, 1)
 	p := projects[0]
 	assert.Equal(t, "backlog-proj1", p.StatusBacklogID)
-	assert.Equal(t, "discussion-proj1", p.StatusDiscussionID)
-	assert.Equal(t, "tasks-proj1", p.StatusTasksID)
 	assert.Equal(t, "ready-proj1", p.StatusReadyID)
 	assert.Equal(t, "inprogress-proj1", p.StatusInProgressID)
 	assert.Equal(t, "inreview-proj1", p.StatusInReviewID)
@@ -350,7 +346,6 @@ func TestExtractProjectsFromToml_PerProjectStatusOptionIDs_PartialOverride(t *te
 	require.Len(t, projects, 1)
 	p := projects[0]
 	assert.Equal(t, "custom-backlog", p.StatusBacklogID, "explicitly set field must be read")
-	assert.Empty(t, p.StatusDiscussionID, "unset field must be empty (falls back to global)")
 	assert.Empty(t, p.StatusInProgressID, "unset field must be empty")
 }
 
@@ -374,7 +369,6 @@ func TestProjectsToRaw_IncludesStatusOptionIDs(t *testing.T) {
 	assert.Equal(t, "done-x", raw[0]["status_done_id"])
 	assert.Equal(t, "failed-x", raw[0]["status_failed_id"])
 	assert.Equal(t, "commandboard-x", raw[0]["status_command_board_id"])
-	assert.NotContains(t, raw[0], "status_discussion_id", "empty field must not be serialized")
 }
 
 func TestProjectsToRaw_EmptyStatusOptionIDsOmitted(t *testing.T) {
@@ -384,9 +378,9 @@ func TestProjectsToRaw_EmptyStatusOptionIDsOmitted(t *testing.T) {
 	raw := ProjectsToRaw(projects)
 	require.Len(t, raw, 1)
 	for _, key := range []string{
-		"status_backlog_id", "status_discussion_id", "status_tasks_id",
-		"status_ready_id", "status_in_progress_id", "status_in_review_id",
-		"status_done_id", "status_failed_id", "status_command_board_id",
+		"status_backlog_id", "status_ready_id", "status_in_progress_id",
+		"status_in_review_id", "status_done_id", "status_failed_id",
+		"status_command_board_id",
 	} {
 		assert.NotContains(t, raw[0], key, "empty status option ID must not appear in serialized output")
 	}
@@ -408,8 +402,6 @@ func TestCloneForProject_OverridesAllStatusOptionIDs(t *testing.T) {
 		ProjectID:            "proj-b",
 		StatusFieldID:        "field-b",
 		StatusBacklogID:      "backlog-b",
-		StatusDiscussionID:   "discussion-b",
-		StatusTasksID:        "tasks-b",
 		StatusReadyID:        "ready-b",
 		StatusInProgressID:   "inprogress-b",
 		StatusInReviewID:     "inreview-b",
@@ -422,8 +414,6 @@ func TestCloneForProject_OverridesAllStatusOptionIDs(t *testing.T) {
 	assert.Equal(t, "proj-b", cloned.GetString("project_id"))
 	assert.Equal(t, "field-b", cloned.GetString("status_field_id"))
 	assert.Equal(t, "backlog-b", cloned.GetString("status_backlog_id"))
-	assert.Equal(t, "discussion-b", cloned.GetString("status_discussion_id"))
-	assert.Equal(t, "tasks-b", cloned.GetString("status_tasks_id"))
 	assert.Equal(t, "ready-b", cloned.GetString("status_ready_id"))
 	assert.Equal(t, "inprogress-b", cloned.GetString("status_in_progress_id"))
 	assert.Equal(t, "inreview-b", cloned.GetString("status_in_review_id"))

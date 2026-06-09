@@ -66,7 +66,6 @@ func clarifyTestConfig() *config.Config {
 		c.Set("status_backlog_id", config.StatusBacklog)
 		c.Set("status_in_review_id", config.StatusInReview)
 		c.Set("status_failed_id", config.StatusFailed)
-		c.Set("status_discussion_id", config.StatusDiscussion)
 		return c
 	}()
 }

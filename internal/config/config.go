@@ -21,8 +21,6 @@ const (
 	StatusFieldID = "PVTSSF_lAHOADGAFs4BWfYuzhRzN14"
 
 	StatusBacklog    = "132beccd"
-	StatusDiscussion = "4cc7ec45"
-	StatusTasks      = "ecacfb03"
 	StatusReady      = "61e5a76f"
 	StatusInProgress = "9df55632"
 	StatusInReview   = "5f7caced"
@@ -34,8 +32,6 @@ const (
 
 var statusNames = map[string]string{
 	StatusBacklog:    "Backlog",
-	StatusDiscussion: "Discussion",
-	StatusTasks:      "Tasks",
 	StatusReady:      "Ready",
 	StatusInProgress: "In progress",
 	StatusInReview:   "In review",
@@ -292,8 +288,6 @@ func (c *Config) CloneForProject(pc ProjectConfig) *Config {
 		{"project_id", pc.ProjectID},
 		{"status_field_id", pc.StatusFieldID},
 		{"status_backlog_id", pc.StatusBacklogID},
-		{"status_discussion_id", pc.StatusDiscussionID},
-		{"status_tasks_id", pc.StatusTasksID},
 		{"status_ready_id", pc.StatusReadyID},
 		{"status_in_progress_id", pc.StatusInProgressID},
 		{"status_in_review_id", pc.StatusInReviewID},

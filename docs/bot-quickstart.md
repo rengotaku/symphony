@@ -66,14 +66,13 @@ Failed になった場合は、issue 本文に仕様を追記したうえで Sta
 
 ```
 Backlog ──[手動で Status を Ready に]──▶ Ready → In progress → In review → Done
-    │                                                                       │
-    └──▶ Discussion ──▶ (手動で Ready に) ──▶ ...                         └──▶ Failed
+                                                                            │
+                                                                            └──▶ Failed
 ```
 
 | Status | 意味 |
 |--------|------|
-| **Backlog** | issue 受付済み・未着手 |
-| **Discussion** | 仕様議論中（`@symphony` で Q&A 可） |
+| **Backlog** | issue 受付済み・未着手（仕様議論中も含む） |
 | **Ready** | 実装待ちキュー |
 | **In progress** | runner が実装中 |
 | **In review** | PR 作成済み・レビュー待ち |

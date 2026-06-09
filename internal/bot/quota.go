@@ -27,7 +27,7 @@ const (
 	// mode-agnostic counter" semantics for callers that did not pass a
 	// status.
 	QuotaModeQA QuotaMode = "qa"
-	// QuotaModeIssueOps is the bucket for Backlog runs.
+	// QuotaModeIssueOps is the bucket for Backlog runs (Discussion was merged into Backlog).
 	QuotaModeIssueOps QuotaMode = "issue_ops"
 	// QuotaModePROps is the bucket for In Review runs.
 	QuotaModePROps QuotaMode = "pr_ops"
@@ -47,7 +47,7 @@ func quotaModeFromStatus(statusOptionID string) (QuotaMode, error) {
 	switch statusOptionID {
 	case "", config.StatusCommands:
 		return QuotaModeQA, nil
-	case config.StatusBacklog, config.StatusDiscussion:
+	case config.StatusBacklog:
 		return QuotaModeIssueOps, nil
 	case config.StatusInReview:
 		return QuotaModePROps, nil
