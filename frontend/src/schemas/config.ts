@@ -30,3 +30,13 @@ export const configStatusSchema = z.object({
   pending: z.boolean().default(false),
 });
 export type ConfigStatus = z.infer<typeof configStatusSchema>;
+
+export const addProjectResponseSchema = z.object({
+  status: z.string(),
+  project: z.object({
+    project_url: z.string(),
+    project_id: z.string(),
+    status_field_id: z.string(),
+  }),
+});
+export type AddProjectResponse = z.infer<typeof addProjectResponseSchema>;

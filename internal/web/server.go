@@ -288,13 +288,18 @@ func daemonSocketTokenSource() TokenSource {
 }
 
 // newConfigAPI constructs a ConfigAPI wired to the canonical config.toml path.
+// It also wires up the ConfigProjectsAPI for POST /api/config/projects.
 func newConfigAPI() (*ConfigAPI, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve home dir for config api: %w", err)
 	}
+	configPath := filepath.Join(home, ".config", "symphony", "config.toml")
 	return &ConfigAPI{
-		ConfigPath: filepath.Join(home, ".config", "symphony", "config.toml"),
+		ConfigPath: configPath,
+		Projects: &ConfigProjectsAPI{
+			ConfigPath: configPath,
+		},
 	}, nil
 }
 
