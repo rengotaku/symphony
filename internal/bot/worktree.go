@@ -184,8 +184,8 @@ func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManag
 	}
 	bdc := &backlogCommandsResolver{m: m}
 	m.resolvers = map[string]worktreeStatusResolver{
-		config.StatusBacklog:  bdc,
-		config.StatusCommands: bdc,
+		config.StatusBacklog:    bdc,
+		config.StatusCommands:   bdc,
 		config.StatusInReview:   &inReviewResolver{m: m},
 		config.StatusInProgress: &inProgressResolver{m: m},
 	}
