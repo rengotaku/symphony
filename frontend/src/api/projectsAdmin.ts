@@ -26,7 +26,9 @@ export interface UpdateDescriptionsResponse {
 }
 
 export async function getStatusFieldOptions(): Promise<StatusFieldOptionsResponse> {
-  return apiClient.get("api/projects/status-field-options").json() as Promise<StatusFieldOptionsResponse>;
+  return apiClient
+    .get("api/projects/status-field-options")
+    .json() as Promise<StatusFieldOptionsResponse>;
 }
 
 export async function updateStatusDescriptions(): Promise<UpdateDescriptionsResponse> {

@@ -10,10 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  getStatusFieldOptions,
-  updateStatusDescriptions,
-} from "@/api/projectsAdmin";
+import { getStatusFieldOptions, updateStatusDescriptions } from "@/api/projectsAdmin";
 import type { UpdatedOptionRow } from "@/api/projectsAdmin";
 
 const QUERY_KEY = ["projects", "status-field-options"];
@@ -115,9 +112,11 @@ export function ProjectsPage() {
                   <TableRow key={row.name}>
                     <TableCell className="font-medium">{row.name}</TableCell>
                     <TableCell className="text-muted-foreground text-sm">
-                      {row.skipped
-                        ? <span className="italic">（スキップ）</span>
-                        : row.before || <span className="italic">（未設定）</span>}
+                      {row.skipped ? (
+                        <span className="italic">（スキップ）</span>
+                      ) : (
+                        row.before || <span className="italic">（未設定）</span>
+                      )}
                     </TableCell>
                     <TableCell className="text-sm">
                       {row.skipped ? "—" : row.after}

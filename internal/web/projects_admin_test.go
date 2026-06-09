@@ -52,7 +52,7 @@ func TestProjectsAdmin_GetStatusFieldOptions(t *testing.T) {
 		},
 	}
 	h := newProjectsAdminHandler(client)
-	req := httptest.NewRequest(http.MethodGet, "/api/projects/status-field-options", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/projects/status-field-options", http.NoBody)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 
@@ -67,7 +67,7 @@ func TestProjectsAdmin_GetStatusFieldOptions(t *testing.T) {
 func TestProjectsAdmin_GetStatusFieldOptions_Error(t *testing.T) {
 	client := &fakeProjectsClient{err: errors.New("github api error")}
 	h := newProjectsAdminHandler(client)
-	req := httptest.NewRequest(http.MethodGet, "/api/projects/status-field-options", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/projects/status-field-options", http.NoBody)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusBadGateway, w.Code)

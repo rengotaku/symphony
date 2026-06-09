@@ -116,9 +116,7 @@ type updateStatusFieldResp struct {
 func (c *Client) UpdateStatusFieldOptions(ctx context.Context, projectID, fieldID string, options []StatusFieldOption) ([]StatusFieldOption, error) {
 	inputs := make([]singleSelectOptionInput, len(options))
 	for i, o := range options {
-		inputs[i] = singleSelectOptionInput{
-			ID: o.ID, Name: o.Name, Color: o.Color, Description: o.Description,
-		}
+		inputs[i] = singleSelectOptionInput(o)
 	}
 	req := &graphql.Request{
 		OpName: "SymphonyUpdateStatusFieldDescriptions",
