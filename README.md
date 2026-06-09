@@ -5,9 +5,9 @@ Symphony は GitHub Issue/PR のライフサイクルを自動化する AI エ�
 ## Pool 機能の概要
 
 Symphony は長時間起動する bwrap+claude プロセスをプールして mention 応答を高速化します。
-プールキーは `(issue_number, phase)` で、phase は `qa`（Discussion フェーズ）と `review`（In review フェーズ）の 2 種類です。
+プールキーは `(issue_number, phase)` で、phase は `qa`（Backlog フェーズ）と `review`（In review フェーズ）の 2 種類です。
 
-- **QA pool (wtA + snA)**: Issue が Discussion に遷移した後の最初の `@symphony` mention で lazy warm、Discussion → Ready 遷移時に `ArchiveQAWorktrees` と連動して破棄します。
+- **QA pool (wtA + snA)**: Issue が Backlog に追加された後の最初の `@symphony` mention で lazy warm、Backlog → Ready 遷移時に `ArchiveQAWorktrees` と連動して破棄します。
 - **Review pool (wtB + snB)**: PR が生成された後の最初の `@symphony` mention で warm、issue close 時に `DestroyAllForIssue` + `ArchiveReviewWorktrees` で破棄します。
 - **impl フェーズは pool 対象外**で、自律実行（1 回スポーン）で処理します。
 - mode 切替（qa / issue_ops / pr_ops）を同一 phase 内で検知した際は mention 冒頭に「直前の会話は文脈として参照しない」preamble が付与されます。
