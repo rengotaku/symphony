@@ -100,12 +100,11 @@ func botTestConfig() *config.Config {
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		c.Set("bot.allowed_authors", []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"})
 		// Core status IDs that the bot always needs. Additional optional IDs
-		// (status_tasks_id, status_ready_id, status_command_board_id) are
-		// NOT set here so tests can verify unconfigured-state behaviour.
+		// (status_ready_id, status_command_board_id) are NOT set here so
+		// tests can verify unconfigured-state behaviour.
 		c.Set("status_backlog_id", config.StatusBacklog)
 		c.Set("status_in_review_id", config.StatusInReview)
 		c.Set("status_failed_id", config.StatusFailed)
-		c.Set("status_discussion_id", config.StatusDiscussion)
 		return c
 	}()
 }
@@ -159,8 +158,8 @@ func TestPoller_Poll_ReturnsInReviewItems(t *testing.T) {
 }
 
 // TestPoller_Poll_ExcludesOtherStatuses verifies that statuses outside of
-// {Backlog, In Review, Failed, Discussion} are filtered at the
-// GraphQL layer per parent #12 Decision Log #2.
+// {Backlog, In Review, Failed} are filtered at the GraphQL layer per parent
+// #12 Decision Log #2. Discussion was merged into Backlog (#716).
 func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	client := &fakeProjectClient{
 		all: []projects.Item{
@@ -170,7 +169,6 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 			{ID: "d", URL: "https://github.com/o/r/issues/4", NameWithOwner: "o/r", Number: 4, StatusOptionID: config.StatusInReview},
 			{ID: "e", URL: "https://github.com/o/r/issues/5", NameWithOwner: "o/r", Number: 5, StatusOptionID: config.StatusDone},
 			{ID: "f", URL: "https://github.com/o/r/issues/6", NameWithOwner: "o/r", Number: 6, StatusOptionID: config.StatusFailed},
-			{ID: "g", URL: "https://github.com/o/r/issues/7", NameWithOwner: "o/r", Number: 7, StatusOptionID: config.StatusDiscussion},
 		},
 	}
 	p := NewPoller(client, botTestConfig())
@@ -182,15 +180,13 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	for i, it := range items {
 		gotIDs[i] = it.ProjectItemID
 	}
-	assert.ElementsMatch(t, []string{"a", "d", "f", "g"}, gotIDs,
-		"Backlog, In Review, Failed, and Discussion must be returned; Ready/InProgress/Done must be excluded")
+	assert.ElementsMatch(t, []string{"a", "d", "f"}, gotIDs,
+		"Backlog, In Review, Failed must be returned; Ready/InProgress/Done must be excluded")
 
 	// Defensive: the poller is also expected to *request* Backlog, In Review,
-	// Failed, and Discussion at the GraphQL layer rather than rely on
-	// post-filtering.
+	// and Failed at the GraphQL layer rather than rely on post-filtering.
 	assert.ElementsMatch(t, []string{
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		config.StatusDiscussion,
 	}, client.filterSnapshot())
 }
 
@@ -258,57 +254,10 @@ func TestStart_RunsPoll(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t,
-		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed, config.StatusDiscussion},
+		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed},
 		client.filterSnapshot(),
-		"FetchItems must be called with the bot's status filter (including Discussion)",
+		"FetchItems must be called with the bot's status filter",
 	)
-}
-
-// TestPoller_Poll_ReturnsDiscussionItems verifies that Discussion items are
-// included in Poll() results and treated identically to Backlog items.
-func TestPoller_Poll_ReturnsDiscussionItems(t *testing.T) {
-	client := &fakeProjectClient{
-		all: []projects.Item{
-			{
-				ID:             "PVTI_disc_1",
-				URL:            "https://github.com/owner/repo/issues/20",
-				NameWithOwner:  "owner/repo",
-				Number:         20,
-				Title:          "discussion item",
-				StatusOptionID: config.StatusDiscussion,
-			},
-		},
-	}
-	p := NewPoller(client, botTestConfig())
-
-	items, err := p.Poll(context.Background())
-	require.NoError(t, err)
-	require.Len(t, items, 1)
-	assert.Equal(t, "PVTI_disc_1", items[0].ProjectItemID)
-	assert.Equal(t, config.StatusDiscussion, items[0].StatusOptionID)
-}
-
-// TestPoller_Tick_DiscussionItemsInCommentScope verifies that Discussion items
-// are included in the comment polling scope, same as Backlog items.
-func TestPoller_Tick_DiscussionItemsInCommentScope(t *testing.T) {
-	discItem := projects.Item{
-		ID:             "PVTI_disc_2",
-		URL:            "https://github.com/owner/repo/issues/21",
-		NameWithOwner:  "owner/repo",
-		Number:         21,
-		Title:          "discussion",
-		StatusOptionID: config.StatusDiscussion,
-	}
-	client := &fakeProjectClient{all: []projects.Item{discItem}}
-
-	polledRepos := &captureRepoStore{}
-	comments := &fakeMentionFetcher{}
-	p := NewPoller(client, botTestConfig()).WithCommentPolling(polledRepos, comments, LogSink{})
-
-	require.NoError(t, p.tick(context.Background()))
-
-	assert.True(t, polledRepos.wasQueried("owner/repo"),
-		"Discussion item's repo must appear in comment polling scope")
 }
 
 // fakeMentionFetcher is a minimal RepoCommenter that returns 304 Not Modified.
@@ -556,7 +505,6 @@ func TestRunSplit_FetchIntervalSeparated(t *testing.T) {
 		c.Set("project_id", "proj")
 		c.Set("bot.interval", 50*time.Millisecond)
 		c.Set("bot.fetch_interval", 10*time.Millisecond)
-		c.Set("status_discussion_id", config.StatusDiscussion)
 		c.Set("status_ready_id", config.StatusReady)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		return c
@@ -593,7 +541,6 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 		c.Set("project_id", "proj")
 		c.Set("bot.interval", 20*time.Millisecond)
 		c.Set("bot.fetch_interval", time.Duration(0)) /* unset → fallback to BotPollInterval */
-		c.Set("status_discussion_id", config.StatusDiscussion)
 		c.Set("status_ready_id", config.StatusReady)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		return c

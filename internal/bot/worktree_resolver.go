@@ -21,12 +21,12 @@ type worktreeStatusResolver interface {
 	Resolve(ctx context.Context, key ThreadKey, token string) (string, error)
 }
 
-// backlogDiscussionCommandsResolver handles Backlog, Discussion, and Commands
-// statuses. All three share the same create-on-demand path: reuse an existing
-// worktree when found, otherwise EnsureMain then AddWorktree.
-type backlogDiscussionCommandsResolver struct{ m *WorktreeManager }
+// backlogCommandsResolver handles Backlog and Commands statuses. Both share the
+// same create-on-demand path: reuse an existing worktree when found, otherwise
+// EnsureMain then AddWorktree.
+type backlogCommandsResolver struct{ m *WorktreeManager }
 
-func (r *backlogDiscussionCommandsResolver) Resolve(ctx context.Context, key ThreadKey, token string) (string, error) {
+func (r *backlogCommandsResolver) Resolve(ctx context.Context, key ThreadKey, token string) (string, error) {
 	repo := repoFromNameWithOwner(key.NameWithOwner)
 	owner, _, _ := strings.Cut(key.NameWithOwner, "/")
 	if p, err := r.m.findExistingWorktree(repo, key.Number); err == nil {

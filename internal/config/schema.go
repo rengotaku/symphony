@@ -73,18 +73,6 @@ var Schema = map[string]FieldMeta{
 		EnvVar:      "SYMPHONY_STATUS_FIELD_ID",
 		Description: "GitHub Projects v2 Status field node ID.",
 	},
-	"status_discussion_id": {
-		Type:        FieldTypeString,
-		Default:     "4cc7ec45",
-		EnvVar:      "SYMPHONY_STATUS_DISCUSSION_ID",
-		Description: "Project v2 Status option ID for Discussion.",
-	},
-	"status_tasks_id": {
-		Type:        FieldTypeString,
-		Default:     "ecacfb03",
-		EnvVar:      "SYMPHONY_STATUS_TASKS_ID",
-		Description: "Project v2 Status option ID for Tasks.",
-	},
 	"status_ready_id": {
 		Type:        FieldTypeString,
 		Default:     "61e5a76f",
