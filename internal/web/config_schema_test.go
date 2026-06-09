@@ -11,7 +11,7 @@ import (
 )
 
 func TestConfigSchemaAPI_ReturnsAllKeys(t *testing.T) {
-	r := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/config/schema", http.NoBody)
 	w := httptest.NewRecorder()
@@ -44,7 +44,7 @@ func TestConfigSchemaAPI_DynamicExtension(t *testing.T) {
 	// The handler reads config.Schema at request time, so this test relies on
 	// the schema being populated at compile time. We verify by count: if the
 	// schema has >= the known minimum, the endpoint is dynamic.
-	r := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	r := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/config/schema", http.NoBody)
 	w := httptest.NewRecorder()

@@ -16,6 +16,7 @@ import (
 	"symphony/internal/daemonsock"
 	"symphony/internal/eventlog"
 	"symphony/internal/metrics"
+	"symphony/internal/projects"
 	"symphony/internal/static"
 )
 
@@ -86,6 +87,12 @@ func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 		configAPI = nil
 	}
 
+	projectsAdminAPI, err := openProjectsAdminAPI(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "projects admin api disabled (config unavailable or token not set)", "err", err)
+		projectsAdminAPI = nil
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		// WriteTimeout deliberately omitted from this handler chain: the
@@ -93,7 +100,7 @@ func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI, docsAPI, worktreesGCAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI, docsAPI, worktreesGCAPI, projectsAdminAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}
@@ -295,6 +302,25 @@ func newConfigAPI() (*ConfigAPI, error) {
 	}
 	return &ConfigAPI{
 		ConfigPath: filepath.Join(home, ".config", "symphony", "config.toml"),
+	}, nil
+}
+
+// openProjectsAdminAPI creates a ProjectsAdminAPI backed by the classic token
+// from the daemon config. Returns an error (and the caller sets the API to nil)
+// when the config is unreadable or the token is not set.
+func openProjectsAdminAPI(ctx context.Context) (*ProjectsAdminAPI, error) {
+	cfg, err := config.LoadRaw(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	token := cfg.GetString("gh_classic_token")
+	if token == "" {
+		return nil, fmt.Errorf("gh_classic_token not configured")
+	}
+	return &ProjectsAdminAPI{
+		Client:    projects.NewClient(token),
+		ProjectID: config.ProjectID,
+		FieldID:   config.StatusFieldID,
 	}, nil
 }
 

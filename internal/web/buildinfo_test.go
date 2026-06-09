@@ -33,7 +33,7 @@ func TestBuildInfoAPI_Get(t *testing.T) {
 }
 
 func TestRoutes_BuildInfo(t *testing.T) {
-	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	h := Routes(staticStub(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/buildinfo", http.NoBody)
 	rec := httptest.NewRecorder()
