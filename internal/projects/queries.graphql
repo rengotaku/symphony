@@ -33,6 +33,42 @@ query GetProjectItems($projectId: ID!, $after: String) {
   }
 }
 
+# DiscoverOrgProject fetches project IDs and Status field options for an org-owned project.
+query DiscoverOrgProject($owner: String!, $number: Int!) {
+  organization(login: $owner) {
+    projectV2(number: $number) {
+      id
+      field(name: "Status") {
+        ... on ProjectV2SingleSelectField {
+          id
+          options {
+            id
+            name
+          }
+        }
+      }
+    }
+  }
+}
+
+# DiscoverUserProject fetches project IDs and Status field options for a user-owned project.
+query DiscoverUserProject($owner: String!, $number: Int!) {
+  user(login: $owner) {
+    projectV2(number: $number) {
+      id
+      field(name: "Status") {
+        ... on ProjectV2SingleSelectField {
+          id
+          options {
+            id
+            name
+          }
+        }
+      }
+    }
+  }
+}
+
 # UpdateItemStatus updates the Status single-select field of a ProjectV2 item.
 mutation UpdateItemStatus($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
   updateProjectV2ItemFieldValue(
