@@ -1484,9 +1484,19 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 
 	if len(projectCfgs) > 0 {
 		// Multi-project mode: start one bot poller per project (#622).
-		// Pass nil for the projectItems store so the shared bot_project_items
-		// table is not co-mingled across projects (each project's scope is
-		// already isolated via FetchItems(projectID)).
+		//
+		// The shared bot_project_items table has no project_id column, so two
+		// projects writing to it would co-mingle (MarkRemoved would logically
+		// delete the other project's rows). For 2+ projects we therefore pass
+		// nil and the poller falls back to the legacy single-tick driver.
+		//
+		// A single migrated project is functionally identical to legacy
+		// single-project mode: there is exactly one writer to the table, so
+		// wiring the store is safe and preserves the #316 split-loop driver
+		// (in_review_ci / pr_body_check / context_doc_sweep). Without this, a
+		// single-project config migrated to [[projects]] would silently lose
+		// those three processes.
+		singleProject := len(projectCfgs) == 1
 		for i := range projectCfgs {
 			p := &projectCfgs[i]
 			projectID := p.ProjectID
@@ -1498,7 +1508,11 @@ func startBot(ctx context.Context, cmd *cobra.Command, store *metrics.Store, hc 
 				statusFieldID = cfg.GetString("status_field_id")
 			}
 			perProjectCfg := cfg.CloneForProject(*p)
-			startPerProjectBot(perProjectCfg, p.BoardIssueURL, projectID, statusFieldID, nil)
+			var piStore bot.ProjectItemRepository
+			if singleProject {
+				piStore = projectItems
+			}
+			startPerProjectBot(perProjectCfg, p.BoardIssueURL, projectID, statusFieldID, piStore)
 		}
 	} else {
 		// Single-project (legacy) mode: start one bot poller with global cfg.
