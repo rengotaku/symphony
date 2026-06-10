@@ -271,12 +271,29 @@ func parseRetryAfter(s string) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-// ParseGitHubIssueURL extracts (number, owner, repo) from a GitHub issue URL
-// such as "https://github.com/owner/repo/issues/42". Exported so callers
-// that already have a URL string can reuse the same parser.
+// ParseGitHubIssueURL extracts (number, owner, repo) from a GitHub issue URL.
+// Exported so callers that already have a URL string can reuse the same parser.
+//
+// Both URL forms GitHub uses are accepted, since both reduce to
+// "owner/repo/issues/N" once their prefix is stripped:
+//   - HTML form:     "https://github.com/owner/repo/issues/42"
+//   - REST API form: "https://api.github.com/repos/owner/repo/issues/42"
+//
+// The API form matters because fields like an issue's parent_issue_url are
+// returned by the REST API in that form — parsing only the HTML form made
+// resolveTopLevel fail for every sub-issue that has a parent (#728).
 func ParseGitHubIssueURL(u string) (number int, owner, repo string, err error) {
-	s := strings.TrimPrefix(u, "https://github.com/")
-	s = strings.TrimPrefix(s, "http://github.com/")
+	s := u
+	switch {
+	case strings.HasPrefix(s, "https://api.github.com/repos/"):
+		s = strings.TrimPrefix(s, "https://api.github.com/repos/")
+	case strings.HasPrefix(s, "http://api.github.com/repos/"):
+		s = strings.TrimPrefix(s, "http://api.github.com/repos/")
+	case strings.HasPrefix(s, "https://github.com/"):
+		s = strings.TrimPrefix(s, "https://github.com/")
+	case strings.HasPrefix(s, "http://github.com/"):
+		s = strings.TrimPrefix(s, "http://github.com/")
+	}
 	parts := strings.Split(s, "/")
 	if len(parts) < 4 || parts[2] != "issues" {
 		return 0, "", "", fmt.Errorf("invalid GitHub issue URL: %q", u)
