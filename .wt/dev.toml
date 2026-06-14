@@ -1,0 +1,11 @@
+# symphony（web UI + vite）の dev サーバー定義（wt serve / 起動ボタン用）
+# api: `symphony web` を割当ポートで bind（loopback 限定なので 127.0.0.1）。
+# web(vite): WT_PORT_API を見て api へプロキシ（vite.config.ts 参照）。
+[[services]]
+name = "api"
+cmd = "go run main.go web --addr 127.0.0.1:${port}"
+
+[[services]]
+name = "web"
+cmd = "cd frontend && npm run dev -- --port ${port}"
+domain = true
