@@ -88,8 +88,8 @@ mise_trusted_config_paths = [
 #   SYMPHONY_GITHUB_APP_PRIVATE_KEY_PATH
 # Private key は env var には入れず、必ず PEM ファイルパスとして渡す（chmod 600）。
 # [github_app]
-# app_id = 3652608
-# installation_id = 130772748
+# app_id = <your-github-app-id>
+# installation_id = <your-installation-id>
 # private_key_path = "~/.config/symphony/github-app.pem"
 
 # [bot] は GitHub bot 機能（mention 検知 → Claude 継続セッション返信）の
@@ -177,9 +177,9 @@ mise_trusted_config_paths = [
 # token_cap_input = 500000
 # token_cap_output = 100000
 # mention_aliases = ["symphony", "s"]  # `@` を書かない。コード側で必ず付与する
-# allowed_authors = ["rengotaku"]  # 未設定だと repo owner のみ。case-insensitive
+# allowed_authors = ["your-github-login"]  # 未設定だと repo owner のみ。case-insensitive
 # bot_name = "symphony-bot-acme"  # GitHub App の bot login。`[bot]` 接尾辞は付けない
-# project_status_processing = "ad82d645"  # 8 桁 hex の Status option ID
+# project_status_processing = "<status-option-id>"  # 8 桁 hex の Status option ID
 # sandbox_pat = "github_pat_..."  # #264 escape hatch: 長期 Fine-grained PAT。
 #                                 # サンドボックス内 GH_TOKEN を切り替える
 #
