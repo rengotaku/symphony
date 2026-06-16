@@ -26,7 +26,7 @@ const LEVELS = ["INFO", "WARN", "ERROR"] as const;
 
 function AttrsTooltip({ attrs }: { attrs: string }) {
   if (!attrs || attrs === "{}") return null;
-  let entries: [string, unknown][] = [];
+  let entries: [string, unknown][];
   try {
     entries = Object.entries(JSON.parse(attrs));
   } catch {
