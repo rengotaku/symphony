@@ -6,6 +6,10 @@ Symphony は GitHub Projects v2 のボードを監視し、`Ready` になった 
 
 > Status: 個人プロジェクト。単一の GitHub アカウント / セルフホスト運用を前提に開発しています。API・設定キーは予告なく変わることがあります。
 
+![Symphony Web UI — Issues ページ](docs/images/web-ui-issues.png)
+
+*`symphony web` の Web UI。issue 単位の run 履歴・Status・生成された PR・トークン消費を一覧でき、詳細を開くと worktree とメンション/レスポンスのタイムラインが見られます。*
+
 ---
 
 ## 目次
