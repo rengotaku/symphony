@@ -133,7 +133,7 @@ func (f *fakeIssuesStore) ListBotSessionsByThread(_ context.Context, key string)
 
 func newIssuesHandler(t *testing.T, api *IssuesAPI) http.Handler {
 	t.Helper()
-	return Routes(staticStub(), nil, nil, nil, api, nil, nil, nil, nil, nil, nil, nil)
+	return Routes(staticStub(), nil, nil, nil, api, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
 // TestIssuesAPI_List_NilStore_EmptyArray covers the fresh-install case:

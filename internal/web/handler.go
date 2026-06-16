@@ -26,15 +26,15 @@ import (
 //
 // Any API struct may be nil for tests that only exercise a subset of the
 // surface; production code passes populated structs from Run.
-func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI, contextDocsAPI *ContextDocsAPI, detectionEventsAPI *DetectionEventsAPI, githubAPICallsAPI *GitHubAPICallsAPI, configAPI *ConfigAPI, journalAPI *JournalAPI, docsAPI *DocsAPI) http.Handler {
+func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI, worktreesAPI *WorktreesAPI, issuesAPI *IssuesAPI, sysEventsAPI *SysEventsAPI, contextDocsAPI *ContextDocsAPI, detectionEventsAPI *DetectionEventsAPI, githubAPICallsAPI *GitHubAPICallsAPI, configAPI *ConfigAPI, journalAPI *JournalAPI, docsAPI *DocsAPI, worktreesGCAPI *WorktreesGCAPI, projectsAdminAPI *ProjectsAdminAPI) http.Handler {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
 	r.GET("/healthz", healthz)
 
-	// Config schema endpoint — always registered; no external deps.
+	// Always-registered endpoints: no external deps.
+	(&BuildInfoAPI{}).register(r)
 	(&ConfigSchemaAPI{}).register(r)
-	// Config rollback status endpoint — always registered; reads marker files only.
 	(&ConfigStatusAPI{}).register(r)
 
 	if configAPI != nil {
@@ -70,6 +70,12 @@ func Routes(staticHandler http.Handler, metricsAPI *MetricsAPI, runsAPI *RunsAPI
 	}
 	if docsAPI != nil {
 		docsAPI.register(r)
+	}
+	if worktreesGCAPI != nil {
+		worktreesGCAPI.register(r)
+	}
+	if projectsAdminAPI != nil {
+		projectsAdminAPI.register(r)
 	}
 
 	r.NoRoute(gin.WrapH(staticHandler))

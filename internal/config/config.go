@@ -21,8 +21,6 @@ const (
 	StatusFieldID = "PVTSSF_lAHOADGAFs4BWfYuzhRzN14"
 
 	StatusBacklog    = "132beccd"
-	StatusDiscussion = "4cc7ec45"
-	StatusTasks      = "ecacfb03"
 	StatusReady      = "61e5a76f"
 	StatusInProgress = "9df55632"
 	StatusInReview   = "5f7caced"
@@ -34,8 +32,6 @@ const (
 
 var statusNames = map[string]string{
 	StatusBacklog:    "Backlog",
-	StatusDiscussion: "Discussion",
-	StatusTasks:      "Tasks",
 	StatusReady:      "Ready",
 	StatusInProgress: "In progress",
 	StatusInReview:   "In review",
@@ -274,6 +270,39 @@ func (c *Config) All() map[string]any {
 	return out
 }
 
+// CloneForProject returns a shallow copy of the Config with per-project overrides
+// applied from pc. Only non-empty fields in pc override the global value; empty
+// fields fall back to the global config (schema default or env var).
+// The projects slice is shared (not deep-copied) since it is read-only after construction.
+// Used by the multi-project daemon to give each per-project Poller its own
+// effective config without modifying the global one.
+func (c *Config) CloneForProject(pc ProjectConfig) *Config {
+	raw := make(map[string]any, len(c.raw))
+	for k, v := range c.raw {
+		raw[k] = v
+	}
+	overrides := []struct {
+		key string
+		val string
+	}{
+		{"project_id", pc.ProjectID},
+		{"status_field_id", pc.StatusFieldID},
+		{"status_backlog_id", pc.StatusBacklogID},
+		{"status_ready_id", pc.StatusReadyID},
+		{"status_in_progress_id", pc.StatusInProgressID},
+		{"status_in_review_id", pc.StatusInReviewID},
+		{"status_done_id", pc.StatusDoneID},
+		{"status_failed_id", pc.StatusFailedID},
+		{"status_command_board_id", pc.StatusCommandBoardID},
+	}
+	for _, o := range overrides {
+		if o.val != "" {
+			raw[o.key] = o.val
+		}
+	}
+	return &Config{raw: raw, devMode: c.devMode, projects: c.projects}
+}
+
 // Set writes a value into the raw map. Intended for use in tests.
 // Production code should use Load to populate the Config.
 func (c *Config) Set(key string, value any) {
@@ -310,6 +339,31 @@ func (c *Config) Headroom() HeadroomConfig {
 		Port:    c.GetInt("headroom.port"),
 		Bin:     c.GetString("headroom.bin"),
 		Mode:    c.GetString("headroom.mode"),
+	}
+}
+
+// WorktreeGCConfig holds settings for the periodic worktree GC scanner (#641).
+type WorktreeGCConfig struct {
+	Enabled  bool
+	Mode     string
+	Interval time.Duration
+}
+
+// WorktreeGC constructs a WorktreeGCConfig from the map values.
+// Unset mode defaults to "dry_run"; unset interval defaults to 6h.
+func (c *Config) WorktreeGC() WorktreeGCConfig {
+	mode := c.GetString("worktree_gc.mode")
+	if mode == "" {
+		mode = "dry_run"
+	}
+	interval := c.GetDuration("worktree_gc.interval")
+	if interval == 0 {
+		interval = 6 * time.Hour
+	}
+	return WorktreeGCConfig{
+		Enabled:  c.GetBool("worktree_gc.enabled"),
+		Mode:     mode,
+		Interval: interval,
 	}
 }
 

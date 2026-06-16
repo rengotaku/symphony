@@ -153,6 +153,17 @@ type BotRunOptions struct {
 	// RunFunc returned by WithHeadroomRunFunc so every legacy RunBot turn picks
 	// it up without touching each dispatcher.
 	HeadroomBaseURL string
+
+	// MainWorktreePath is the host path of the shared read-only main worktree
+	// (`<workspaceDir>/<repo>/main`). When non-empty it is ro-bound inside the
+	// sandbox so Claude can read the latest origin/main without write access
+	// (#651). Empty delegates derivation to buildBwrapArgs (container + "main").
+	MainWorktreePath string
+
+	// PermissionMode selects the claude CLI permission flags (#624).
+	// "" (empty) → --dangerously-skip-permissions (default, back-compat).
+	// "auto" → --permission-mode auto.
+	PermissionMode string
 }
 
 // RunFunc is the signature shared by RunBot and the dispatcher-injected
@@ -418,6 +429,7 @@ func RunBot(ctx context.Context, opts BotRunOptions) (BotRunResult, error) {
 		GitAuthorName:     opts.GitAuthorName,
 		GitAuthorEmail:    opts.GitAuthorEmail,
 		ContextDocsDir:    opts.ContextDocsDir,
+		MainWorktreePath:  opts.MainWorktreePath,
 	})
 
 	resolvedModel, err := resolveBotModel(opts.Cfg, opts.ModelAlias, opts.PoolPhase)
@@ -473,7 +485,9 @@ func runBotSimple(ctx context.Context, opts BotRunOptions, logFile *os.File, sbC
 		// counts so the bot's cost-cap guard (#21) can accumulate spend
 		// per thread without spinning up the full stream-json watchdog.
 		"--output-format", "json",
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, ClaudePermissionArgs(opts.PermissionMode)...)
+	bwrapArgs = append(bwrapArgs,
 		"--model", resolvedModel,
 	)
 	if opts.Resume {
@@ -588,7 +602,9 @@ func runBotStreaming(ctx context.Context, opts BotRunOptions, logFile *os.File, 
 		"--output-format", "stream-json",
 		"--verbose",                  // required by claude CLI when --print is combined with stream-json
 		"--include-partial-messages", // SSE chunks keep lastActivity fresh during long assistant generation
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, ClaudePermissionArgs(opts.PermissionMode)...)
+	bwrapArgs = append(bwrapArgs,
 		"--model", resolvedModel,
 	)
 	if opts.Resume {

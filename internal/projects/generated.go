@@ -10,6 +10,544 @@ import (
 	"github.com/Khan/genqlient/graphql"
 )
 
+// DiscoverOrgProjectOrganization includes the requested fields of the GraphQL type Organization.
+// The GraphQL type's documentation follows.
+//
+// An account on GitHub, with one or more owners, that has repositories, members and teams.
+type DiscoverOrgProjectOrganization struct {
+	// Find a project by number.
+	ProjectV2 DiscoverOrgProjectOrganizationProjectV2 `json:"projectV2"`
+}
+
+// GetProjectV2 returns DiscoverOrgProjectOrganization.ProjectV2, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganization) GetProjectV2() DiscoverOrgProjectOrganizationProjectV2 {
+	return v.ProjectV2
+}
+
+// DiscoverOrgProjectOrganizationProjectV2 includes the requested fields of the GraphQL type ProjectV2.
+// The GraphQL type's documentation follows.
+//
+// New projects that manage issues, pull requests and drafts using tables and boards.
+type DiscoverOrgProjectOrganizationProjectV2 struct {
+	// The Node ID of the ProjectV2 object
+	Id string `json:"id"`
+	// A field of the project
+	Field DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration `json:"-"`
+}
+
+// GetId returns DiscoverOrgProjectOrganizationProjectV2.Id, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2) GetId() string { return v.Id }
+
+// GetField returns DiscoverOrgProjectOrganizationProjectV2.Field, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2) GetField() DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration {
+	return v.Field
+}
+
+func (v *DiscoverOrgProjectOrganizationProjectV2) UnmarshalJSON(b []byte) error {
+
+	if string(b) == "null" {
+		return nil
+	}
+
+	var firstPass struct {
+		*DiscoverOrgProjectOrganizationProjectV2
+		Field json.RawMessage `json:"field"`
+		graphql.NoUnmarshalJSON
+	}
+	firstPass.DiscoverOrgProjectOrganizationProjectV2 = v
+
+	err := json.Unmarshal(b, &firstPass)
+	if err != nil {
+		return err
+	}
+
+	{
+		dst := &v.Field
+		src := firstPass.Field
+		if len(src) != 0 && string(src) != "null" {
+			err = __unmarshalDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration(
+				src, dst)
+			if err != nil {
+				return fmt.Errorf(
+					"unable to unmarshal DiscoverOrgProjectOrganizationProjectV2.Field: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+type __premarshalDiscoverOrgProjectOrganizationProjectV2 struct {
+	Id string `json:"id"`
+
+	Field json.RawMessage `json:"field"`
+}
+
+func (v *DiscoverOrgProjectOrganizationProjectV2) MarshalJSON() ([]byte, error) {
+	premarshaled, err := v.__premarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(premarshaled)
+}
+
+func (v *DiscoverOrgProjectOrganizationProjectV2) __premarshalJSON() (*__premarshalDiscoverOrgProjectOrganizationProjectV2, error) {
+	var retval __premarshalDiscoverOrgProjectOrganizationProjectV2
+
+	retval.Id = v.Id
+	{
+
+		dst := &retval.Field
+		src := v.Field
+		var err error
+		*dst, err = __marshalDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration(
+			&src)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"unable to marshal DiscoverOrgProjectOrganizationProjectV2.Field: %w", err)
+		}
+	}
+	return &retval, nil
+}
+
+// DiscoverOrgProjectOrganizationProjectV2Field includes the requested fields of the GraphQL type ProjectV2Field.
+// The GraphQL type's documentation follows.
+//
+// A field inside a project.
+type DiscoverOrgProjectOrganizationProjectV2Field struct {
+	Typename string `json:"__typename"`
+}
+
+// GetTypename returns DiscoverOrgProjectOrganizationProjectV2Field.Typename, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2Field) GetTypename() string { return v.Typename }
+
+// DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration includes the requested fields of the GraphQL interface ProjectV2FieldConfiguration.
+//
+// DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration is implemented by the following types:
+// DiscoverOrgProjectOrganizationProjectV2Field
+// DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField
+// DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField
+// The GraphQL type's documentation follows.
+//
+// Configurations for project fields.
+type DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration interface {
+	implementsGraphQLInterfaceDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration()
+	// GetTypename returns the receiver's concrete GraphQL type-name (see interface doc for possible values).
+	GetTypename() string
+}
+
+func (v *DiscoverOrgProjectOrganizationProjectV2Field) implementsGraphQLInterfaceDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration() {
+}
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField) implementsGraphQLInterfaceDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration() {
+}
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField) implementsGraphQLInterfaceDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration() {
+}
+
+func __unmarshalDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration(b []byte, v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration) error {
+	if string(b) == "null" {
+		return nil
+	}
+
+	var tn struct {
+		TypeName string `json:"__typename"`
+	}
+	err := json.Unmarshal(b, &tn)
+	if err != nil {
+		return err
+	}
+
+	switch tn.TypeName {
+	case "ProjectV2Field":
+		*v = new(DiscoverOrgProjectOrganizationProjectV2Field)
+		return json.Unmarshal(b, *v)
+	case "ProjectV2IterationField":
+		*v = new(DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField)
+		return json.Unmarshal(b, *v)
+	case "ProjectV2SingleSelectField":
+		*v = new(DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField)
+		return json.Unmarshal(b, *v)
+	case "":
+		return fmt.Errorf(
+			"response was missing ProjectV2FieldConfiguration.__typename")
+	default:
+		return fmt.Errorf(
+			`unexpected concrete type for DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration: "%v"`, tn.TypeName)
+	}
+}
+
+func __marshalDiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration(v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration) ([]byte, error) {
+
+	var typename string
+	switch v := (*v).(type) {
+	case *DiscoverOrgProjectOrganizationProjectV2Field:
+		typename = "ProjectV2Field"
+
+		result := struct {
+			TypeName string `json:"__typename"`
+			*DiscoverOrgProjectOrganizationProjectV2Field
+		}{typename, v}
+		return json.Marshal(result)
+	case *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField:
+		typename = "ProjectV2IterationField"
+
+		result := struct {
+			TypeName string `json:"__typename"`
+			*DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField
+		}{typename, v}
+		return json.Marshal(result)
+	case *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField:
+		typename = "ProjectV2SingleSelectField"
+
+		result := struct {
+			TypeName string `json:"__typename"`
+			*DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField
+		}{typename, v}
+		return json.Marshal(result)
+	case nil:
+		return []byte("null"), nil
+	default:
+		return nil, fmt.Errorf(
+			`unexpected concrete type for DiscoverOrgProjectOrganizationProjectV2FieldProjectV2FieldConfiguration: "%T"`, v)
+	}
+}
+
+// DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField includes the requested fields of the GraphQL type ProjectV2IterationField.
+// The GraphQL type's documentation follows.
+//
+// An iteration field inside a project.
+type DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField struct {
+	Typename string `json:"__typename"`
+}
+
+// GetTypename returns DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField.Typename, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2IterationField) GetTypename() string {
+	return v.Typename
+}
+
+// DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField includes the requested fields of the GraphQL type ProjectV2SingleSelectField.
+// The GraphQL type's documentation follows.
+//
+// A single select field inside a project.
+type DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField struct {
+	Typename string `json:"__typename"`
+	// The Node ID of the ProjectV2SingleSelectField object
+	Id string `json:"id"`
+	// Options for the single select field
+	Options []DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption `json:"options"`
+}
+
+// GetTypename returns DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField.Typename, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField) GetTypename() string {
+	return v.Typename
+}
+
+// GetId returns DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField.Id, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField) GetId() string {
+	return v.Id
+}
+
+// GetOptions returns DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField.Options, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectField) GetOptions() []DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption {
+	return v.Options
+}
+
+// DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption includes the requested fields of the GraphQL type ProjectV2SingleSelectFieldOption.
+// The GraphQL type's documentation follows.
+//
+// Single select field option for a configuration for a project.
+type DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption struct {
+	// The option's ID.
+	Id string `json:"id"`
+	// The option's name.
+	Name string `json:"name"`
+}
+
+// GetId returns DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption.Id, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption) GetId() string {
+	return v.Id
+}
+
+// GetName returns DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption.Name, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectOrganizationProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption) GetName() string {
+	return v.Name
+}
+
+// DiscoverOrgProjectResponse is returned by DiscoverOrgProject on success.
+type DiscoverOrgProjectResponse struct {
+	// Lookup a organization by login.
+	Organization DiscoverOrgProjectOrganization `json:"organization"`
+}
+
+// GetOrganization returns DiscoverOrgProjectResponse.Organization, and is useful for accessing the field via an interface.
+func (v *DiscoverOrgProjectResponse) GetOrganization() DiscoverOrgProjectOrganization {
+	return v.Organization
+}
+
+// DiscoverUserProjectResponse is returned by DiscoverUserProject on success.
+type DiscoverUserProjectResponse struct {
+	// Lookup a user by login.
+	User DiscoverUserProjectUser `json:"user"`
+}
+
+// GetUser returns DiscoverUserProjectResponse.User, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectResponse) GetUser() DiscoverUserProjectUser { return v.User }
+
+// DiscoverUserProjectUser includes the requested fields of the GraphQL type User.
+// The GraphQL type's documentation follows.
+//
+// A user is an individual's account on GitHub that owns repositories and can make new content.
+type DiscoverUserProjectUser struct {
+	// Find a project by number.
+	ProjectV2 DiscoverUserProjectUserProjectV2 `json:"projectV2"`
+}
+
+// GetProjectV2 returns DiscoverUserProjectUser.ProjectV2, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUser) GetProjectV2() DiscoverUserProjectUserProjectV2 { return v.ProjectV2 }
+
+// DiscoverUserProjectUserProjectV2 includes the requested fields of the GraphQL type ProjectV2.
+// The GraphQL type's documentation follows.
+//
+// New projects that manage issues, pull requests and drafts using tables and boards.
+type DiscoverUserProjectUserProjectV2 struct {
+	// The Node ID of the ProjectV2 object
+	Id string `json:"id"`
+	// A field of the project
+	Field DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration `json:"-"`
+}
+
+// GetId returns DiscoverUserProjectUserProjectV2.Id, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2) GetId() string { return v.Id }
+
+// GetField returns DiscoverUserProjectUserProjectV2.Field, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2) GetField() DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration {
+	return v.Field
+}
+
+func (v *DiscoverUserProjectUserProjectV2) UnmarshalJSON(b []byte) error {
+
+	if string(b) == "null" {
+		return nil
+	}
+
+	var firstPass struct {
+		*DiscoverUserProjectUserProjectV2
+		Field json.RawMessage `json:"field"`
+		graphql.NoUnmarshalJSON
+	}
+	firstPass.DiscoverUserProjectUserProjectV2 = v
+
+	err := json.Unmarshal(b, &firstPass)
+	if err != nil {
+		return err
+	}
+
+	{
+		dst := &v.Field
+		src := firstPass.Field
+		if len(src) != 0 && string(src) != "null" {
+			err = __unmarshalDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration(
+				src, dst)
+			if err != nil {
+				return fmt.Errorf(
+					"unable to unmarshal DiscoverUserProjectUserProjectV2.Field: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+type __premarshalDiscoverUserProjectUserProjectV2 struct {
+	Id string `json:"id"`
+
+	Field json.RawMessage `json:"field"`
+}
+
+func (v *DiscoverUserProjectUserProjectV2) MarshalJSON() ([]byte, error) {
+	premarshaled, err := v.__premarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(premarshaled)
+}
+
+func (v *DiscoverUserProjectUserProjectV2) __premarshalJSON() (*__premarshalDiscoverUserProjectUserProjectV2, error) {
+	var retval __premarshalDiscoverUserProjectUserProjectV2
+
+	retval.Id = v.Id
+	{
+
+		dst := &retval.Field
+		src := v.Field
+		var err error
+		*dst, err = __marshalDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration(
+			&src)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"unable to marshal DiscoverUserProjectUserProjectV2.Field: %w", err)
+		}
+	}
+	return &retval, nil
+}
+
+// DiscoverUserProjectUserProjectV2Field includes the requested fields of the GraphQL type ProjectV2Field.
+// The GraphQL type's documentation follows.
+//
+// A field inside a project.
+type DiscoverUserProjectUserProjectV2Field struct {
+	Typename string `json:"__typename"`
+}
+
+// GetTypename returns DiscoverUserProjectUserProjectV2Field.Typename, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2Field) GetTypename() string { return v.Typename }
+
+// DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration includes the requested fields of the GraphQL interface ProjectV2FieldConfiguration.
+//
+// DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration is implemented by the following types:
+// DiscoverUserProjectUserProjectV2Field
+// DiscoverUserProjectUserProjectV2FieldProjectV2IterationField
+// DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField
+// The GraphQL type's documentation follows.
+//
+// Configurations for project fields.
+type DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration interface {
+	implementsGraphQLInterfaceDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration()
+	// GetTypename returns the receiver's concrete GraphQL type-name (see interface doc for possible values).
+	GetTypename() string
+}
+
+func (v *DiscoverUserProjectUserProjectV2Field) implementsGraphQLInterfaceDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration() {
+}
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2IterationField) implementsGraphQLInterfaceDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration() {
+}
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField) implementsGraphQLInterfaceDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration() {
+}
+
+func __unmarshalDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration(b []byte, v *DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration) error {
+	if string(b) == "null" {
+		return nil
+	}
+
+	var tn struct {
+		TypeName string `json:"__typename"`
+	}
+	err := json.Unmarshal(b, &tn)
+	if err != nil {
+		return err
+	}
+
+	switch tn.TypeName {
+	case "ProjectV2Field":
+		*v = new(DiscoverUserProjectUserProjectV2Field)
+		return json.Unmarshal(b, *v)
+	case "ProjectV2IterationField":
+		*v = new(DiscoverUserProjectUserProjectV2FieldProjectV2IterationField)
+		return json.Unmarshal(b, *v)
+	case "ProjectV2SingleSelectField":
+		*v = new(DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField)
+		return json.Unmarshal(b, *v)
+	case "":
+		return fmt.Errorf(
+			"response was missing ProjectV2FieldConfiguration.__typename")
+	default:
+		return fmt.Errorf(
+			`unexpected concrete type for DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration: "%v"`, tn.TypeName)
+	}
+}
+
+func __marshalDiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration(v *DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration) ([]byte, error) {
+
+	var typename string
+	switch v := (*v).(type) {
+	case *DiscoverUserProjectUserProjectV2Field:
+		typename = "ProjectV2Field"
+
+		result := struct {
+			TypeName string `json:"__typename"`
+			*DiscoverUserProjectUserProjectV2Field
+		}{typename, v}
+		return json.Marshal(result)
+	case *DiscoverUserProjectUserProjectV2FieldProjectV2IterationField:
+		typename = "ProjectV2IterationField"
+
+		result := struct {
+			TypeName string `json:"__typename"`
+			*DiscoverUserProjectUserProjectV2FieldProjectV2IterationField
+		}{typename, v}
+		return json.Marshal(result)
+	case *DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField:
+		typename = "ProjectV2SingleSelectField"
+
+		result := struct {
+			TypeName string `json:"__typename"`
+			*DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField
+		}{typename, v}
+		return json.Marshal(result)
+	case nil:
+		return []byte("null"), nil
+	default:
+		return nil, fmt.Errorf(
+			`unexpected concrete type for DiscoverUserProjectUserProjectV2FieldProjectV2FieldConfiguration: "%T"`, v)
+	}
+}
+
+// DiscoverUserProjectUserProjectV2FieldProjectV2IterationField includes the requested fields of the GraphQL type ProjectV2IterationField.
+// The GraphQL type's documentation follows.
+//
+// An iteration field inside a project.
+type DiscoverUserProjectUserProjectV2FieldProjectV2IterationField struct {
+	Typename string `json:"__typename"`
+}
+
+// GetTypename returns DiscoverUserProjectUserProjectV2FieldProjectV2IterationField.Typename, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2IterationField) GetTypename() string {
+	return v.Typename
+}
+
+// DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField includes the requested fields of the GraphQL type ProjectV2SingleSelectField.
+// The GraphQL type's documentation follows.
+//
+// A single select field inside a project.
+type DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField struct {
+	Typename string `json:"__typename"`
+	// The Node ID of the ProjectV2SingleSelectField object
+	Id string `json:"id"`
+	// Options for the single select field
+	Options []DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption `json:"options"`
+}
+
+// GetTypename returns DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField.Typename, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField) GetTypename() string {
+	return v.Typename
+}
+
+// GetId returns DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField.Id, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField) GetId() string { return v.Id }
+
+// GetOptions returns DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField.Options, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectField) GetOptions() []DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption {
+	return v.Options
+}
+
+// DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption includes the requested fields of the GraphQL type ProjectV2SingleSelectFieldOption.
+// The GraphQL type's documentation follows.
+//
+// Single select field option for a configuration for a project.
+type DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption struct {
+	// The option's ID.
+	Id string `json:"id"`
+	// The option's name.
+	Name string `json:"name"`
+}
+
+// GetId returns DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption.Id, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption) GetId() string {
+	return v.Id
+}
+
+// GetName returns DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption.Name, and is useful for accessing the field via an interface.
+func (v *DiscoverUserProjectUserProjectV2FieldProjectV2SingleSelectFieldOptionsProjectV2SingleSelectFieldOption) GetName() string {
+	return v.Name
+}
+
 // GetProjectItemsNode includes the requested fields of the GraphQL interface Node.
 //
 // GetProjectItemsNode is implemented by the following types:
@@ -7717,6 +8255,30 @@ func (v *UpdateItemStatusUpdateProjectV2ItemFieldValueUpdateProjectV2ItemFieldVa
 	return v.Id
 }
 
+// __DiscoverOrgProjectInput is used internally by genqlient
+type __DiscoverOrgProjectInput struct {
+	Owner  string `json:"owner"`
+	Number int    `json:"number"`
+}
+
+// GetOwner returns __DiscoverOrgProjectInput.Owner, and is useful for accessing the field via an interface.
+func (v *__DiscoverOrgProjectInput) GetOwner() string { return v.Owner }
+
+// GetNumber returns __DiscoverOrgProjectInput.Number, and is useful for accessing the field via an interface.
+func (v *__DiscoverOrgProjectInput) GetNumber() int { return v.Number }
+
+// __DiscoverUserProjectInput is used internally by genqlient
+type __DiscoverUserProjectInput struct {
+	Owner  string `json:"owner"`
+	Number int    `json:"number"`
+}
+
+// GetOwner returns __DiscoverUserProjectInput.Owner, and is useful for accessing the field via an interface.
+func (v *__DiscoverUserProjectInput) GetOwner() string { return v.Owner }
+
+// GetNumber returns __DiscoverUserProjectInput.Number, and is useful for accessing the field via an interface.
+func (v *__DiscoverUserProjectInput) GetNumber() int { return v.Number }
+
 // __GetProjectItemsInput is used internally by genqlient
 type __GetProjectItemsInput struct {
 	ProjectId string `json:"projectId"`
@@ -7748,6 +8310,104 @@ func (v *__UpdateItemStatusInput) GetFieldId() string { return v.FieldId }
 
 // GetOptionId returns __UpdateItemStatusInput.OptionId, and is useful for accessing the field via an interface.
 func (v *__UpdateItemStatusInput) GetOptionId() string { return v.OptionId }
+
+// The query executed by DiscoverOrgProject.
+const DiscoverOrgProject_Operation = `
+query DiscoverOrgProject ($owner: String!, $number: Int!) {
+	organization(login: $owner) {
+		projectV2(number: $number) {
+			id
+			field(name: "Status") {
+				__typename
+				... on ProjectV2SingleSelectField {
+					id
+					options {
+						id
+						name
+					}
+				}
+			}
+		}
+	}
+}
+`
+
+// DiscoverOrgProject fetches project IDs and Status field options for an org-owned project.
+func DiscoverOrgProject(
+	ctx_ context.Context,
+	client_ graphql.Client,
+	owner string,
+	number int,
+) (data_ *DiscoverOrgProjectResponse, err_ error) {
+	req_ := &graphql.Request{
+		OpName: "DiscoverOrgProject",
+		Query:  DiscoverOrgProject_Operation,
+		Variables: &__DiscoverOrgProjectInput{
+			Owner:  owner,
+			Number: number,
+		},
+	}
+
+	data_ = &DiscoverOrgProjectResponse{}
+	resp_ := &graphql.Response{Data: data_}
+
+	err_ = client_.MakeRequest(
+		ctx_,
+		req_,
+		resp_,
+	)
+
+	return data_, err_
+}
+
+// The query executed by DiscoverUserProject.
+const DiscoverUserProject_Operation = `
+query DiscoverUserProject ($owner: String!, $number: Int!) {
+	user(login: $owner) {
+		projectV2(number: $number) {
+			id
+			field(name: "Status") {
+				__typename
+				... on ProjectV2SingleSelectField {
+					id
+					options {
+						id
+						name
+					}
+				}
+			}
+		}
+	}
+}
+`
+
+// DiscoverUserProject fetches project IDs and Status field options for a user-owned project.
+func DiscoverUserProject(
+	ctx_ context.Context,
+	client_ graphql.Client,
+	owner string,
+	number int,
+) (data_ *DiscoverUserProjectResponse, err_ error) {
+	req_ := &graphql.Request{
+		OpName: "DiscoverUserProject",
+		Query:  DiscoverUserProject_Operation,
+		Variables: &__DiscoverUserProjectInput{
+			Owner:  owner,
+			Number: number,
+		},
+	}
+
+	data_ = &DiscoverUserProjectResponse{}
+	resp_ := &graphql.Response{Data: data_}
+
+	err_ = client_.MakeRequest(
+		ctx_,
+		req_,
+		resp_,
+	)
+
+	return data_, err_
+}
 
 // The query executed by GetProjectItems.
 const GetProjectItems_Operation = `

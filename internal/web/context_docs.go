@@ -62,7 +62,7 @@ func (a *ContextDocsAPI) listFiles(c *gin.Context) {
 			})
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeListFailed, err.Error())
 		return
 	}
 
@@ -103,18 +103,18 @@ func (a *ContextDocsAPI) getFile(c *gin.Context) {
 
 	name := c.Query("name")
 	if name == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "name is required")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "name is required")
 		return
 	}
 
 	// Reject path separators and names that differ from their base component
 	// to prevent directory traversal.
 	if strings.ContainsAny(name, "/\\") || filepath.Base(name) != name {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "name must be a plain filename without path separators")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "name must be a plain filename without path separators")
 		return
 	}
 	if strings.ToLower(filepath.Ext(name)) != ".md" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "name must have .md extension")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "name must have .md extension")
 		return
 	}
 
@@ -125,17 +125,17 @@ func (a *ContextDocsAPI) getFile(c *gin.Context) {
 	cleanDir := filepath.Clean(dir) + string(filepath.Separator)
 	cleanFile := filepath.Clean(filePath)
 	if !strings.HasPrefix(cleanFile+string(filepath.Separator), cleanDir) {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "invalid file path")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "invalid file path")
 		return
 	}
 
 	content, err := os.ReadFile(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			writeError(c, http.StatusNotFound, "NOT_FOUND", "file not found")
+			WriteError(c, http.StatusNotFound, ErrCodeNotFound, "file not found")
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeReadFailed, err.Error())
 		return
 	}
 
@@ -153,12 +153,12 @@ func parseContextDocParams(c *gin.Context) (owner, repo string, number int, ok b
 	numberStr := strings.TrimSpace(c.Param("number"))
 
 	if owner == "" || repo == "" || numberStr == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "owner / repo / number are required")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "owner / repo / number are required")
 		return "", "", 0, false
 	}
 	n, err := strconv.Atoi(numberStr)
 	if err != nil || n <= 0 {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "number must be a positive integer")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "number must be a positive integer")
 		return "", "", 0, false
 	}
 	return owner, repo, n, true

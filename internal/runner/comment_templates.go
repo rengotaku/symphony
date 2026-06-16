@@ -79,11 +79,11 @@ func mentionRetryGuidance(cause string) string {
 	case "worktree", "worktree_ensure_clone":
 		return fmt.Sprintf("worktree セットアップ失敗。`%s` で再走できます。git-crypt 等の host 側準備をご確認ください。", MentionRetry)
 	case "tasks_marker_missing":
-		return "**Backlog** に戻して issue 本文に 🚀 reaction を付けてください。bot が自動で Backlog → Ready に遷移し、実装を開始します。"
+		return "**Backlog** に戻して issue 本文を確認のうえ、Status を **Ready** に手動で動かしてください。"
 	case "empty_issue_body":
-		return "🚀 fast path で起動しましたが Issue 本文が空です。本文に実装内容を記載してから、再度 🚀 を付与してください。"
+		return "Issue 本文が空です。本文に実装内容を記載してから、Status を **Ready** に手動で動かしてください。"
 	case "self_declare_failed":
-		return "🚀 fast path の Tasks 自己宣言フェーズに失敗しました。issue 本文または Q&A コメントを確認のうえ、Status を Ready に戻して再走してください。"
+		return "Tasks 自己宣言フェーズに失敗しました。issue 本文または Q&A コメントを確認のうえ、Status を **Backlog** に戻してから **Ready** に動かして再試行してください。"
 	default:
 		return fmt.Sprintf("`%s` で再走できます。", MentionRetry)
 	}

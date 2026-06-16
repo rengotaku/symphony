@@ -34,12 +34,18 @@ type ConfigAPI struct {
 	// exitFunc is called with os.Exit semantics after the response is flushed.
 	// Nil defaults to os.Exit. Inject a no-op in tests.
 	exitFunc func(int)
+	// Projects handles POST /api/config/projects (add project from URL).
+	// Nil disables the endpoint.
+	Projects *ConfigProjectsAPI
 }
 
 func (a *ConfigAPI) register(r *gin.Engine) {
 	g := r.Group("/api/config")
 	g.GET("", a.getConfig)
 	g.POST("", a.postConfig)
+	if a.Projects != nil {
+		g.POST("/projects", a.Projects.postAddProject)
+	}
 }
 
 func (a *ConfigAPI) doExit(code int) {
@@ -54,13 +60,16 @@ func (a *ConfigAPI) doExit(code int) {
 // Uses LoadRaw so it works even when required env vars (e.g. GH_CLASSIC_TOKEN)
 // are absent — the UI needs to be able to display the config to let the user
 // fill in missing required fields.
+// The response also includes "projects" as a JSON array of project objects.
 func (a *ConfigAPI) getConfig(c *gin.Context) {
 	cfg, err := config.LoadRaw(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("load config: %s", err)})
 		return
 	}
-	c.JSON(http.StatusOK, cfg.All())
+	all := cfg.All()
+	all["projects"] = config.ProjectsToRaw(cfg.Projects())
+	c.JSON(http.StatusOK, all)
 }
 
 // postConfig validates the submitted config map, backs up the existing
@@ -158,9 +167,27 @@ func (a *ConfigAPI) notifyDaemon(ctx context.Context) {
 // validateConfig checks the flat JSON map against config.Schema.
 // Returns a flat map with proper Go types (durations as time.Duration, etc.)
 // or an error describing which field failed validation.
+// The special "projects" key is handled via an independent validation path
+// (not in config.Schema) and stored as []map[string]any ready for TOML encoding.
 func validateConfig(input map[string]any) (map[string]any, error) {
 	out := make(map[string]any, len(input))
+
+	// Handle "projects" separately — it's an array-of-tables, not in config.Schema.
+	if rawProjects, ok := input["projects"]; ok {
+		projects, err := validateProjectsInput(rawProjects)
+		if err != nil {
+			return nil, fmt.Errorf("projects: %w", err)
+		}
+		// Only include non-empty projects in output to avoid writing "projects = []" to TOML.
+		if len(projects) > 0 {
+			out["projects"] = projects
+		}
+	}
+
 	for key, val := range input {
+		if key == "projects" {
+			continue // already handled above
+		}
 		meta, ok := config.Schema[key]
 		if !ok {
 			return nil, fmt.Errorf("unknown config key: %q", key)
@@ -188,6 +215,101 @@ func validateConfig(input map[string]any) (map[string]any, error) {
 			}
 		}
 	}
+	return out, nil
+}
+
+// validateProjectsInput validates the JSON-decoded projects array.
+// Returns []map[string]any ready for TOML [[projects]] encoding.
+func validateProjectsInput(raw any) ([]map[string]any, error) {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("expected array, got %T", raw)
+	}
+	out := make([]map[string]any, 0, len(arr))
+	for i, item := range arr {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("[%d]: expected object, got %T", i, item)
+		}
+		validated, err := validateProjectEntry(entry, i)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, validated)
+	}
+	return out, nil
+}
+
+// validateProjectEntry validates and coerces one project table entry.
+func validateProjectEntry(entry map[string]any, idx int) (map[string]any, error) {
+	out := make(map[string]any)
+
+	// project_url (required)
+	rawURL, ok := entry["project_url"]
+	if !ok {
+		return nil, fmt.Errorf("[%d]: project_url is required", idx)
+	}
+	url, ok := rawURL.(string)
+	if !ok {
+		return nil, fmt.Errorf("[%d]: project_url must be a string, got %T", idx, rawURL)
+	}
+	if strings.TrimSpace(url) == "" {
+		return nil, fmt.Errorf("[%d]: project_url must not be empty", idx)
+	}
+	out["project_url"] = url
+
+	// board_issue_url (optional string)
+	if v, ok := entry["board_issue_url"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("[%d]: board_issue_url must be a string, got %T", idx, v)
+		}
+		if s != "" {
+			out["board_issue_url"] = s
+		}
+	}
+
+	// repos (optional []string)
+	if v, ok := entry["repos"]; ok {
+		arr, ok := v.([]any)
+		if !ok {
+			return nil, fmt.Errorf("[%d]: repos must be an array, got %T", idx, v)
+		}
+		repos := make([]string, 0, len(arr))
+		for j, item := range arr {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("[%d]: repos[%d] must be a string, got %T", idx, j, item)
+			}
+			repos = append(repos, s)
+		}
+		if len(repos) > 0 {
+			out["repos"] = repos
+		}
+	}
+
+	// project_id (optional string)
+	if v, ok := entry["project_id"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("[%d]: project_id must be a string, got %T", idx, v)
+		}
+		if s != "" {
+			out["project_id"] = s
+		}
+	}
+
+	// status_field_id (optional string)
+	if v, ok := entry["status_field_id"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("[%d]: status_field_id must be a string, got %T", idx, v)
+		}
+		if s != "" {
+			out["status_field_id"] = s
+		}
+	}
+
 	return out, nil
 }
 

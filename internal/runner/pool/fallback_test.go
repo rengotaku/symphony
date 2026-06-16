@@ -31,7 +31,7 @@ func newRecordingSpawner() *recordingSpawner {
 	return &recordingSpawner{}
 }
 
-func (s *recordingSpawner) Spawn(_ context.Context, _ Key) (Process, error) {
+func (s *recordingSpawner) Spawn(_ context.Context, _ Key, _ SpawnHints) (Process, error) {
 	if s.spawnDelay > 0 {
 		time.Sleep(s.spawnDelay)
 	}

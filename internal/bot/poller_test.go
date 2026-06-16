@@ -99,7 +99,12 @@ func botTestConfig() *config.Config {
 		c.Set("bot.interval", 100*time.Millisecond)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		c.Set("bot.allowed_authors", []string{"alice", "bob", "carol", "dave", "dev", "external-dev", "reviewer"})
-		c.Set("status_discussion_id", config.StatusDiscussion)
+		// Core status IDs that the bot always needs. Additional optional IDs
+		// (status_ready_id, status_command_board_id) are NOT set here so
+		// tests can verify unconfigured-state behaviour.
+		c.Set("status_backlog_id", config.StatusBacklog)
+		c.Set("status_in_review_id", config.StatusInReview)
+		c.Set("status_failed_id", config.StatusFailed)
 		return c
 	}()
 }
@@ -153,8 +158,8 @@ func TestPoller_Poll_ReturnsInReviewItems(t *testing.T) {
 }
 
 // TestPoller_Poll_ExcludesOtherStatuses verifies that statuses outside of
-// {Backlog, In Review, Failed, Discussion} are filtered at the
-// GraphQL layer per parent #12 Decision Log #2.
+// {Backlog, In Review, Failed} are filtered at the GraphQL layer per parent
+// #12 Decision Log #2. Discussion was merged into Backlog (#716).
 func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	client := &fakeProjectClient{
 		all: []projects.Item{
@@ -164,7 +169,6 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 			{ID: "d", URL: "https://github.com/o/r/issues/4", NameWithOwner: "o/r", Number: 4, StatusOptionID: config.StatusInReview},
 			{ID: "e", URL: "https://github.com/o/r/issues/5", NameWithOwner: "o/r", Number: 5, StatusOptionID: config.StatusDone},
 			{ID: "f", URL: "https://github.com/o/r/issues/6", NameWithOwner: "o/r", Number: 6, StatusOptionID: config.StatusFailed},
-			{ID: "g", URL: "https://github.com/o/r/issues/7", NameWithOwner: "o/r", Number: 7, StatusOptionID: config.StatusDiscussion},
 		},
 	}
 	p := NewPoller(client, botTestConfig())
@@ -176,15 +180,13 @@ func TestPoller_Poll_ExcludesOtherStatuses(t *testing.T) {
 	for i, it := range items {
 		gotIDs[i] = it.ProjectItemID
 	}
-	assert.ElementsMatch(t, []string{"a", "d", "f", "g"}, gotIDs,
-		"Backlog, In Review, Failed, and Discussion must be returned; Ready/InProgress/Done must be excluded")
+	assert.ElementsMatch(t, []string{"a", "d", "f"}, gotIDs,
+		"Backlog, In Review, Failed must be returned; Ready/InProgress/Done must be excluded")
 
 	// Defensive: the poller is also expected to *request* Backlog, In Review,
-	// Failed, and Discussion at the GraphQL layer rather than rely on
-	// post-filtering.
+	// and Failed at the GraphQL layer rather than rely on post-filtering.
 	assert.ElementsMatch(t, []string{
 		config.StatusBacklog, config.StatusInReview, config.StatusFailed,
-		config.StatusDiscussion,
 	}, client.filterSnapshot())
 }
 
@@ -252,57 +254,10 @@ func TestStart_RunsPoll(t *testing.T) {
 	}
 
 	assert.ElementsMatch(t,
-		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed, config.StatusDiscussion},
+		[]string{config.StatusBacklog, config.StatusInReview, config.StatusFailed},
 		client.filterSnapshot(),
-		"FetchItems must be called with the bot's status filter (including Discussion)",
+		"FetchItems must be called with the bot's status filter",
 	)
-}
-
-// TestPoller_Poll_ReturnsDiscussionItems verifies that Discussion items are
-// included in Poll() results and treated identically to Backlog items.
-func TestPoller_Poll_ReturnsDiscussionItems(t *testing.T) {
-	client := &fakeProjectClient{
-		all: []projects.Item{
-			{
-				ID:             "PVTI_disc_1",
-				URL:            "https://github.com/owner/repo/issues/20",
-				NameWithOwner:  "owner/repo",
-				Number:         20,
-				Title:          "discussion item",
-				StatusOptionID: config.StatusDiscussion,
-			},
-		},
-	}
-	p := NewPoller(client, botTestConfig())
-
-	items, err := p.Poll(context.Background())
-	require.NoError(t, err)
-	require.Len(t, items, 1)
-	assert.Equal(t, "PVTI_disc_1", items[0].ProjectItemID)
-	assert.Equal(t, config.StatusDiscussion, items[0].StatusOptionID)
-}
-
-// TestPoller_Tick_DiscussionItemsInCommentScope verifies that Discussion items
-// are included in the comment polling scope, same as Backlog items.
-func TestPoller_Tick_DiscussionItemsInCommentScope(t *testing.T) {
-	discItem := projects.Item{
-		ID:             "PVTI_disc_2",
-		URL:            "https://github.com/owner/repo/issues/21",
-		NameWithOwner:  "owner/repo",
-		Number:         21,
-		Title:          "discussion",
-		StatusOptionID: config.StatusDiscussion,
-	}
-	client := &fakeProjectClient{all: []projects.Item{discItem}}
-
-	polledRepos := &captureRepoStore{}
-	comments := &fakeMentionFetcher{}
-	p := NewPoller(client, botTestConfig()).WithCommentPolling(polledRepos, comments, LogSink{})
-
-	require.NoError(t, p.tick(context.Background()))
-
-	assert.True(t, polledRepos.wasQueried("owner/repo"),
-		"Discussion item's repo must appear in comment polling scope")
 }
 
 // fakeMentionFetcher is a minimal RepoCommenter that returns 304 Not Modified.
@@ -465,109 +420,12 @@ func TestReadyFlipInFlightDedup(t *testing.T) {
 	assert.Len(t, dispatcher.started, 1, "in-flight dedup must suppress the second dispatch")
 }
 
-// TestBacklogAndReadyFlipBothDispatched verifies that both processBacklogRocketItems
-// and processReadyFlipItems dispatch their respective items within a single tick.
-// Both are now async (#300 / #257) so strict completion order is not asserted;
-// only that both dispatches happen.
-func TestBacklogAndReadyFlipBothDispatched(t *testing.T) {
-	backlogItem := projects.Item{
-		ID:             "PVTI_backlog_order",
-		URL:            "https://github.com/owner/repo/issues/50",
-		NameWithOwner:  "owner/repo",
-		Number:         50,
-		StatusOptionID: config.StatusBacklog,
-	}
-	readyItem := projects.Item{
-		ID:             "PVTI_ready_order",
-		URL:            "https://github.com/owner/repo/issues/51",
-		NameWithOwner:  "owner/repo",
-		Number:         51,
-		StatusOptionID: config.StatusReady,
-	}
-	client := &fakeProjectClient{all: []projects.Item{backlogItem, readyItem}}
-	cfg := botTestConfig()
-	cfg.Set("status_ready_id", config.StatusReady)
-
-	var mu sync.Mutex
-	var callOrder []string
-
-	backlogDisp := &fakeOrderedBacklogRocketDispatcher{
-		mu: &mu, order: &callOrder, name: "backlog",
-	}
-	readyDisp := &fakeOrderedReadyFlipDispatcher{
-		mu: &mu, order: &callOrder, name: "ready",
-	}
-
-	p := NewPoller(client, cfg).
-		WithBacklogRocketDispatcher(backlogDisp).
-		WithReadyFlipDispatcher(readyDisp)
-
-	require.NoError(t, p.tick(context.Background()))
-	p.inFlightWg.Wait()
-
-	mu.Lock()
-	order := append([]string(nil), callOrder...)
-	mu.Unlock()
-
-	require.Len(t, order, 2)
-	assert.ElementsMatch(t, []string{"backlog", "ready"}, order, "both dispatchers must be called within the tick")
-}
-
-// TestBacklogRocketInFlightDedup verifies that a second tick does not
-// double-dispatch a Backlog item whose goroutine is still in-flight (#300).
-func TestBacklogRocketInFlightDedup(t *testing.T) {
-	backlogItem := projects.Item{
-		ID:             "PVTI_backlog_dedup",
-		URL:            "https://github.com/owner/repo/issues/42",
-		NameWithOwner:  "owner/repo",
-		Number:         42,
-		StatusOptionID: config.StatusBacklog,
-	}
-	client := &fakeProjectClient{all: []projects.Item{backlogItem}}
-	cfg := botTestConfig()
-
-	unblock := make(chan struct{})
-	dispatcher := &fakeBlockingBacklogRocketDispatcher{
-		started: make(chan struct{}, 1),
-		unblock: unblock,
-	}
-
-	p := NewPoller(client, cfg).WithBacklogRocketDispatcher(dispatcher)
-
-	// tick 1 — goroutine starts but does not finish yet
-	require.NoError(t, p.tick(context.Background()))
-
-	// tick 2 — same item is in-flight; must NOT launch a second goroutine
-	require.NoError(t, p.tick(context.Background()))
-
-	// release the goroutine and wait for shutdown drain
-	close(unblock)
-	p.inFlightWg.Wait()
-
-	// only one Dispatch should have been started
-	assert.Len(t, dispatcher.started, 1, "in-flight dedup must suppress the second dispatch")
-}
-
-type fakeBlockingBacklogRocketDispatcher struct {
-	started chan struct{}
-	unblock chan struct{}
-}
-
-func (f *fakeBlockingBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item) error {
-	select {
-	case f.started <- struct{}{}:
-	default:
-	}
-	<-f.unblock
-	return nil
-}
-
 // TestTick_PollFailureContinuesCommentPolling verifies that comment polling
 // continues with the last-known scope when Poll fails, so @-mention detection
 // is not blocked when GraphQL ProjectV2 is temporarily down (#300).
 //
 // #316: tick() no longer propagates the Poll error to its caller. Per the
-// refactor, downstream processes (BacklogRocket / comment
+// refactor, downstream processes (ReadyFlip / comment
 // polling / etc.) must continue against the DB (or in-memory cache when no
 // store is wired) regardless of whether FetchItems succeeded, so callers
 // cannot key off the error to know "did the GraphQL call work" — they
@@ -647,7 +505,6 @@ func TestRunSplit_FetchIntervalSeparated(t *testing.T) {
 		c.Set("project_id", "proj")
 		c.Set("bot.interval", 50*time.Millisecond)
 		c.Set("bot.fetch_interval", 10*time.Millisecond)
-		c.Set("status_discussion_id", config.StatusDiscussion)
 		c.Set("status_ready_id", config.StatusReady)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		return c
@@ -684,7 +541,6 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 		c.Set("project_id", "proj")
 		c.Set("bot.interval", 20*time.Millisecond)
 		c.Set("bot.fetch_interval", time.Duration(0)) /* unset → fallback to BotPollInterval */
-		c.Set("status_discussion_id", config.StatusDiscussion)
 		c.Set("status_ready_id", config.StatusReady)
 		c.Set("bot.mention_aliases", []string{"symphony"})
 		return c
@@ -708,32 +564,6 @@ func TestRunSplit_FetchIntervalFallback(t *testing.T) {
 	// With same interval, counts should be within 2x of each other.
 	assert.LessOrEqual(t, fetchCalls, commentCalls*2+1,
 		"with same interval, fetch and comment_polling should tick at similar rates")
-}
-
-type fakeOrderedBacklogRocketDispatcher struct {
-	mu    *sync.Mutex
-	order *[]string
-	name  string
-}
-
-func (f *fakeOrderedBacklogRocketDispatcher) Dispatch(_ context.Context, _ Item) error {
-	f.mu.Lock()
-	*f.order = append(*f.order, f.name)
-	f.mu.Unlock()
-	return nil
-}
-
-type fakeOrderedReadyFlipDispatcher struct {
-	mu    *sync.Mutex
-	order *[]string
-	name  string
-}
-
-func (f *fakeOrderedReadyFlipDispatcher) Dispatch(_ context.Context, _ Item) error {
-	f.mu.Lock()
-	*f.order = append(*f.order, f.name)
-	f.mu.Unlock()
-	return nil
 }
 
 // TestPoller_DetectionRecorderEnabled verifies that WithDetectionRecorder sets
@@ -760,12 +590,12 @@ func TestStartWithProjectItems_WiresDetectionRecorder(t *testing.T) {
 	started, done := StartWithProjectItems(
 		ctx,
 		client, cfg,
-		nil, nil, nil, nil, nil,
-		nil,
-		nil, nil, nil,
-		nil, nil,
-		nil, nil, nil,
-		nil, rec,
+		nil, nil, nil, nil, nil, // repos, comments, sink, resolver, reviewComments
+		nil,      // reviewBodyFetcher
+		nil,      // readyFlipDispatcher
+		nil, nil, // sysevRec, closeHandler
+		nil, nil, nil, // issuePRLister, projectItems, sweeper
+		rec,      // detectionRec
 		nil,      // inReviewCIDispatcher
 		nil, nil, // silentDropStore, silentDropPoster (#481)
 		nil, // reactor (#501)

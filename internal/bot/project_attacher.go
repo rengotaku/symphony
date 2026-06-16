@@ -24,6 +24,21 @@ type ProjectAttacher interface {
 // so only the base issue URL is matched.
 var issueURLPattern = regexp.MustCompile(`https://github\.com/([^/\s]+)/([^/\s]+)/issues/(\d+)(?:[^/\w]|$)`)
 
+// ParseBoardIssueNumber extracts the issue number from a GitHub issue URL such
+// as https://github.com/owner/repo/issues/123. Returns (0, false) when the
+// URL cannot be parsed or does not match the expected pattern.
+func ParseBoardIssueNumber(boardIssueURL string) (int, bool) {
+	m := issueURLPattern.FindStringSubmatch(boardIssueURL)
+	if m == nil {
+		return 0, false
+	}
+	var n int
+	if _, err := fmt.Sscanf(m[3], "%d", &n); err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // ParseNewIssueNumbers extracts distinct issue numbers from replyText that
 // belong to the given nameWithOwner (e.g. "owner/repo"). Only URLs whose
 // owner and repo match nameWithOwner (case-insensitively) are returned; all

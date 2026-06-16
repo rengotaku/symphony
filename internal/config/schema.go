@@ -73,23 +73,41 @@ var Schema = map[string]FieldMeta{
 		EnvVar:      "SYMPHONY_STATUS_FIELD_ID",
 		Description: "GitHub Projects v2 Status field node ID.",
 	},
-	"status_discussion_id": {
-		Type:        FieldTypeString,
-		Default:     "4cc7ec45",
-		EnvVar:      "SYMPHONY_STATUS_DISCUSSION_ID",
-		Description: "Project v2 Status option ID for Discussion.",
-	},
-	"status_tasks_id": {
-		Type:        FieldTypeString,
-		Default:     "ecacfb03",
-		EnvVar:      "SYMPHONY_STATUS_TASKS_ID",
-		Description: "Project v2 Status option ID for Tasks.",
-	},
 	"status_ready_id": {
 		Type:        FieldTypeString,
 		Default:     "61e5a76f",
 		EnvVar:      "SYMPHONY_STATUS_READY_ID",
 		Description: "Project v2 Status option ID for Ready.",
+	},
+	"status_backlog_id": {
+		Type:        FieldTypeString,
+		Default:     "132beccd",
+		EnvVar:      "SYMPHONY_STATUS_BACKLOG_ID",
+		Description: "Project v2 Status option ID for Backlog.",
+	},
+	"status_in_progress_id": {
+		Type:        FieldTypeString,
+		Default:     "9df55632",
+		EnvVar:      "SYMPHONY_STATUS_IN_PROGRESS_ID",
+		Description: "Project v2 Status option ID for In progress.",
+	},
+	"status_in_review_id": {
+		Type:        FieldTypeString,
+		Default:     "5f7caced",
+		EnvVar:      "SYMPHONY_STATUS_IN_REVIEW_ID",
+		Description: "Project v2 Status option ID for In review.",
+	},
+	"status_done_id": {
+		Type:        FieldTypeString,
+		Default:     "efec2bce",
+		EnvVar:      "SYMPHONY_STATUS_DONE_ID",
+		Description: "Project v2 Status option ID for Done.",
+	},
+	"status_failed_id": {
+		Type:        FieldTypeString,
+		Default:     "4d0d86c3",
+		EnvVar:      "SYMPHONY_STATUS_FAILED_ID",
+		Description: "Project v2 Status option ID for Failed.",
 	},
 	"status_command_board_id": {
 		Type:        FieldTypeString,
@@ -551,6 +569,26 @@ var Schema = map[string]FieldMeta{
 		Default:     "claude-command-board",
 		EnvVar:      "SYMPHONY_BOT_COMMAND_BOARD_LABEL",
 		Description: "GitHub label used for command-board detection.",
+	},
+
+	// ─── worktree_gc section ─────────────────────────────────────────────────
+	"worktree_gc.enabled": {
+		Type:        FieldTypeBool,
+		Default:     true,
+		EnvVar:      "SYMPHONY_WORKTREE_GC_ENABLED",
+		Description: "Enable the periodic worktree GC scanner. Default true; initial runs use mode=dry_run so no deletions occur until the operator switches to mode=delete.",
+	},
+	"worktree_gc.mode": {
+		Type:        FieldTypeString,
+		Default:     "dry_run",
+		EnvVar:      "SYMPHONY_WORKTREE_GC_MODE",
+		Description: "GC scanner operating mode: 'dry_run' logs candidates and records gc_skipped events without removing anything; 'delete' performs actual removal.",
+	},
+	"worktree_gc.interval": {
+		Type:        FieldTypeDuration,
+		Default:     6 * time.Hour,
+		EnvVar:      "SYMPHONY_WORKTREE_GC_INTERVAL",
+		Description: "How often the worktree GC scanner runs. Default 6h.",
 	},
 
 	// ─── runner.retry sub-section ────────────────────────────────────────────

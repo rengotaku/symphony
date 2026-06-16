@@ -338,6 +338,7 @@ export const mockConfigValues = {
   "runner.max_concurrent_runs": 3,
   "bot.models": { opus: "claude-opus-4-7", sonnet: "claude-sonnet-4-6" },
   "bot.mention_aliases": ["symphony"],
+  projects: [] as unknown[],
 };
 
 export const mockConfigStatus = {
@@ -346,7 +347,39 @@ export const mockConfigStatus = {
   pending: false,
 };
 
+export interface MockGCCandidate {
+  path: string;
+  branch: string;
+  thread_key: string;
+  badge: "safe" | "stale" | "GC候補" | "保護";
+  reason: string;
+}
+
+export const mockGCCandidates: MockGCCandidate[] = [
+  {
+    path: "/home/u/Workspace/symphony/symphony--feat-issue-9-abc123",
+    branch: "feat/issue-9-abc123",
+    thread_key: "rengotaku/symphony#9",
+    badge: "GC候補",
+    reason: "dry_run",
+  },
+];
+
+export const mockGCHistory = [
+  {
+    ts: "2026-06-01T10:00:00Z",
+    op: "worktree.gc_skipped",
+    target_repo: "rengotaku/symphony",
+    target_number: 9,
+    attrs: '{"reason":"dry_run"}',
+  },
+];
+
 export const handlers = [
+  http.get(`${API_BASE}/api/buildinfo`, () =>
+    HttpResponse.json({ commit: "dev", built_at: "", version: "dev" })
+  ),
+
   http.get(`${API_BASE}/api/docs`, () => HttpResponse.json(mockDocsTree)),
 
   http.get(`${API_BASE}/api/docs/file`, ({ request }) => {
@@ -370,6 +403,17 @@ export const handlers = [
 
   http.post(`${API_BASE}/api/config`, () =>
     HttpResponse.json({ status: "ok", restarting: true })
+  ),
+
+  http.post(`${API_BASE}/api/config/projects`, () =>
+    HttpResponse.json({
+      status: "ok",
+      project: {
+        project_url: "https://github.com/orgs/myorg/projects/1",
+        project_id: "PVT_kwHO_TEST123",
+        status_field_id: "PVTSSF_field1",
+      },
+    })
   ),
 
   http.get(`${API_BASE}/api/runs`, () => HttpResponse.json({ data: mockActiveRuns })),
@@ -606,6 +650,22 @@ export const handlers = [
       content: mockContextDocContents[file.name] ?? "",
     });
   }),
+
+  http.get(`${API_BASE}/api/worktrees/gc/candidates`, () =>
+    HttpResponse.json({ data: mockGCCandidates, mode: "dry_run" })
+  ),
+
+  http.post(`${API_BASE}/api/worktrees/gc/scan`, () =>
+    HttpResponse.json({
+      ok: true,
+      triggered: false,
+      message: "GC scanner is not available from the web process; use the daemon",
+    })
+  ),
+
+  http.get(`${API_BASE}/api/worktrees/gc/history`, () =>
+    HttpResponse.json({ data: mockGCHistory, total: mockGCHistory.length })
+  ),
 ];
 
 export const mockDocsTree = {

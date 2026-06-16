@@ -49,7 +49,7 @@ func (s *capturingDetectionStore) CountDetectionEvents(ctx context.Context, f me
 }
 
 func newDetectionEventsHandler(api *DetectionEventsAPI) http.Handler {
-	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil)
+	return Routes(staticStub(), nil, nil, nil, nil, nil, nil, api, nil, nil, nil, nil, nil, nil)
 }
 
 func TestDetectionEventsAPI_ListEmpty(t *testing.T) {

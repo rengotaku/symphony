@@ -39,6 +39,9 @@ func TestParseGitHubIssueURL(t *testing.T) {
 	}{
 		{"https://github.com/rengotaku/symphony/issues/216", 216, "rengotaku", "symphony", false},
 		{"http://github.com/o/r/issues/1", 1, "o", "r", false},
+		// REST API form (what parent_issue_url actually contains) — #728.
+		{"https://api.github.com/repos/rengotaku/symphony/issues/611", 611, "rengotaku", "symphony", false},
+		{"http://api.github.com/repos/o/r/issues/7", 7, "o", "r", false},
 		{"https://github.com/o/r/pulls/1", 0, "", "", true},
 		{"https://github.com/o/r/issues/notanumber", 0, "", "", true},
 		{"not a url", 0, "", "", true},
@@ -85,7 +88,8 @@ func TestFetchTree_WalksUpAndDown(t *testing.T) {
 		case strings.HasSuffix(path, "/issues/110"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"number": 110, "title": "mid", "body": "mid body", "state": "open",
-				"parent_issue_url": "https://github.com/o/r/issues/100",
+				// API form is what the GitHub REST API actually returns (#728).
+				"parent_issue_url": "https://api.github.com/repos/o/r/issues/100",
 			})
 		case strings.HasSuffix(path, "/issues/110/sub_issues"):
 			_ = json.NewEncoder(w).Encode([]map[string]any{
@@ -94,7 +98,7 @@ func TestFetchTree_WalksUpAndDown(t *testing.T) {
 		case strings.HasSuffix(path, "/issues/120"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"number": 120, "title": "leaf", "body": "leaf body", "state": "closed",
-				"parent_issue_url": "https://github.com/o/r/issues/110",
+				"parent_issue_url": "https://api.github.com/repos/o/r/issues/110",
 			})
 		case strings.HasSuffix(path, "/issues/120/sub_issues"):
 			http.NotFound(w, r) // leaf — no descendants
@@ -239,7 +243,7 @@ func TestFetchTree_ParentChainCycle(t *testing.T) {
 		_, _ = fmt.Sscanf(path, "/repos/o/r/issues/%d", &num)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"number": num, "title": "x", "body": "b", "state": "open",
-			"parent_issue_url": fmt.Sprintf("https://github.com/o/r/issues/%d", num+1),
+			"parent_issue_url": fmt.Sprintf("https://api.github.com/repos/o/r/issues/%d", num+1),
 		})
 	}))
 	defer server.Close()

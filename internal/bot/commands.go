@@ -308,3 +308,25 @@ func formatCoderesetFailure(author, worktreePath, stage string, cause error, out
 	}
 	return b.String()
 }
+
+// handleClarify routes the /clarify slash command to the ClarifyDispatcher.
+// #410: host-side only path — no guard / cost-cap.
+func (d *Dispatcher) handleClarify(ctx context.Context, ev MentionEvent) error {
+	if d.clarifyDispatcher == nil {
+		err := fmt.Errorf("clarify dispatcher not configured")
+		d.postFallback(ctx, ev, "clarify dispatch", err, "")
+		return fmt.Errorf("clarify %s: %w", ev.Thread.String(), err)
+	}
+	return d.clarifyDispatcher.Dispatch(ctx, ev)
+}
+
+// handleNIssue routes the /nissue slash command to the NissueDispatcher.
+// #464: host-side orchestration only — no guard / cost-cap accounting.
+func (d *Dispatcher) handleNIssue(ctx context.Context, ev MentionEvent) error {
+	if d.nissueDispatcher == nil {
+		err := fmt.Errorf("nissue dispatcher not configured")
+		d.postFallback(ctx, ev, "nissue dispatch", err, "")
+		return fmt.Errorf("nissue %s: %w", ev.Thread.String(), err)
+	}
+	return d.nissueDispatcher.Dispatch(ctx, ev)
+}

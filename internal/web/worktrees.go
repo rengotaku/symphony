@@ -145,7 +145,7 @@ func (a *WorktreesAPI) list(c *gin.Context) {
 	repoFilter := repoNameFromQuery(c.Query("repo"))
 	rows, err := a.scanWorktrees(c.Request.Context(), repoFilter)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "LIST_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeListFailed, err.Error())
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": rows})
@@ -356,18 +356,18 @@ type CloneRequest struct {
 func (a *WorktreesAPI) clone(c *gin.Context) {
 	var req CloneRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_BODY", "repo is required")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidBody, "repo is required")
 		return
 	}
 	owner, repo, err := parseOwnerRepo(req.Repo)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_BODY", err.Error())
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidBody, err.Error())
 		return
 	}
 	key := owner + "/" + repo
 
 	if !a.markInflight(key) {
-		writeError(c, http.StatusConflict, "ALREADY_RUNNING",
+		WriteError(c, http.StatusConflict, ErrCodeAlreadyRunning,
 			"clone for "+key+" is already in progress")
 		return
 	}
@@ -378,7 +378,7 @@ func (a *WorktreesAPI) clone(c *gin.Context) {
 
 	token, err := a.token(c.Request.Context())
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "TOKEN_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeTokenFailed, err.Error())
 		return
 	}
 
@@ -387,10 +387,10 @@ func (a *WorktreesAPI) clone(c *gin.Context) {
 		Token:        token,
 	}); err != nil {
 		if isCancelled(c.Request.Context(), err) {
-			writeError(c, statusClientClosed, "CANCELLED", "request cancelled")
+			WriteError(c, statusClientClosed, ErrCodeCancelled, "request cancelled")
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "CLONE_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeCloneFailed, err.Error())
 		return
 	}
 
@@ -440,18 +440,18 @@ type AddRequest struct {
 func (a *WorktreesAPI) add(c *gin.Context) {
 	var req AddRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_BODY", "issue_url is required")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidBody, "issue_url is required")
 		return
 	}
 	owner, repo, issueNum, err := ownerRepoFromIssueURL(req.IssueURL)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_BODY", err.Error())
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidBody, err.Error())
 		return
 	}
 
 	token, err := a.token(c.Request.Context())
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "TOKEN_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeTokenFailed, err.Error())
 		return
 	}
 
@@ -463,10 +463,10 @@ func (a *WorktreesAPI) add(c *gin.Context) {
 	if err != nil {
 		a.bestEffortPrune(repo)
 		if isCancelled(c.Request.Context(), err) {
-			writeError(c, statusClientClosed, "CANCELLED", "request cancelled")
+			WriteError(c, statusClientClosed, ErrCodeCancelled, "request cancelled")
 			return
 		}
-		writeError(c, http.StatusInternalServerError, "ADD_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeAddFailed, err.Error())
 		return
 	}
 	// Best-effort: ignore error — meta is informational only.
@@ -534,21 +534,21 @@ func (a *WorktreesAPI) remove(c *gin.Context) {
 		}
 	}
 	if path == "" {
-		writeError(c, http.StatusBadRequest, "INVALID_BODY",
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidBody,
 			"path is required (query ?path= or JSON body {\"path\":...})")
 		return
 	}
 	target, err := filepath.Abs(path)
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidPath, err.Error())
 		return
 	}
 	if err := assertUnderWorkspace(target, a.WorkspaceDir); err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidPath, err.Error())
 		return
 	}
 	if err := worktree.Remove(c.Request.Context(), target); err != nil {
-		writeError(c, http.StatusInternalServerError, "REMOVE_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeRemoveFailed, err.Error())
 		return
 	}
 	c.Status(http.StatusNoContent)

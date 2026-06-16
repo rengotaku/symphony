@@ -17,6 +17,7 @@ Symphony は GitHub Projects v2 のボードを監視し、`Ready` になった 
 - [前提条件](#前提条件)
 - [インストールとビルド](#インストールとビルド)
 - [設定](#設定)
+- [Multi-Project 運用](#multi-project-運用)
 - [使い方](#使い方)
   - [CLI コマンド](#cli-コマンド)
   - [ボット mention](#ボット-mention)
@@ -177,6 +178,44 @@ export GH_CLASSIC_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
 | `[headroom]` | コンテキスト圧縮プロキシ（opt-in, 既定 false） |
 
 > **秘密鍵の扱い**: GitHub App の private key は環境変数に入れず、必ず PEM ファイルのパス（`chmod 600`）で渡してください。トークン類はコミットしないこと。
+
+## Multi-Project 運用
+
+Symphony の daemon は **1 プロセスで複数の GitHub Projects v2 を並行監視**できます。各 Project は独立したポーラーを持ち、Issue の実行は Project をまたがって並列に走ります。ただし `max_concurrent_runs` / bot レート制限などの **global state は全 Project で共有**されます。
+
+`~/.config/symphony/config.toml` に `[[projects]]` エントリを並べます:
+
+```toml
+[[projects]]
+project_url     = "https://github.com/orgs/your-org/projects/1"
+board_issue_url = "https://github.com/your-org/repo-a/issues/1"
+repos           = ["your-org/repo-a"]
+
+[[projects]]
+project_url     = "https://github.com/orgs/your-org/projects/2"
+board_issue_url = "https://github.com/your-org/repo-b/issues/1"
+repos           = ["your-org/repo-b"]
+
+[poller]
+interval = "30s"
+
+[symphony]
+max_concurrent_runs = 3
+```
+
+| フィールド | 必須 | 説明 |
+|---|---|---|
+| `project_url` | **必須** | GitHub Projects v2 の URL（`https://github.com/orgs/<org>/projects/<N>`） |
+| `board_issue_url` | 任意 | Command Board として使う Issue の URL |
+| `repos` | 任意 | この Project が対象とするリポジトリ（`owner/repo` 配列）。未設定時は全リポジトリ |
+
+`[poller]` / `[runner]` / `[symphony]` などは **global** セクションで、`[[projects]]` の外に 1 回だけ書きます。
+
+- **Project 数の目安**: PAT 共有（既定間隔）で 〜5 Project、間隔を緩めて 10〜12 Project、GitHub App per-installation で 10〜15 Project 程度（律速はいずれも GitHub API rate limit / ホストリソース）。
+- **Global State の共有**: `max_concurrent_runs` と bot レート上限は全 Project 横断で消費されるため、ある Project に Ready が集中すると他 Project の実行が遅延します。偏りが大きい場合は値を上げるか Project を分割してください。
+- **後方互換**: 旧形式（トップレベルに `project_url` / `board_issue_url` を直書き）は自動的に `[[projects]]` 1 エントリとして解釈されます。新旧キーの併記は ambiguous config として起動時エラーになります。
+
+起動コマンドの詳細 → [`docs/1.2-startup-commands.md`](docs/1.2-startup-commands.md)
 
 ## 使い方
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -239,6 +240,10 @@ type Dispatcher struct {
 	// issue and applies discussion-only mode (tool block + prompt footer).
 	// Nil disables parent-issue detection.
 	parentIssueChecker ParentIssueChecker
+	// #624: optional — when non-nil the dispatcher resolves the permission
+	// mode for each thread via its claude:auto-mode label. Nil means
+	// bypassPermissions unconditionally.
+	permissionModeResolver PermissionModeResolver
 	// #517: optional — when non-nil the dispatcher records skip_reason on
 	// detection_events rows for throttle-skipped and session-limit turns.
 	// Nil-safe: a nil *detectionevent.Recorder is always a no-op.
@@ -357,6 +362,12 @@ type DispatcherDeps struct {
 	// DisableEditingParentIssue + noDirectImplementationFooter. Nil disables
 	// the feature; production wiring passes NewParentIssueLabelChecker.
 	ParentIssueChecker ParentIssueChecker
+	// #624: optional — when non-nil the dispatcher resolves each thread's
+	// permission mode via the claude:auto-mode label. Nil means
+	// bypassPermissions for all runs. Production wiring passes
+	// NewPermissionModeLabelResolver; env SYMPHONY_AUTO_MODE_DISABLED=1
+	// overrides the resolved mode to "" unconditionally.
+	PermissionModeResolver PermissionModeResolver
 	// #517: optional — detection_events recorder. When non-nil the dispatcher
 	// records skip_reason for throttle-skipped and session-limit turns so the
 	// Detection Log UI can distinguish "real completion" from garbage turns.
@@ -403,6 +414,7 @@ func NewDispatcher(deps DispatcherDeps) *Dispatcher {
 		commandBoardChecker:      deps.CommandBoardChecker,
 		projectAttacher:          deps.ProjectAttacher,
 		parentIssueChecker:       deps.ParentIssueChecker,
+		permissionModeResolver:   deps.PermissionModeResolver,
 		detection:                deps.Detection,
 	}
 }
@@ -571,60 +583,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		}
 	}
 
-	// #326: /clear resets the thread's Claude session so the next mention
-	// starts a blank conversation. Host-side only — no sandbox, no claude,
-	// no guard/cost-cap machinery (same rationale as /codereset).
-	if ev.SlashCmd == "clear" {
-		return d.handleClear(ctx, ev)
-	}
-
-	// #78: slash-command early-route. `/codereset` is a host-side worktree
-	// reset — it does NOT spawn a sandbox or call claude (やってはいけ
-	// ないこと #1) and it does NOT participate in guard / cost-cap /
-	// session machinery (DoD: 回数制限なし). Route before the Q&A
-	// pipeline so codereset stays a pure side effect.
-	if ev.SlashCmd == "codereset" {
-		return d.handleCodereset(ctx, ev)
-	}
-
-	// #410: /clarify — manual specification review. Host-side only path:
-	// no guard / cost-cap (clarify uses an isolated metrics row with
-	// issue_kind = "clarify"), no status flip. Status-independent, so it
-	// runs from Backlog / Discussion / etc. without the prior auto-trigger.
-	if ev.SlashCmd == "clarify" {
-		if d.clarifyDispatcher == nil {
-			err := fmt.Errorf("clarify dispatcher not configured")
-			d.postFallback(ctx, ev, "clarify dispatch", err, "")
-			return fmt.Errorf("clarify %s: %w", ev.Thread.String(), err)
-		}
-		return d.clarifyDispatcher.Dispatch(ctx, ev)
-	}
-
-	// #464: /nissue — creates a new GitHub Issue from the thread context.
-	// Host-side orchestration only: no guard / cost-cap accounting (same
-	// policy as /clarify). Status-independent — works from any thread status.
-	if ev.SlashCmd == "nissue" {
-		if d.nissueDispatcher == nil {
-			err := fmt.Errorf("nissue dispatcher not configured")
-			d.postFallback(ctx, ev, "nissue dispatch", err, "")
-			return fmt.Errorf("nissue %s: %w", ev.Thread.String(), err)
-		}
-		return d.nissueDispatcher.Dispatch(ctx, ev)
-	}
-
-	// #195: retry slash command early-route. `/retry` flips the item status Failed → Ready.
-	// This MUST run before quotaModeFromStatus because StatusFailed is not a mapped
-	// quota mode and would cause a hard error below. Cooldown uses the QuotaModeQA bucket.
-	//
-	// #252: `/retry force` is a separate recovery path — it archives the
-	// per-issue worktrees (including dirty ones) before the status flip so
-	// `worktree_qa_dirty` and friends can be cleared from GitHub without
-	// the user shelling into the daemon host.
-	if ev.SlashCmd == "retry" {
-		if strings.EqualFold(strings.TrimSpace(ev.SlashArgs), "force") {
-			return d.handleRetryForce(ctx, ev)
-		}
-		return d.handleRetry(ctx, ev)
+	if handled, err := d.dispatchSlashCommand(ctx, ev); handled {
+		return err
 	}
 
 	// #77: mode/role dispatch is gone — Streaming (vs simple wall-clock)
@@ -736,11 +696,16 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		prompt += noDirectImplementationFooter
 	}
 
+	// #624: resolve permission mode from issue label. SYMPHONY_AUTO_MODE_DISABLED
+	// env acts as a kill-switch: forces bypassPermissions even when the label is set.
+	permissionMode := resolvePermissionMode(ctx, d.permissionModeResolver, ev.Thread)
+
 	var appendSystemPrompt string
 
 	runnerTarget := int64(ev.Thread.Number)
 	sysevRunnerEnd := d.sysev.Start(ctx, "runner.Run", sysevent.ScopeIssue,
-		ev.Thread.NameWithOwner, &runnerTarget, nil)
+		ev.Thread.NameWithOwner, &runnerTarget,
+		map[string]any{"permission_mode": permissionModeLogValue(permissionMode)})
 	out, err := d.runner.Run(ctx, BotRunInput{
 		Thread:             ev.Thread,
 		WorktreePath:       worktreePath,
@@ -752,6 +717,8 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		AppendSystemPrompt: appendSystemPrompt,
 		// #503: parent-issue discussion-only mode.
 		DisableEditingParentIssue: isParentIssue,
+		// #624: permission mode from label.
+		PermissionMode: permissionMode,
 	})
 	sysevRunnerEnd(err)
 	if err != nil {
@@ -868,6 +835,54 @@ func (d *Dispatcher) Handle(ctx context.Context, ev MentionEvent) error {
 		WithEventBody(out.Reply),
 	)
 	return nil
+}
+
+// dispatchSlashCommand routes a slash command to its handler and reports
+// whether the command was recognised. If ev.SlashCmd is empty or does not
+// match any known command, handled is false and err is nil — the caller
+// must continue to the normal Q&A / pool path.
+func (d *Dispatcher) dispatchSlashCommand(ctx context.Context, ev MentionEvent) (handled bool, err error) {
+	switch ev.SlashCmd {
+	case "clear":
+		// #326: /clear resets the thread's Claude session so the next mention
+		// starts a blank conversation. Host-side only — no sandbox, no claude,
+		// no guard/cost-cap machinery (same rationale as /codereset).
+		return true, d.handleClear(ctx, ev)
+
+	case "codereset":
+		// #78: host-side worktree reset — does NOT spawn a sandbox or call
+		// claude and does NOT participate in guard / cost-cap / session
+		// machinery (DoD: 回数制限なし). Routed before the Q&A pipeline so
+		// codereset stays a pure side effect.
+		return true, d.handleCodereset(ctx, ev)
+
+	case "clarify":
+		// #410: manual specification review. Host-side only path: no guard /
+		// cost-cap, no status flip. Status-independent.
+		return true, d.handleClarify(ctx, ev)
+
+	case "nissue":
+		// #464: creates a new GitHub Issue from the thread context.
+		// Host-side orchestration only: no guard / cost-cap accounting.
+		// Status-independent — works from any thread status.
+		return true, d.handleNIssue(ctx, ev)
+
+	case "retry":
+		// #195: /retry flips the item status Failed → Ready. Must run before
+		// quotaModeFromStatus because StatusFailed is not a mapped quota mode.
+		// Cooldown uses the QuotaModeQA bucket.
+		//
+		// #252: /retry force archives per-issue worktrees (including dirty ones)
+		// before the status flip so worktree_qa_dirty and friends can be
+		// cleared from GitHub without the user shelling into the daemon host.
+		if strings.EqualFold(strings.TrimSpace(ev.SlashArgs), "force") {
+			return true, d.handleRetryForce(ctx, ev)
+		}
+		return true, d.handleRetry(ctx, ev)
+
+	default:
+		return false, nil
+	}
 }
 
 // runSlashBodyQA runs ev.SlashBody as a standalone Q&A turn before the
@@ -1095,6 +1110,9 @@ func (d *Dispatcher) dispatchViaPool(
 		prompt += noDirectImplementationFooter
 	}
 
+	// #624: resolve permission mode for the fallback path (closure captures).
+	poolPermissionMode := resolvePermissionMode(ctx, d.permissionModeResolver, ev.Thread)
+
 	source := ev.ResolvedSource()
 
 	// Closure captures the bot-side dependencies the on-demand resume path
@@ -1138,6 +1156,8 @@ func (d *Dispatcher) dispatchViaPool(
 			// #503: route parent-issue mentions into discussion-only mode.
 			// Takes precedence over DisableEditing when both are true.
 			DisableEditingParentIssue: isParentIssue,
+			// #624: permission mode from label (resolved before closure).
+			PermissionMode: poolPermissionMode,
 		})
 		if runErr != nil {
 			return pool.Result{Err: runErr, ErrorStage: pool.ErrorStageRunner}, runErr
@@ -1147,7 +1167,8 @@ func (d *Dispatcher) dispatchViaPool(
 
 	runnerTarget := int64(ev.Thread.Number)
 	sysevEnd := d.sysev.Start(ctx, "pool.DispatchWithFallback", sysevent.ScopeIssue,
-		ev.Thread.NameWithOwner, &runnerTarget, nil)
+		ev.Thread.NameWithOwner, &runnerTarget,
+		map[string]any{"permission_mode": permissionModeLogValue(poolPermissionMode)})
 	dispatchStart := d.now()
 	res, src, dispErr := d.pool.DispatchWithFallback(ctx, poolKey, prompt, fallback, pool.DispatchHooks{
 		Breaker: d.breaker,
@@ -1748,4 +1769,26 @@ func isRawAPIError(text string) bool {
 	// have headings, prose, or code fences before any quoted error text, so
 	// anchoring to the start reliably distinguishes the two cases.
 	return strings.HasPrefix(strings.TrimSpace(text), "Failed to authenticate. API Error:")
+}
+
+// resolvePermissionMode returns the claude permission mode for a thread.
+// SYMPHONY_AUTO_MODE_DISABLED=1 acts as a kill-switch: forces "" (bypassPermissions)
+// regardless of the label (#624).
+func resolvePermissionMode(ctx context.Context, resolver PermissionModeResolver, thread ThreadKey) string {
+	if os.Getenv("SYMPHONY_AUTO_MODE_DISABLED") == "1" {
+		return ""
+	}
+	if resolver == nil {
+		return ""
+	}
+	return resolver.Resolve(ctx, thread)
+}
+
+// permissionModeLogValue converts the internal mode string into a human-readable
+// value for sysevent logs ("auto" or "bypass").
+func permissionModeLogValue(mode string) string {
+	if mode == PermissionModeAuto {
+		return "auto"
+	}
+	return "bypass"
 }

@@ -139,6 +139,11 @@ type WorktreeManager struct {
 	validate         WorktreeValidator
 	commandsResetter CommandsResetter
 
+	// resolvers maps each supported status string to its worktreeStatusResolver.
+	// Built once in NewWorktreeManager; GetOrCreate delegates path resolution
+	// to the matching resolver instead of an inline switch.
+	resolvers map[string]worktreeStatusResolver
+
 	// orphanPoster posts a one-line warning to the issue thread when an
 	// orphan worktree is detected so the user sees the regeneration in
 	// their GitHub notifications, not just in the Live UI. Optional —
@@ -165,7 +170,7 @@ type WorktreeManager struct {
 // the resolved workspace path (cfg.ResolveWorkspaceDir(home)) so a
 // non-default `[workspace] dir = ...` config flows through to the bot.
 func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManager {
-	return &WorktreeManager{
+	m := &WorktreeManager{
 		store:                 store,
 		workspaceDir:          workspaceDir,
 		addWorktree:           defaultWorktreeAdd,
@@ -177,6 +182,14 @@ func NewWorktreeManager(store WorktreeStore, workspaceDir string) *WorktreeManag
 		orphanCommentCooldown: defaultOrphanCommentCooldown,
 		orphanClock:           time.Now,
 	}
+	bdc := &backlogCommandsResolver{m: m}
+	m.resolvers = map[string]worktreeStatusResolver{
+		config.StatusBacklog:    bdc,
+		config.StatusCommands:   bdc,
+		config.StatusInReview:   &inReviewResolver{m: m},
+		config.StatusInProgress: &inProgressResolver{m: m},
+	}
+	return m
 }
 
 // WithWorktreeValidator overrides the worktree validity check. Used in
@@ -269,17 +282,16 @@ func (m *WorktreeManager) WithIssueLinkRecorder(r IssueLinkRecorder) *WorktreeMa
 
 // GetOrCreate resolves (and caches) the worktree path for a thread.
 //
-// Under #89's unification, Backlog, Discussion, Commands, and In Review
-// threads share the same `<repo>--feat-issue-<N>-<hash>` worktree. The
-// manager always globs first and only delegates to the WorktreeAdder on a
-// Backlog/Discussion miss — In Review without an existing worktree is an
-// error (the flow runner should have created it by the time the issue is on
-// the review lane).
+// Under #89's unification, Backlog, Commands, and In Review threads share the
+// same `<repo>--feat-issue-<N>-<hash>` worktree. The manager always globs
+// first and only delegates to the WorktreeAdder on a Backlog miss — In Review
+// without an existing worktree is an error (the flow runner should have
+// created it by the time the issue is on the review lane).
 //
-// status must be one of config.StatusBacklog / config.StatusDiscussion /
-// config.StatusCommands / config.StatusInReview; other values are rejected
-// so the bot poller cannot accidentally create worktrees for items it should
-// not be acting on. prNumber is recorded in the row but is otherwise
+// status must be one of config.StatusBacklog / config.StatusCommands /
+// config.StatusInReview; other values are rejected so the bot poller cannot
+// accidentally create worktrees for items it should not be acting on.
+// prNumber is recorded in the row but is otherwise
 // informational at this layer.
 //
 // token is the GitHub App installation token; the dispatcher mints it with
@@ -293,198 +305,26 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 		return "", fmt.Errorf("worktree get: %w", err)
 	}
 
-	threadTag := key.String()
-
-	// Cached path still on disk AND has valid git metadata → fast path.
-	// dirExists alone is not enough: working dirs can outlive their
-	// `main/.git/worktrees/<name>/` metadata (issue #154), in which case
-	// bwrap fails to bind-mount and the user sees only a fallback comment.
-	// On orphan we clear worktree_path + session_id so the resolver falls
-	// through to the glob / recreate path and a fresh `--resume` is not
-	// issued against a UUID whose JSONL lives at the soon-to-be-rotated cwd.
 	if st.WorktreePath != "" {
-		validWorktree := m.validate(st.WorktreePath)
-
-		// Gitdir bidirectional link check (#571): run only when the primary
-		// validator passes so a plain orphan (directory or metadata missing)
-		// goes through the existing orphan_detected path without also firing
-		// gitdir_link_broken. The two events are mutually exclusive.
-		var lb *gitdirLinkBreak
-		if validWorktree {
-			lb = checkGitdirLinks(st.WorktreePath)
+		if path, hit, err := m.checkCachedWorktree(ctx, key, &st, status, prNumber, token); err != nil || hit {
+			return path, err
 		}
-
-		if validWorktree && lb == nil {
-			slog.DebugContext(ctx, "worktree state",
-				"thread", threadTag,
-				"event", "worktree.cache_hit",
-				"path", st.WorktreePath,
-			)
-			needsUpdate := st.Status != status || st.PRNumber != prNumber
-			if needsUpdate {
-				st.Status = status
-				st.PRNumber = prNumber
-				if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
-					return "", fmt.Errorf("worktree upsert: %w", upErr)
-				}
-			}
-			// Commands-board worktrees are continuously reused across unrelated
-			// requests. Reset to origin/main before every dispatch so stale
-			// uncommitted files and drift from merged PRs do not affect the run.
-			if status == config.StatusCommands {
-				if resetErr := m.commandsResetter(ctx, st.WorktreePath, token); resetErr != nil {
-					return "", fmt.Errorf("commands auto-reset: %w", resetErr)
-				}
-				slog.InfoContext(ctx, "commands board worktree auto-reset completed",
-					"thread", threadTag,
-					"event", "worktree.commands_auto_reset",
-					"path", st.WorktreePath,
-				)
-			}
-			return st.WorktreePath, nil
-		}
-
-		// Invalidation path: record the appropriate event before clearing state.
-		// gitdir_link_broken fires when validate passed but bidirectional links are
-		// inconsistent. orphan_detected fires when validate itself failed.
-		if lb != nil {
-			body := fmt.Sprintf(`{"path":%q,"expected":%q,"actual":%q}`,
-				lb.path, lb.expected, lb.actual)
-			slog.WarnContext(ctx, "worktree gitdir link broken, invalidating cache",
-				"thread", threadTag,
-				"event", "worktree.gitdir_link_broken",
-				"check_path", lb.path,
-				"expected", lb.expected,
-				"actual", lb.actual,
-			)
-			m.events.Record(ctx, key, "worktree.gitdir_link_broken",
-				WithEventActor("system"),
-				WithEventBody(body),
-			)
-		} else {
-			slog.WarnContext(ctx, "worktree orphan detected, invalidating cache",
-				"thread", threadTag,
-				"event", "worktree.orphan_detected",
-				"path", st.WorktreePath,
-				"working_dir_exists", dirExists(st.WorktreePath),
-			)
-			m.events.Record(ctx, key, "worktree.orphan_detected",
-				WithEventActor("system"),
-				WithEventBody(st.WorktreePath),
-			)
-		}
-
-		// Shared invalidation: clear cached path and session so the resolver
-		// falls through to glob / recreate and a fresh --resume is issued.
-		clearedPath := st.WorktreePath
-		clearedSession := st.SessionID
-		st.WorktreePath = ""
-		st.SessionID = ""
-		if upErr := m.store.UpsertSession(ctx, st); upErr != nil {
-			return "", fmt.Errorf("worktree invalidate: %w", upErr)
-		}
-		slog.InfoContext(ctx, "worktree cache invalidated",
-			"thread", threadTag,
-			"event", "worktree.invalidated",
-			"cleared_path", clearedPath,
-			"cleared_session", clearedSession != "",
-		)
-		m.events.Record(ctx, key, "worktree.invalidated",
-			WithEventActor("system"),
-			WithEventBody(clearedPath),
-		)
-		m.markIssueWorktreeRemoved(ctx, key, clearedPath)
-		m.maybePostOrphanComment(ctx, key, clearedPath)
 	} else {
-		slog.DebugContext(ctx, "worktree state",
-			"thread", threadTag,
-			"event", "worktree.cache_miss",
-			"reason", "no_cached_path",
-		)
+		slog.DebugContext(ctx, "worktree state", "thread", key.String(), "event", "worktree.cache_miss", "reason", "no_cached_path")
 	}
 
-	repo := repoFromNameWithOwner(key.NameWithOwner)
-	if repo == "" {
+	if repoFromNameWithOwner(key.NameWithOwner) == "" {
 		return "", fmt.Errorf("worktree: invalid NameWithOwner %q", key.NameWithOwner)
 	}
-
-	var path string
-	switch status {
-	case config.StatusBacklog, config.StatusDiscussion, config.StatusCommands:
-		// Discussion and Commands use the same create-on-demand path as
-		// Backlog: reuse an existing worktree when present, otherwise
-		// EnsureMain + AddWorktree. All three statuses share one worktree so
-		// the bot session persists across status transitions.
-		if p, findErr := m.findExistingWorktree(repo, key.Number); findErr == nil {
-			path = p
-			break
-		}
-		// Ensure the main worktree exists before creating the issue worktree.
-		// This is reported as a separate "worktree ensure clone" stage so an
-		// operator can distinguish a clone failure (network/credentials) from
-		// a worktree-add failure (branch conflict, disk space).
-		owner, _, _ := strings.Cut(key.NameWithOwner, "/")
-		if ensureErr := m.ensureMain(ctx, owner, repo, worktree.AddOptions{
-			WorkspaceDir: m.workspaceDir,
-			Token:        token,
-		}); ensureErr != nil {
-			return "", fmt.Errorf("worktree ensure clone: %w", ensureErr)
-		}
-		issueURL := buildIssueURL(key)
-		addTarget := int64(key.Number)
-		sysevAddEnd := m.sysev.Start(ctx, "worktree.AddIssueWorktree", sysevent.ScopeIssue,
-			key.NameWithOwner, &addTarget, nil)
-		p, addedBranch, addErr := m.addWorktree(ctx, worktree.AddOptions{
-			IssueURL:     issueURL,
-			WorkspaceDir: m.workspaceDir,
-			Token:        token,
-		})
-		sysevAddEnd(addErr)
-		if addErr != nil {
-			return "", fmt.Errorf("worktree create: %w", addErr)
-		}
-		path = p
-		m.recordIssueWorktreeLink(ctx, key, path, addedBranch)
-		_ = worktree.WriteWorktreeMeta(path, "daemon") // best-effort: informational only
-	case config.StatusInReview:
-		p, findErr := m.findExistingWorktree(repo, key.Number)
-		if findErr != nil {
-			// Worktree was deleted externally; attempt to recreate it from
-			// the remote branch (feat/issue-N-hash naming convention). If
-			// recreation also fails, report both errors so operators can
-			// distinguish "no remote branch" from other failures.
-			recreated, recreatedBranch, recreateErr := m.recreateWorktree(ctx, repo, key.Number, worktree.AddOptions{
-				WorkspaceDir: m.workspaceDir,
-				Token:        token,
-			})
-			if recreateErr != nil {
-				return "", fmt.Errorf("worktree find: %w; worktree recreate: %v", findErr, recreateErr)
-			}
-			p = recreated
-			m.recordIssueWorktreeLink(ctx, key, p, recreatedBranch)
-			_ = worktree.WriteWorktreeMeta(p, "daemon") // best-effort: informational only
-		}
-		path = p
-	case config.StatusInProgress:
-		// symphony poller (internal/runner) owns the worktree lifecycle for
-		// StatusInProgress; bot dispatch must not create a new worktree here,
-		// as that would race with the poller and leave duplicate trees.
-		// Only return an already-existing worktree managed by the runner.
-		p, findErr := m.findExistingWorktree(repo, key.Number)
-		if findErr != nil {
-			return "", fmt.Errorf("worktree: StatusInProgress requires an existing worktree owned by symphony poller (internal/runner); no symphony worktree found for issue #%d: %w", key.Number, findErr)
-		}
-		path = p
-	default:
-		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / Discussion / Commands / In Review / In Progress)", status)
+	resolver, ok := m.resolvers[status]
+	if !ok {
+		return "", fmt.Errorf("worktree: unsupported status %q (want Backlog / Commands / In Review / In Progress)", status)
+	}
+	path, err := resolver.Resolve(ctx, key, token)
+	if err != nil {
+		return "", err
 	}
 
-	// Invalidate session_id only on actual path rotation. With unified
-	// naming this almost never fires (the same worktree serves both
-	// modes), but keep the guard so a manual worktree migration cannot
-	// leak a stale UUID — `claude --resume <uuid>` at the new cwd would
-	// fail with "No conversation found with session ID" because Claude's
-	// JSONL lives at the old cwd's ~/.claude/projects entry.
 	st.ThreadKey = key
 	if st.WorktreePath != path {
 		st.SessionID = ""
@@ -495,19 +335,139 @@ func (m *WorktreeManager) GetOrCreate(ctx context.Context, key ThreadKey, status
 	if err := m.store.UpsertSession(ctx, st); err != nil {
 		return "", fmt.Errorf("worktree upsert: %w", err)
 	}
-	// Commands-board worktrees may have been found on disk or freshly created.
-	// In either case, reset to origin/main so the dispatch starts clean.
 	if status == config.StatusCommands {
 		if resetErr := m.commandsResetter(ctx, path, token); resetErr != nil {
 			return "", fmt.Errorf("commands auto-reset: %w", resetErr)
 		}
 		slog.InfoContext(ctx, "commands board worktree auto-reset completed",
-			"thread", threadTag,
+			"thread", key.String(),
 			"event", "worktree.commands_auto_reset",
 			"path", path,
 		)
 	}
 	return path, nil
+}
+
+// checkCachedWorktree checks whether the cached worktree path is still valid.
+// Returns (path, true, nil) on cache hit, ("", false, nil) when the cache was
+// invalidated and the caller should fall through to resolver dispatch, or
+// ("", _, err) on any fatal error.
+//
+// Cached path still on disk AND has valid git metadata → fast path.
+// dirExists alone is not enough: working dirs can outlive their
+// `main/.git/worktrees/<name>/` metadata (issue #154), in which case
+// bwrap fails to bind-mount and the user sees only a fallback comment.
+// On orphan we clear worktree_path + session_id so the resolver falls
+// through to the glob / recreate path and a fresh `--resume` is not
+// issued against a UUID whose JSONL lives at the soon-to-be-rotated cwd.
+func (m *WorktreeManager) checkCachedWorktree(ctx context.Context, key ThreadKey, st *ThreadState, status string, prNumber int, token string) (path string, hit bool, err error) {
+	threadTag := key.String()
+	validWorktree := m.validate(st.WorktreePath)
+
+	// Gitdir bidirectional link check (#571): run only when the primary
+	// validator passes so a plain orphan (directory or metadata missing)
+	// goes through the existing orphan_detected path without also firing
+	// gitdir_link_broken. The two events are mutually exclusive.
+	var lb *gitdirLinkBreak
+	if validWorktree {
+		lb = checkGitdirLinks(st.WorktreePath)
+	}
+
+	if validWorktree && lb == nil {
+		slog.DebugContext(ctx, "worktree state",
+			"thread", threadTag,
+			"event", "worktree.cache_hit",
+			"path", st.WorktreePath,
+		)
+		needsUpdate := st.Status != status || st.PRNumber != prNumber
+		if needsUpdate {
+			st.Status = status
+			st.PRNumber = prNumber
+			if upErr := m.store.UpsertSession(ctx, *st); upErr != nil {
+				return "", true, fmt.Errorf("worktree upsert: %w", upErr)
+			}
+		}
+		// Commands-board worktrees are continuously reused across unrelated
+		// requests. Reset to origin/main before every dispatch so stale
+		// uncommitted files and drift from merged PRs do not affect the run.
+		if status == config.StatusCommands {
+			if resetErr := m.commandsResetter(ctx, st.WorktreePath, token); resetErr != nil {
+				return "", true, fmt.Errorf("commands auto-reset: %w", resetErr)
+			}
+			slog.InfoContext(ctx, "commands board worktree auto-reset completed",
+				"thread", threadTag,
+				"event", "worktree.commands_auto_reset",
+				"path", st.WorktreePath,
+			)
+		}
+		return st.WorktreePath, true, nil
+	}
+
+	if invalidErr := m.invalidateWorktreeCache(ctx, key, st, lb); invalidErr != nil {
+		return "", false, invalidErr
+	}
+	return "", false, nil
+}
+
+// invalidateWorktreeCache records the invalidation event, clears the cached
+// path and session from st (via pointer), persists the cleared state, and
+// fires orphan-comment side-effects. Called when validate or checkGitdirLinks
+// rejects the cached path.
+func (m *WorktreeManager) invalidateWorktreeCache(ctx context.Context, key ThreadKey, st *ThreadState, lb *gitdirLinkBreak) error {
+	threadTag := key.String()
+
+	// Invalidation path: record the appropriate event before clearing state.
+	// gitdir_link_broken fires when validate passed but bidirectional links are
+	// inconsistent. orphan_detected fires when validate itself failed.
+	if lb != nil {
+		body := fmt.Sprintf(`{"path":%q,"expected":%q,"actual":%q}`,
+			lb.path, lb.expected, lb.actual)
+		slog.WarnContext(ctx, "worktree gitdir link broken, invalidating cache",
+			"thread", threadTag,
+			"event", "worktree.gitdir_link_broken",
+			"check_path", lb.path,
+			"expected", lb.expected,
+			"actual", lb.actual,
+		)
+		m.events.Record(ctx, key, "worktree.gitdir_link_broken",
+			WithEventActor("system"),
+			WithEventBody(body),
+		)
+	} else {
+		slog.WarnContext(ctx, "worktree orphan detected, invalidating cache",
+			"thread", threadTag,
+			"event", "worktree.orphan_detected",
+			"path", st.WorktreePath,
+			"working_dir_exists", dirExists(st.WorktreePath),
+		)
+		m.events.Record(ctx, key, "worktree.orphan_detected",
+			WithEventActor("system"),
+			WithEventBody(st.WorktreePath),
+		)
+	}
+
+	// Shared invalidation: clear cached path and session so the resolver
+	// falls through to glob / recreate and a fresh --resume is issued.
+	clearedPath := st.WorktreePath
+	clearedSession := st.SessionID
+	st.WorktreePath = ""
+	st.SessionID = ""
+	if upErr := m.store.UpsertSession(ctx, *st); upErr != nil {
+		return fmt.Errorf("worktree invalidate: %w", upErr)
+	}
+	slog.InfoContext(ctx, "worktree cache invalidated",
+		"thread", threadTag,
+		"event", "worktree.invalidated",
+		"cleared_path", clearedPath,
+		"cleared_session", clearedSession != "",
+	)
+	m.events.Record(ctx, key, "worktree.invalidated",
+		WithEventActor("system"),
+		WithEventBody(clearedPath),
+	)
+	m.markIssueWorktreeRemoved(ctx, key, clearedPath)
+	m.maybePostOrphanComment(ctx, key, clearedPath)
+	return nil
 }
 
 // findExistingWorktree locates an existing `<repo>--feat-issue-<N>-*`

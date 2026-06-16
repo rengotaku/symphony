@@ -2,9 +2,6 @@ package bot
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -31,23 +28,12 @@ func (s *fakeReadyFlipStore) SetLastSeenStatus(_ context.Context, key ThreadKey,
 	return nil
 }
 
-func newTestReadyFlipRunner(t *testing.T, reactions []ghReaction, poster CommentPoster) (*ReadyFlipRunner, *fakeReadyFlipStore) {
+func newTestReadyFlipRunner(t *testing.T) (*ReadyFlipRunner, *fakeReadyFlipStore) {
 	t.Helper()
 	store := newFakeReadyFlipStore()
 	cfg := &config.Config{}
-	cfg.Set("gh_classic_token", "test-token")
 	cfg.Set("status_ready_id", "ready-id")
-	cfg.Set("bot.allowed_authors", []string{"alice"})
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(reactions)
-	}))
-	t.Cleanup(srv.Close)
-
-	runner := NewReadyFlipRunner(cfg, store, poster)
-	runner.hc = &http.Client{Transport: &rewriteToServer{target: srv.URL}}
-	return runner, store
+	return NewReadyFlipRunner(cfg, store), store
 }
 
 func readyFlipTestItem() Item {
@@ -58,51 +44,51 @@ func readyFlipTestItem() Item {
 	}
 }
 
-// TestReadyFlipRunner_Dispatch_NoRocket_PostsWarningWithFooter verifies that
-// when no 🚀 reaction is found, a warning comment with session footer is posted.
-func TestReadyFlipRunner_Dispatch_NoRocket_PostsWarningWithFooter(t *testing.T) {
-	poster := &fakePoster{}
-	r, _ := newTestReadyFlipRunner(t, []ghReaction{
-		{Content: "heart", User: &commentUser{Login: "alice"}},
-	}, poster)
+// TestReadyFlipRunner_Dispatch_Passthrough verifies that a manual Backlog→Ready
+// transition completes without error and updates
+// last_seen_status. Manual Ready transition is the authorised route.
+func TestReadyFlipRunner_Dispatch_Passthrough(t *testing.T) {
+	r, store := newTestReadyFlipRunner(t)
+	item := readyFlipTestItem()
 
-	err := r.Dispatch(context.Background(), readyFlipTestItem())
+	err := r.Dispatch(context.Background(), item)
 	require.NoError(t, err)
 
-	require.Len(t, poster.posts, 1, "warning comment must be posted when no 🚀 reaction")
-	assert.Contains(t, poster.posts[0], "🚀 reaction が見つかりません", "comment must guide the user")
-	assert.Contains(t, poster.posts[0], "<sub>session:", "warning comment must include session footer")
+	lastSeen, getErr := store.GetLastSeenStatus(context.Background(), item.Thread)
+	require.NoError(t, getErr)
+	assert.Equal(t, "ready-id", lastSeen, "last_seen_status must be set to ready-id after dispatch")
 }
 
-// TestReadyFlipRunner_Dispatch_NoRocket_FooterDeterministic verifies that the
-// session footer in the warning is stable for the same thread.
-func TestReadyFlipRunner_Dispatch_NoRocket_FooterDeterministic(t *testing.T) {
-	poster1 := &fakePoster{}
-	poster2 := &fakePoster{}
-	noReactions := []ghReaction{}
-	r1, _ := newTestReadyFlipRunner(t, noReactions, poster1)
-	r2, _ := newTestReadyFlipRunner(t, noReactions, poster2)
-
+// TestReadyFlipRunner_Dispatch_ReentryGuard verifies that a second Dispatch call
+// for the same item (already in Ready) is suppressed without error.
+func TestReadyFlipRunner_Dispatch_ReentryGuard(t *testing.T) {
+	r, store := newTestReadyFlipRunner(t)
 	item := readyFlipTestItem()
 	ctx := context.Background()
-	require.NoError(t, r1.Dispatch(ctx, item))
-	require.NoError(t, r2.Dispatch(ctx, item))
 
-	require.Len(t, poster1.posts, 1)
-	require.Len(t, poster2.posts, 1)
-	assert.Equal(t, poster1.posts[0], poster2.posts[0], "same thread must produce identical footer (deterministic)")
+	// First dispatch sets last_seen_status.
+	require.NoError(t, r.Dispatch(ctx, item))
+
+	// Manually verify last_seen_status was set.
+	lastSeen, _ := store.GetLastSeenStatus(ctx, item.Thread)
+	require.Equal(t, "ready-id", lastSeen)
+
+	// Second dispatch must be a no-op (re-entry guard fires).
+	require.NoError(t, r.Dispatch(ctx, item))
 }
 
-// TestReadyFlipRunner_Dispatch_RocketExists_NoWarning verifies that when a
-// 🚀 reaction from an allowed user is present, no warning is posted.
-func TestReadyFlipRunner_Dispatch_RocketExists_NoWarning(t *testing.T) {
-	poster := &fakePoster{}
-	r, _ := newTestReadyFlipRunner(t, []ghReaction{
-		{Content: "rocket", User: &commentUser{Login: "alice"}},
-	}, poster)
+// TestReadyFlipRunner_Dispatch_InvalidNameWithOwner verifies that a malformed
+// NameWithOwner returns an error without touching the store.
+func TestReadyFlipRunner_Dispatch_InvalidNameWithOwner(t *testing.T) {
+	r, store := newTestReadyFlipRunner(t)
+	item := readyFlipTestItem()
+	item.Thread.NameWithOwner = "bad-format"
 
-	err := r.Dispatch(context.Background(), readyFlipTestItem())
-	require.NoError(t, err)
+	err := r.Dispatch(context.Background(), item)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid NameWithOwner")
 
-	assert.Empty(t, poster.posts, "no warning comment when 🚀 reaction is present")
+	// Store must remain untouched.
+	lastSeen, _ := store.GetLastSeenStatus(context.Background(), item.Thread)
+	assert.Empty(t, lastSeen, "store must not be modified when NameWithOwner is invalid")
 }

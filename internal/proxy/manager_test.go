@@ -236,9 +236,34 @@ func TestWriteRunSidecar_omitsEmptyFields(t *testing.T) {
 
 	body, err := os.ReadFile(path)
 	require.NoError(t, err)
-	// Empty Kind/LogPath should not emit explicit "" values; an empty
+	// Empty Kind/LogPath/Input should not emit explicit "" values; an empty
 	// JSON object is the contract for "legacy run, treat as flow".
 	assert.Equal(t, "{}", strings.TrimSpace(string(body)))
+}
+
+func TestWriteRunSidecar_withInput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "flow_42-1730000000.run.json")
+	input := "You are a great developer. Please implement issue #703."
+
+	require.NoError(t, writeRunSidecar(path, runSidecar{Kind: "flow", LogPath: "/logs/run.log", Input: input}))
+
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var got runSidecar
+	require.NoError(t, json.Unmarshal(body, &got))
+	assert.Equal(t, "flow", got.Kind)
+	assert.Equal(t, "/logs/run.log", got.LogPath)
+	assert.Equal(t, input, got.Input)
+}
+
+func TestNew_inputFieldPropagates(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	logPath := filepath.Join(t.TempDir(), "PVTI_flow-1730000000-proxy.log")
+
+	m, err := New(Options{LogPath: logPath, Kind: "flow", RunLogPath: "/some/run.log", Input: "hello world"})
+	require.NoError(t, err)
+	assert.Equal(t, "hello world", m.input)
 }
 
 func TestAllocatePort(t *testing.T) {

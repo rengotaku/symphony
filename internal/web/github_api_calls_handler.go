@@ -33,14 +33,14 @@ func (a *GitHubAPICallsAPI) register(r *gin.Engine) {
 func (a *GitHubAPICallsAPI) aggregate(c *gin.Context) {
 	q := c.Request.URL.Query()
 
-	from, err := parseRFC3339("from", q.Get("from"))
+	from, err := ParseRFC3339("from", q.Get("from"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "from must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "from must be RFC3339")
 		return
 	}
-	to, err := parseRFC3339("to", q.Get("to"))
+	to, err := ParseRFC3339("to", q.Get("to"))
 	if err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_PARAM", "to must be RFC3339")
+		WriteError(c, http.StatusBadRequest, ErrCodeInvalidParam, "to must be RFC3339")
 		return
 	}
 
@@ -53,7 +53,7 @@ func (a *GitHubAPICallsAPI) aggregate(c *gin.Context) {
 
 	rows, err := a.Store.AggregateGitHubAPICallsByDay(c.Request.Context(), from, to)
 	if err != nil {
-		writeError(c, http.StatusInternalServerError, "QUERY_FAILED", err.Error())
+		WriteError(c, http.StatusInternalServerError, ErrCodeQueryFailed, err.Error())
 		return
 	}
 

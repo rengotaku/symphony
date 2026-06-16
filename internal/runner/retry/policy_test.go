@@ -37,6 +37,17 @@ func TestClassifyCause_KnownAutoSentinels(t *testing.T) {
 	}
 }
 
+// TestClassifyCause_SelfDeclareFailedIsMention guards the #650 contrast: a
+// genuine self-declare content failure (empty/error/no-checkbox LLM output)
+// stays operator-actionable (Mention). Transient fetch failures must NOT use
+// this cause — they are reclassified as the auto-retriable "context_fetch"
+// (asserted in TestClassifyCause_KnownAutoSentinels).
+func TestClassifyCause_SelfDeclareFailedIsMention(t *testing.T) {
+	p := ClassifyCause("self_declare_failed")
+	assert.Equal(t, PolicyClassMention, p.Class,
+		"self_declare_failed must stay PolicyClassMention; network failures route to context_fetch instead")
+}
+
 // TestClassifyCause_UnknownCauseIsInfra verifies the fail-safe default:
 // an unknown cause returns PolicyClassInfra so new/misspelled causes are
 // never silently auto-retried.
@@ -56,9 +67,9 @@ func TestClassifyCause_TasksMarkerMissingIsMention(t *testing.T) {
 }
 
 // TestClassifyCause_EmptyIssueBodyIsMention guards the #206 Phase 2 policy:
-// an empty issue body under the skip-tasks marker means the user 🚀'd before
-// writing the spec — auto-retry would loop until they edit the body, so the
-// guidance must instead direct them to fill the body and re-react.
+// an empty issue body means the user triggered the bot before writing the spec
+// — auto-retry would loop until they edit the body, so the guidance must
+// instead direct them to fill the body and set the status to Ready.
 func TestClassifyCause_EmptyIssueBodyIsMention(t *testing.T) {
 	p := ClassifyCause("empty_issue_body")
 	assert.Equal(t, PolicyClassMention, p.Class,

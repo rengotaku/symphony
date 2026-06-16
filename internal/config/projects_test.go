@@ -302,6 +302,220 @@ project_url = "https://github.com/orgs/rengotaku/projects/2"
 	assert.Contains(t, err.Error(), "ambiguous")
 }
 
+// ── per-project status option ID tests ──────────────────────────────────────
+
+func TestExtractProjectsFromToml_PerProjectStatusOptionIDs(t *testing.T) {
+	tomlMap := map[string]any{
+		"projects": []any{
+			map[string]any{
+				"project_url":             "https://github.com/orgs/rengotaku/projects/1",
+				"status_backlog_id":       "backlog-proj1",
+				"status_ready_id":         "ready-proj1",
+				"status_in_progress_id":   "inprogress-proj1",
+				"status_in_review_id":     "inreview-proj1",
+				"status_done_id":          "done-proj1",
+				"status_failed_id":        "failed-proj1",
+				"status_command_board_id": "commandboard-proj1",
+			},
+		},
+	}
+	projects, err := extractProjectsFromToml(tomlMap)
+	require.NoError(t, err)
+	require.Len(t, projects, 1)
+	p := projects[0]
+	assert.Equal(t, "backlog-proj1", p.StatusBacklogID)
+	assert.Equal(t, "ready-proj1", p.StatusReadyID)
+	assert.Equal(t, "inprogress-proj1", p.StatusInProgressID)
+	assert.Equal(t, "inreview-proj1", p.StatusInReviewID)
+	assert.Equal(t, "done-proj1", p.StatusDoneID)
+	assert.Equal(t, "failed-proj1", p.StatusFailedID)
+	assert.Equal(t, "commandboard-proj1", p.StatusCommandBoardID)
+}
+
+func TestExtractProjectsFromToml_PerProjectStatusOptionIDs_PartialOverride(t *testing.T) {
+	tomlMap := map[string]any{
+		"projects": []any{
+			map[string]any{
+				"project_url":       "https://github.com/orgs/rengotaku/projects/1",
+				"status_backlog_id": "custom-backlog",
+			},
+		},
+	}
+	projects, err := extractProjectsFromToml(tomlMap)
+	require.NoError(t, err)
+	require.Len(t, projects, 1)
+	p := projects[0]
+	assert.Equal(t, "custom-backlog", p.StatusBacklogID, "explicitly set field must be read")
+	assert.Empty(t, p.StatusInProgressID, "unset field must be empty")
+}
+
+func TestProjectsToRaw_IncludesStatusOptionIDs(t *testing.T) {
+	projects := []ProjectConfig{
+		{
+			ProjectURL:           "https://github.com/orgs/rengotaku/projects/1",
+			StatusBacklogID:      "backlog-x",
+			StatusInProgressID:   "inprogress-x",
+			StatusInReviewID:     "inreview-x",
+			StatusDoneID:         "done-x",
+			StatusFailedID:       "failed-x",
+			StatusCommandBoardID: "commandboard-x",
+		},
+	}
+	raw := ProjectsToRaw(projects)
+	require.Len(t, raw, 1)
+	assert.Equal(t, "backlog-x", raw[0]["status_backlog_id"])
+	assert.Equal(t, "inprogress-x", raw[0]["status_in_progress_id"])
+	assert.Equal(t, "inreview-x", raw[0]["status_in_review_id"])
+	assert.Equal(t, "done-x", raw[0]["status_done_id"])
+	assert.Equal(t, "failed-x", raw[0]["status_failed_id"])
+	assert.Equal(t, "commandboard-x", raw[0]["status_command_board_id"])
+}
+
+func TestProjectsToRaw_EmptyStatusOptionIDsOmitted(t *testing.T) {
+	projects := []ProjectConfig{
+		{ProjectURL: "https://github.com/orgs/rengotaku/projects/1"},
+	}
+	raw := ProjectsToRaw(projects)
+	require.Len(t, raw, 1)
+	for _, key := range []string{
+		"status_backlog_id", "status_ready_id", "status_in_progress_id",
+		"status_in_review_id", "status_done_id", "status_failed_id",
+		"status_command_board_id",
+	} {
+		assert.NotContains(t, raw[0], key, "empty status option ID must not appear in serialized output")
+	}
+}
+
+// ── CloneForProject tests ─────────────────────────────────────────────────────
+
+func TestCloneForProject_OverridesAllStatusOptionIDs(t *testing.T) {
+	global := &Config{}
+	global.Set("project_id", "global-proj")
+	global.Set("status_field_id", "global-field")
+	global.Set("status_backlog_id", "global-backlog")
+	global.Set("status_in_review_id", "global-inreview")
+	global.Set("status_failed_id", "global-failed")
+	global.Set("status_in_progress_id", "global-inprogress")
+	global.Set("status_done_id", "global-done")
+
+	pc := ProjectConfig{
+		ProjectID:            "proj-b",
+		StatusFieldID:        "field-b",
+		StatusBacklogID:      "backlog-b",
+		StatusReadyID:        "ready-b",
+		StatusInProgressID:   "inprogress-b",
+		StatusInReviewID:     "inreview-b",
+		StatusDoneID:         "done-b",
+		StatusFailedID:       "failed-b",
+		StatusCommandBoardID: "commandboard-b",
+	}
+	cloned := global.CloneForProject(pc)
+
+	assert.Equal(t, "proj-b", cloned.GetString("project_id"))
+	assert.Equal(t, "field-b", cloned.GetString("status_field_id"))
+	assert.Equal(t, "backlog-b", cloned.GetString("status_backlog_id"))
+	assert.Equal(t, "ready-b", cloned.GetString("status_ready_id"))
+	assert.Equal(t, "inprogress-b", cloned.GetString("status_in_progress_id"))
+	assert.Equal(t, "inreview-b", cloned.GetString("status_in_review_id"))
+	assert.Equal(t, "done-b", cloned.GetString("status_done_id"))
+	assert.Equal(t, "failed-b", cloned.GetString("status_failed_id"))
+	assert.Equal(t, "commandboard-b", cloned.GetString("status_command_board_id"))
+}
+
+func TestCloneForProject_EmptyFieldsFallbackToGlobal(t *testing.T) {
+	global := &Config{}
+	global.Set("project_id", "global-proj")
+	global.Set("status_backlog_id", "global-backlog")
+	global.Set("status_in_review_id", "global-inreview")
+	global.Set("status_failed_id", "global-failed")
+
+	cloned := global.CloneForProject(ProjectConfig{})
+
+	assert.Equal(t, "global-proj", cloned.GetString("project_id"), "empty ProjectID keeps global value")
+	assert.Equal(t, "global-backlog", cloned.GetString("status_backlog_id"), "empty StatusBacklogID keeps global value")
+	assert.Equal(t, "global-inreview", cloned.GetString("status_in_review_id"), "empty StatusInReviewID keeps global value")
+	assert.Equal(t, "global-failed", cloned.GetString("status_failed_id"), "empty StatusFailedID keeps global value")
+}
+
+func TestCloneForProject_DoesNotMutateGlobal(t *testing.T) {
+	global := &Config{}
+	global.Set("project_id", "global-proj")
+	global.Set("status_backlog_id", "global-backlog")
+
+	_ = global.CloneForProject(ProjectConfig{
+		ProjectID:       "proj-b",
+		StatusBacklogID: "backlog-b",
+	})
+
+	assert.Equal(t, "global-proj", global.GetString("project_id"), "CloneForProject must not mutate the original config")
+	assert.Equal(t, "global-backlog", global.GetString("status_backlog_id"), "CloneForProject must not mutate the original config")
+}
+
+// ── Load-level integration tests for per-project status IDs ─────────────────
+
+func TestLoad_Projects_PerProjectStatusOptionIDs(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+[[projects]]
+project_url = "https://github.com/orgs/rengotaku/projects/1"
+status_backlog_id = "backlog-proj1"
+status_in_review_id = "inreview-proj1"
+
+[[projects]]
+project_url = "https://github.com/orgs/rengotaku/projects/2"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	projects := cfg.Projects()
+	require.Len(t, projects, 2)
+	assert.Equal(t, "backlog-proj1", projects[0].StatusBacklogID)
+	assert.Equal(t, "inreview-proj1", projects[0].StatusInReviewID)
+	assert.Empty(t, projects[1].StatusBacklogID, "project 2 has no override; empty = uses global fallback")
+
+	// Verify CloneForProject propagates the per-project status IDs into the config.
+	cloned := cfg.CloneForProject(projects[0])
+	assert.Equal(t, "backlog-proj1", cloned.GetString("status_backlog_id"))
+	assert.Equal(t, "inreview-proj1", cloned.GetString("status_in_review_id"))
+
+	// project 2: no override → global schema default survives.
+	cloned2 := cfg.CloneForProject(projects[1])
+	assert.Equal(t, cfg.GetString("status_backlog_id"), cloned2.GetString("status_backlog_id"),
+		"project with no override uses global value")
+}
+
+// Regression test: single-project (legacy) config continues to work unchanged.
+func TestLoad_Projects_LegacyForm_StatusOptionIDsUseGlobalDefaults(t *testing.T) {
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(tmp+"/.config/symphony", 0o755))
+	tomlBody := `
+project_url = "https://github.com/orgs/rengotaku/projects/1"
+board_issue_url = "https://github.com/rengotaku/symphony/issues/1"
+`
+	require.NoError(t, os.WriteFile(tmp+"/.config/symphony/config.toml", []byte(tomlBody), 0o644))
+	t.Setenv("HOME", tmp)
+	t.Setenv("GH_CLASSIC_TOKEN", "tok")
+
+	cfg, err := Load(context.Background())
+
+	require.NoError(t, err)
+	projects := cfg.Projects()
+	require.Len(t, projects, 1)
+	// Legacy form does not set per-project status option IDs.
+	assert.Empty(t, projects[0].StatusBacklogID)
+	assert.Empty(t, projects[0].StatusInReviewID)
+	assert.Empty(t, projects[0].StatusFailedID)
+	// Global schema defaults must be reachable via config.
+	assert.Equal(t, "132beccd", cfg.GetString("status_backlog_id"), "schema default for status_backlog_id")
+	assert.Equal(t, "5f7caced", cfg.GetString("status_in_review_id"), "schema default for status_in_review_id")
+	assert.Equal(t, "4d0d86c3", cfg.GetString("status_failed_id"), "schema default for status_failed_id")
+}
+
 func TestLoad_Projects_GlobalKeysUnaffected(t *testing.T) {
 	// Global keys (throttle, model, workspace, symphony.max_concurrent_runs)
 	// must remain at the top level and not be moved into projects[].

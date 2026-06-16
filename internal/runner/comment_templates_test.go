@@ -14,7 +14,7 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 		wantContain string
 		wantAbsent  string
 	}{
-		// auto class: must say "自動再走" and must NOT mention "🚀 を付け直して"
+		// auto class: must say "自動再走" and must NOT mention "🚀 を付け直して" (regression guard)
 		{
 			cause:       "heartbeat_killed",
 			wantContain: "自動で再走されます",
@@ -82,7 +82,7 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 		},
 		{
 			cause:       "tasks_marker_missing",
-			wantContain: "🚀 reaction",
+			wantContain: "Ready",
 			wantAbsent:  "自動で再走",
 		},
 		{
@@ -95,7 +95,7 @@ func TestFormatRetryGuidance_allCauses(t *testing.T) {
 		},
 		{
 			cause:       "empty_issue_body",
-			wantContain: "🚀",
+			wantContain: "Ready",
 			wantAbsent:  "自動で再走",
 		},
 		{

@@ -10,6 +10,22 @@ type ProjectConfig struct {
 	ProjectURL    string   // project_url (required when using projects:[] form)
 	BoardIssueURL string   // board_issue_url (optional)
 	Repos         []string // repos (optional allowlist)
+	// ProjectID is the GitHub Projects v2 node ID (e.g. "PVT_kwHOADGAFs4BWfYu").
+	// Optional: when empty the daemon falls back to the global project_id config key.
+	ProjectID string // project_id (optional per-project override)
+	// StatusFieldID is the Status field node ID for the project.
+	// Optional: when empty the daemon falls back to the global status_field_id config key.
+	StatusFieldID string // status_field_id (optional per-project override)
+
+	// Per-project Status option ID overrides. All are optional; when empty the
+	// global config value (schema default or env var) is used as the fallback.
+	StatusBacklogID      string // status_backlog_id
+	StatusReadyID        string // status_ready_id
+	StatusInProgressID   string // status_in_progress_id
+	StatusInReviewID     string // status_in_review_id
+	StatusDoneID         string // status_done_id
+	StatusFailedID       string // status_failed_id
+	StatusCommandBoardID string // status_command_board_id
 }
 
 // Projects returns the list of project configurations parsed from the TOML file.
@@ -102,6 +118,22 @@ func parseProjectEntry(raw map[string]any) (ProjectConfig, error) {
 		pc.BoardIssueURL = s
 	}
 
+	if v, ok := raw["project_id"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return ProjectConfig{}, fmt.Errorf("project_id must be a string, got %T", v)
+		}
+		pc.ProjectID = s
+	}
+
+	if v, ok := raw["status_field_id"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return ProjectConfig{}, fmt.Errorf("status_field_id must be a string, got %T", v)
+		}
+		pc.StatusFieldID = s
+	}
+
 	if v, ok := raw["repos"]; ok {
 		arr, ok := v.([]any)
 		if !ok {
@@ -116,6 +148,28 @@ func parseProjectEntry(raw map[string]any) (ProjectConfig, error) {
 			repos = append(repos, s)
 		}
 		pc.Repos = repos
+	}
+
+	statusOptionFields := []struct {
+		key  string
+		dest *string
+	}{
+		{"status_backlog_id", &pc.StatusBacklogID},
+		{"status_ready_id", &pc.StatusReadyID},
+		{"status_in_progress_id", &pc.StatusInProgressID},
+		{"status_in_review_id", &pc.StatusInReviewID},
+		{"status_done_id", &pc.StatusDoneID},
+		{"status_failed_id", &pc.StatusFailedID},
+		{"status_command_board_id", &pc.StatusCommandBoardID},
+	}
+	for _, f := range statusOptionFields {
+		if v, ok := raw[f.key]; ok {
+			s, ok := v.(string)
+			if !ok {
+				return ProjectConfig{}, fmt.Errorf("%s must be a string, got %T", f.key, v)
+			}
+			*f.dest = s
+		}
 	}
 
 	return pc, nil
@@ -138,6 +192,50 @@ func adaptLegacyProject(tomlMap map[string]any) ProjectConfig {
 	return pc
 }
 
+// ProjectsToRaw converts a slice of ProjectConfig to a []map[string]any suitable
+// for TOML array-of-tables encoding ([[projects]]) and JSON serialization.
+// A nil input is treated as an empty slice (returns empty non-nil slice).
+func ProjectsToRaw(projects []ProjectConfig) []map[string]any {
+	out := make([]map[string]any, 0, len(projects))
+	for i := range projects {
+		p := &projects[i]
+		entry := map[string]any{
+			"project_url": p.ProjectURL,
+		}
+		if p.BoardIssueURL != "" {
+			entry["board_issue_url"] = p.BoardIssueURL
+		}
+		if len(p.Repos) > 0 {
+			entry["repos"] = p.Repos
+		}
+		if p.ProjectID != "" {
+			entry["project_id"] = p.ProjectID
+		}
+		if p.StatusFieldID != "" {
+			entry["status_field_id"] = p.StatusFieldID
+		}
+		optionFields := []struct {
+			key string
+			val string
+		}{
+			{"status_backlog_id", p.StatusBacklogID},
+			{"status_ready_id", p.StatusReadyID},
+			{"status_in_progress_id", p.StatusInProgressID},
+			{"status_in_review_id", p.StatusInReviewID},
+			{"status_done_id", p.StatusDoneID},
+			{"status_failed_id", p.StatusFailedID},
+			{"status_command_board_id", p.StatusCommandBoardID},
+		}
+		for _, f := range optionFields {
+			if f.val != "" {
+				entry[f.key] = f.val
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // ValidateProjects checks that the projects list is non-empty and that every entry
 // has a project_url. All problems are collected and returned together.
 //
@@ -153,8 +251,8 @@ func ValidateProjects(projects []ProjectConfig) error {
 	}
 
 	var errs []string
-	for i, p := range projects {
-		if strings.TrimSpace(p.ProjectURL) == "" {
+	for i := range projects {
+		if strings.TrimSpace(projects[i].ProjectURL) == "" {
 			errs = append(errs, fmt.Sprintf("projects[%d]: project_url is required", i))
 		}
 	}

@@ -96,7 +96,9 @@ func runBotResumeStreaming(ctx context.Context, opts BotRunOptions, logFile *os.
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
-		"--dangerously-skip-permissions",
+	)
+	bwrapArgs = append(bwrapArgs, ClaudePermissionArgs(opts.PermissionMode)...)
+	bwrapArgs = append(bwrapArgs,
 		"--model", resolvedModel,
 	)
 

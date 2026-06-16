@@ -1,5 +1,7 @@
 import { Outlet, NavLink } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
+import { getBuildInfo } from "@/api/buildInfo";
 
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   cn(
@@ -10,6 +12,17 @@ const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   );
 
 export function Layout() {
+  const { data: buildInfo } = useQuery({
+    queryKey: ["buildinfo"],
+    queryFn: getBuildInfo,
+    staleTime: Infinity,
+  });
+
+  const shortCommit =
+    buildInfo && buildInfo.commit !== "dev"
+      ? buildInfo.commit.slice(0, 7)
+      : (buildInfo?.commit ?? "");
+
   return (
     <div className="flex min-h-screen flex-col bg-background">
       <header className="bg-primary text-primary-foreground shadow">
@@ -44,10 +57,18 @@ export function Layout() {
             <NavLink to="/config" className={navLinkClass}>
               Config
             </NavLink>
+            <NavLink to="/projects" className={navLinkClass}>
+              Projects
+            </NavLink>
             <NavLink to="/docs" className={navLinkClass}>
               Docs
             </NavLink>
           </nav>
+          {shortCommit && (
+            <span className="ml-auto font-mono text-xs text-primary-foreground/60">
+              {shortCommit}
+            </span>
+          )}
         </div>
       </header>
       <main className="mx-auto w-full max-w-5xl flex-1 px-4 py-8">

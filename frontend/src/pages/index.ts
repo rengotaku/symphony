@@ -14,3 +14,4 @@ export { DocsPage } from "./DocsPage";
 export { SystemLogPage } from "./SystemLogPage";
 export { DetectionLogPage } from "./DetectionLogPage";
 export { NotFoundPage } from "./NotFoundPage";
+export { ProjectsPage } from "./ProjectsPage";

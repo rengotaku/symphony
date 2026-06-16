@@ -16,6 +16,7 @@ import (
 	"symphony/internal/daemonsock"
 	"symphony/internal/eventlog"
 	"symphony/internal/metrics"
+	"symphony/internal/projects"
 	"symphony/internal/static"
 )
 
@@ -47,6 +48,8 @@ func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 	if err != nil {
 		return err
 	}
+
+	worktreesGCAPI := openWorktreesGCAPI(api.store)
 
 	// #382: open the jsonl event log for read. A missing root is not an
 	// error — the daemon may not have written any events yet, and the
@@ -84,6 +87,12 @@ func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 		configAPI = nil
 	}
 
+	projectsAdminAPI, err := openProjectsAdminAPI(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "projects admin api disabled (config unavailable or token not set)", "err", err)
+		projectsAdminAPI = nil
+	}
+
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		// WriteTimeout deliberately omitted from this handler chain: the
@@ -91,7 +100,7 @@ func Run(ctx context.Context, cfg *config.WebConfig, docsFS fs.FS) error {
 		// (#100 decision a + e: no timeout, cancel via AbortController),
 		// which can outlive cfg.WriteTimeout's default 10s for a fresh
 		// large repo. The cfg.ReadTimeout / cfg.IdleTimeout still apply.
-		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI, docsAPI),
+		Handler:     Routes(static.Handler(), api.api, runsAPI, worktreesAPI, issuesAPI, sysEventsAPI, contextDocsAPI, detectionEventsAPI, githubAPICallsAPI, configAPI, journalAPI, docsAPI, worktreesGCAPI, projectsAdminAPI),
 		ReadTimeout: cfg.ReadTimeout,
 		IdleTimeout: cfg.IdleTimeout,
 	}
@@ -222,6 +231,23 @@ func openWebEventLog() (*eventlog.Log, error) {
 	return eventlog.NewLog(root)
 }
 
+// openWorktreesGCAPI wires the GC read endpoints. The web process opens the DB
+// read-only, so Scanner is always nil here — the scan endpoint returns
+// ok=true,triggered=false. A nil store means the daemon has not yet written
+// any rows; handlers return empty data.
+// WorkspaceDir is wired so the remove-all endpoint can validate and delete paths.
+func openWorktreesGCAPI(store *metrics.Store) *WorktreesGCAPI {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return &WorktreesGCAPI{Store: store, Scanner: nil}
+	}
+	return &WorktreesGCAPI{
+		Store:        store,
+		Scanner:      nil,
+		WorkspaceDir: config.LoadWorkspaceDir(home),
+	}
+}
+
 // openWorktreesAPI wires the worktree HTTP surface (#100). The token
 // source is the daemon socket — the same well-known unix path
 // `~/.config/symphony/daemon.sock` that `symphony clone` already uses.
@@ -269,13 +295,37 @@ func daemonSocketTokenSource() TokenSource {
 }
 
 // newConfigAPI constructs a ConfigAPI wired to the canonical config.toml path.
+// It also wires up the ConfigProjectsAPI for POST /api/config/projects.
 func newConfigAPI() (*ConfigAPI, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("resolve home dir for config api: %w", err)
 	}
+	configPath := filepath.Join(home, ".config", "symphony", "config.toml")
 	return &ConfigAPI{
-		ConfigPath: filepath.Join(home, ".config", "symphony", "config.toml"),
+		ConfigPath: configPath,
+		Projects: &ConfigProjectsAPI{
+			ConfigPath: configPath,
+		},
+	}, nil
+}
+
+// openProjectsAdminAPI creates a ProjectsAdminAPI backed by the classic token
+// from the daemon config. Returns an error (and the caller sets the API to nil)
+// when the config is unreadable or the token is not set.
+func openProjectsAdminAPI(ctx context.Context) (*ProjectsAdminAPI, error) {
+	cfg, err := config.LoadRaw(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	token := cfg.GetString("gh_classic_token")
+	if token == "" {
+		return nil, fmt.Errorf("gh_classic_token not configured")
+	}
+	return &ProjectsAdminAPI{
+		Client:    projects.NewClient(token),
+		ProjectID: config.ProjectID,
+		FieldID:   config.StatusFieldID,
 	}, nil
 }
 

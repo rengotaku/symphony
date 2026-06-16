@@ -34,6 +34,15 @@ var ErrEmptyIssueBody = errors.New("issue body is empty")
 // A-1 (empty issue body) is a distinct condition and surfaces as ErrEmptyIssueBody.
 var ErrSelfDeclareFailed = errors.New("self-declared tasks generation failed")
 
+// ErrContextFetch wraps a transient GitHub-API fetch failure (network error,
+// timeout, 5xx, secondary rate limit). It is intentionally distinct from
+// ErrSelfDeclareFailed: a network blip while fetching Q&A comments is an
+// infrastructure error, not a self-declare content failure, so it must map to
+// the auto-retriable "context_fetch" cause (PolicyClassAuto) rather than
+// "self_declare_failed" (PolicyClassMention, which requires manual Backlog→Ready retry)
+// (#650).
+var ErrContextFetch = errors.New("context fetch failed")
+
 // SelfDeclareRunner runs an LLM call to generate the self-declared task list.
 // The prompt already contains the issue spec (and optionally Q&A comments).
 // modelAlias is "opus" or "sonnet" based on Q&A detection.
@@ -55,6 +64,20 @@ const (
 	defaultCommentLimit        = 5
 	defaultCommentBodyMaxChars = 1000
 	defaultRelatedBodyMaxChars = 200
+)
+
+// GitHub-API fetch resilience knobs (#650). All GET requests share these.
+const (
+	// contextFetchHTTPTimeout caps a single HTTP request. Without it a hung
+	// connection waits for the Linux TCP timeout (≒300s) before failing.
+	// GitHub's normal response time is sub-second; 30s leaves ample margin.
+	contextFetchHTTPTimeout = 30 * time.Second
+	// defaultContextFetchMaxAttempts is the total GET attempts (1 try + retries)
+	// for transient failures (network/timeout/5xx/429).
+	defaultContextFetchMaxAttempts = 3
+	// defaultContextFetchBaseBackoff is the first retry delay; it doubles each
+	// attempt (exponential backoff).
+	defaultContextFetchBaseBackoff = 500 * time.Millisecond
 )
 
 type ghComment struct {
@@ -83,6 +106,11 @@ type contextFetcher struct {
 	client       *http.Client
 	baseURL      string // overridable for tests; default "https://api.github.com"
 	selfDeclarer SelfDeclareRunner
+	// maxAttempts and baseBackoff override the retry defaults; zero values fall
+	// back to defaultContextFetchMaxAttempts / defaultContextFetchBaseBackoff.
+	// Tests set a tiny baseBackoff to keep retry paths fast.
+	maxAttempts int
+	baseBackoff time.Duration
 }
 
 func newContextFetcher(token string, sink projects.RateLimitSink) *contextFetcher {
@@ -91,7 +119,7 @@ func newContextFetcher(token string, sink projects.RateLimitSink) *contextFetche
 		transport = &projects.RateLimitCapturingTransport{Base: transport, Sink: sink}
 	}
 	return &contextFetcher{
-		client:  &http.Client{Transport: transport},
+		client:  &http.Client{Transport: transport, Timeout: contextFetchHTTPTimeout},
 		baseURL: "https://api.github.com",
 	}
 }
@@ -170,7 +198,7 @@ func (f *contextFetcher) WriteContext(ctx context.Context, owner, repo string, i
 
 func (f *contextFetcher) fetchComments(ctx context.Context, owner, repo string, number int) ([]ghComment, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100", f.baseURL, owner, repo, number)
-	return fetchAll[ghComment](ctx, f.client, url)
+	return fetchAll[ghComment](ctx, f.getWithRetry, url)
 }
 
 // fetchHumanComments fetches all comments on the issue and returns those NOT
@@ -231,7 +259,11 @@ func (f *contextFetcher) generateSelfDeclaredTasks(ctx context.Context, owner, r
 
 	humanComments, err := f.fetchHumanComments(ctx, owner, repo, issueNumber)
 	if err != nil {
-		return "", fmt.Errorf("%w: fetch Q&A comments: %v", ErrSelfDeclareFailed, err)
+		// #650: a network/timeout/5xx failure while fetching Q&A comments is an
+		// infrastructure error, NOT a self-declare content failure. Surface it as
+		// ErrContextFetch so the scheduler classifies it as auto-retriable
+		// "context_fetch" instead of mention-only "self_declare_failed".
+		return "", fmt.Errorf("%w: fetch Q&A comments: %v", ErrContextFetch, err)
 	}
 
 	// Decision Log #6: Q&A あり → opus、なし → sonnet
@@ -260,56 +292,148 @@ func (f *contextFetcher) generateSelfDeclaredTasks(ctx context.Context, owner, r
 
 func (f *contextFetcher) fetchItem(ctx context.Context, owner, repo string, number int) (*ghItem, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/issues/%d", f.baseURL, owner, repo, number)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	body, _, err := f.getWithRetry(ctx, url)
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := f.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var item ghItem
-	if err := json.NewDecoder(resp.Body).Decode(&item); err != nil {
+	if err := json.Unmarshal(body, &item); err != nil {
 		return nil, err
 	}
 	return &item, nil
 }
 
-// fetchAll retrieves all pages from a GitHub paginated endpoint.
-func fetchAll[T any](ctx context.Context, client *http.Client, url string) ([]T, error) {
+// httpGetter performs an authenticated GET and returns the response body and
+// headers. It encapsulates the retry policy so fetchAll stays storage-agnostic.
+type httpGetter func(ctx context.Context, url string) ([]byte, http.Header, error)
+
+// fetchAll retrieves all pages from a GitHub paginated endpoint, following the
+// Link rel="next" header. get applies the shared HTTP retry policy.
+func fetchAll[T any](ctx context.Context, get httpGetter, url string) ([]T, error) {
 	var all []T
 	next := url
 	for next != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, next, http.NoBody)
+		body, header, err := get(ctx, next)
 		if err != nil {
 			return nil, err
-		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 		}
 		var page []T
 		if err := json.Unmarshal(body, &page); err != nil {
 			return nil, err
 		}
 		all = append(all, page...)
-		next = parseLinkNext(resp.Header.Get("Link"))
+		next = parseLinkNext(header.Get("Link"))
 	}
 	return all, nil
+}
+
+// getWithRetry issues an authenticated GET, retrying transient failures
+// (network errors, request timeouts, 5xx, 429) up to maxAttempts with
+// exponential backoff. A 429 Retry-After header, when larger than the computed
+// backoff, is honored. Non-transient HTTP statuses (4xx other than 429) and a
+// canceled context fail immediately without retry (#650).
+func (f *contextFetcher) getWithRetry(ctx context.Context, url string) ([]byte, http.Header, error) {
+	var lastErr error
+	attempts := f.attempts()
+	for attempt := 1; attempt <= attempts; attempt++ {
+		body, header, retryable, err := f.getOnce(ctx, url)
+		if err == nil {
+			return body, header, nil
+		}
+		lastErr = err
+		if !retryable || attempt == attempts {
+			break
+		}
+		if waitErr := sleepCtx(ctx, f.backoffDuration(attempt, header)); waitErr != nil {
+			return nil, nil, waitErr
+		}
+	}
+	return nil, nil, lastErr
+}
+
+// getOnce performs a single GET. retryable reports whether a failed attempt is
+// worth retrying.
+func (f *contextFetcher) getOnce(ctx context.Context, url string) (body []byte, header http.Header, retryable bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := f.client.Do(req)
+	if err != nil {
+		// Network error or client (Timeout) deadline. Retry unless the parent
+		// context itself was canceled/expired — that is not transient.
+		return nil, nil, ctx.Err() == nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, resp.Header, isTransientStatus(resp.StatusCode), fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if readErr != nil {
+		return nil, resp.Header, true, readErr
+	}
+	return body, resp.Header, false, nil
+}
+
+// attempts returns the configured GET attempt count, falling back to the default.
+func (f *contextFetcher) attempts() int {
+	if f.maxAttempts > 0 {
+		return f.maxAttempts
+	}
+	return defaultContextFetchMaxAttempts
+}
+
+// backoffDuration computes the delay before the next retry: exponential from
+// baseBackoff, raised to a 429 Retry-After value when that is larger.
+func (f *contextFetcher) backoffDuration(attempt int, header http.Header) time.Duration {
+	base := f.baseBackoff
+	if base <= 0 {
+		base = defaultContextFetchBaseBackoff
+	}
+	d := base << (attempt - 1)
+	if header != nil {
+		if ra := parseRetryAfterSeconds(header.Get("Retry-After")); ra > d {
+			d = ra
+		}
+	}
+	return d
+}
+
+// isTransientStatus reports whether an HTTP status warrants a retry: 429 (rate
+// limit) or any 5xx.
+func isTransientStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= 500
+}
+
+// parseRetryAfterSeconds parses the delta-seconds form of a Retry-After header.
+// Returns 0 when absent or not a valid non-negative integer (the HTTP-date form
+// is not used by the GitHub API).
+func parseRetryAfterSeconds(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+// sleepCtx waits for d or until ctx is done, whichever comes first.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // parseLinkNext extracts the next-page URL from a GitHub Link header.
@@ -408,13 +532,11 @@ func capComments(comments []ghComment, n int) []ghComment {
 // body directly as the implementation spec. The file intentionally omits past
 // discussion comments so the impl runner starts with a clean context.
 //
-// The 🚀 reaction is the single gate (BacklogRocketRunner flips Backlog → Ready);
-// no marker in the body is required. The self-declare Tasks phase (#485) runs
-// before impl starts.
+// The self-declare Tasks phase (#485) runs before impl starts.
 func (f *contextFetcher) WriteImplContext(ctx context.Context, owner, repo string, issueNumber int, issueBody string, _ config.RunnerConfig) (string, error) {
 	spec := strings.TrimSpace(issueBody)
 	if spec == "" {
-		return "", fmt.Errorf("%w; add the spec to the issue body and re-apply 🚀 reaction", ErrEmptyIssueBody)
+		return "", fmt.Errorf("%w; add the spec to the issue body and move Status to Ready", ErrEmptyIssueBody)
 	}
 	// Self-declare Tasks phase (#485): generate task list before impl starts.
 	selfDeclaredTasks, sdErr := f.generateSelfDeclaredTasks(ctx, owner, repo, issueNumber, spec)

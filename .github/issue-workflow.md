@@ -63,6 +63,10 @@ Status は `**Status:**` で始まる固定テキストで管理する。emoji �
 | `議論中` | 議論中（起票時デフォルト） | ✓ |
 | `決定済み` | 決定が出て close 済み | |
 
+> **Projects v2 Status との違い**: 上記の `**Status:**` は issue description に書く人間向けの進捗メモです。
+> bot / runner の動作を制御する **Projects v2 Status**（`Backlog` / `Ready` / `In review` 等）とは独立しており、自動同期しません。
+> Projects v2 Status の意味・遷移トリガ・運用ルールは [`docs/status-lifecycle.md`](../docs/status-lifecycle.md) を参照してください。
+
 ### 親 issue の Status 遷移
 
 | 遷移 | トリガ | 担当 |

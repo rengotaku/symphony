@@ -1,15 +1,11 @@
-import { render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { screen } from "@testing-library/react";
 import { describe, it, expect } from "vitest";
+import { render } from "@/test/test-utils";
 import { Layout } from "./Layout";
 
 describe("Layout", () => {
   it("renders navigation links", () => {
-    render(
-      <MemoryRouter>
-        <Layout />
-      </MemoryRouter>
-    );
+    render(<Layout />);
 
     expect(screen.queryByRole("link", { name: "Home" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Issues" })).toBeInTheDocument();
@@ -22,11 +18,7 @@ describe("Layout", () => {
   });
 
   it("renders header and main sections", () => {
-    render(
-      <MemoryRouter>
-        <Layout />
-      </MemoryRouter>
-    );
+    render(<Layout />);
 
     expect(screen.getByRole("banner")).toBeInTheDocument();
     expect(screen.getByRole("main")).toBeInTheDocument();

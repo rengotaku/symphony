@@ -1,7 +1,6 @@
 package eventlog
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -60,7 +59,7 @@ func MigrateSysEvents(ctx context.Context, root string, db *sql.DB) (int64, erro
 	}
 	defer func() { _ = rows.Close() }()
 
-	bucket, err := newDailyJSONLBucket(dir)
+	bucket, err := NewDailyJSONLBucket(dir)
 	if err != nil {
 		return 0, err
 	}
@@ -94,7 +93,7 @@ func MigrateSysEvents(ctx context.Context, root string, db *sql.DB) (int64, erro
 			n := targetNumber.Int64
 			rec.TargetNumber = &n
 		}
-		if err := bucket.write(rec.Ts, rec); err != nil {
+		if err := bucket.Write(rec.Ts, rec); err != nil {
 			return total, err
 		}
 		total++
@@ -142,7 +141,7 @@ func MigrateBotEvents(ctx context.Context, root string, db *sql.DB) (int64, erro
 	}
 	defer func() { _ = rows.Close() }()
 
-	buckets := make(map[string]*dailyJSONLBucket)
+	buckets := make(map[string]*DailyJSONLBucket)
 	defer func() {
 		for _, b := range buckets {
 			_ = b.Close()
@@ -179,13 +178,13 @@ func MigrateBotEvents(ctx context.Context, root string, db *sql.DB) (int64, erro
 			if err := os.MkdirAll(subDir, 0o700); err != nil {
 				return total, fmt.Errorf("eventlog: mkdir %s: %w", subDir, err)
 			}
-			b, err = newDailyJSONLBucket(subDir)
+			b, err = NewDailyJSONLBucket(subDir)
 			if err != nil {
 				return total, err
 			}
 			buckets[sub] = b
 		}
-		if err := b.write(rec.At, rec); err != nil {
+		if err := b.Write(rec.At, rec); err != nil {
 			return total, err
 		}
 		total++
@@ -241,14 +240,13 @@ func MigrateWorktreeSnapshots(ctx context.Context, root, srcPath string) (int64,
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, fmt.Errorf("eventlog: mkdir %s: %w", dir, err)
 	}
-	bucket, err := newDailyJSONLBucket(dir)
+	bucket, err := NewDailyJSONLBucket(dir)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = bucket.Close() }()
 
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner := NewLineScanner(src, jsonlScanInitBuf, jsonlScanMaxBuf)
 	var total int64
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
@@ -267,7 +265,7 @@ func MigrateWorktreeSnapshots(ctx context.Context, root, srcPath string) (int64,
 		if rec.TS == "" {
 			continue
 		}
-		if err := bucket.write(rec.TS, rec); err != nil {
+		if err := bucket.Write(rec.TS, rec); err != nil {
 			return total, err
 		}
 		total++
@@ -289,80 +287,6 @@ func MigrateWorktreeSnapshots(ctx context.Context, root, srcPath string) (int64,
 		return total, err
 	}
 	return total, nil
-}
-
-// dailyJSONLBucket appends jsonl lines to per-day files inside dir.
-// File handles are reused across writes targeted at the same day to
-// avoid open/close churn on the typical "rows come in time-sorted by
-// SQLite query" path. Out-of-order writes work but re-open the file
-// each time the day flips.
-type dailyJSONLBucket struct {
-	dir         string
-	currentDate string
-	file        *os.File
-	buf         *bufio.Writer
-}
-
-func newDailyJSONLBucket(dir string) (*dailyJSONLBucket, error) {
-	return &dailyJSONLBucket{dir: dir}, nil
-}
-
-func (b *dailyJSONLBucket) write(ts string, record any) error {
-	date := ts[:min(10, len(ts))]
-	if len(date) != 10 || date[4] != '-' || date[7] != '-' {
-		return fmt.Errorf("eventlog: bad timestamp %q", ts)
-	}
-	if date != b.currentDate {
-		if err := b.flushClose(); err != nil {
-			return err
-		}
-		path := filepath.Join(b.dir, date+".jsonl")
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-		if err != nil {
-			return fmt.Errorf("eventlog: open %s: %w", path, err)
-		}
-		b.file = f
-		b.buf = bufio.NewWriter(f)
-		b.currentDate = date
-	}
-	line, err := json.Marshal(record)
-	if err != nil {
-		return fmt.Errorf("eventlog: marshal: %w", err)
-	}
-	if _, err := b.buf.Write(line); err != nil {
-		return fmt.Errorf("eventlog: write: %w", err)
-	}
-	if err := b.buf.WriteByte('\n'); err != nil {
-		return fmt.Errorf("eventlog: write newline: %w", err)
-	}
-	return nil
-}
-
-func (b *dailyJSONLBucket) flushClose() error {
-	if b.file == nil {
-		return nil
-	}
-	var firstErr error
-	if b.buf != nil {
-		if err := b.buf.Flush(); err != nil {
-			firstErr = err
-		}
-		b.buf = nil
-	}
-	if err := b.file.Close(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	b.file = nil
-	b.currentDate = ""
-	return firstErr
-}
-
-// Close flushes any buffered data and releases the open fd.
-func (b *dailyJSONLBucket) Close() error {
-	if b == nil {
-		return nil
-	}
-	return b.flushClose()
 }
 
 // writeMarker creates the `.migrated` sentinel file. Empty content is

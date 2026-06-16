@@ -38,6 +38,8 @@ func SummarizeWithClaude(ctx context.Context, sessionID, worktreePath string) (S
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
+	// contextdoc always uses bypassPermissions: Issue context is not directly
+	// available here, so --dangerously-skip-permissions is fixed (#624).
 	cmd := exec.CommandContext(ctx, "claude", "--print", "--resume", sessionID, "--dangerously-skip-permissions", summaryPrompt)
 	if worktreePath != "" {
 		cmd.Dir = worktreePath

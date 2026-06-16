@@ -7,7 +7,7 @@ export {
   useMetricsFacets,
   useMetricsAggregate,
 } from "./useMetrics";
-export { useActiveRuns, useRunHeartbeat } from "./useActiveRuns";
+export { useActiveRuns, useRunHeartbeat, useRunInput } from "./useActiveRuns";
 export { useRunLogStream } from "./useRunLogStream";
 export { useHistoryRuns, useHistoryLog, useHistoryEvents } from "./useHistoryRuns";
 export { useItemRunsHistory } from "./useItemRunsHistory";

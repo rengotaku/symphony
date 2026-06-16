@@ -60,6 +60,22 @@ type ManagerConfig struct {
 	// events. Nil is allowed and degrades to NoopMetricsRecorder so unit
 	// tests that don't care about metrics stay simple.
 	Metrics MetricsRecorder
+
+	// Priming, when non-nil, supplies thread-context priming text the
+	// Manager passes to the Spawner on every Spawn (initial + respawn).
+	// nil disables priming (identical to pre-#646 behavior).
+	//
+	// #646: pool process boundaries (max-process-age rotation, mode-switch
+	// restart, idle-timeout eviction, crash respawn) drop the prior thread
+	// context held only in the dead process's session JSONL. Priming bakes
+	// a snapshot of recent thread state into --append-system-prompt at
+	// spawn time so the new process can answer "what did you say last
+	// time?" without re-fetching on every turn.
+	//
+	// Errors are logged and swallowed; the Manager continues with an empty
+	// priming string rather than blocking dispatch on a transient GitHub
+	// API failure.
+	Priming PrimingProvider
 }
 
 // ErrPoolManagerClosed is returned by Enqueue / GetOrWarm once Close has been
@@ -193,10 +209,19 @@ func (m *Manager) getOrWarm(ctx context.Context, key Key) (*pool, error) {
 	}
 	m.mu.Unlock()
 
+	// #646: build priming hints before Spawn. The provider hits the GitHub
+	// REST API for issue body + recent comments, which is slow enough that
+	// we run it outside mu (same rationale as Spawn itself). Errors are
+	// logged-and-swallowed: priming is best-effort, and a transient API
+	// failure should never block dispatch — the worst case degrades to
+	// pre-#646 behavior (no priming, model re-fetches via gh from inside
+	// the sandbox on the first turn).
+	hints := m.buildSpawnHints(ctx, key)
+
 	// Spawn outside the lock — Spawner is allowed to do I/O (resolve
 	// worktree path, fork bwrap, etc.) which we don't want to serialize
 	// across keys.
-	proc, err := m.spawner.Spawn(ctx, key)
+	proc, err := m.spawner.Spawn(ctx, key, hints)
 	if err != nil {
 		return nil, fmt.Errorf("spawn %s: %w", key, err)
 	}
@@ -229,6 +254,27 @@ func (m *Manager) getOrWarm(ctx context.Context, key Key) (*pool, error) {
 	slog.Info("pool: warmed", "key", key, "size_after", len(m.pools))
 	m.cfg.Metrics.OnPoolWarmed(key)
 	return p, nil
+}
+
+// buildSpawnHints assembles the SpawnHints the Manager passes to the
+// Spawner. Currently #646: priming text from the configured PrimingProvider.
+//
+// Errors are best-effort — a nil Priming, an empty string, or an error
+// from the provider all result in SpawnHints{PrimingPrompt: ""}, which the
+// Spawner must treat as "no priming, same as pre-#646 behavior". A
+// transient GitHub-API failure here must NEVER block dispatch; the model
+// can still re-fetch from inside the sandbox via `gh api`.
+func (m *Manager) buildSpawnHints(ctx context.Context, key Key) SpawnHints {
+	if m.cfg.Priming == nil {
+		return SpawnHints{}
+	}
+	priming, err := m.cfg.Priming.Priming(ctx, key)
+	if err != nil {
+		slog.WarnContext(ctx, "pool: priming fetch failed, spawning without priming",
+			"key", key, "err", err)
+		return SpawnHints{}
+	}
+	return SpawnHints{PrimingPrompt: priming}
 }
 
 // Destroy drops the pool for key (if any) and shuts it down gracefully.

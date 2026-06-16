@@ -17,6 +17,7 @@ import {
   UnifiedRunsPage,
   WorktreesPage,
   NotFoundPage,
+  ProjectsPage,
 } from "@/pages";
 
 const queryClient = new QueryClient({
@@ -59,6 +60,7 @@ function App() {
             <Route path="crash-log" element={<CrashLogPage />} />
             <Route path="detection-log" element={<DetectionLogPage />} />
             <Route path="config" element={<ConfigPage />} />
+            <Route path="projects" element={<ProjectsPage />} />
             <Route path="docs" element={<DocsPage />} />
             <Route path="docs/*" element={<DocsPage />} />
             <Route path="*" element={<NotFoundPage />} />

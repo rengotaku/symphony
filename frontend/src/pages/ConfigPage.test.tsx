@@ -471,3 +471,301 @@ describe("DefaultChip", () => {
     expect(chipContainer?.textContent).toContain("default: mydefault");
   });
 });
+
+describe("Projects section", () => {
+  it("renders the Projects section heading", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    expect(screen.getByRole("heading", { name: "Projects" })).toBeInTheDocument();
+  });
+
+  it("shows empty projects list with add button when no projects configured", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /^add project$/i })).toBeInTheDocument();
+    // No project cards initially
+    expect(screen.queryByLabelText(/project-card-/)).not.toBeInTheDocument();
+  });
+
+  it("shows existing projects from config values", async () => {
+    server.use(
+      http.get(`${API_BASE}/api/config`, () =>
+        HttpResponse.json({
+          ...mockConfigValues,
+          projects: [
+            {
+              project_url: "https://github.com/orgs/acme/projects/1",
+              board_issue_url: "https://github.com/acme/repo/issues/5",
+              repos: ["acme/repo"],
+            },
+          ],
+        })
+      )
+    );
+
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    expect(
+      screen.getByDisplayValue("https://github.com/orgs/acme/projects/1")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByDisplayValue("https://github.com/acme/repo/issues/5")
+    ).toBeInTheDocument();
+    expect(screen.getByDisplayValue("acme/repo")).toBeInTheDocument();
+  });
+
+  it("can add a new project entry", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /^add project$/i }));
+
+    expect(screen.getByLabelText("projects[0].project_url")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /delete project 0/i })).toBeInTheDocument();
+  });
+
+  it("can delete a project entry", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/api/config`, () =>
+        HttpResponse.json({
+          ...mockConfigValues,
+          projects: [
+            { project_url: "https://github.com/orgs/acme/projects/1" },
+            { project_url: "https://github.com/orgs/acme/projects/2" },
+          ],
+        })
+      )
+    );
+
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    // Two project cards should be visible
+    expect(screen.getByLabelText("projects[0].project_url")).toBeInTheDocument();
+    expect(screen.getByLabelText("projects[1].project_url")).toBeInTheDocument();
+
+    // Delete the first
+    await user.click(screen.getByRole("button", { name: /delete project 0/i }));
+
+    // Only one project remains
+    expect(screen.queryByLabelText("projects[1].project_url")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("projects[0].project_url")).toBeInTheDocument();
+  });
+
+  it("shows validation error for empty project_url on submit", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    // Add a project with empty URL
+    await user.click(screen.getByRole("button", { name: /^add project$/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: /^反映$/i }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/project_url は必須/i)).toBeInTheDocument()
+    );
+  });
+
+  it("includes projects in the POST payload on submit", async () => {
+    let capturedBody: unknown = null;
+    server.use(
+      http.post(`${API_BASE}/api/config`, async ({ request }) => {
+        capturedBody = await request.json();
+        return HttpResponse.json({ status: "ok", restarting: true });
+      }),
+      http.get(`${API_BASE}/api/config`, () =>
+        HttpResponse.json({
+          ...mockConfigValues,
+          projects: [
+            {
+              project_url: "https://github.com/orgs/acme/projects/1",
+              board_issue_url: "https://github.com/acme/repo/issues/5",
+              repos: ["acme/repo"],
+            },
+          ],
+        })
+      )
+    );
+
+    renderPage({ pollIntervalMs: 60000 });
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /^反映$/i }));
+
+    await waitFor(() => expect(capturedBody).not.toBeNull());
+
+    const body = capturedBody as Record<string, unknown>;
+    expect(Array.isArray(body["projects"])).toBe(true);
+    const proj = (body["projects"] as Record<string, unknown>[])[0];
+    expect(proj.project_url).toBe("https://github.com/orgs/acme/projects/1");
+    expect(proj.board_issue_url).toBe("https://github.com/acme/repo/issues/5");
+    expect(proj.repos).toEqual(["acme/repo"]);
+  });
+
+  it("does not include 'projects' key in payload when no projects", async () => {
+    let capturedBody: unknown = null;
+    server.use(
+      http.post(`${API_BASE}/api/config`, async ({ request }) => {
+        capturedBody = await request.json();
+        return HttpResponse.json({ status: "ok", restarting: true });
+      })
+    );
+
+    renderPage({ pollIntervalMs: 60000 });
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: /^反映$/i }));
+
+    await waitFor(() => expect(capturedBody).not.toBeNull());
+
+    const body = capturedBody as Record<string, unknown>;
+    expect(body["projects"]).toBeUndefined();
+  });
+
+  it("can edit project_url field", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /^add project$/i }));
+    const urlInput = screen.getByLabelText("projects[0].project_url");
+    await user.type(urlInput, "https://github.com/orgs/acme/projects/1");
+    expect(urlInput).toHaveValue("https://github.com/orgs/acme/projects/1");
+  });
+
+  it("can add repos to a project", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /^add project$/i }));
+    await user.click(screen.getByRole("button", { name: /^add projects\[0\]\.repos$/i }));
+
+    const repoInput = screen.getByRole("textbox", {
+      name: /projects\[0\]\.repos\[0\]/i,
+    });
+    expect(repoInput).toBeInTheDocument();
+  });
+});
+
+describe("Add Project from URL", () => {
+  it("renders the 'URL から追加' button", async () => {
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+    expect(
+      screen.getByRole("button", { name: /add project from url/i })
+    ).toBeInTheDocument();
+  });
+
+  it("opens the add-project modal when the button is clicked", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /add project from url/i }));
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByLabelText("add-project-url")).toBeInTheDocument();
+  });
+
+  it("closes the modal when キャンセル is clicked", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /add project from url/i }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /キャンセル/i }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("calls POST /api/config/projects and adds project to list on success", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    // Open modal
+    await user.click(screen.getByRole("button", { name: /add project from url/i }));
+
+    // Type URL
+    const urlInput = screen.getByLabelText("add-project-url");
+    await user.type(urlInput, "https://github.com/orgs/myorg/projects/1");
+
+    // Submit
+    await user.click(screen.getByRole("button", { name: /^追加$/i }));
+
+    // Modal should close and project should appear in list
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(
+      screen.getByDisplayValue("https://github.com/orgs/myorg/projects/1")
+    ).toBeInTheDocument();
+  });
+
+  it("shows an error when POST /api/config/projects fails", async () => {
+    server.use(
+      http.post(`${API_BASE}/api/config/projects`, () =>
+        HttpResponse.json({ error: "project_id already exists" }, { status: 409 })
+      )
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /add project from url/i }));
+    const urlInput = screen.getByLabelText("add-project-url");
+    await user.type(urlInput, "https://github.com/orgs/myorg/projects/1");
+    await user.click(screen.getByRole("button", { name: /^追加$/i }));
+
+    // Error shown inside modal
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
+    expect(screen.getByRole("dialog").textContent).toMatch(/project_id already exists/i);
+  });
+
+  it("disables submit button when URL is empty", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /add project from url/i }));
+
+    const submitBtn = screen.getByRole("button", { name: /^追加$/i });
+    expect(submitBtn).toBeDisabled();
+  });
+
+  it("sends the correct URL in the request body", async () => {
+    let capturedBody: unknown = null;
+    server.use(
+      http.post(`${API_BASE}/api/config/projects`, async ({ request }) => {
+        capturedBody = await request.json();
+        return HttpResponse.json({
+          status: "ok",
+          project: {
+            project_url: "https://github.com/orgs/myorg/projects/1",
+            project_id: "PVT_kwHO_NEW",
+            status_field_id: "PVTSSF_new",
+          },
+        });
+      })
+    );
+
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(screen.queryByText(/loading/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /add project from url/i }));
+    const urlInput = screen.getByLabelText("add-project-url");
+    await user.type(urlInput, "https://github.com/orgs/myorg/projects/1");
+    await user.click(screen.getByRole("button", { name: /^追加$/i }));
+
+    await waitFor(() => expect(capturedBody).not.toBeNull());
+    expect((capturedBody as Record<string, unknown>)["project_url"]).toBe(
+      "https://github.com/orgs/myorg/projects/1"
+    );
+  });
+});

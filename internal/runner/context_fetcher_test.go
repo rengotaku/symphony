@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"symphony/internal/config"
 )
@@ -367,7 +369,7 @@ func TestWriteImplContext_BodyAsSpec(t *testing.T) {
 	sd := &mockSelfDeclarer{reply: selfDeclaredTasksReply}
 	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, selfDeclarer: sd}
 
-	// No skip-tasks marker — plain issue body.
+	// Plain issue body.
 	issueBody := "Implement feature X.\n\n## Background\nFoo bar."
 
 	path, err := f.WriteImplContext(context.Background(), "owner", "repo", 42, issueBody, defaultCfg())
@@ -736,7 +738,8 @@ func TestFetchAll_pagination(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	got, err := fetchAll[ghComment](context.Background(), &http.Client{}, srv.URL+"/issues/1/comments")
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL}
+	got, err := fetchAll[ghComment](context.Background(), f.getWithRetry, srv.URL+"/issues/1/comments")
 	if err != nil {
 		t.Fatalf("fetchAll: %v", err)
 	}
@@ -745,6 +748,159 @@ func TestFetchAll_pagination(t *testing.T) {
 	}
 	if got[0].Body != "page1" || got[1].Body != "page2" {
 		t.Errorf("unexpected bodies: %v", got)
+	}
+}
+
+func TestParseRetryAfterSeconds(t *testing.T) {
+	tests := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"", 0},
+		{"0", 0},
+		{"5", 5 * time.Second},
+		{"  12 ", 12 * time.Second},
+		{"-3", 0},
+		{"abc", 0},
+		{"Wed, 21 Oct 2026 07:28:00 GMT", 0}, // HTTP-date form unsupported → 0
+	}
+	for _, tt := range tests {
+		if got := parseRetryAfterSeconds(tt.in); got != tt.want {
+			t.Errorf("parseRetryAfterSeconds(%q) = %v, want %v", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestIsTransientStatus(t *testing.T) {
+	transient := []int{429, 500, 502, 503, 504}
+	for _, c := range transient {
+		if !isTransientStatus(c) {
+			t.Errorf("isTransientStatus(%d) = false, want true", c)
+		}
+	}
+	permanent := []int{200, 400, 401, 403, 404, 422}
+	for _, c := range permanent {
+		if isTransientStatus(c) {
+			t.Errorf("isTransientStatus(%d) = true, want false", c)
+		}
+	}
+}
+
+// #650: getWithRetry must retry transient 5xx and eventually succeed.
+func TestGetWithRetry_RecoversAfterTransient5xx(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]ghComment{{Body: "ok"}})
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, baseBackoff: time.Millisecond}
+	body, _, err := f.getWithRetry(context.Background(), srv.URL+"/x")
+	if err != nil {
+		t.Fatalf("getWithRetry: %v", err)
+	}
+	if n := atomic.LoadInt32(&calls); n != 3 {
+		t.Errorf("expected 3 attempts (2 failures + 1 success), got %d", n)
+	}
+	if !strings.Contains(string(body), "ok") {
+		t.Errorf("unexpected body: %s", body)
+	}
+}
+
+// #650: getWithRetry must give up after maxAttempts when transient errors persist.
+func TestGetWithRetry_ExhaustsAttemptsOn5xx(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, baseBackoff: time.Millisecond}
+	if _, _, err := f.getWithRetry(context.Background(), srv.URL+"/x"); err == nil {
+		t.Fatal("expected error after exhausting retries")
+	}
+	if n := atomic.LoadInt32(&calls); n != defaultContextFetchMaxAttempts {
+		t.Errorf("expected %d attempts, got %d", defaultContextFetchMaxAttempts, n)
+	}
+}
+
+// #650: a non-transient 4xx must fail immediately without retry.
+func TestGetWithRetry_NoRetryOnClientError(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	f := &contextFetcher{client: &http.Client{}, baseURL: srv.URL, baseBackoff: time.Millisecond}
+	if _, _, err := f.getWithRetry(context.Background(), srv.URL+"/x"); err == nil {
+		t.Fatal("expected error for 404")
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Errorf("expected exactly 1 attempt for 404, got %d", n)
+	}
+}
+
+// #650: the http.Client Timeout must surface a clear error instead of hanging.
+func TestGetWithRetry_TimeoutSurfacesError(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release // hold the response open past the client timeout
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	f := &contextFetcher{
+		client:      &http.Client{Timeout: 50 * time.Millisecond},
+		baseURL:     srv.URL,
+		maxAttempts: 1, // single attempt keeps the test fast
+		baseBackoff: time.Millisecond,
+	}
+	start := time.Now()
+	_, _, err := f.getWithRetry(context.Background(), srv.URL+"/x")
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("timeout did not fire promptly: %v", elapsed)
+	}
+}
+
+// #650: a transient fetch failure during the self-declare Q&A fetch must be
+// classified as ErrContextFetch (auto-retriable context_fetch), NOT
+// ErrSelfDeclareFailed (mention-only). This is the core fix that stops the
+// recurring manual Backlog→Ready retry loop.
+func TestWriteImplContext_FetchFailure_ClassifiedAsContextFetch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError) // comments fetch fails persistently
+	}))
+	defer srv.Close()
+
+	sd := &mockSelfDeclarer{reply: "- [ ] task"}
+	f := &contextFetcher{
+		client:       &http.Client{},
+		baseURL:      srv.URL,
+		selfDeclarer: sd,
+		baseBackoff:  time.Millisecond,
+	}
+	_, err := f.WriteImplContext(context.Background(), "o", "r", 1, "spec body", defaultCfg())
+	if err == nil {
+		t.Fatal("expected error when Q&A fetch fails")
+	}
+	if !errors.Is(err, ErrContextFetch) {
+		t.Errorf("expected errors.Is(err, ErrContextFetch)=true, got: %v", err)
+	}
+	if errors.Is(err, ErrSelfDeclareFailed) {
+		t.Errorf("fetch failure must NOT be classified as ErrSelfDeclareFailed: %v", err)
+	}
+	if sd.calledWith != "" {
+		t.Errorf("self-declarer must not run when Q&A fetch fails; calledWith=%q", sd.calledWith)
 	}
 }
 

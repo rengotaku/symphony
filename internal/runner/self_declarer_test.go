@@ -14,7 +14,7 @@ import (
 // TestBotSelfDeclarer_PassesEventsLogPathToRunBot locks in the #527 contract:
 // botSelfDeclarer.Generate must populate BotRunOptions.EventsLogPath and
 // pre-create the file on disk. Otherwise buildBwrapArgs rejects the run with
-// ErrEventsLogPathRequired (#201) and every 🚀 fast-path issue dies before
+// ErrEventsLogPathRequired (#201) and every self-declare issue dies before
 // claude even starts.
 func TestBotSelfDeclarer_PassesEventsLogPathToRunBot(t *testing.T) {
 	tmp := t.TempDir()

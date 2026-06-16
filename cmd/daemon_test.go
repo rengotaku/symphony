@@ -14,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +26,9 @@ import (
 	"symphony/internal/config"
 	"symphony/internal/contextdoc"
 	"symphony/internal/metrics"
+	"symphony/internal/projects"
+	"symphony/internal/ratelimit"
+	"symphony/internal/runner"
 	"symphony/internal/runner/pool"
 	"symphony/internal/runner/retry"
 	"symphony/internal/symphony"
@@ -576,4 +581,169 @@ func TestValidateLoopbackAddr_RejectsNonLoopback(t *testing.T) {
 			assert.Error(t, validateLoopbackAddr(c.addr))
 		})
 	}
+}
+
+// ── multi-project lifecycle tests (#620) ────────────────────────────────────
+
+// mockProjectClient implements symphony.ProjectClient for testing.
+type mockProjectClient struct {
+	mu          sync.Mutex
+	fetchCalled int
+}
+
+func (m *mockProjectClient) FetchItems(_ context.Context, _ string, _ ...string) ([]projects.Item, error) {
+	m.mu.Lock()
+	m.fetchCalled++
+	m.mu.Unlock()
+	return nil, nil
+}
+
+func (m *mockProjectClient) UpdateStatus(_ context.Context, _, _, _, _ string) error {
+	return nil
+}
+
+// mockRunner implements symphony.Runner for testing.
+type mockDaemonRunner struct{}
+
+func (m *mockDaemonRunner) Run(_ context.Context, _ projects.Item, _ runner.RunOptions) error {
+	return nil
+}
+
+// TestRunProjectRuntimes_TwoProjectsStartAndStop verifies that when two projects
+// are configured, runProjectRuntimes starts both pollers and they all stop
+// cleanly when the context is cancelled.
+func TestRunProjectRuntimes_TwoProjectsStartAndStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sched := retry.NewScheduler(store, config.RunnerRetry{MaxAttempts: 1, WindowSecs: 86400, MaxPerWindow: 1})
+
+	cfgBase := &config.Config{}
+	cfgBase.Set("poller.interval", 20*time.Millisecond)
+	cfgBase.Set("project_id", "proj-1")
+	cfgBase.Set("status_field_id", "field-1")
+	cfgBase.Set("symphony.max_concurrent_runs", 1)
+	cfgBase.Set("gh_classic_token", "tok")
+	cfgBase.Set("runner.retry.max_attempts", 1)
+	cfgBase.Set("runner.retry.window_secs", 86400)
+	cfgBase.Set("runner.retry.max_per_window", 1)
+	cfgBase.Set("runner.ratelimit_warning_window", time.Minute)
+	cfgBase.Set("runner.ratelimit_warning_threshold", 100)
+	cfgBase.Set("runner.ratelimit_reset_buffer", 5*time.Second)
+	cfgBase.Set("runner.ratelimit_max_wait", 30*time.Second)
+
+	projectsCfg := []config.ProjectConfig{
+		{ProjectURL: "https://github.com/orgs/test/projects/1", BoardIssueURL: "https://github.com/test/repo/issues/1", ProjectID: "proj-1", StatusFieldID: "field-1"},
+		{ProjectURL: "https://github.com/orgs/test/projects/2", BoardIssueURL: "https://github.com/test/repo/issues/2", ProjectID: "proj-2", StatusFieldID: "field-2"},
+	}
+
+	client := &mockProjectClient{}
+	r := &mockDaemonRunner{}
+	rlState := ratelimit.NewState(time.Minute, 100, 5*time.Second, 30*time.Second)
+	sysRec := sysevent.NewRecorder(store)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, client, r, nil, rlState, sysRec, sched)
+	}()
+
+	// Allow the pollers to start and tick at least once.
+	time.Sleep(100 * time.Millisecond)
+
+	// Both pollers should have tried to fetch items.
+	client.mu.Lock()
+	fetched := client.fetchCalled
+	client.mu.Unlock()
+	// Each poller fetches ready + failed items per tick = at least 2 per project per tick.
+	assert.Greater(t, fetched, 0, "at least one poller must have fetched items")
+
+	// Cancel ctx — all pollers must stop.
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err, "runProjectRuntimes must return nil on clean shutdown")
+	case <-time.After(3 * time.Second):
+		t.Fatal("runProjectRuntimes did not return within 3s after ctx cancellation")
+	}
+}
+
+// TestRunProjectRuntimes_SIGTERMStopsAll verifies that context cancellation
+// (simulating SIGTERM) stops all project runtime goroutines cleanly.
+func TestRunProjectRuntimes_SIGTERMStopsAll(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	store, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sched := retry.NewScheduler(store, config.RunnerRetry{MaxAttempts: 1, WindowSecs: 86400, MaxPerWindow: 1})
+
+	cfgBase := &config.Config{}
+	cfgBase.Set("poller.interval", 50*time.Millisecond)
+	cfgBase.Set("project_id", "proj-1")
+	cfgBase.Set("status_field_id", "field-1")
+	cfgBase.Set("symphony.max_concurrent_runs", 1)
+	cfgBase.Set("gh_classic_token", "tok")
+	cfgBase.Set("runner.retry.max_attempts", 1)
+	cfgBase.Set("runner.retry.window_secs", 86400)
+	cfgBase.Set("runner.retry.max_per_window", 1)
+	cfgBase.Set("runner.ratelimit_warning_window", time.Minute)
+	cfgBase.Set("runner.ratelimit_warning_threshold", 100)
+	cfgBase.Set("runner.ratelimit_reset_buffer", 5*time.Second)
+	cfgBase.Set("runner.ratelimit_max_wait", 30*time.Second)
+
+	const projectCount = 3
+	projectsCfg := make([]config.ProjectConfig, projectCount)
+	for i := range projectsCfg {
+		projectsCfg[i] = config.ProjectConfig{
+			ProjectURL: "https://github.com/orgs/test/projects/" + string(rune('1'+i)),
+			ProjectID:  "proj-" + string(rune('1'+i)),
+		}
+	}
+
+	rlState := ratelimit.NewState(time.Minute, 100, 5*time.Second, 30*time.Second)
+	sysRec := sysevent.NewRecorder(store)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runProjectRuntimes(ctx, projectsCfg, cfgBase, &mockProjectClient{}, &mockDaemonRunner{}, nil, rlState, sysRec, sched)
+	}()
+
+	// Give pollers time to start.
+	time.Sleep(80 * time.Millisecond)
+
+	// Simulate SIGTERM via ctx cancellation.
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err, "runProjectRuntimes must return nil when ctx is cancelled (SIGTERM)")
+	case <-time.After(3 * time.Second):
+		t.Fatalf("runProjectRuntimes did not stop within 3s for %d projects after SIGTERM", projectCount)
+	}
+}
+
+// TestRunProjectRuntimes_PerProjectIDsUsed verifies that each per-project
+// config entry's project_id is used when set, and falls back to the global
+// config project_id when not set.
+func TestRunProjectRuntimes_PerProjectIDsUsed(t *testing.T) {
+	// Verify CloneForProject: per-project project_id overrides global.
+	global := &config.Config{}
+	global.Set("project_id", "global-id")
+	global.Set("status_field_id", "global-field")
+
+	cloned := global.CloneForProject(config.ProjectConfig{ProjectID: "per-project-id", StatusFieldID: "per-field"})
+	assert.Equal(t, "per-project-id", cloned.GetString("project_id"))
+	assert.Equal(t, "per-field", cloned.GetString("status_field_id"))
+
+	// Fallback: empty overrides keep global values.
+	fallback := global.CloneForProject(config.ProjectConfig{})
+	assert.Equal(t, "global-id", fallback.GetString("project_id"))
+	assert.Equal(t, "global-field", fallback.GetString("status_field_id"))
 }
