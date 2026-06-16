@@ -135,14 +135,26 @@ make install
 # フロントエンド SPA をビルドして internal/static/dist に embed
 make build-frontend
 
-# バイナリをビルド
+# バイナリをビルド（build-frontend を先に実行すること。
+# internal/static/dist を go:embed で取り込むため順序が必要）
 make build            # → bin/symphony
 
 # もしくは直接実行
 make run ARGS="version"
 ```
 
-サンドボックス資材（`~/.config/symphony/sandbox`）のインストール:
+> ビルドと Web UI の起動だけなら **Go と Node だけ**で完結します。bubblewrap / tinyproxy / `claude` / GitHub App / PAT は daemon が実際にエージェントを実行するときに必要になるもので、ビルドや UI 確認には不要です。
+
+動作確認（Web UI を起動して疎通を見る）:
+
+```sh
+make install && make build-frontend && make build
+./bin/symphony web                 # → http://127.0.0.1:7117
+# 別ターミナルで
+curl http://127.0.0.1:7117/healthz # → {"status":"ok"}
+```
+
+サンドボックス資材（`~/.config/symphony/sandbox`）のインストール（daemon 運用時のみ必要）:
 
 ```sh
 make install-sandbox
@@ -261,10 +273,11 @@ Issue / PR コメントの **1 行目**が mention 判定に使われます。
 ### Web UI
 
 ```sh
-symphony web              # 既定 127.0.0.1:7117（ループバックのみ）
+symphony web                          # 既定 127.0.0.1:7117（ループバックのみ）
+symphony web --addr 127.0.0.1:18117   # 7117 が使用中なら別ポートを指定
 ```
 
-run 履歴・統計をブラウザで確認できます。外部公開はできない設計（bind は loopback のみ許可）です。詳細は [`docs/web.md`](docs/web.md)。
+GitHub 認証は不要で起動できます。run 履歴・統計をブラウザで確認できます。外部公開はできない設計（bind は loopback のみ許可）です。詳細は [`docs/web.md`](docs/web.md)。
 
 ## 開発
 
